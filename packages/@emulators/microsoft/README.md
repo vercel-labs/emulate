@@ -53,6 +53,9 @@ Refresh requests require the `client_id` and `client_secret` of the client that 
 ```yaml
 microsoft:
   strict_scopes: false
+  allowed_callback_hosts:
+    - localhost
+    - 127.0.0.1
   users:
     - email: testuser@outlook.com
       name: Test User

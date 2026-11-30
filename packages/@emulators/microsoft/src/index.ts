@@ -80,6 +80,7 @@ export interface MicrosoftSeedIncomingWebhook {
 
 export interface MicrosoftSeedConfig {
   strict_scopes?: boolean;
+  allowed_callback_hosts?: string[];
   users?: Array<{
     oid?: string;
     email: string;
@@ -172,6 +173,13 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
 
   if (config.strict_scopes !== undefined) {
     store.setData("microsoft.strict_scopes", config.strict_scopes);
+  }
+
+  if (config.allowed_callback_hosts !== undefined) {
+    store.setData(
+      "microsoft.allowed_callback_hosts",
+      config.allowed_callback_hosts.map((h) => h.trim().toLowerCase()).filter(Boolean),
+    );
   }
 
   if (config.users) {

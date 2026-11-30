@@ -63,7 +63,7 @@ By default, the emulator seeds an `Engineering` team (`00000000-0000-4000-8000-0
 - Channels and members: `GET/POST /v1.0/teams/:teamId/channels`, `GET/PATCH/DELETE /v1.0/teams/:teamId/channels/:channelId`, `GET/POST/DELETE /v1.0/teams/:teamId/channels/:channelId/members` (private/shared channels)
 - Channel messages and replies: `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages`, `GET/PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId`, `POST .../softDelete`, `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies`, `GET/PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId`, `POST .../replies/:replyId/softDelete` (OData entity-key paths such as `teams('...')/channels('...')/messages('...')` are also supported)
 - 1:1 and group chats: `GET /v1.0/me/chats`, `GET /v1.0/users/:userId/chats`, `GET/POST /v1.0/chats`, `GET/PATCH /v1.0/chats/:chatId`, `GET/POST/DELETE /v1.0/chats/:chatId/members`, `GET/POST/PATCH /v1.0/chats/:chatId/messages`, `POST .../softDelete`
-- Change notifications: `GET/POST /v1.0/subscriptions`, `PATCH/DELETE /v1.0/subscriptions/:id` with the Microsoft Graph `validationToken` handshake on creation
+- Change notifications: `GET/POST /v1.0/subscriptions`, `PATCH/DELETE /v1.0/subscriptions/:id` with the Microsoft Graph `validationToken` handshake on creation (requires `microsoft.allowed_callback_hosts` for loopback/local hosts)
 
 ## Bot Framework v3 and Simulators
 

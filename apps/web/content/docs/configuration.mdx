@@ -293,6 +293,9 @@ Users with `is_private_email: true` get a generated `@privaterelay.appleid.com` 
 ```yaml
 microsoft:
   strict_scopes: false
+  allowed_callback_hosts:
+    - localhost
+    - 127.0.0.1
   users:
     - email: testuser@outlook.com
       name: Test User

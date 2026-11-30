@@ -1,4 +1,6 @@
 import { randomUUID } from "crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import type { Store } from "@emulators/core";
 import type { MicrosoftBot, MicrosoftSubscription, MicrosoftTeamsMessage } from "./entities.js";
 import { createBotFrameworkToken } from "./auth.js";
@@ -13,7 +15,100 @@ export interface BotActivityDeliveryResult {
   response_body: unknown;
 }
 
-/** Validates an outbound callback URL (http/https, no embedded credentials, no link-local metadata addresses). */
+function isLoopbackIp(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  if (lower === "::1") return true;
+  if (lower.startsWith("::ffff:")) {
+    const mapped = lower.slice(7);
+    if (isIP(mapped) === 4) return isLoopbackIp(mapped);
+    const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMatch) {
+      const hi = Number.parseInt(hexMatch[1]!, 16);
+      return hi >> 8 === 127;
+    }
+  }
+  if (isIP(lower) === 4) {
+    return lower.startsWith("127.");
+  }
+  return false;
+}
+
+function parseIpv4Mapped(ip: string): number[] | null {
+  const lower = ip.toLowerCase();
+  if (!lower.startsWith("::ffff:")) return null;
+  const rest = lower.slice(7);
+  if (isIP(rest) === 4) {
+    return rest.split(".").map((n) => Number.parseInt(n, 10));
+  }
+  const hexMatch = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMatch) {
+    const hi = Number.parseInt(hexMatch[1]!, 16);
+    const lo = Number.parseInt(hexMatch[2]!, 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
+
+function isDisallowedIpv4Octets(octets: number[]): boolean {
+  const [a = 0, b = 0, c = 0] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isDisallowedIp(ip: string, allowLoopback: boolean): boolean {
+  if (allowLoopback && isLoopbackIp(ip)) return false;
+  const version = isIP(ip);
+  if (version === 4) {
+    return isDisallowedIpv4Octets(ip.split(".").map((n) => Number.parseInt(n, 10)));
+  }
+  if (version === 6) {
+    const mapped = parseIpv4Mapped(ip);
+    if (mapped) return isDisallowedIpv4Octets(mapped);
+    const lower = ip.toLowerCase();
+    if (lower === "::" || lower === "::1") return true;
+    if (lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("ff")) {
+      return true;
+    }
+    if (lower.startsWith("100::")) return true;
+  }
+  return false;
+}
+
+function matchesAllowedHost(url: URL, allowlist: string[]): string | undefined {
+  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const effectivePort = url.port || (url.protocol === "https:" ? "443" : "80");
+  const hostWithPort = `${hostname}:${effectivePort}`;
+  for (const entry of allowlist) {
+    const normalized = entry.toLowerCase().replace(/^\[|\]$/g, "");
+    if (normalized === hostWithPort || normalized === hostname) {
+      return normalized;
+    }
+    if (
+      normalized.startsWith("*.") &&
+      hostname.endsWith(normalized.slice(1)) &&
+      hostname.length > normalized.length - 1
+    ) {
+      return normalized;
+    }
+  }
+  return undefined;
+}
+
+function isLoopbackAllowlistEntry(entry: string): boolean {
+  const host = entry.split(":")[0] ?? entry;
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
+}
+
+/** Validates basic callback URL syntax and blocks credentialed or link-local metadata URLs. */
 export function validateCallbackUrl(rawUrl: string): string | null {
   let parsed: URL;
   try {
@@ -31,6 +126,46 @@ export function validateCallbackUrl(rawUrl: string): string | null {
   if (host === "0.0.0.0" || host.startsWith("169.254.") || host.startsWith("fe80:")) {
     return "notificationUrl points to a disallowed address.";
   }
+  return null;
+}
+
+/** Validates a subscription callback destination against the operator allowlist and resolved IP policy. */
+export async function validateCallbackDestination(store: Store, rawUrl: string): Promise<string | null> {
+  const basicError = validateCallbackUrl(rawUrl);
+  if (basicError) return basicError;
+
+  const parsed = new URL(rawUrl);
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const allowlist = store.getData<string[]>("microsoft.allowed_callback_hosts");
+
+  let allowLoopback = false;
+  if (allowlist !== undefined) {
+    const matched = matchesAllowedHost(parsed, allowlist);
+    if (!matched) {
+      return "notificationUrl host is not permitted by microsoft.allowed_callback_hosts.";
+    }
+    allowLoopback = isLoopbackAllowlistEntry(matched);
+  } else if (hostname === "localhost" || hostname.endsWith(".localhost")) {
+    return "Localhost notificationUrl requires explicit configuration in microsoft.allowed_callback_hosts.";
+  }
+
+  if (isIP(hostname) !== 0) {
+    if (isDisallowedIp(hostname, allowLoopback)) {
+      return "notificationUrl points to a disallowed private or loopback address.";
+    }
+    return null;
+  }
+
+  let resolved: Array<{ address: string }>;
+  try {
+    resolved = await lookup(hostname, { all: true });
+  } catch {
+    return "Could not resolve notificationUrl hostname.";
+  }
+  if (resolved.length === 0 || resolved.some((entry) => isDisallowedIp(entry.address, allowLoopback))) {
+    return "notificationUrl resolves to a disallowed private or loopback address.";
+  }
+
   return null;
 }
 
@@ -176,7 +311,7 @@ async function deliverSingleNotification(
   let success = false;
   let deliveryInfo: unknown = null;
 
-  const urlError = validateCallbackUrl(sub.notification_url);
+  const urlError = await validateCallbackDestination(store, sub.notification_url);
   if (urlError) {
     deliveryInfo = { error: urlError };
   } else {

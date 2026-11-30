@@ -116,6 +116,9 @@ const cca = new ConfidentialClientApplication(msalConfig)
 ```yaml
 microsoft:
   strict_scopes: false
+  allowed_callback_hosts:
+    - localhost
+    - 127.0.0.1
   users:
     - email: testuser@outlook.com
       name: Test User
@@ -150,7 +153,7 @@ microsoft:
       messaging_endpoint: http://localhost:3000/api/messages
 ```
 
-When no OAuth clients are configured, the emulator accepts any `client_id`. With clients configured, strict validation is enforced for `client_id`, `client_secret`, and `redirect_uri`. Set `microsoft.strict_scopes: true` to reject unissued or revoked tokens with `401` and enforce Microsoft Graph or Bot Framework scopes (`403 Authorization_RequestDenied`).
+When no OAuth clients are configured, the emulator accepts any `client_id`. With clients configured, strict validation is enforced for `client_id`, `client_secret`, and `redirect_uri`. Set `microsoft.strict_scopes: true` to reject unissued or revoked tokens with `401` and enforce Microsoft Graph or Bot Framework scopes (`403 Authorization_RequestDenied`). Set `microsoft.allowed_callback_hosts` to explicitly allowlist local or specific hosts for Graph `/v1.0/subscriptions` callbacks (loopback and private IPs are blocked by default, and redirects are disallowed).
 
 ## API Endpoints
 

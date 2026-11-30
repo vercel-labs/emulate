@@ -342,7 +342,9 @@ describe("Microsoft Teams emulation", () => {
       return { status: 202, body: "" };
     });
 
-    const { app } = createTeamsApp();
+    const { app } = createTeamsApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+    });
     const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All ChannelMessage.Send");
 
     const badSubRes = await app.request(`${base}/v1.0/subscriptions`, {
@@ -739,7 +741,9 @@ describe("Microsoft Teams emulation", () => {
       close: () => new Promise<void>((resolve, reject) => slowServer.close((err) => (err ? reject(err) : resolve()))),
     });
 
-    const { app } = createTeamsApp();
+    const { app } = createTeamsApp({
+      allowed_callback_hosts: [`127.0.0.1:${slowPort}`],
+    });
     const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All ChannelMessage.Send");
     const resource = "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages";
 
@@ -774,6 +778,7 @@ describe("Microsoft Teams emulation", () => {
 
   it("enforces standard channel, 1:1 chat, seed IDs, deleted channel webhooks, and subscription expiry/redirects", async () => {
     const { app, store } = createTeamsApp({
+      allowed_callback_hosts: ["127.0.0.1"],
       users: [
         { email: "alice@contoso.com", name: "Alice" },
         { email: "bob@contoso.com", name: "Bob" },
@@ -872,6 +877,70 @@ describe("Microsoft Teams emulation", () => {
       }),
     });
     expect(redirectSub.status).toBe(400);
+  });
+
+  it("blocks private, loopback, and metadata callback destinations unless explicitly allowlisted", async () => {
+    const { app } = createTeamsApp();
+    const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All");
+    const resource = "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages";
+    const exp = new Date(Date.now() + 3600_000).toISOString();
+
+    for (const blockedUrl of [
+      "http://127.0.0.1:8080/internal",
+      "http://localhost:3000/webhook",
+      "http://10.0.0.5/internal",
+      "http://172.16.0.1/internal",
+      "http://192.168.1.1/internal",
+      "http://169.254.169.254/latest/meta-data",
+      "http://[::1]:8080/internal",
+      "http://[::ffff:127.0.0.1]:8080/internal",
+    ]) {
+      const res = await app.request(`${base}/v1.0/subscriptions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          changeType: "created",
+          notificationUrl: blockedUrl,
+          resource,
+          expirationDateTime: exp,
+        }),
+      });
+      expect(res.status, blockedUrl).toBe(400);
+    }
+
+    const receiver = await startReceiver((req) => {
+      const vt = new URL(req.url, "http://127.0.0.1").searchParams.get("validationToken");
+      return vt ? { status: 200, headers: { "Content-Type": "text/plain" }, body: vt } : { status: 202, body: "" };
+    });
+    const allowedPort = new URL(receiver.url).port;
+    const scoped = createTeamsApp({
+      allowed_callback_hosts: [`127.0.0.1:${allowedPort}`],
+    });
+    const scopedToken = await issueUserToken(scoped.app, "testuser@outlook.com", "ChannelMessage.Read.All");
+
+    const wrongPort = await scoped.app.request(`${base}/v1.0/subscriptions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${scopedToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        changeType: "created",
+        notificationUrl: "http://127.0.0.1:9999/other",
+        resource,
+        expirationDateTime: exp,
+      }),
+    });
+    expect(wrongPort.status).toBe(400);
+
+    const okSub = await scoped.app.request(`${base}/v1.0/subscriptions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${scopedToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        changeType: "created",
+        notificationUrl: `${receiver.url}/hook`,
+        resource,
+        expirationDateTime: exp,
+      }),
+    });
+    expect(okSub.status).toBe(201);
   });
 
   it("blocks strict-mode simulator spoofing, enforces token principals, and rejects off-origin tenant paths", async () => {

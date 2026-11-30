@@ -347,6 +347,7 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
     },
     initConfig: {
       microsoft: {
+        allowed_callback_hosts: ["localhost", "127.0.0.1"],
         users: [{ email: "testuser@outlook.com", name: "Test User" }],
         oauth_clients: [
           {

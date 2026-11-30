@@ -19,7 +19,7 @@ import {
   odataCollectionResponse,
   resolveUserRef,
 } from "../helpers.js";
-import { dispatchGraphChangeNotifications, validateCallbackUrl } from "../notifications.js";
+import { dispatchGraphChangeNotifications, validateCallbackDestination } from "../notifications.js";
 import { getMicrosoftStore, type MicrosoftStore } from "../store.js";
 
 function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string | undefined {
@@ -1022,7 +1022,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       return graphError(c, 400, "InvalidRequest", "expirationDateTime must be a valid future ISO 8601 timestamp.");
     }
 
-    const urlError = validateCallbackUrl(notificationUrl);
+    const urlError = await validateCallbackDestination(store, notificationUrl);
     if (urlError) {
       return graphError(c, 400, "InvalidRequest", urlError);
     }
