@@ -22,7 +22,7 @@ import {
   resolveUserRef,
 } from "../helpers.js";
 import { dispatchGraphChangeNotifications, postValidatedCallback } from "../notifications.js";
-import { getMicrosoftStore, type MicrosoftStore } from "../store.js";
+import { getIssuedMicrosoftTokens, getMicrosoftStore, type MicrosoftStore } from "../store.js";
 
 function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string | undefined {
   if (typeof entry.userId === "string" && entry.userId) return entry.userId;
@@ -579,7 +579,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const raw = await readJsonObject(c);
     if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = updateMessageRecord(ms(), store, msg, raw);
-    return c.json(formatGraphMessage(updated));
+    return patchMessageResponse(c, store, updated);
   });
 
   app.post("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/softDelete", (c) => {
@@ -701,7 +701,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const raw = await readJsonObject(c);
     if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = updateMessageRecord(ms(), store, reply, raw);
-    return c.json(formatGraphMessage(updated));
+    return patchMessageResponse(c, store, updated);
   });
 
   app.post("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete", (c) => {
@@ -990,7 +990,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const raw = await readJsonObject(c);
     if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = updateMessageRecord(ms(), store, msg, raw);
-    return c.json(formatGraphMessage(updated));
+    return patchMessageResponse(c, store, updated);
   });
 
   app.post("/v1.0/chats/:chatId/messages/:messageId/softDelete", (c) => {
@@ -1153,4 +1153,13 @@ function updateMessageRecord(
 
   dispatchGraphChangeNotifications(store, updated, "updated");
   return updated;
+}
+
+function patchMessageResponse(c: Context, store: RouteContext["store"], updated: MicrosoftTeamsMessage) {
+  const token = c.req.header("Authorization")?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+  const isAppToken = token ? getIssuedMicrosoftTokens(store).get(token)?.tokenType === "app" : false;
+  if (isAppToken) {
+    return c.json(formatGraphMessage(updated));
+  }
+  return c.body(null, 204);
 }
