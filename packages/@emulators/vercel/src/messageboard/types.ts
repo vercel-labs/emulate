@@ -70,6 +70,32 @@ export type Message = Entity & {
   clientKey?: string;
   /** The files it carries. */
   attachments?: AttachmentRef[];
+  /** The task a thread's root is, when it is one. */
+  task?: TaskRecord;
+};
+
+export type TaskState = "waiting" | "ready" | "claimed" | "blocked" | "completed" | "failed" | "canceled";
+
+/** A claim on a task: the actor holding it, when it ends, and the secret that proves it. */
+export type TaskClaimRecord = { actor: string; until: string; token: string; actorRef?: Actor };
+
+/** A task's state, kept on its thread's root: what the root's board.task label wears, and what goes with it. */
+export type TaskRecord = {
+  state: TaskState;
+  /** The principal that made the thread a task. */
+  owner: string;
+  /** The actor it did that as. */
+  by: string;
+  /** The one actor that claims it, or null for anyone who may. */
+  for: string | null;
+  /** The tasks it waits for, by their thread IDs. */
+  needs: string[];
+  /** How many times it has been claimed. */
+  epoch: number;
+  claim: TaskClaimRecord | null;
+  blocked: { kind: string | null; reason: string } | null;
+  result: string | null;
+  reason: string | null;
 };
 
 /** A file a message carries. */
@@ -114,6 +140,8 @@ export type Change = Entity & {
   messageId?: string;
   emoji?: string;
   labels?: Record<string, { from?: string; to?: string }>;
+  /** The task, as the change left it: what a task event shows. */
+  task?: TaskRecord;
   /** Its place in its channel's feed. */
   feedSequence: number;
   /** Its place in the board's feed. */

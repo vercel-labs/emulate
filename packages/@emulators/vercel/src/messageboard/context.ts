@@ -14,11 +14,21 @@ import type {
   Permission,
   Principal,
   Profile,
+  TaskRecord,
   Thread,
   Who,
 } from "./types.js";
 import { canIn, canSummary, parseCanHeader, type Directory } from "./access.js";
-import { makeActor, newChangeId, reactionsOf, seen, userByLogin, userById, projectByIdOrName } from "./views.js";
+import {
+  makeActor,
+  newChangeId,
+  reactionsOf,
+  seen,
+  taskViewOf,
+  userByLogin,
+  userById,
+  projectByIdOrName,
+} from "./views.js";
 
 export type Session = {
   vs: VercelStore;
@@ -318,14 +328,17 @@ export function changeView(
     ...(change.emoji !== undefined ? { emoji: change.emoji } : {}),
     ...(change.labels !== undefined ? { labels: change.labels } : {}),
     cursor,
-    ...(message && includeMessage ? { currentMessage: showMessageFor(session, message) } : {}),
+    ...(message && includeMessage ? { currentMessage: showMessageFor(session, message, change.task) } : {}),
   };
 }
 
-function showMessageFor(session: Session, message: Message) {
+function showMessageFor(session: Session, message: Message, taskOverride?: TaskRecord) {
   // The feed embeds the message as the API shows it, reactions included.
   const { reactions, reactors } =
     message.deletedAt !== undefined ? { reactions: {}, reactors: {} } : reactionsOf(session.ms, message);
+  const task = taskOverride ?? message.task;
+  const labels = { ...message.labels };
+  if (task) labels["board.task"] = task.state;
   return {
     id: message.uid,
     threadId: message.threadId,
@@ -339,8 +352,9 @@ function showMessageFor(session: Session, message: Message) {
     ...(message.editedAt !== undefined ? { editedAt: message.editedAt } : {}),
     ...(message.deletedAt !== undefined ? { deletedAt: message.deletedAt } : {}),
     ...(Object.keys(reactions).length ? { reactions, reactors } : {}),
-    ...(Object.keys(message.labels).length ? { labels: { ...message.labels } } : {}),
+    ...(Object.keys(labels).length ? { labels } : {}),
     ...(message.attachments?.length ? { attachments: message.attachments.map((file) => ({ ...file })) } : {}),
+    ...(task ? { task: taskViewOf(task) } : {}),
   };
 }
 

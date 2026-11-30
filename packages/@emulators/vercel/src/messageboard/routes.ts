@@ -45,6 +45,7 @@ import {
 } from "./views.js";
 import { grantRoutes } from "./grants.js";
 import { attachmentRoutes, resolveAttachments } from "./attachments.js";
+import { taskRoutes, taskEdited } from "./tasks.js";
 import { ApiFault } from "./faults.js";
 import { applyLabels, makeChannel, owns, principalKey, reply, startThread } from "./writes.js";
 
@@ -611,6 +612,7 @@ export function messageboardRoutes(context: RouteContext): void {
         message: message.sequence,
         messageId: message.uid,
       });
+      taskEdited(session, board, thread, session.ms.messages.get(message.id)!, found.identity);
     }
     const current = session.ms.messages.get(message.id)!;
     return c.json({ message: showMessage(session.ms, current) });
@@ -947,10 +949,7 @@ export function messageboardRoutes(context: RouteContext): void {
   // Grants, schedules, sync's records and schemas: the surface the board's grants commands use.
   grantRoutes(context, session);
 
-  for (const path of ["/v2/messageboard/boards/:board/tasks", "/v2/messageboard/boards/:board/tasks/:rest"]) {
-    app.get(path, (c) => fail(c, 501, "no_tasks", "This board keeps no tasks."));
-    app.post(path, (c) => fail(c, 501, "no_tasks", "This board keeps no tasks."));
-  }
+  taskRoutes(context);
   attachmentRoutes(context);
 }
 

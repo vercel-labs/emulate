@@ -3,7 +3,7 @@ import type { Context } from "@emulators/core";
 import type { VercelStore } from "../store.js";
 import type { VercelProject, VercelUser } from "../entities.js";
 import type { MessageboardStore } from "./store.js";
-import type { Actor, Board, Labels, Message, Reaction, Thread } from "./types.js";
+import type { Actor, Board, Labels, Message, Reaction, TaskRecord, Thread } from "./types.js";
 
 export const newUid = (prefix: string) => `${prefix}_${randomUUID()}`;
 export const newThreadId = () => newUid("thr");
@@ -143,8 +143,31 @@ export function reactionsOf(
   return { reactions: counts, reactors: ids };
 }
 
-export function showMessage(ms: MessageboardStore, message: Message): Record<string, unknown> {
+/** A task as views show it: the claim's secret stays on the board. */
+export function taskViewOf(task: TaskRecord): Record<string, unknown> {
+  return {
+    state: task.state,
+    owner: task.owner,
+    by: task.by,
+    for: task.for,
+    needs: [...task.needs],
+    epoch: task.epoch,
+    claim: task.claim ? { actor: task.claim.actor, until: task.claim.until } : null,
+    blocked: task.blocked ? { kind: task.blocked.kind, reason: task.blocked.reason } : null,
+    result: task.result,
+    reason: task.reason,
+  };
+}
+
+export function showMessage(
+  ms: MessageboardStore,
+  message: Message,
+  taskOverride?: TaskRecord | null,
+): Record<string, unknown> {
   const { reactions, reactors } = reactionsOf(ms, message);
+  const task = taskOverride === undefined ? message.task : (taskOverride ?? undefined);
+  const labels = { ...message.labels };
+  if (task) labels["board.task"] = task.state;
   return {
     id: message.uid,
     threadId: message.threadId,
@@ -158,8 +181,9 @@ export function showMessage(ms: MessageboardStore, message: Message): Record<str
     ...(message.editedAt !== undefined ? { editedAt: message.editedAt } : {}),
     ...(message.deletedAt !== undefined ? { deletedAt: message.deletedAt } : {}),
     ...(Object.keys(reactions).length ? { reactions, reactors } : {}),
-    ...(Object.keys(message.labels).length ? { labels: { ...message.labels } } : {}),
+    ...(Object.keys(labels).length ? { labels } : {}),
     ...(message.attachments?.length ? { attachments: message.attachments.map((file) => ({ ...file })) } : {}),
+    ...(task ? { task: taskViewOf(task) } : {}),
   };
 }
 
