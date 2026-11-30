@@ -463,6 +463,8 @@ export function createStoredMessage(
     in_reply_to: input.in_reply_to ?? parsedRaw?.in_reply_to ?? null,
     date_header: input.date ?? parsedRaw?.date_header ?? null,
   };
+  // Before anything is stored or the delivery path parses the fields.
+  validateRecipientFields(merged.to, merged.cc, merged.bcc);
 
   const internalDateMs = resolveInternalDate(input.internal_date ?? input.date ?? parsedRaw?.date_header ?? undefined);
   const gmailId = input.gmail_id ?? generateUid("msg");
@@ -717,7 +719,7 @@ export function deliverSentMessage(gs: GoogleStore, message: GoogleMessage): Goo
   const sent = applySendAsFrom(gs, message);
   const sender = sent.user_email.toLowerCase();
   const recipients = new Set(
-    [sent.to, sent.cc, sent.bcc].flatMap((header) => (header ? parseAddressList(header) : [])),
+    [sent.to, sent.cc, sent.bcc].flatMap((header) => (header ? (parseAddressList(header) ?? []) : [])),
   );
   let result = sent;
   const raw = sent.raw ? removeRawHeader(sent.raw, "bcc") : null;
@@ -856,16 +858,38 @@ function parseMailboxList(header: string): Mailbox[] | null {
 
   const mailboxes: Mailbox[] = [];
   let current: HeaderToken[] = [];
-  for (const token of [...tokens, { kind: "special", value: "," } as HeaderToken]) {
-    if (token.kind !== "special" || token.value !== ",") {
-      current.push(token);
-      continue;
-    }
+  let inGroup = false;
+  const flush = (): boolean => {
+    if (current.length === 0) return true;
     const mailbox = parseMailbox(current);
-    if (!mailbox) return null;
+    if (!mailbox) return false;
     mailboxes.push(mailbox);
     current = [];
+    return true;
+  };
+  for (const token of tokens) {
+    if (isSpecial(token, ":")) {
+      // `Group name :` opens a group whose members follow, comma-separated, until a semicolon.
+      if (inGroup || current.length === 0) return null;
+      if (!current.every((part) => part.kind === "atom" || part.kind === "quoted" || isSpecial(part, "."))) {
+        return null;
+      }
+      current = [];
+      inGroup = true;
+      continue;
+    }
+    if (isSpecial(token, ";")) {
+      if (!inGroup || !flush()) return null;
+      inGroup = false;
+      continue;
+    }
+    if (isSpecial(token, ",")) {
+      if (!flush()) return null;
+      continue;
+    }
+    current.push(token);
   }
+  if (inGroup || !flush()) return null;
   return mailboxes;
 }
 
@@ -916,10 +940,50 @@ function joinDotted(tokens: HeaderToken[], allowQuoted: boolean): string | null 
   return parts.join(".");
 }
 
-/** Lowercased addresses in an address-list header such as `Bob <bob@example.com>, carol@example.com`. */
-function parseAddressList(header: string): string[] {
-  const withoutNames = header.replace(/"(?:[^"\\]|\\.)*"/g, "").replace(/\([^)]*\)/g, "");
-  return (withoutNames.match(/[^\s<>,;:]+@[^\s<>,;]+/g) ?? []).map((address) => address.toLowerCase());
+/** Lowercased addresses in an address-list header such as `Bob <bob@example.com>, carol@example.com`,
+ * or null when the header is not a mailbox list. Runs the same linear scanner the From check uses: no
+ * regular expression walks the header, so a malformed recipient field cannot backtrack. */
+function parseAddressList(header: string): string[] | null {
+  const mailboxes = parseMailboxList(header);
+  return mailboxes ? mailboxes.map((mailbox) => mailbox.address.toLowerCase()) : null;
+}
+
+/** Conservative recipient limits, checked before a message is stored or any address list is parsed:
+ * a field longer than this, more recipients in one field, or more across to/cc/bcc is refused. */
+export const MAX_RECIPIENT_HEADER_CHARACTERS = 8192;
+export const MAX_RECIPIENTS_PER_FIELD = 100;
+export const MAX_RECIPIENTS_PER_MESSAGE = 200;
+
+/** A recipient field the API refuses: oversized, malformed, or over the count limits. */
+export class InvalidRecipientsError extends Error {}
+
+/** Refuses a recipient field before it reaches the store: length and count limits first, then a linear
+ * mailbox-list parse that rejects anything malformed. */
+export function validateRecipientFields(to: string | null, cc: string | null, bcc: string | null): void {
+  let total = 0;
+  for (const [name, header] of [
+    ["to", to],
+    ["cc", cc],
+    ["bcc", bcc],
+  ] as const) {
+    if (header === null || header === "") continue;
+    if (header.length > MAX_RECIPIENT_HEADER_CHARACTERS) {
+      throw new InvalidRecipientsError(
+        `The ${name} header is longer than ${MAX_RECIPIENT_HEADER_CHARACTERS} characters.`,
+      );
+    }
+    const addresses = parseAddressList(header);
+    if (addresses === null) throw new InvalidRecipientsError(`The ${name} header is not a valid address list.`);
+    if (addresses.length > MAX_RECIPIENTS_PER_FIELD) {
+      throw new InvalidRecipientsError(
+        `The ${name} header names more than ${MAX_RECIPIENTS_PER_FIELD} recipients.`,
+      );
+    }
+    total += addresses.length;
+  }
+  if (total > MAX_RECIPIENTS_PER_MESSAGE) {
+    throw new InvalidRecipientsError(`A message can name at most ${MAX_RECIPIENTS_PER_MESSAGE} recipients.`);
+  }
 }
 
 /** Removes a header, with its folded continuation lines, from a base64url MIME message. */
