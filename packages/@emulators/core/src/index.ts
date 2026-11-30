@@ -29,7 +29,7 @@ export {
   type Next,
   type ServeOptions,
 } from "./http.js";
-export { type ServicePlugin, type RouteContext } from "./plugin.js";
+export { type ServicePlugin, type RouteContext, type RegisterOptions } from "./plugin.js";
 export {
   WebhookDispatcher,
   type WebhookSubscription,
@@ -71,6 +71,7 @@ export {
   renderErrorPage,
   renderSettingsPage,
   renderInspectorPage,
+  renderJsonDetails,
   renderFormPostPage,
   renderCheckoutPage,
   renderUserButton,
@@ -80,7 +81,14 @@ export {
   type InspectorTab,
 } from "./ui.js";
 export { registerFontRoutes } from "./fonts.js";
-export { normalizeUri, matchesRedirectUri, constantTimeSecretEqual, bodyStr, parseCookies } from "./oauth-helpers.js";
+export {
+  normalizeUri,
+  matchesRedirectUri,
+  callbackRegistrationError,
+  constantTimeSecretEqual,
+  bodyStr,
+  parseCookies,
+} from "./oauth-helpers.js";
 export { debug } from "./debug.js";
 export { type PersistenceAdapter, filePersistence } from "./persistence.js";
 export {
