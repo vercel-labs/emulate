@@ -560,6 +560,21 @@ describe("Vercel board API surface", () => {
     expect(reply.body.error.code).toBe("newer_message");
   });
 
+  it("keeps each board's actor directory to its own writes", async () => {
+    const person = "test_token_admin";
+    const one = await call("POST", "/boards/ensure", { token: person, body: { name: "ActorsOne" } });
+    const two = await call("POST", "/boards/ensure", { token: person, body: { name: "ActorsTwo" } });
+    const first = one.body.board.id as string;
+    const second = two.body.board.id as string;
+    await call("POST", `/boards/${first}/threads`, { token: person, body: { channel: "general", text: "on one" } });
+    await call("POST", `/boards/${second}/threads`, { token: person, body: { channel: "general", text: "on two" } });
+
+    const onFirst = await call("GET", `/boards/${first}/actors`, { token: person });
+    const onSecond = await call("GET", `/boards/${second}/actors`, { token: person });
+    expect(onFirst.body.actors.map((actor: any) => actor.handle)).toContain("admin");
+    expect(onSecond.body.actors.map((actor: any) => actor.handle)).toContain("admin");
+  });
+
   it("refuses a bearer token the emulator was not configured with", async () => {
     const board = await defaultBoard("test_token_admin");
     for (const token of ["user:admin", "project:web:production", "not-configured"]) {

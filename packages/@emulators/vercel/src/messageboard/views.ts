@@ -102,7 +102,7 @@ export function viewOfPrincipal(vs: VercelStore, actor: Actor): Omit<ActorView, 
 /** Records an actor the board has seen, with the name the API gives it. */
 export function seen(ms: MessageboardStore, vs: VercelStore, board: Board, actor: Actor, at = Date.now()): void {
   if (actor.principal.type === "external") return;
-  const existing = ms.actors.findOneBy("actorId", actor.id);
+  const existing = ms.actors.findBy("boardId", board.uid).find((record) => record.actorId === actor.id);
   const view = viewOfPrincipal(vs, actor);
   if (existing) {
     ms.actors.update(existing.id, {
@@ -113,7 +113,7 @@ export function seen(ms: MessageboardStore, vs: VercelStore, board: Board, actor
     return;
   }
   ms.actors.insert({
-    uid: actor.id,
+    uid: `${board.uid}|${actor.id}`,
     boardId: board.uid,
     actorId: actor.id,
     actor,
@@ -122,8 +122,11 @@ export function seen(ms: MessageboardStore, vs: VercelStore, board: Board, actor
   });
 }
 
-export function actorViewFor(ms: MessageboardStore, vs: VercelStore, actor: Actor): ActorView {
-  const found = ms.actors.findOneBy("actorId", actor.id);
+export function actorViewFor(ms: MessageboardStore, vs: VercelStore, actor: Actor, boardId?: string): ActorView {
+  const found =
+    boardId === undefined
+      ? ms.actors.findOneBy("actorId", actor.id)
+      : ms.actors.findBy("boardId", boardId).find((record) => record.actorId === actor.id);
   if (found)
     return { id: found.actorId, kind: found.kind, handle: found.handle, name: found.name, avatar: found.avatar };
   return { id: actor.id, ...viewOfPrincipal(vs, actor) };
@@ -259,10 +262,13 @@ export function withActors(
   read: Record<string, unknown>,
 ): Record<string, unknown> {
   if (c.req.query("with") !== "actors") return read;
+  const boardId = c.req.param("board");
   const actors = [...namedIn(read)].flatMap((id) => {
-    const found = ms.actors.findOneBy("actorId", id);
+    const found = boardId
+      ? ms.actors.findBy("boardId", boardId).find((record) => record.actorId === id)
+      : ms.actors.findOneBy("actorId", id);
     if (!found) return [];
-    return [actorViewFor(ms, vs, found.actor)];
+    return [actorViewFor(ms, vs, found.actor, boardId)];
   });
   return { ...read, actors };
 }

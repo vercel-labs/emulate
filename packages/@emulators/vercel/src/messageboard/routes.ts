@@ -242,7 +242,7 @@ export function messageboardRoutes(context: RouteContext): void {
     return c.json({
       teamId: board.teamId,
       actor: found.identity.actor,
-      view: actorViewFor(session.ms, session.vs, found.identity.actor),
+      view: actorViewFor(session.ms, session.vs, found.identity.actor, board.uid),
       can,
       expiresAt: null,
     });
@@ -327,11 +327,11 @@ export function messageboardRoutes(context: RouteContext): void {
     const actors = ids
       ? ids.flatMap((id) => {
           const record = listed.find((actor) => actor.actorId === id);
-          return record ? [actorViewFor(session.ms, session.vs, record.actor)] : [];
+          return record ? [actorViewFor(session.ms, session.vs, record.actor, board.uid)] : [];
         })
       : listed
           .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
-          .map((record) => actorViewFor(session.ms, session.vs, record.actor));
+          .map((record) => actorViewFor(session.ms, session.vs, record.actor, board.uid));
     return tagged(c, { actors, cursor: null });
   });
 
