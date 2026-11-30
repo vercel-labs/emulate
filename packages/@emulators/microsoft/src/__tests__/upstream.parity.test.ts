@@ -12,7 +12,6 @@ import {
 } from "../../../../../tests/contracts/upstream-parity.js";
 
 const packageJsonPath = resolve(import.meta.dirname, "../../package.json");
-const snapshotPath = resolve(import.meta.dirname, "parity-snapshot.json");
 
 const USER_NULLABLE_FIELDS = [
   "givenName",
@@ -93,12 +92,8 @@ async function createLocalMicrosoftTarget() {
   }
 }
 
-function apiUrl(target: ParityTarget, path: string): string {
-  return `${target.baseUrl}/${target.version}${path}`;
-}
-
 async function graphFetch(target: ParityTarget, path: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(apiUrl(target, path), {
+  return fetch(`${target.baseUrl}/${target.version}${path}`, {
     ...init,
     signal: init.signal ?? target.signal,
     headers: {
@@ -109,15 +104,10 @@ async function graphFetch(target: ParityTarget, path: string, init: RequestInit 
   });
 }
 
-function requireLiveWriteEnv(envName: string): string {
-  if (process.env.EMULATE_PARITY_ALLOW_LIVE_WRITES !== "1") {
-    throw new Error(
-      `Live parity writes require EMULATE_PARITY_ALLOW_LIVE_WRITES=1 and dedicated sandbox IDs (${envName}).`,
-    );
-  }
+function requireLiveSandboxId(envName: string): string {
   const value = process.env[envName];
   if (!value) {
-    throw new Error(`Live parity requires explicit ${envName} pointing to a dedicated sandbox test identity.`);
+    throw new Error(`Set ${envName} to a dedicated sandbox test ID before running live writes.`);
   }
   return value;
 }
@@ -129,12 +119,7 @@ const scenarios: ParityScenario[] = [
       const steps: Record<string, StepCapture> = {};
 
       const me = await captureResponse(await graphFetch(target, "/me"));
-      steps.me = {
-        status: me.status,
-        headers: me.headers,
-        shape: me.shape,
-        nullable: USER_NULLABLE_FIELDS,
-      };
+      steps.me = { status: me.status, headers: me.headers, shape: me.shape, nullable: USER_NULLABLE_FIELDS };
 
       const users = await captureResponse(await graphFetch(target, "/users?$top=2"));
       const userList = (users.body as { value?: Array<{ id: string }> } | null)?.value ?? [];
@@ -149,11 +134,7 @@ const scenarios: ParityScenario[] = [
       const unknownUser = await captureResponse(
         await graphFetch(target, "/users/00000000-0000-0000-0000-000000000000"),
       );
-      steps.unknownUser = {
-        status: unknownUser.status,
-        headers: unknownUser.headers,
-        shape: unknownUser.shape,
-      };
+      steps.unknownUser = { status: unknownUser.status, headers: unknownUser.headers, shape: unknownUser.shape };
 
       return steps;
     },
@@ -166,16 +147,16 @@ const scenarios: ParityScenario[] = [
       steps.joinedTeams = { status: joined.status, headers: joined.headers, shape: joined.shape };
 
       const joinedTeams = (joined.body as { value?: Array<{ id: string }> } | null)?.value ?? [];
-      const teamId = target.live ? requireLiveWriteEnv("MICROSOFT_GRAPH_TEAM_ID") : joinedTeams[0]?.id;
-      if (!teamId) {
-        throw new Error("No local joined team available.");
-      }
+      const teamId = target.live ? requireLiveSandboxId("MICROSOFT_GRAPH_TEAM_ID") : joinedTeams[0]?.id;
+      if (!teamId) throw new Error("No local joined team available.");
 
-      const channelName = `parity-${Date.now().toString(36)}`;
       const createdChannel = await captureResponse(
         await graphFetch(target, `/teams/${encodeURIComponent(teamId)}/channels`, {
           method: "POST",
-          body: JSON.stringify({ displayName: channelName, description: "Parity test channel" }),
+          body: JSON.stringify({
+            displayName: `parity-${Date.now().toString(36)}`,
+            description: "Parity test channel",
+          }),
         }),
       );
       steps.createChannel = {
@@ -244,8 +225,7 @@ const scenarios: ParityScenario[] = [
           }),
         );
         steps.postReply = { status: r1.status, headers: r1.headers, shape: r1.shape };
-        const r1Id = (r1.body as { id: string }).id;
-        createdReplies.push({ parentId: m1Id, replyId: r1Id });
+        createdReplies.push({ parentId: m1Id, replyId: (r1.body as { id: string }).id });
 
         const r2 = await captureResponse(
           await graphFetch(target, `${msgPath}/${encodeURIComponent(m1Id)}/replies`, {
@@ -300,18 +280,12 @@ const scenarios: ParityScenario[] = [
     async run(target) {
       const steps: Record<string, StepCapture> = {};
       const me = (await (await graphFetch(target, "/me")).json()) as { id: string };
-      let peerId: string | undefined;
-      if (target.live) {
-        peerId = requireLiveWriteEnv("MICROSOFT_GRAPH_PEER_USER_ID");
-      } else {
-        const users =
-          ((await (await graphFetch(target, "/users?$top=10")).json()) as { value?: Array<{ id: string }> }).value ??
-          [];
-        peerId = users.find((u) => u.id !== me.id)?.id;
-      }
-      if (!peerId) {
-        throw new Error("At least two local users are required for chat parity.");
-      }
+      const peerId = target.live
+        ? requireLiveSandboxId("MICROSOFT_GRAPH_PEER_USER_ID")
+        : (
+            (await (await graphFetch(target, "/users?$top=10")).json()) as { value?: Array<{ id: string }> }
+          ).value?.find((u) => u.id !== me.id)?.id;
+      if (!peerId) throw new Error("At least two local users are required for chat parity.");
 
       const payload = JSON.stringify({
         chatType: "oneOnOne",
@@ -408,18 +382,10 @@ const scenarios: ParityScenario[] = [
       const steps: Record<string, StepCapture> = {};
 
       const nullBody = await captureResponse(await graphFetch(target, "/teams", { method: "POST", body: "null" }));
-      steps.nullBodyTeam = {
-        status: nullBody.status,
-        headers: nullBody.headers,
-        shape: nullBody.shape,
-      };
+      steps.nullBodyTeam = { status: nullBody.status, headers: nullBody.headers, shape: nullBody.shape };
 
       const pctChat = await captureResponse(await graphFetch(target, "/chats/%25"));
-      steps.encodedPercentChat = {
-        status: pctChat.status,
-        headers: pctChat.headers,
-        shape: pctChat.shape,
-      };
+      steps.encodedPercentChat = { status: pctChat.status, headers: pctChat.headers, shape: pctChat.shape };
 
       return steps;
     },
@@ -431,7 +397,6 @@ upstreamParityContract({
   it,
   expect,
   packageJsonPath,
-  snapshotPath,
   createLocalTarget: createLocalMicrosoftTarget,
   authHeaders: (token) => ({ Authorization: `Bearer ${token}` }),
   scenarios,

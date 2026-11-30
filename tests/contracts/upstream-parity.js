@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
 
 const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
@@ -39,7 +38,7 @@ function canonicalJson(value) {
   return JSON.stringify(value);
 }
 
-/** Reads the upstream baseUrl, version, and credential env var names from a package.json manifest. */
+/** Reads the upstream baseUrl, version, and token env var name from a package.json manifest. */
 export function readUpstreamManifest(packageJsonPath) {
   const pkg = JSON.parse(readFileSync(packageJsonPath, "utf8"));
   const upstream = pkg.emulate?.upstream;
@@ -56,7 +55,6 @@ export function readUpstreamManifest(packageJsonPath) {
     baseUrl: upstream.baseUrl.replace(/\/+$/, ""),
     version: upstream.version,
     tokenEnv: upstream.tokenEnv,
-    urlEnv: typeof upstream.urlEnv === "string" ? upstream.urlEnv : undefined,
   };
 }
 
@@ -229,101 +227,49 @@ export function diffParityCaptures(emulateSteps, upstreamSteps) {
   return diffs;
 }
 
-function assertAllowedLiveOrigin(manifest, liveBaseUrl) {
-  const expectedOrigin = new URL(manifest.baseUrl).origin;
-  const actualOrigin = new URL(liveBaseUrl).origin;
-  if (actualOrigin !== expectedOrigin && process.env.EMULATE_PARITY_ALLOW_CUSTOM_ORIGIN !== "1") {
-    throw new Error(
-      `Refusing to send ${manifest.tokenEnv} to ${actualOrigin} (expected ${expectedOrigin}). Set EMULATE_PARITY_ALLOW_CUSTOM_ORIGIN=1 to explicitly allow a non-manifest origin.`,
-    );
-  }
-}
-
-/** Registers a Vitest differential parity suite comparing emulate against its manifest-pinned upstream API. */
+/** Registers an opt-in live Vitest differential suite comparing emulate against its manifest-pinned upstream API. */
 export function upstreamParityContract({
   describe,
   it,
   expect,
   packageJsonPath,
-  snapshotPath,
   createLocalTarget,
   authHeaders,
   scenarios,
 }) {
   const manifest = readUpstreamManifest(packageJsonPath);
-  const liveToken = process.env[manifest.tokenEnv];
-  const liveBaseUrl = ((manifest.urlEnv && process.env[manifest.urlEnv]) || manifest.baseUrl).replace(/\/+$/, "");
-  const recordMode = process.env.EMULATE_PARITY_RECORD === "1";
-  const timeoutMs = liveToken ? 60_000 : 15_000;
+  const timeoutMs = 60_000;
 
   describe(`${manifest.name} upstream parity (${manifest.version})`, () => {
     it(
-      "matches upstream behavior across parity scenarios",
+      "matches live upstream behavior across parity scenarios",
       async () => {
-        const hasSnapshot = Boolean(snapshotPath && existsSync(snapshotPath));
-        if (!liveToken && !hasSnapshot) {
+        const liveToken = process.env[manifest.tokenEnv];
+        if (!liveToken) {
           throw new Error(
-            `No upstream parity reference for ${manifest.name} (${manifest.version}): set ${manifest.tokenEnv} to diff live or record ${snapshotPath ?? "a snapshot"} with EMULATE_PARITY_RECORD=1.`,
+            `Set ${manifest.tokenEnv} to run live parity for ${manifest.name} (${manifest.version}) against ${manifest.baseUrl}.`,
           );
-        }
-        if (liveToken) {
-          assertAllowedLiveOrigin(manifest, liveBaseUrl);
         }
 
         const controller = new AbortController();
-        const timer = setTimeout(
-          () => controller.abort(new Error("Parity run timed out")),
-          Math.max(1_000, timeoutMs - 500),
-        );
+        const timer = setTimeout(() => controller.abort(new Error("Parity run timed out")), timeoutMs - 500);
         const localTarget = await createLocalTarget();
-        const emulateResults = {};
-        const upstreamResults = {};
 
         try {
           const activeLocal = { ...localTarget, signal: controller.signal };
-          for (const scenario of scenarios) {
-            emulateResults[scenario.name] = normalizeForJson(await scenario.run(activeLocal));
-          }
-
-          if (liveToken) {
-            const upstreamTarget = {
-              baseUrl: liveBaseUrl,
-              version: manifest.version,
-              live: true,
-              headers: authHeaders(liveToken),
-              signal: controller.signal,
-            };
-            for (const scenario of scenarios) {
-              upstreamResults[scenario.name] = normalizeForJson(await scenario.run(upstreamTarget));
-            }
-            if (recordMode && snapshotPath) {
-              mkdirSync(dirname(snapshotPath), { recursive: true });
-              writeFileSync(
-                snapshotPath,
-                JSON.stringify(
-                  {
-                    package: manifest.name,
-                    baseUrl: liveBaseUrl,
-                    version: manifest.version,
-                    scenarios: upstreamResults,
-                  },
-                  null,
-                  2,
-                ) + "\n",
-              );
-            }
-          } else {
-            const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
-            expect(snapshot.package).toBe(manifest.name);
-            expect(snapshot.baseUrl).toBe(manifest.baseUrl);
-            expect(snapshot.version).toBe(manifest.version);
-            Object.assign(upstreamResults, normalizeForJson(snapshot.scenarios ?? {}));
-          }
+          const upstreamTarget = {
+            baseUrl: manifest.baseUrl,
+            version: manifest.version,
+            live: true,
+            headers: authHeaders(liveToken),
+            signal: controller.signal,
+          };
 
           const allDiffs = [];
           for (const scenario of scenarios) {
-            const diffs = diffParityCaptures(emulateResults[scenario.name] ?? {}, upstreamResults[scenario.name] ?? {});
-            for (const diff of diffs) {
+            const emulateCapture = await scenario.run(activeLocal);
+            const upstreamCapture = await scenario.run(upstreamTarget);
+            for (const diff of diffParityCaptures(emulateCapture, upstreamCapture)) {
               allDiffs.push(`[${scenario.name}] ${diff}`);
             }
           }

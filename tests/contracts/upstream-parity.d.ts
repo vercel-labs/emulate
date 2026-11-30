@@ -3,7 +3,6 @@ export interface UpstreamManifest {
   baseUrl: string;
   version: string;
   tokenEnv: string;
-  urlEnv?: string;
 }
 
 export interface ParityTarget {
@@ -46,10 +45,8 @@ export interface UpstreamParityOptions {
   it: (name: string, fn: () => Promise<void> | void, timeout?: number) => void;
   expect: (actual: unknown) => {
     toEqual(expected: unknown): void;
-    toBe(expected: unknown): void;
   };
   packageJsonPath: string;
-  snapshotPath?: string;
   createLocalTarget(): Promise<LocalParityTarget>;
   authHeaders(token: string): Record<string, string>;
   scenarios: ParityScenario[];
