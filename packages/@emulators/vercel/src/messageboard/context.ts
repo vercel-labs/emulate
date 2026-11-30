@@ -18,7 +18,7 @@ import type {
   Thread,
   Who,
 } from "./types.js";
-import { canIn, canSummary, parseCanHeader, type Directory } from "./access.js";
+import { canIn, canSummary, expand, parseCanHeader, type Directory } from "./access.js";
 import {
   makeActor,
   newChangeId,
@@ -235,7 +235,7 @@ export function tokenMay(who: Who, permission: Permission, channel: string): boo
   const pattern = patterns.find((candidate) => Object.hasOwn(who.limit!, candidate));
   if (pattern === undefined) return false;
   const grant = who.limit[pattern]!;
-  return grant === "all" || grant.includes(permission);
+  return grant === "all" || expand(grant).has(permission);
 }
 
 export function mayRead(session: Session, board: Board, who: Who, channel: Channel | string): boolean {

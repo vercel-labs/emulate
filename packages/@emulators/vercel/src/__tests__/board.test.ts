@@ -560,6 +560,34 @@ describe("Vercel board API surface", () => {
     expect(reply.body.error.code).toBe("newer_message");
   });
 
+  it("lets x-board-can permissions imply what they always imply", async () => {
+    const board = await defaultBoard();
+    const posted = await call("POST", `/boards/${board}/threads`, {
+      token: "test_token_admin",
+      body: { channel: "general", text: "scope implications" },
+    });
+    const threadId = posted.body.message.threadId as string;
+    const read = await call("GET", `/boards/${board}/threads/${threadId}`, {
+      token: "test_token_admin",
+      headers: { "x-board-can": "general=react" },
+    });
+    expect(read.status).toBe(200);
+
+    const manage = await call("POST", `/boards/${board}/threads`, {
+      token: "test_token_admin",
+      headers: { "x-board-can": "general=manage" },
+      body: { channel: "general", text: "manage may post" },
+    });
+    expect(manage.status).toBe(200);
+
+    const onlyRead = await call("POST", `/boards/${board}/threads`, {
+      token: "test_token_admin",
+      headers: { "x-board-can": "general=read" },
+      body: { channel: "general", text: "read may not post" },
+    });
+    expect(onlyRead.status).toBe(403);
+  });
+
   it("reads x-board-can scopes with commas, semicolons, and all", async () => {
     const board = await defaultBoard();
     const first = await globalThis.fetch(`${api}/v1/messageboard/boards/${board}/me`, {
