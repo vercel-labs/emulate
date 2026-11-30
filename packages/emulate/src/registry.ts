@@ -334,8 +334,9 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
   },
 
   microsoft: {
-    label: "Microsoft Entra ID OAuth 2.0 / OpenID Connect emulator",
-    endpoints: "OAuth authorize, token exchange, userinfo, OIDC discovery, Graph /me, logout, token revocation",
+    label: "Microsoft Entra ID OAuth 2.0 / OpenID Connect + Teams Graph and Bot Framework emulator",
+    endpoints:
+      "OAuth authorize, token exchange, userinfo, OIDC discovery, Graph /me, /users, Teams, channels, chats, messages, subscriptions, Bot Framework v3, incoming webhooks, simulators, inspector",
     async load() {
       const mod = await import("@emulators/microsoft");
       return { plugin: mod.microsoftPlugin, seedFromConfig: mod.seedFromConfig };
@@ -353,6 +354,13 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
             client_secret: "example-client-secret",
             name: "My Microsoft App",
             redirect_uris: ["http://localhost:3000/api/auth/callback/microsoft-entra-id"],
+          },
+        ],
+        teams: [
+          {
+            display_name: "Engineering",
+            description: "Default engineering team",
+            channels: [{ display_name: "General", description: "General team channel" }],
           },
         ],
       },

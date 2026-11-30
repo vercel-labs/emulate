@@ -292,6 +292,7 @@ Users with `is_private_email: true` get a generated `@privaterelay.appleid.com` 
 
 ```yaml
 microsoft:
+  strict_scopes: false
   users:
     - email: testuser@outlook.com
       name: Test User
@@ -305,6 +306,20 @@ microsoft:
       redirect_uris:
         - http://localhost:3000/api/auth/callback/microsoft-entra-id
       tenant_id: 9188040d-6c67-4c5b-b112-36a304b66dad
+  teams:
+    - display_name: Engineering
+      description: Engineering team
+      channels:
+        - display_name: General
+          description: General channel
+          incoming_webhooks:
+            - id: wh_eng
+              name: Deploy Alerts
+  bots:
+    - app_id: bot-app-id
+      app_secret: bot-app-secret
+      name: OpsBot
+      messaging_endpoint: http://localhost:3000/api/messages
 ```
 
 ## AWS Seed Config

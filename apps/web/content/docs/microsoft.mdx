@@ -2,17 +2,18 @@
 title: "Microsoft Entra ID"
 ---
 
-Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, OIDC discovery, and a Microsoft Graph `/v1.0/me` endpoint.
+Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Teams, and Bot Framework v3 emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, OIDC discovery, Teams channels and chats, Graph change notifications, incoming webhooks, activity simulators, and an inspector UI.
 
 ## Endpoints
 
 - `GET /.well-known/openid-configuration` - OIDC discovery document
 - `GET /:tenant/v2.0/.well-known/openid-configuration` - tenant-scoped OIDC discovery
-- `GET /discovery/v2.0/keys` - JSON Web Key Set (JWKS)
-- `GET /oauth2/v2.0/authorize` - authorization endpoint (shows user picker)
-- `POST /oauth2/v2.0/token` - token exchange (authorization code, refresh token, and client credentials grants)
+- `GET /v1/.well-known/openidconfiguration` and `GET /botframework/v1/.well-known/openidconfiguration` - Bot Framework OpenID metadata
+- `GET /discovery/v2.0/keys` and `GET /v1/.well-known/keys` - JSON Web Key Set (JWKS)
+- `GET /oauth2/v2.0/authorize` and `GET /:tenant/oauth2/v2.0/authorize` - authorization endpoint (shows user picker)
+- `POST /oauth2/v2.0/token` and `POST /:tenant/oauth2/v2.0/token` - token exchange (authorization code, refresh token, and client credentials grants)
 - `GET /oidc/userinfo` - OpenID Connect user info
-- `GET /v1.0/me` - Microsoft Graph user profile
+- `GET /v1.0/me`, `GET /v1.0/users`, and `GET /v1.0/users/:id` - Microsoft Graph user profiles
 - `GET /oauth2/v2.0/logout` - end session / logout
 - `POST /oauth2/v2.0/revoke` - token revocation
 
@@ -29,7 +30,7 @@ Include `code_challenge` and `code_challenge_method` (`plain` or `S256`) in the 
 
 ## Client Credentials
 
-Request tokens for service-to-service flows using `grant_type=client_credentials` with `scope=https://graph.microsoft.com/.default`. Returns an `access_token` only (no `refresh_token` or `id_token`).
+Request tokens for service-to-service flows using `grant_type=client_credentials` with `scope=https://graph.microsoft.com/.default` (or `https://api.botframework.com/.default` for seeded bots). Returns an `access_token` only (no `refresh_token` or `id_token`).
 
 ## Refresh Tokens
 
@@ -50,4 +51,33 @@ The `id_token` is an RS256 JWT containing `sub`, `oid`, `tid` (tenant ID), `emai
 
 ## Microsoft Graph
 
-The `/v1.0/me` endpoint returns an OData-style response with `displayName`, `mail`, `userPrincipalName`, and `id`.
+The `/v1.0/me` and `/v1.0/users/:id` endpoints return OData-style responses with `displayName`, `mail`, `userPrincipalName`, and `id`. `GET /v1.0/users` lists seeded users with `$top` and `$skiptoken` pagination.
+
+Set `microsoft.strict_scopes: true` in seed config to enforce issued tokens and Microsoft Graph or Bot Framework scopes (returning Graph `401` and `403 Authorization_RequestDenied` errors on missing or insufficient tokens).
+
+## Microsoft Teams Graph API
+
+By default, the emulator seeds an `Engineering` team (`00000000-0000-4000-8000-000000000001`) with `General` (`19:general@thread.tacv2`) and `Random` (`19:random@thread.tacv2`) channels, plus a default incoming webhook at `/webhooks/teams/wh_default`.
+
+- Teams and members: `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST /v1.0/teams`, `GET/PATCH /v1.0/teams/:teamId`, `GET/POST/DELETE /v1.0/teams/:teamId/members`
+- Channels and members: `GET/POST /v1.0/teams/:teamId/channels`, `GET/PATCH/DELETE /v1.0/teams/:teamId/channels/:channelId`, `GET/POST/DELETE /v1.0/teams/:teamId/channels/:channelId/members`
+- Channel messages and replies: `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages`, `GET/PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId`, `POST .../softDelete`, `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies`
+- 1:1 and group chats: `GET /v1.0/me/chats`, `GET /v1.0/users/:userId/chats`, `GET/POST /v1.0/chats`, `GET/PATCH /v1.0/chats/:chatId`, `GET/POST/DELETE /v1.0/chats/:chatId/members`, `GET/POST/PATCH /v1.0/chats/:chatId/messages`, `POST .../softDelete`
+- Change notifications: `GET/POST /v1.0/subscriptions`, `PATCH/DELETE /v1.0/subscriptions/:id` with the Microsoft Graph `validationToken` handshake on creation
+
+## Bot Framework v3 and Simulators
+
+Seed bots under `microsoft.bots` with `app_id`, `app_secret`, `name`, and `messaging_endpoint`. Bot credentials work with `grant_type=client_credentials` on `/oauth2/v2.0/token` and `/:tenant/oauth2/v2.0/token`.
+
+- `POST /v3/conversations`: create a 1:1 DM or group conversation and optionally send an initial activity
+- `POST /v3/conversations/:conversationId/activities` (supports `;messageid=<id>` thread syntax) and `POST /v3/conversations/:conversationId/activities/:activityId`: send a message or Adaptive Card
+- `PUT /v3/conversations/:conversationId/activities/:activityId` and `DELETE /v3/conversations/:conversationId/activities/:activityId`: update or soft-delete a bot activity
+- `GET /v3/conversations/:conversationId/members` and `/pagedmembers`: list `ChannelAccount` members
+- `POST /webhooks/teams/:webhookId`: post Adaptive Card or MessageCard payloads to a channel incoming webhook
+- `POST /_microsoft/simulate/message`: trigger a simulated channel or DM message, dispatching a signed RS256 Bot Framework `Activity` to `messaging_endpoint`
+- `POST /_microsoft/simulate/invoke`: trigger an Adaptive Card `Action.Submit` or `Action.Execute` `invoke` activity and return the bot response
+- `POST /_microsoft/simulate/reaction`: add or remove a message reaction and dispatch a `messageReaction` activity
+
+## Inspector
+
+Open `GET /` on the Microsoft emulator to inspect Teams messages, teams and channels, chats, users and OAuth clients, bots and incoming webhooks, and outbound webhook deliveries.

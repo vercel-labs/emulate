@@ -1,12 +1,12 @@
 ---
 name: microsoft
-description: Emulated Microsoft Entra ID (Azure AD) OAuth 2.0 / OpenID Connect for local development and testing. Use when the user needs to test Microsoft sign-in locally, emulate Entra ID OIDC discovery, handle Microsoft token exchange, configure Azure AD OAuth clients, work with Microsoft Graph /me, or test PKCE/client credentials flows without hitting real Microsoft APIs. Triggers include "Microsoft OAuth", "Entra ID", "Azure AD", "emulate Microsoft", "mock Microsoft login", "test Microsoft sign-in", "Microsoft OIDC", "local Microsoft auth", or any task requiring a local Microsoft OAuth/OIDC provider.
+description: Emulated Microsoft Entra ID (Azure AD) OAuth 2.0 / OpenID Connect, Microsoft Graph Teams, and Bot Framework v3 for local development and testing. Use when the user needs to test Microsoft sign-in locally, emulate Entra ID OIDC discovery, handle Microsoft token exchange, work with Microsoft Graph /me or Teams channels, chats, messages, subscriptions, incoming webhooks, or Bot Framework v3 activities without hitting real Microsoft APIs. Triggers include "Microsoft OAuth", "Entra ID", "Azure AD", "Microsoft Teams", "Teams bot", "Bot Framework", "Graph Teams", "emulate Microsoft", "emulate Teams", "mock Microsoft login", "local Microsoft auth", or any task requiring a local Microsoft Entra ID or Teams API.
 allowed-tools: Bash(npx emulate:*), Bash(curl:*)
 ---
 
-# Microsoft Entra ID Emulator
+# Microsoft Entra ID and Teams Emulator
 
-Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with authorization code flow, PKCE, client credentials, RS256 ID tokens, OIDC discovery, and a Microsoft Graph `/v1.0/me` endpoint.
+Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Teams, and Bot Framework v3 emulation with authorization code flow, PKCE, client credentials, RS256 ID tokens, OIDC discovery, Microsoft Graph `/v1.0/me`, `/v1.0/users`, Teams, channels, chats, messages, replies, subscriptions, Bot Framework v3 Connector routes, incoming webhooks, activity simulators, and an inspector UI.
 
 ## Start
 
@@ -37,7 +37,7 @@ const microsoft = await createEmulator({ service: 'microsoft', port: 4005 })
 MICROSOFT_EMULATOR_URL=http://localhost:4005
 ```
 
-### OAuth URL Mapping
+### URL Mapping
 
 | Real Microsoft URL | Emulator URL |
 |--------------------|-------------|
@@ -46,8 +46,13 @@ MICROSOFT_EMULATOR_URL=http://localhost:4005
 | `https://login.microsoftonline.com/common/oauth2/v2.0/authorize` | `$MICROSOFT_EMULATOR_URL/oauth2/v2.0/authorize` |
 | `https://login.microsoftonline.com/common/oauth2/v2.0/token` | `$MICROSOFT_EMULATOR_URL/oauth2/v2.0/token` |
 | `https://login.microsoftonline.com/common/discovery/v2.0/keys` | `$MICROSOFT_EMULATOR_URL/discovery/v2.0/keys` |
+| `https://login.botframework.com/v1/.well-known/openidconfiguration` | `$MICROSOFT_EMULATOR_URL/v1/.well-known/openidconfiguration` |
+| `https://login.botframework.com/v1/.well-known/keys` | `$MICROSOFT_EMULATOR_URL/v1/.well-known/keys` |
 | `https://graph.microsoft.com/oidc/userinfo` | `$MICROSOFT_EMULATOR_URL/oidc/userinfo` |
 | `https://graph.microsoft.com/v1.0/me` | `$MICROSOFT_EMULATOR_URL/v1.0/me` |
+| `https://graph.microsoft.com/v1.0/teams/...` | `$MICROSOFT_EMULATOR_URL/v1.0/teams/...` |
+| `https://graph.microsoft.com/v1.0/chats/...` | `$MICROSOFT_EMULATOR_URL/v1.0/chats/...` |
+| `https://smba.trafficmanager.net/teams/v3/conversations/...` | `$MICROSOFT_EMULATOR_URL/v3/conversations/...` |
 
 ### Auth.js / NextAuth.js
 
@@ -110,6 +115,7 @@ const cca = new ConfidentialClientApplication(msalConfig)
 
 ```yaml
 microsoft:
+  strict_scopes: false
   users:
     - email: testuser@outlook.com
       name: Test User
@@ -123,9 +129,28 @@ microsoft:
       redirect_uris:
         - http://localhost:3000/api/auth/callback/microsoft-entra-id
       tenant_id: 9188040d-6c67-4c5b-b112-36a304b66dad
+  teams:
+    - display_name: Engineering
+      description: Engineering team
+      channels:
+        - display_name: General
+          description: General channel
+          incoming_webhooks:
+            - id: wh_eng
+              name: Deploy Alerts
+  chats:
+    - chat_type: group
+      topic: Launch Room
+      members:
+        - testuser@outlook.com
+  bots:
+    - app_id: bot-app-id
+      app_secret: bot-app-secret
+      name: OpsBot
+      messaging_endpoint: http://localhost:3000/api/messages
 ```
 
-When no OAuth clients are configured, the emulator accepts any `client_id`. With clients configured, strict validation is enforced for `client_id`, `client_secret`, and `redirect_uri`.
+When no OAuth clients are configured, the emulator accepts any `client_id`. With clients configured, strict validation is enforced for `client_id`, `client_secret`, and `redirect_uri`. Set `microsoft.strict_scopes: true` to reject unissued or revoked tokens with `401` and enforce Microsoft Graph or Bot Framework scopes (`403 Authorization_RequestDenied`).
 
 ## API Endpoints
 
@@ -137,24 +162,10 @@ curl http://localhost:4005/.well-known/openid-configuration
 
 # Tenant-scoped (common, organizations, consumers, or specific tenant ID)
 curl http://localhost:4005/common/v2.0/.well-known/openid-configuration
-```
 
-Returns the standard OIDC discovery document:
-
-```json
-{
-  "issuer": "http://localhost:4005/{tenant}/v2.0",
-  "authorization_endpoint": "http://localhost:4005/oauth2/v2.0/authorize",
-  "token_endpoint": "http://localhost:4005/oauth2/v2.0/token",
-  "userinfo_endpoint": "http://localhost:4005/oidc/userinfo",
-  "end_session_endpoint": "http://localhost:4005/oauth2/v2.0/logout",
-  "jwks_uri": "http://localhost:4005/discovery/v2.0/keys",
-  "response_types_supported": ["code"],
-  "subject_types_supported": ["pairwise"],
-  "id_token_signing_alg_values_supported": ["RS256"],
-  "scopes_supported": ["openid", "email", "profile", "User.Read", "offline_access"],
-  "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"]
-}
+# Bot Framework OpenID metadata and JWKS
+curl http://localhost:4005/v1/.well-known/openidconfiguration
+curl http://localhost:4005/v1/.well-known/keys
 ```
 
 ### JWKS
@@ -163,206 +174,89 @@ Returns the standard OIDC discovery document:
 curl http://localhost:4005/discovery/v2.0/keys
 ```
 
-Returns an RSA public key (`kid`: `emulate-microsoft-1`) for verifying `id_token` signatures.
+Returns an RSA public key (`kid`: `emulate-microsoft-1`) for verifying `id_token` and Bot Framework JWT signatures.
 
-### Authorization
+### Authorization and Tokens
 
-```bash
-# Browser flow: redirects to a user picker page
-curl -v "http://localhost:4005/oauth2/v2.0/authorize?\
-client_id=example-client-id&\
-redirect_uri=http://localhost:3000/api/auth/callback/microsoft-entra-id&\
-scope=openid+email+profile&\
-response_type=code&\
-state=random-state&\
-nonce=random-nonce"
-```
+Supports `GET /oauth2/v2.0/authorize`, `GET /:tenant/oauth2/v2.0/authorize`, `POST /oauth2/v2.0/token`, `POST /:tenant/oauth2/v2.0/token`, and legacy `POST /:tenant/oauth2/token` across `authorization_code` (with optional PKCE and `form_post`), rotated client-bound `refresh_token`, and `client_credentials` (including seeded bot credentials).
 
-Query parameters:
+### User Info and Graph Users
 
-| Param | Description |
-|-------|-------------|
-| `client_id` | OAuth client ID |
-| `redirect_uri` | Callback URL |
-| `scope` | Space-separated scopes (`openid email profile User.Read`) |
-| `state` | Opaque state for CSRF protection |
-| `nonce` | Nonce for ID token (optional) |
-| `response_mode` | `query` (default) or `form_post` |
-| `code_challenge` | PKCE challenge (optional) |
-| `code_challenge_method` | `plain` or `S256` (optional) |
+- `GET /oidc/userinfo`
+- `GET /v1.0/me`
+- `GET /v1.0/users`
+- `GET /v1.0/users/:id`
 
-### Token Exchange
+### Microsoft Teams Graph API
+
+Default seed creates the `Engineering` team (`00000000-0000-4000-8000-000000000001`), `General` (`19:general@thread.tacv2`) and `Random` (`19:random@thread.tacv2`) channels, and incoming webhook `/webhooks/teams/wh_default`.
 
 ```bash
-curl -X POST http://localhost:4005/oauth2/v2.0/token \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "code=<authorization_code>&\
-client_id=example-client-id&\
-client_secret=example-client-secret&\
-redirect_uri=http://localhost:3000/api/auth/callback/microsoft-entra-id&\
-grant_type=authorization_code"
-```
-
-Returns:
-
-```json
-{
-  "access_token": "microsoft_...",
-  "refresh_token": "r_microsoft_...",
-  "id_token": "<jwt>",
-  "token_type": "Bearer",
-  "expires_in": 3600,
-  "scope": "openid email profile"
-}
-```
-
-The `id_token` is an RS256 JWT containing `sub`, `oid`, `tid` (tenant ID), `email`, `name`, `preferred_username`, `ver` ("2.0"), and optional `nonce`.
-
-For PKCE, include `code_verifier` in the token request.
-
-Supports `Authorization: Basic` header with base64-encoded `client_id:client_secret` as an alternative to body parameters.
-
-### Client Credentials
-
-```bash
-curl -X POST http://localhost:4005/oauth2/v2.0/token \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "client_id=example-client-id&\
-client_secret=example-client-secret&\
-grant_type=client_credentials&\
-scope=https://graph.microsoft.com/.default"
-```
-
-Returns an `access_token` only (no `refresh_token` or `id_token`).
-
-### Refresh Token
-
-```bash
-curl -X POST http://localhost:4005/oauth2/v2.0/token \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "refresh_token=r_microsoft_...&\
-client_id=example-client-id&\
-client_secret=example-client-secret&\
-grant_type=refresh_token"
-```
-
-Returns a new `access_token`, rotated `refresh_token`, and new `id_token`. The presenting `client_id` and `client_secret` must belong to the client that received the refresh token. Legacy refresh records without a stored client binding remain supported.
-
-### User Info
-
-```bash
-curl http://localhost:4005/oidc/userinfo \
+# List joined teams
+curl http://localhost:4005/v1.0/me/joinedTeams \
   -H "Authorization: Bearer microsoft_..."
-```
 
-Returns:
-
-```json
-{
-  "sub": "<oid>",
-  "email": "testuser@outlook.com",
-  "name": "Test User",
-  "given_name": "Test",
-  "family_name": "User",
-  "preferred_username": "testuser@outlook.com"
-}
-```
-
-### Microsoft Graph /me
-
-```bash
-curl http://localhost:4005/v1.0/me \
+# List channels in a team
+curl http://localhost:4005/v1.0/teams/00000000-0000-4000-8000-000000000001/channels \
   -H "Authorization: Bearer microsoft_..."
+
+# Post a channel message
+curl -X POST http://localhost:4005/v1.0/teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"body": {"contentType": "text", "content": "Hello Teams!"}}'
+
+# Reply to a channel message
+curl -X POST http://localhost:4005/v1.0/teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages/<messageId>/replies \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"body": {"contentType": "text", "content": "Thread reply"}}'
+
+# Create a 1:1 or group chat and post a message
+curl -X POST http://localhost:4005/v1.0/chats \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"chatType": "group", "topic": "Incident", "members": [{"userId": "testuser@outlook.com"}]}'
 ```
 
-Returns an OData-style response:
+Also supports `PATCH /v1.0/teams/:teamId`, `GET/POST/DELETE /v1.0/teams/:teamId/members`, `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`, `.../members`, `PATCH` and `POST .../softDelete` on messages and replies, `GET /v1.0/me/chats`, `GET /v1.0/users/:userId/chats`, `GET/PATCH /v1.0/chats/:chatId`, `.../members`, `.../messages`, and `GET/POST/PATCH/DELETE /v1.0/subscriptions` (with the `?validationToken=` handshake).
 
-```json
-{
-  "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users/$entity",
-  "displayName": "Test User",
-  "mail": "testuser@outlook.com",
-  "userPrincipalName": "testuser@outlook.com",
-  "id": "<oid>"
-}
-```
-
-### Logout
+### Bot Framework v3, Incoming Webhooks, and Simulators
 
 ```bash
-curl "http://localhost:4005/oauth2/v2.0/logout?post_logout_redirect_uri=http://localhost:3000"
+# Post to a channel incoming webhook (returns "1")
+curl -X POST http://localhost:4005/webhooks/teams/wh_default \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Deploy", "text": "Production deploy finished"}'
+
+# Simulate an inbound user message (dispatches signed Activity JWT to bot messaging_endpoint)
+curl -X POST http://localhost:4005/_microsoft/simulate/message \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"bot": "bot-app-id", "channel": "19:general@thread.tacv2", "text": "status", "mention_bot": true}'
+
+# Reply as a bot via Bot Framework Connector v3 (supports ;messageid= thread suffix)
+curl -X POST http://localhost:4005/v3/conversations/19%3Ageneral%40thread.tacv2%3Bmessageid%3D<messageId>/activities \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"type": "message", "text": "All checks passed"}'
+
+# Simulate an Adaptive Card Action.Submit / Action.Execute invoke
+curl -X POST http://localhost:4005/_microsoft/simulate/invoke \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"bot": "bot-app-id", "message_id": "<messageId>", "name": "adaptiveCard/action", "value": {"verb": "approve"}}'
+
+# Simulate a message reaction
+curl -X POST http://localhost:4005/_microsoft/simulate/reaction \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"bot": "bot-app-id", "message_id": "<messageId>", "reaction_type": "like", "action": "add"}'
 ```
 
-Redirects to the `post_logout_redirect_uri` if provided and valid.
+### Inspector
 
-### Token Revocation
-
-```bash
-curl -X POST http://localhost:4005/oauth2/v2.0/revoke \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "token=microsoft_..."
-```
-
-Returns `200 OK`. The token is removed from the emulator's token map.
-
-## Common Patterns
-
-### Full Authorization Code Flow
-
-```bash
-MICROSOFT_URL="http://localhost:4005"
-CLIENT_ID="example-client-id"
-CLIENT_SECRET="example-client-secret"
-REDIRECT_URI="http://localhost:3000/api/auth/callback/microsoft-entra-id"
-
-# 1. Open in browser (user picks a seeded account)
-#    $MICROSOFT_URL/oauth2/v2.0/authorize?client_id=$CLIENT_ID&redirect_uri=$REDIRECT_URI&scope=openid+email+profile&response_type=code&state=abc
-
-# 2. After user selection, emulator redirects to:
-#    $REDIRECT_URI?code=<code>&state=abc
-
-# 3. Exchange code for tokens
-curl -X POST $MICROSOFT_URL/oauth2/v2.0/token \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "code=<code>&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET&redirect_uri=$REDIRECT_URI&grant_type=authorization_code"
-
-# 4. Fetch user info with the access_token
-curl $MICROSOFT_URL/oidc/userinfo \
-  -H "Authorization: Bearer <access_token>"
-```
-
-### PKCE Flow
-
-```bash
-CODE_VERIFIER=$(openssl rand -base64 32 | tr -d '=+/' | cut -c1-43)
-CODE_CHALLENGE=$(echo -n $CODE_VERIFIER | openssl dgst -sha256 -binary | base64 | tr -d '=' | tr '+/' '-_')
-
-# 1. Authorize with challenge
-# $MICROSOFT_URL/oauth2/v2.0/authorize?...&code_challenge=$CODE_CHALLENGE&code_challenge_method=S256
-
-# 2. Token exchange with verifier
-curl -X POST $MICROSOFT_URL/oauth2/v2.0/token \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "code=<code>&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET&redirect_uri=$REDIRECT_URI&grant_type=authorization_code&code_verifier=$CODE_VERIFIER"
-```
-
-### OIDC Discovery-Based Setup
-
-Libraries that support OIDC discovery can auto-configure from the discovery document:
-
-```typescript
-import { Issuer } from 'openid-client'
-
-const microsoftIssuer = await Issuer.discover(
-  process.env.MICROSOFT_EMULATOR_URL ?? 'https://login.microsoftonline.com/common/v2.0'
-)
-
-const client = new microsoftIssuer.Client({
-  client_id: process.env.MICROSOFT_CLIENT_ID,
-  client_secret: process.env.MICROSOFT_CLIENT_SECRET,
-  redirect_uris: ['http://localhost:3000/api/auth/callback/microsoft-entra-id'],
-})
-```
+Open `GET /` on the Microsoft emulator to inspect Teams messages, teams and channels, chats, users and OAuth clients, bots and incoming webhooks, and outbound webhook deliveries.
 
 ## Custom emulators alongside built-ins
 

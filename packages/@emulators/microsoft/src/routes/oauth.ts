@@ -1,9 +1,7 @@
 import { createHash, randomBytes } from "crypto";
-import { SignJWT, exportJWK, generateKeyPair } from "jose";
-import type { RouteContext } from "@emulators/core";
+import type { Context, RouteContext, Store } from "@emulators/core";
 import {
   escapeHtml,
-  escapeAttr,
   renderCardPage,
   renderErrorPage,
   renderFormPostPage,
@@ -13,14 +11,10 @@ import {
   bodyStr,
   debug,
 } from "@emulators/core";
-import { getMicrosoftStore } from "../store.js";
-import { DEFAULT_TENANT_ID } from "../helpers.js";
+import { getIssuedMicrosoftTokens, getMicrosoftStore } from "../store.js";
+import { DEFAULT_TENANT_ID, formatGraphUser, graphError, odataCollectionResponse } from "../helpers.js";
+import { BOT_FRAMEWORK_ISSUER, createMicrosoftIdToken, getMicrosoftPublicJwk, MICROSOFT_KID } from "../auth.js";
 import type { MicrosoftUser } from "../entities.js";
-import type { Store } from "@emulators/core";
-
-// RSA key pair generated at module load for signing id_tokens
-const keyPairPromise = generateKeyPair("RS256");
-const KID = "emulate-microsoft-1";
 
 type PendingCode = {
   email: string;
@@ -41,6 +35,7 @@ type StoredRefreshToken = {
 };
 
 const PENDING_CODE_TTL_MS = 10 * 60 * 1000;
+const SERVICE_LABEL = "Microsoft";
 
 function getPendingCodes(store: Store): Map<string, PendingCode> {
   let map = store.getData<Map<string, PendingCode>>("microsoft.oauth.pendingCodes");
@@ -64,44 +59,9 @@ function isPendingCodeExpired(p: PendingCode): boolean {
   return Date.now() - p.created_at > PENDING_CODE_TTL_MS;
 }
 
-const SERVICE_LABEL = "Microsoft";
-
-async function createIdToken(
-  user: MicrosoftUser,
-  clientId: string,
-  nonce: string | null,
-  baseUrl: string,
-): Promise<string> {
-  const { privateKey } = await keyPairPromise;
-  const now = Math.floor(Date.now() / 1000);
-
-  const builder = new SignJWT({
-    sub: user.oid,
-    email: user.email,
-    name: user.name,
-    given_name: user.given_name,
-    family_name: user.family_name,
-    preferred_username: user.preferred_username,
-    oid: user.oid,
-    tid: user.tenant_id,
-    ver: "2.0",
-    ...(nonce ? { nonce } : {}),
-  })
-    .setProtectedHeader({ alg: "RS256", kid: KID, typ: "JWT" })
-    .setIssuer(`${baseUrl}/${user.tenant_id}/v2.0`)
-    .setAudience(clientId)
-    .setIssuedAt(now)
-    .setExpirationTime("1h");
-
-  return builder.sign(privateKey);
-}
-
+/** Registers Entra ID OAuth 2.0, OIDC discovery, Bot Framework JWKS, and Graph user routes. */
 export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): void {
   const ms = getMicrosoftStore(store);
-
-  // ---------- OpenID Configuration ----------
-  // Microsoft uses /{tenant}/v2.0/.well-known/openid-configuration
-  // We also serve at /.well-known/openid-configuration for convenience.
 
   const oidcConfig = (tenantId: string) => ({
     issuer: `${baseUrl}/${tenantId}/v2.0`,
@@ -114,7 +74,22 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     response_modes_supported: ["query", "fragment", "form_post"],
     subject_types_supported: ["pairwise"],
     id_token_signing_alg_values_supported: ["RS256"],
-    scopes_supported: ["openid", "email", "profile", "offline_access", "User.Read", ".default"],
+    scopes_supported: [
+      "openid",
+      "email",
+      "profile",
+      "offline_access",
+      "User.Read",
+      "User.Read.All",
+      "Team.ReadBasic.All",
+      "Channel.ReadBasic.All",
+      "ChannelMessage.Read.All",
+      "ChannelMessage.Send",
+      "Chat.Read",
+      "Chat.ReadWrite",
+      "ChatMessage.Send",
+      ".default",
+    ],
     grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"],
     token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic"],
     claims_supported: [
@@ -149,26 +124,26 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     );
   });
 
-  // ---------- JWKS ----------
-
-  app.get("/discovery/v2.0/keys", async (c) => {
-    const { publicKey } = await keyPairPromise;
-    const jwk = await exportJWK(publicKey);
-    return c.json({
-      keys: [
-        {
-          ...jwk,
-          kid: KID,
-          use: "sig",
-          alg: "RS256",
-        },
-      ],
-    });
+  const botFrameworkOidc = () => ({
+    issuer: BOT_FRAMEWORK_ISSUER,
+    authorization_endpoint: `${baseUrl}/oauth2/v2.0/authorize`,
+    jwks_uri: `${baseUrl}/v1/.well-known/keys`,
+    id_token_signing_alg_values_supported: ["RS256"],
+    token_endpoint_auth_methods_supported: ["private_key_jwt"],
   });
 
-  // ---------- Authorization page ----------
+  app.get("/v1/.well-known/openidconfiguration", (c) => c.json(botFrameworkOidc()));
+  app.get("/botframework/v1/.well-known/openidconfiguration", (c) => c.json(botFrameworkOidc()));
 
-  app.get("/oauth2/v2.0/authorize", (c) => {
+  const serveJwks = async (c: Context) => {
+    const jwk = await getMicrosoftPublicJwk();
+    return c.json({ keys: [jwk] });
+  };
+
+  app.get("/discovery/v2.0/keys", serveJwks);
+  app.get("/v1/.well-known/keys", serveJwks);
+
+  const handleAuthorizeGet = (c: Context) => {
     const client_id = c.req.query("client_id") ?? "";
     const redirect_uri = c.req.query("redirect_uri") ?? "";
     const scope = c.req.query("scope") ?? "";
@@ -205,6 +180,9 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       ? `Sign in to <strong>${escapeHtml(clientName)}</strong> with your Microsoft account.`
       : "Choose a seeded user to continue.";
 
+    const tenant = c.req.param("tenant");
+    const callbackAction = tenant ? `/${tenant}/oauth2/v2.0/authorize/callback` : "/oauth2/v2.0/authorize/callback";
+
     const users = ms.users.all();
     const userButtons = users
       .map((user) => {
@@ -213,7 +191,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
           login: user.email,
           name: user.name,
           email: user.email,
-          formAction: "/oauth2/v2.0/authorize/callback",
+          formAction: callbackAction,
           hiddenFields: {
             email: user.email,
             redirect_uri,
@@ -232,11 +210,12 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     const body = users.length === 0 ? '<p class="empty">No users in the emulator store.</p>' : userButtons;
 
     return c.html(renderCardPage("Sign in with Microsoft", subtitleText, body, SERVICE_LABEL));
-  });
+  };
 
-  // ---------- Authorization callback ----------
+  app.get("/oauth2/v2.0/authorize", handleAuthorizeGet);
+  app.get("/:tenant/oauth2/v2.0/authorize", handleAuthorizeGet);
 
-  app.post("/oauth2/v2.0/authorize/callback", async (c) => {
+  const handleAuthorizeCallback = async (c: Context) => {
     const body = await c.req.parseBody();
     const email = bodyStr(body.email);
     const redirect_uri = bodyStr(body.redirect_uri);
@@ -248,7 +227,6 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     const code_challenge = bodyStr(body.code_challenge);
     const code_challenge_method = bodyStr(body.code_challenge_method);
 
-    // Validate redirect_uri against registered client
     const clientsConfigured = ms.oauthClients.all().length > 0;
     if (clientsConfigured) {
       const client = ms.oauthClients.findOneBy("client_id", client_id);
@@ -289,17 +267,17 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       return c.html(renderFormPostPage(redirect_uri, { code, state }, SERVICE_LABEL));
     }
 
-    // Default: query mode redirect
     const url = new URL(redirect_uri);
     url.searchParams.set("code", code);
     if (state) url.searchParams.set("state", state);
 
     return c.redirect(url.toString(), 302);
-  });
+  };
 
-  // ---------- Token exchange ----------
+  app.post("/oauth2/v2.0/authorize/callback", handleAuthorizeCallback);
+  app.post("/:tenant/oauth2/v2.0/authorize/callback", handleAuthorizeCallback);
 
-  app.post("/oauth2/v2.0/token", async (c) => {
+  const handleTokenExchange = async (c: Context) => {
     const contentType = c.req.header("Content-Type") ?? "";
     const rawText = await c.req.text();
 
@@ -323,7 +301,6 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     const code_verifier = typeof body.code_verifier === "string" ? body.code_verifier : undefined;
     const scope = typeof body.scope === "string" ? body.scope : "";
 
-    // Support client_secret_basic: credentials in Authorization header
     const authHeader = c.req.header("Authorization") ?? "";
     if (authHeader.startsWith("Basic ")) {
       const decoded = Buffer.from(authHeader.slice(6), "base64").toString();
@@ -336,35 +313,70 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       }
     }
 
-    const validateClientCredentials = () => {
-      if (ms.oauthClients.all().length === 0) return null;
+    const validateClientCredentials = (allowBots = false) => {
+      if (allowBots) {
+        const bot = ms.bots.findOneBy("app_id", client_id);
+        if (bot) {
+          if (!constantTimeSecretEqual(client_secret, bot.app_secret)) {
+            return {
+              error: c.json({ error: "invalid_client", error_description: "The client_secret is incorrect." }, 401),
+              bot: undefined,
+            };
+          }
+          return { error: null, bot };
+        }
+      }
+
+      if (ms.oauthClients.all().length === 0) return { error: null, bot: undefined };
 
       const client = ms.oauthClients.findOneBy("client_id", client_id);
       if (!client) {
-        return c.json({ error: "invalid_client", error_description: "The client_id is incorrect." }, 401);
+        return {
+          error: c.json({ error: "invalid_client", error_description: "The client_id is incorrect." }, 401),
+          bot: undefined,
+        };
       }
       if (!constantTimeSecretEqual(client_secret, client.client_secret)) {
-        return c.json({ error: "invalid_client", error_description: "The client_secret is incorrect." }, 401);
+        return {
+          error: c.json({ error: "invalid_client", error_description: "The client_secret is incorrect." }, 401),
+          bot: undefined,
+        };
       }
 
-      return null;
+      return { error: null, bot: undefined };
+    };
+
+    const recordToken = (
+      accessToken: string,
+      login: string,
+      id: number,
+      scopes: string[],
+      tokenType: "user" | "app" | "bot",
+      botAppId?: string,
+    ) => {
+      if (tokenMap) {
+        tokenMap.set(accessToken, { login, id, scopes });
+      }
+      getIssuedMicrosoftTokens(store).set(accessToken, {
+        login,
+        scopes,
+        tokenType,
+        botAppId,
+        expiresAt: Date.now() + 3600 * 1000,
+      });
     };
 
     if (grant_type === "authorization_code") {
-      const clientError = validateClientCredentials();
+      const { error: clientError } = validateClientCredentials();
       if (clientError) return clientError;
 
       const pendingMap = getPendingCodes(store);
       const pending = pendingMap.get(code);
-      if (!pending) {
-        return c.json({ error: "invalid_grant", error_description: "The code is incorrect or expired." }, 400);
-      }
-      if (isPendingCodeExpired(pending)) {
-        pendingMap.delete(code);
+      if (!pending || isPendingCodeExpired(pending)) {
+        if (pending) pendingMap.delete(code);
         return c.json({ error: "invalid_grant", error_description: "The code is incorrect or expired." }, 400);
       }
 
-      // Verify redirect_uri matches the one used in the authorization request (RFC 6749 §4.1.3)
       if (pending.redirectUri && redirect_uri && pending.redirectUri !== redirect_uri) {
         pendingMap.delete(code);
         return c.json(
@@ -376,7 +388,6 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         );
       }
 
-      // PKCE verification
       if (pending.codeChallenge !== null) {
         if (code_verifier === undefined) {
           return c.json({ error: "invalid_grant", error_description: "PKCE verification failed." }, 400);
@@ -396,7 +407,6 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         }
       }
 
-      // Single-use: delete immediately
       pendingMap.delete(code);
 
       const user = ms.users.findOneBy("email", pending.email as MicrosoftUser["email"]);
@@ -408,11 +418,8 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       const refreshToken = "r_microsoft_" + randomBytes(20).toString("base64url");
       const scopes = pending.scope ? pending.scope.split(/\s+/).filter(Boolean) : [];
 
-      if (tokenMap) {
-        tokenMap.set(accessToken, { login: user.email, id: user.id, scopes });
-      }
+      recordToken(accessToken, user.email, user.id, scopes, "user");
 
-      // Store refresh token
       getRefreshTokens(store).set(refreshToken, {
         email: user.email,
         clientId: pending.clientId,
@@ -420,7 +427,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         nonce: pending.nonce,
       });
 
-      const idToken = await createIdToken(user, pending.clientId, pending.nonce, baseUrl);
+      const idToken = await createMicrosoftIdToken(user, pending.clientId, pending.nonce, baseUrl);
 
       debug("microsoft.oauth", `[Microsoft token] issued token for ${user.email}`);
 
@@ -435,15 +442,12 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     }
 
     if (grant_type === "refresh_token") {
-      const clientError = validateClientCredentials();
+      const { error: clientError } = validateClientCredentials();
       if (clientError) return clientError;
 
       const refreshMap = getRefreshTokens(store);
       const stored = refreshMap.get(refresh_token);
-      if (!stored) {
-        return c.json({ error: "invalid_grant", error_description: "The refresh_token is invalid." }, 400);
-      }
-      if (stored.clientId && stored.clientId !== client_id) {
+      if (!stored || (stored.clientId && stored.clientId !== client_id)) {
         return c.json({ error: "invalid_grant", error_description: "The refresh_token is invalid." }, 400);
       }
 
@@ -456,11 +460,8 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       const newRefreshToken = "r_microsoft_" + randomBytes(20).toString("base64url");
       const scopes = stored.scope ? stored.scope.split(/\s+/).filter(Boolean) : [];
 
-      if (tokenMap) {
-        tokenMap.set(accessToken, { login: user.email, id: user.id, scopes });
-      }
+      recordToken(accessToken, user.email, user.id, scopes, "user");
 
-      // Rotate refresh token
       refreshMap.delete(refresh_token);
       refreshMap.set(newRefreshToken, {
         email: stored.email,
@@ -469,7 +470,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         nonce: stored.nonce,
       });
 
-      const idToken = await createIdToken(user, stored.clientId || client_id, stored.nonce, baseUrl);
+      const idToken = await createMicrosoftIdToken(user, stored.clientId || client_id, stored.nonce, baseUrl);
 
       debug("microsoft.oauth", `[Microsoft refresh] issued new token for ${user.email}`);
 
@@ -484,15 +485,13 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     }
 
     if (grant_type === "client_credentials") {
-      const clientError = validateClientCredentials();
+      const { error: clientError, bot } = validateClientCredentials(true);
       if (clientError) return clientError;
 
       const accessToken = "microsoft_" + randomBytes(20).toString("base64url");
       const scopes = scope ? scope.split(/\s+/).filter(Boolean) : [".default"];
 
-      if (tokenMap) {
-        tokenMap.set(accessToken, { login: client_id, id: 0, scopes });
-      }
+      recordToken(accessToken, client_id, 0, scopes, bot ? "bot" : "app", bot?.app_id);
 
       debug("microsoft.oauth", `[Microsoft client_credentials] issued token for ${client_id}`);
 
@@ -511,9 +510,10 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       },
       400,
     );
-  });
+  };
 
-  // ---------- UserInfo (Microsoft Graph /oidc/userinfo) ----------
+  app.post("/oauth2/v2.0/token", handleTokenExchange);
+  app.post("/:tenant/oauth2/v2.0/token", handleTokenExchange);
 
   app.get("/oidc/userinfo", (c) => {
     const authUser = c.get("authUser");
@@ -536,34 +536,19 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     });
   });
 
-  // ---------- Microsoft Graph /me endpoint ----------
-
   app.get("/v1.0/me", (c) => {
     const authUser = c.get("authUser");
     if (!authUser) {
-      return c.json({ error: { code: "InvalidAuthenticationToken", message: "Authentication required." } }, 401);
+      return graphError(c, 401, "InvalidAuthenticationToken", "Authentication required.");
     }
 
     const user = ms.users.findOneBy("email", authUser.login as MicrosoftUser["email"]);
     if (!user) {
-      return c.json({ error: { code: "Request_ResourceNotFound", message: "User not found." } }, 404);
+      return graphError(c, 404, "Request_ResourceNotFound", "User not found.");
     }
 
-    return c.json({
-      "@odata.context": `${baseUrl}/v1.0/$metadata#users/$entity`,
-      id: user.oid,
-      displayName: user.name,
-      givenName: user.given_name,
-      surname: user.family_name,
-      mail: user.email,
-      userPrincipalName: user.preferred_username,
-    });
+    return c.json(formatGraphUser(user, baseUrl, true));
   });
-
-  // ---------- v1 OAuth token endpoint (legacy) ----------
-  // Azure AD v1 applications use /{tenant}/oauth2/token instead of /oauth2/v2.0/token.
-  // The v1 endpoint accepts a `resource` body parameter instead of `scope`.
-  // We translate `resource` to `scope` format and delegate to the same token logic.
 
   app.post("/:tenant/oauth2/token", async (c) => {
     const contentType = c.req.header("Content-Type") ?? "";
@@ -580,15 +565,12 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       body = Object.fromEntries(new URLSearchParams(rawText));
     }
 
-    // Translate v1 `resource` parameter to v2 `scope` format.
-    // e.g. resource=https://graph.microsoft.com → scope=https://graph.microsoft.com/.default
     const resource = typeof body.resource === "string" ? body.resource : "";
     if (resource && !body.scope) {
       const normalized = resource.endsWith("/") ? resource : resource + "/";
       body.scope = normalized + ".default";
     }
 
-    // Rebuild as URL-encoded form data for the v2 handler
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(body)) {
       if (key !== "resource" && typeof value === "string") {
@@ -596,7 +578,6 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       }
     }
 
-    // Forward to the v2 token endpoint by making an internal request
     const v2Req = new Request(`${baseUrl}/oauth2/v2.0/token`, {
       method: "POST",
       headers: new Headers({
@@ -609,44 +590,32 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     return app.fetch(v2Req);
   });
 
-  // ---------- Microsoft Graph /v1.0/users/:id endpoint ----------
-  // Service-to-service calls (e.g. with client_credentials tokens) use
-  // /v1.0/users/{id} to look up any user by their object ID (oid).
+  app.get("/v1.0/users", (c) => {
+    const users = ms.users.all().map((u) => formatGraphUser(u));
+    return c.json(odataCollectionResponse(c, baseUrl, "users", users));
+  });
 
   app.get("/v1.0/users/:id", (c) => {
     const userId = c.req.param("id");
-
-    // Look up by oid (the Microsoft object ID)
-    const user = ms.users.findOneBy("oid", userId);
+    const user =
+      ms.users.findOneBy("oid", userId) ??
+      ms.users.findOneBy("email", userId) ??
+      ms.users.findOneBy("preferred_username", userId);
     if (!user) {
-      return c.json(
-        {
-          error: {
-            code: "Request_ResourceNotFound",
-            message: `Resource '${userId}' does not exist or one of its queried reference-property objects are not present.`,
-          },
-        },
+      return graphError(
+        c,
         404,
+        "Request_ResourceNotFound",
+        `Resource '${userId}' does not exist or one of its queried reference-property objects are not present.`,
       );
     }
 
-    return c.json({
-      "@odata.context": `${baseUrl}/v1.0/$metadata#users/$entity`,
-      id: user.oid,
-      displayName: user.name,
-      givenName: user.given_name,
-      surname: user.family_name,
-      mail: user.email,
-      userPrincipalName: user.preferred_username,
-    });
+    return c.json(formatGraphUser(user, baseUrl, true));
   });
-
-  // ---------- Logout ----------
 
   app.get("/oauth2/v2.0/logout", (c) => {
     const post_logout_redirect_uri = c.req.query("post_logout_redirect_uri");
     if (post_logout_redirect_uri) {
-      // Validate against registered client redirect URIs
       const allClients = ms.oauthClients.all();
       if (allClients.length > 0) {
         const allowed = allClients.some((client) => matchesRedirectUri(post_logout_redirect_uri, client.redirect_uris));
@@ -658,8 +627,6 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     }
     return c.text("Logged out", 200);
   });
-
-  // ---------- Token revocation ----------
 
   app.post("/oauth2/v2.0/revoke", async (c) => {
     const contentType = c.req.header("Content-Type") ?? "";
@@ -678,15 +645,14 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       token = params.get("token") ?? "";
     }
 
-    if (token && tokenMap) {
-      tokenMap.delete(token);
-    }
-
-    // Also check refresh tokens
     if (token) {
+      tokenMap?.delete(token);
+      getIssuedMicrosoftTokens(store).delete(token);
       getRefreshTokens(store).delete(token);
     }
 
     return c.body(null, 200);
   });
 }
+
+export { MICROSOFT_KID };
