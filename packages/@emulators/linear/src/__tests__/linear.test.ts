@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { LinearClient } from "@linear/sdk";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono, Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
@@ -976,6 +976,55 @@ describe("Linear emulator", () => {
     expect(deliveries[0].event).toBe("Issue");
     expect(deliveries[0].action).toBe("create");
     expect(deliveries[0].headers["Linear-Signature"]).toBeDefined();
+  });
+
+  it("includes actor.type in entity webhook payloads and signs the final payload", async () => {
+    const secret = "test-secret";
+    const captured: Array<{ headers: Record<string, string>; body: string }> = [];
+    globalThis.fetch = async (_input, init) => {
+      captured.push({ headers: init?.headers as Record<string, string>, body: String(init?.body) });
+      return new Response(null, { status: 200 });
+    };
+    seedFromConfig(store, base, {
+      webhooks: [
+        {
+          label: "Local receiver",
+          url: "http://127.0.0.1:1/linear",
+          resource_types: ["Issue"],
+          all_public_teams: true,
+          secret,
+        },
+      ],
+    });
+    const team = getLinearStore(store).teams.findOneBy("key", "ENG")!;
+
+    const created = await gql(
+      app,
+      `mutation($input: IssueCreateInput!) { issueCreate(input: $input) { issue { id } } }`,
+      { input: { teamId: team.linear_id, title: "Broken checkout" } },
+    );
+    expect(created.status).toBe(200);
+    const issueId = ((await created.json()) as any).data.issueCreate.issue.id;
+
+    const updated = await gql(
+      app,
+      `mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
+      { id: issueId, input: { title: "Checkout restored" } },
+    );
+    expect(updated.status).toBe(200);
+
+    expect(captured).toHaveLength(2);
+    for (const { headers, body } of captured) {
+      const payload = JSON.parse(body) as any;
+      expect(payload.actor).toMatchObject({
+        id: expect.any(String),
+        type: "user",
+        name: expect.any(String),
+        displayName: expect.any(String),
+        email: expect.any(String),
+      });
+      expect(headers["Linear-Signature"]).toBe(createHmac("sha256", secret).update(body).digest("hex"));
+    }
   });
 
   it("stores webhook deliveries for issue label mutations", async () => {
