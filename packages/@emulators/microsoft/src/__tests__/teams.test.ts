@@ -980,5 +980,52 @@ describe("Microsoft Teams emulation", () => {
     expect(badTenant.status).toBe(400);
     const badHtml = await badTenant.text();
     expect(badHtml).not.toContain("//evil.com");
+
+    const settingsToken = await issueUserToken(app, "testuser@outlook.com", "TeamSettings.ReadWrite.All");
+    const createBySettings = await app.request(`${base}/v1.0/teams`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${settingsToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ displayName: "SettingsCreated" }),
+    });
+    expect(createBySettings.status).toBe(202);
+    const pollBySettings = await app.request(createBySettings.headers.get("location")!, {
+      headers: { Authorization: `Bearer ${settingsToken}` },
+    });
+    expect(pollBySettings.status).toBe(200);
+  });
+
+  it("reuses the same bot DM conversation across proactive Connector and simulator in permissive mode", async () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const tokenMap: TokenMap = new Map();
+    const app = new Hono();
+    app.use("*", authMiddleware(tokenMap, undefined, { login: "testuser@outlook.com", id: 1, scopes: ["User.Read"] }));
+    microsoftPlugin.register(app as any, store, webhooks, base, tokenMap);
+    microsoftPlugin.seed?.(store, base);
+    seedFromConfig(store, base, {
+      bots: [{ app_id: "perm-bot", app_secret: "perm-secret", name: "PermBot" }],
+    });
+
+    const user = getMicrosoftStore(store).users.findOneBy("email", "testuser@outlook.com")!;
+    const proactive = await app.request(`${base}/v3/conversations`, {
+      method: "POST",
+      headers: { Authorization: "Bearer arbitrary-dev-token", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        isGroup: false,
+        members: [{ aadObjectId: user.oid }],
+        activity: { type: "message", text: "Hello proactively" },
+      }),
+    });
+    expect(proactive.status).toBe(201);
+    const proactiveBody = (await proactive.json()) as { id: string };
+
+    const simulated = await app.request(`${base}/_microsoft/simulate/message`, {
+      method: "POST",
+      headers: { Authorization: "Bearer arbitrary-dev-token", "Content-Type": "application/json" },
+      body: JSON.stringify({ user: user.email, text: "Reply back" }),
+    });
+    expect(simulated.status).toBe(200);
+    const simBody = (await simulated.json()) as { conversation_id: string };
+    expect(simBody.conversation_id).toBe(proactiveBody.id);
   });
 });

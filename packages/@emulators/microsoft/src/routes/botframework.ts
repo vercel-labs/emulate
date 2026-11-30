@@ -75,6 +75,19 @@ function resolveBotAuthorFromContext(c: Context, ms: MicrosoftStore, body: Recor
   return { botId: "28:emulate-bot", displayName: fromName ?? "Emulate Bot" };
 }
 
+function resolveBotKey(c: Context, ms: MicrosoftStore, explicitBotRef?: string): string {
+  const authLogin = c.get("authUser")?.login;
+  if (authLogin) {
+    const byAuth = ms.bots.findOneBy("app_id", authLogin);
+    if (byAuth) return byAuth.app_id;
+  }
+  if (explicitBotRef) {
+    const cleaned = explicitBotRef.replace(/^28:/, "");
+    return resolveBot(ms, cleaned)?.app_id ?? cleaned;
+  }
+  return ms.bots.all()[0]?.app_id ?? "__default_bot__";
+}
+
 function activityBodyPayload(body: Record<string, unknown>): {
   content: string;
   contentType: "text" | "html";
@@ -115,13 +128,11 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       if (acting) memberUsers.push(acting);
     }
 
-    const authBotAppId = c.get("authUser")?.login;
-    const botRef =
-      authBotAppId ??
-      (body.bot && typeof body.bot === "object" && typeof (body.bot as Record<string, unknown>).id === "string"
-        ? ((body.bot as Record<string, unknown>).id as string).replace(/^28:/, "")
-        : undefined) ??
-      "__default_bot__";
+    const bodyBotId =
+      body.bot && typeof body.bot === "object" && typeof (body.bot as Record<string, unknown>).id === "string"
+        ? ((body.bot as Record<string, unknown>).id as string)
+        : undefined;
+    const botRef = resolveBotKey(c, ms(), bodyBotId);
 
     const chatType: "oneOnOne" | "group" = isGroup || memberUsers.length > 2 ? "group" : "oneOnOne";
     let chat =
