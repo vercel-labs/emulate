@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Actor, Board, Channel, Message, Thread } from "./types.js";
+import type { Actor, AttachmentRef, Board, Channel, Message, Thread } from "./types.js";
 import { changesIn, channelNamed, emit, now, type Session } from "./context.js";
 import { newChannelId, newThreadId, showMessage, showThread } from "./views.js";
 
@@ -33,6 +33,7 @@ export function reply(
   replyTo: number | undefined,
   clientId: string | undefined,
   labels: Record<string, string> = {},
+  attachments: AttachmentRef[] = [],
 ): Message {
   const current = session.ms.threads.findOneBy("uid", thread.uid) ?? thread;
   const sequence = current.messageCount + 1;
@@ -51,6 +52,7 @@ export function reply(
     createdBy: actor,
     labels: { ...labels },
     feedSequence,
+    ...(attachments.length ? { attachments: attachments.map((file) => ({ ...file })) } : {}),
     ...(clientId !== undefined ? { clientId, clientKey: `${board.uid}|${principalKey(actor)}|${clientId}` } : {}),
   });
   session.ms.threads.update(current.id, {
@@ -77,6 +79,7 @@ export function startThread(
   text: string,
   labels: Record<string, string>,
   clientId: string | undefined,
+  attachments: AttachmentRef[] = [],
 ): Record<string, unknown> {
   const createdAt = now();
   const thread = session.ms.threads.insert({
@@ -89,7 +92,7 @@ export function startThread(
     lastActivityAt: createdAt,
     lastMessage: null,
   });
-  const message = reply(session, board, thread, channel, actor, text, undefined, clientId, labels);
+  const message = reply(session, board, thread, channel, actor, text, undefined, clientId, labels, attachments);
   return {
     thread: showThread(session.ms, session.ms.threads.get(thread.id)!, board),
     message: showMessage(session.ms, session.ms.messages.get(message.id)!),

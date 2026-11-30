@@ -159,6 +159,7 @@ export function showMessage(ms: MessageboardStore, message: Message): Record<str
     ...(message.deletedAt !== undefined ? { deletedAt: message.deletedAt } : {}),
     ...(Object.keys(reactions).length ? { reactions, reactors } : {}),
     ...(Object.keys(message.labels).length ? { labels: { ...message.labels } } : {}),
+    ...(message.attachments?.length ? { attachments: message.attachments.map((file) => ({ ...file })) } : {}),
   };
 }
 

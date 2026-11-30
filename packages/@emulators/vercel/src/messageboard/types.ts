@@ -68,6 +68,26 @@ export type Message = Entity & {
   clientId?: string;
   /** Who posted it, by principal and client ID. */
   clientKey?: string;
+  /** The files it carries. */
+  attachments?: AttachmentRef[];
+};
+
+/** A file a message carries. */
+export type AttachmentRef = { id: string; name: string; type: string; size: number };
+
+/** A file stored on a board: its bytes, and the tokens its upload and download URLs carry. */
+export type AttachmentRecord = Entity & {
+  uid: string;
+  boardId: string;
+  name: string;
+  type: string;
+  size: number;
+  sha256: string;
+  uploadToken: string;
+  downloadToken: string;
+  uploaded: boolean;
+  bytes?: Uint8Array;
+  createdAt: number;
 };
 
 export type Reaction = Entity & {

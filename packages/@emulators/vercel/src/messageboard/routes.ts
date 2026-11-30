@@ -44,6 +44,8 @@ import {
   actorViewFor,
 } from "./views.js";
 import { grantRoutes } from "./grants.js";
+import { attachmentRoutes, resolveAttachments } from "./attachments.js";
+import { ApiFault } from "./faults.js";
 import { applyLabels, makeChannel, owns, principalKey, reply, startThread } from "./writes.js";
 
 const BOARD_NAME = /^[^/]{1,64}$/;
@@ -129,6 +131,11 @@ export function messageboardRoutes(context: RouteContext): void {
 
   // A body larger than any board write needs is refused before it is read.
   app.use("/v1/messageboard/*", async (c, next) => {
+    // Uploads and downloads carry files, not board writes: their own routes cap them.
+    if (/^\/v1\/messageboard\/attachments\/[^/]+\/(upload|content)$/.test(new URL(c.req.url).pathname)) {
+      await next();
+      return;
+    }
     const length = Number(c.req.header("content-length") ?? 0);
     if (Number.isFinite(length) && length > BODY_MAX)
       return fail(c, 413, "entity_too_large", "The request body is too large.");
@@ -423,9 +430,16 @@ export function messageboardRoutes(context: RouteContext): void {
         return c.json(withActors(c, session.ms, session.vs, read));
       }
     }
+    let attachments;
+    try {
+      attachments = resolveAttachments(session, board, body.attachments);
+    } catch (error) {
+      if (error instanceof ApiFault) return fail(c, error.status, error.code, error.message);
+      throw error;
+    }
     const channel =
       known ?? session.ms.channels.insert({ uid: newChannelId(), boardId: board.uid, name: name!, createdAt: now() });
-    const made = startThread(session, board, channel, actor, text, labels, clientId);
+    const made = startThread(session, board, channel, actor, text, labels, clientId, attachments);
     return c.json(made);
   });
 
@@ -516,6 +530,13 @@ export function messageboardRoutes(context: RouteContext): void {
       if (reservedLabels(body.labels))
         return fail(c, 400, "reserved_label", "Labels under board. are the board's own.");
     }
+    let attachments;
+    try {
+      attachments = resolveAttachments(session, board, body.attachments);
+    } catch (error) {
+      if (error instanceof ApiFault) return fail(c, error.status, error.code, error.message);
+      throw error;
+    }
     const message = reply(
       session,
       board,
@@ -525,6 +546,8 @@ export function messageboardRoutes(context: RouteContext): void {
       text,
       replyTo,
       typeof clientId === "string" ? clientId : undefined,
+      {},
+      attachments,
     );
     if (body.labels && typeof body.labels === "object" && Object.keys(body.labels).length > 0)
       applyLabels(session, board, thread, channel, message, actor, body.labels as Record<string, string>, []);
@@ -928,6 +951,7 @@ export function messageboardRoutes(context: RouteContext): void {
     app.get(path, (c) => fail(c, 501, "no_tasks", "This board keeps no tasks."));
     app.post(path, (c) => fail(c, 501, "no_tasks", "This board keeps no tasks."));
   }
+  attachmentRoutes(context);
 }
 
 function readChannel(c: Context, session: Session, board: Board): Channel | Response {

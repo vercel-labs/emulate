@@ -1,5 +1,16 @@
 import { Store, type Collection } from "@emulators/core";
-import type { ActorRecord, Board, Change, Channel, Grant, Message, Reaction, Receipt, Thread } from "./types.js";
+import type {
+  ActorRecord,
+  AttachmentRecord,
+  Board,
+  Change,
+  Channel,
+  Grant,
+  Message,
+  Reaction,
+  Receipt,
+  Thread,
+} from "./types.js";
 
 export interface MessageboardStore {
   boards: Collection<Board>;
@@ -11,6 +22,7 @@ export interface MessageboardStore {
   grants: Collection<Grant>;
   actors: Collection<ActorRecord>;
   receipts: Collection<Receipt>;
+  attachments: Collection<AttachmentRecord>;
 }
 
 export function getMessageboardStore(store: Store): MessageboardStore {
@@ -24,5 +36,6 @@ export function getMessageboardStore(store: Store): MessageboardStore {
     grants: store.collection<Grant>("vercel.messageboard_grants", ["uid", "boardId"]),
     actors: store.collection<ActorRecord>("vercel.messageboard_actors", ["uid", "boardId", "actorId"]),
     receipts: store.collection<Receipt>("vercel.messageboard_receipts", ["uid", "boardId", "key"]),
+    attachments: store.collection<AttachmentRecord>("vercel.messageboard_attachments", ["uid", "boardId", "name"]),
   };
 }
