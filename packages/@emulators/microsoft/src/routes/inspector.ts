@@ -246,7 +246,7 @@ export function inspectorRoutes(ctx: RouteContext): void {
             ? badge(String(d.status_code ?? "ok"), "granted")
             : badge(String(d.status_code ?? "failed"), "denied"),
           escapeHtml(d.delivered_at),
-          renderJsonDetails("Payload", { payload: d.payload, response: d.response_body }),
+          renderJsonDetails("Payload", d.payload),
         ]);
 
       body = renderSection(

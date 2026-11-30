@@ -219,7 +219,7 @@ curl -X POST http://localhost:4005/v1.0/chats \
   -d '{"chatType": "group", "topic": "Incident", "members": [{"userId": "testuser@outlook.com"}]}'
 ```
 
-Also supports `PATCH /v1.0/teams/:teamId`, `GET/POST/DELETE /v1.0/teams/:teamId/members`, `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`, `.../members`, `PATCH` and `POST .../softDelete` on messages and replies, `GET /v1.0/me/chats`, `GET /v1.0/users/:userId/chats`, `GET/PATCH /v1.0/chats/:chatId`, `.../members`, `.../messages`, and `GET/POST/PATCH/DELETE /v1.0/subscriptions` (with the `?validationToken=` handshake).
+Also supports `POST /v1.0/teams` (`202 Accepted` with pollable `Location` operation URL), `GET /v1.0/teams/:teamId/operations/:operationId`, `PATCH /v1.0/teams/:teamId`, `GET/POST/DELETE /v1.0/teams/:teamId/members`, `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`, `.../members` (for private/shared channels), `PATCH` and `POST .../softDelete` on messages and replies, OData `('id')` resource paths, `GET /v1.0/me/chats`, `GET /v1.0/users/:userId/chats`, `GET/PATCH /v1.0/chats/:chatId`, `.../members`, `.../messages`, and `GET/POST/PATCH/DELETE /v1.0/subscriptions` (with the `?validationToken=` handshake).
 
 ### Bot Framework v3, Incoming Webhooks, and Simulators
 

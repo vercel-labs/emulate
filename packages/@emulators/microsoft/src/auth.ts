@@ -2,7 +2,7 @@ import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import type { AppEnv, Context, Hono, MiddlewareHandler, Store } from "@emulators/core";
 import type { MicrosoftUser } from "./entities.js";
 import { getIssuedMicrosoftTokens, getMicrosoftStore, isMicrosoftStrictScopes } from "./store.js";
-import { graphError } from "./helpers.js";
+import { graphError, normalizeODataPath } from "./helpers.js";
 
 const keyPairPromise = generateKeyPair("RS256");
 
@@ -74,6 +74,7 @@ export async function createBotFrameworkToken(appId: string, serviceUrl: string)
 
 const DEFAULT_APP_SCOPES = ["https://graph.microsoft.com/.default", ".default"];
 const BOT_APP_SCOPES = ["https://api.botframework.com/.default", ".default"];
+const SIMULATOR_SCOPES = [...BOT_APP_SCOPES, ...DEFAULT_APP_SCOPES, "ChannelMessage.Send", "ChatMessage.Send"];
 
 const ROUTE_SCOPES: Record<string, string[]> = {
   "GET /v1.0/me": ["User.Read", "User.Read.All", ...DEFAULT_APP_SCOPES],
@@ -85,6 +86,8 @@ const ROUTE_SCOPES: Record<string, string[]> = {
   "POST /v1.0/teams": ["Team.Create", "TeamSettings.ReadWrite.All", ...DEFAULT_APP_SCOPES],
   "GET /v1.0/teams/:teamId": ["Team.ReadBasic.All", "TeamSettings.Read.All", ...DEFAULT_APP_SCOPES],
   "PATCH /v1.0/teams/:teamId": ["TeamSettings.ReadWrite.All", ...DEFAULT_APP_SCOPES],
+  "GET /v1.0/teams/:teamId/operations": ["Team.ReadBasic.All", "Team.Create", ...DEFAULT_APP_SCOPES],
+  "GET /v1.0/teams/:teamId/operations/:operationId": ["Team.ReadBasic.All", "Team.Create", ...DEFAULT_APP_SCOPES],
   "GET /v1.0/teams/:teamId/members": ["TeamMember.Read.All", "TeamMember.ReadWrite.All", ...DEFAULT_APP_SCOPES],
   "POST /v1.0/teams/:teamId/members": ["TeamMember.ReadWrite.All", ...DEFAULT_APP_SCOPES],
   "DELETE /v1.0/teams/:teamId/members/:membershipId": ["TeamMember.ReadWrite.All", ...DEFAULT_APP_SCOPES],
@@ -156,6 +159,11 @@ const ROUTE_SCOPES: Record<string, string[]> = {
     "ChannelMessage.ReadWrite",
     ...DEFAULT_APP_SCOPES,
   ],
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete": [
+    "ChannelMessage.Send",
+    "ChannelMessage.ReadWrite",
+    ...DEFAULT_APP_SCOPES,
+  ],
   "GET /v1.0/me/chats": ["Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic", ...DEFAULT_APP_SCOPES],
   "GET /v1.0/users/:userId/chats": ["Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic", ...DEFAULT_APP_SCOPES],
   "GET /v1.0/chats": ["Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic", ...DEFAULT_APP_SCOPES],
@@ -197,9 +205,20 @@ const ROUTE_SCOPES: Record<string, string[]> = {
   "GET /v3/conversations/:conversationId/members": BOT_APP_SCOPES,
   "GET /v3/conversations/:conversationId/pagedmembers": BOT_APP_SCOPES,
   "GET /v3/conversations/:conversationId/activities/:activityId/members": BOT_APP_SCOPES,
+  "POST /_microsoft/simulate/message": SIMULATOR_SCOPES,
+  "POST /_microsoft/simulate/invoke": SIMULATOR_SCOPES,
+  "POST /_microsoft/simulate/reaction": SIMULATOR_SCOPES,
 };
 
-/** Enforces strict issued-token and scope validation when `microsoft.strict_scopes` is true. */
+const USER_DELEGATED_ONLY_PATHS = new Set(["/v1.0/me", "/v1.0/me/joinedTeams", "/v1.0/me/chats"]);
+
+function requiresStrictMicrosoftAuth(path: string): boolean {
+  return (
+    path === "/oidc/userinfo" || path.startsWith("/v1.0/") || path.startsWith("/v3/") || path.startsWith("/_microsoft/")
+  );
+}
+
+/** Enforces strict issued-token, principal, and scope validation when `microsoft.strict_scopes` is true. */
 export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     if (!isMicrosoftStrictScopes(store)) {
@@ -207,15 +226,8 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
       return;
     }
 
-    const route = app.matchedRoute(c.req.method, c.req.path);
-    if (!route) {
-      await next();
-      return;
-    }
-
-    const routeKey = `${route.method} ${route.path}`;
-    const required = ROUTE_SCOPES[routeKey];
-    if (!required && route.path !== "/oidc/userinfo") {
+    const route = app.matchedRoute(c.req.method, normalizeODataPath(c.req.path));
+    if (!route || !requiresStrictMicrosoftAuth(route.path)) {
       await next();
       return;
     }
@@ -229,7 +241,20 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
       return graphError(c, 401, "InvalidAuthenticationToken", "CompactToken parsing failed with error code: 80049217");
     }
 
+    const routeKey = `${route.method} ${route.path}`;
+    const required = ROUTE_SCOPES[routeKey];
     if (route.path !== "/oidc/userinfo" && required) {
+      if (USER_DELEGATED_ONLY_PATHS.has(route.path) && issued.tokenType !== "user") {
+        return graphError(c, 403, "Authorization_RequestDenied", "Delegated user token is required for /me endpoints.");
+      }
+      if (route.path.startsWith("/v3/") && issued.tokenType === "user") {
+        return graphError(
+          c,
+          403,
+          "Authorization_RequestDenied",
+          "Bot or application token is required for Bot Connector endpoints.",
+        );
+      }
       const hasScope = required.some((scope) => issued.scopes.includes(scope));
       if (!hasScope) {
         return graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");

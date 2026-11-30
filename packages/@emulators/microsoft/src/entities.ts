@@ -60,11 +60,22 @@ export interface MicrosoftChannelMember extends Entity {
   roles: string[];
 }
 
+export interface MicrosoftTeamOperation extends Entity {
+  operation_id: string;
+  team_id: string;
+  operation_type: "createTeam";
+  status: "succeeded";
+  attempts_count: number;
+  target_resource_location: string;
+  last_action_at: string;
+}
+
 export interface MicrosoftChat extends Entity {
   chat_id: string;
   chat_type: "oneOnOne" | "group" | "meeting";
   topic: string | null;
   tenant_id: string;
+  bot_app_id?: string;
   last_updated_at: string;
 }
 

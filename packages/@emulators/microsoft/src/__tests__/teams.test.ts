@@ -1,5 +1,5 @@
 import { createServer as createHttpServer } from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { Hono, Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
 import { getMicrosoftStore, microsoftPlugin, seedFromConfig, type MicrosoftSeedConfig } from "../index.js";
@@ -185,8 +185,20 @@ describe("Microsoft Teams emulation", () => {
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ displayName: "Platform", description: "Core platform", visibility: "private" }),
     });
-    expect(createTeamRes.status).toBe(201);
-    const team = (await createTeamRes.json()) as { id: string; displayName: string };
+    expect(createTeamRes.status).toBe(202);
+    const location = createTeamRes.headers.get("location");
+    expect(location).toContain("/v1.0/teams(");
+    const opRes = await app.request(location!, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(opRes.status).toBe(200);
+    const op = (await opRes.json()) as { status: string; targetResourceId: string };
+    expect(op.status).toBe("succeeded");
+    const teamRes = await app.request(`${base}/v1.0/teams/${op.targetResourceId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(teamRes.status).toBe(200);
+    const team = (await teamRes.json()) as { id: string; displayName: string };
 
     const usersRes = await app.request(`${base}/v1.0/users`, { headers: { Authorization: `Bearer ${token}` } });
     const users = ((await usersRes.json()) as { value: Array<{ id: string; mail: string }> }).value;
@@ -259,6 +271,12 @@ describe("Microsoft Teams emulation", () => {
     const patched = (await patchRes.json()) as { body: { content: string }; lastEditedDateTime: string };
     expect(patched.body.content).toBe("Message 1 (edited)");
     expect(patched.lastEditedDateTime).toBeTruthy();
+
+    const delReplyRes = await app.request(
+      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${parentId}/replies/${reply.id}/softDelete`,
+      { method: "POST", headers: { Authorization: `Bearer ${token}` } },
+    );
+    expect(delReplyRes.status).toBe(204);
 
     const delRes = await app.request(
       `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${parentId}/softDelete`,
@@ -361,14 +379,33 @@ describe("Microsoft Teams emulation", () => {
       },
     );
 
+    await vi.waitFor(() => {
+      expect(receiver.received.filter((r) => !r.url.includes("validationToken"))).toHaveLength(1);
+    });
     const notifications = receiver.received.filter((r) => !r.url.includes("validationToken"));
-    expect(notifications).toHaveLength(1);
     const payload = JSON.parse(notifications[0]!.body) as {
-      value: Array<{ changeType: string; clientState: string; resource: string }>;
+      value: Array<{
+        changeType: string;
+        clientState: string;
+        resource: string;
+        resourceData: { "@odata.id": string };
+      }>;
     };
     expect(payload.value[0]!.changeType).toBe("created");
     expect(payload.value[0]!.clientState).toBe("secret-state");
     expect(payload.value[0]!.resource).toContain("messages");
+
+    const fetchNotified = await app.request(`${base}/v1.0/${payload.value[0]!.resource}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(fetchNotified.status).toBe(200);
+    const notifiedMsg = (await fetchNotified.json()) as { body: { content: string } };
+    expect(notifiedMsg.body.content).toBe("Notify me");
+
+    const fetchODataId = await app.request(`${base}/v1.0/${payload.value[0]!.resourceData["@odata.id"]}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(fetchODataId.status).toBe(200);
   });
 
   it("handles Bot Framework activities, signed webhooks, adaptive card invokes, and reactions", async () => {
@@ -575,5 +612,304 @@ describe("Microsoft Teams emulation", () => {
       const html = await htmlRes.text();
       expect(html).toContain("Microsoft Inspector");
     }
+  });
+
+  it("isolates bot DM fallback from human 1:1 chats and rejects unknown explicit simulator targets", async () => {
+    const { app, store } = createTeamsApp({
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+      bots: [{ app_id: "bot-1", app_secret: "bot-secret", name: "BotOne" }],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const userToken = await issueUserToken(app, "alice@contoso.com", "Chat.ReadWrite");
+    const botToken = await issueClientCredentialsToken(
+      app,
+      "bot-1",
+      "bot-secret",
+      "https://api.botframework.com/.default",
+    );
+
+    const humanChatRes = await app.request(`${base}/v1.0/chats`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chatType: "oneOnOne",
+        members: [
+          { "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${alice.oid}')` },
+          { "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${bob.oid}')` },
+        ],
+      }),
+    });
+    const humanChat = (await humanChatRes.json()) as { id: string };
+
+    const missingTarget = await app.request(`${base}/_microsoft/simulate/message`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${botToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        bot: "bot-1",
+        user: "alice@contoso.com",
+        chat_id: "19:does-not-exist@thread.v2",
+        text: "hi",
+      }),
+    });
+    expect(missingTarget.status).toBe(404);
+
+    const dmRes = await app.request(`${base}/_microsoft/simulate/message`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${botToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ bot: "bot-1", user: "alice@contoso.com", text: "hello bot" }),
+    });
+    expect(dmRes.status).toBe(200);
+    const dmBody = (await dmRes.json()) as { conversation_id: string };
+    expect(dmBody.conversation_id).not.toBe(humanChat.id);
+
+    const humanMsgs = await app.request(`${base}/v1.0/chats/${encodeURIComponent(humanChat.id)}/messages`, {
+      headers: { Authorization: `Bearer ${userToken}` },
+    });
+    expect(((await humanMsgs.json()) as { value: unknown[] }).value).toHaveLength(0);
+  });
+
+  it("selects credential registry by requested scope when bot and OAuth client share an app ID", async () => {
+    const { app } = createTeamsApp({
+      oauth_clients: [
+        {
+          client_id: "shared-app-id",
+          client_secret: "graph-secret",
+          name: "Shared Graph Client",
+          redirect_uris: ["http://localhost:3000/callback"],
+        },
+      ],
+      bots: [
+        {
+          app_id: "shared-app-id",
+          app_secret: "bot-secret",
+          name: "Shared Bot",
+        },
+      ],
+    });
+
+    const graphRes = await app.request(`${base}/oauth2/v2.0/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: "shared-app-id",
+        client_secret: "graph-secret",
+        scope: "https://graph.microsoft.com/.default",
+      }).toString(),
+    });
+    expect(graphRes.status).toBe(200);
+
+    const botRes = await app.request(`${base}/oauth2/v2.0/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: "shared-app-id",
+        client_secret: "bot-secret",
+        scope: "https://api.botframework.com/.default",
+      }).toString(),
+    });
+    expect(botRes.status).toBe(200);
+  });
+
+  it("delivers Graph change notifications asynchronously without blocking committed writes", async () => {
+    const slowReceived: string[] = [];
+    const slowServer = createHttpServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const vt = u.searchParams.get("validationToken");
+      if (vt) {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(vt);
+        return;
+      }
+      setTimeout(() => {
+        slowReceived.push(u.pathname);
+        res.writeHead(202);
+        res.end();
+      }, 220);
+    });
+    await new Promise<void>((r) => slowServer.listen(0, "127.0.0.1", r));
+    const slowPort = (slowServer.address() as { port: number }).port;
+    activeServers.push({
+      close: () => new Promise<void>((resolve, reject) => slowServer.close((err) => (err ? reject(err) : resolve()))),
+    });
+
+    const { app } = createTeamsApp();
+    const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All ChannelMessage.Send");
+    const resource = "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages";
+
+    for (const path of ["/sub1", "/sub2"]) {
+      const subRes = await app.request(`${base}/v1.0/subscriptions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          changeType: "created",
+          notificationUrl: `http://127.0.0.1:${slowPort}${path}`,
+          resource,
+          expirationDateTime: new Date(Date.now() + 3600_000).toISOString(),
+        }),
+      });
+      expect(subRes.status).toBe(201);
+    }
+
+    const start = Date.now();
+    const msgRes = await app.request(`${base}/v1.0/${resource}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ body: { contentType: "text", content: "Fast write" } }),
+    });
+    const elapsed = Date.now() - start;
+    expect(msgRes.status).toBe(201);
+    expect(elapsed).toBeLessThan(150);
+
+    await vi.waitFor(() => {
+      expect(slowReceived).toHaveLength(2);
+    });
+  });
+
+  it("enforces standard channel, 1:1 chat, seed IDs, deleted channel webhooks, and subscription expiry/redirects", async () => {
+    const { app, store } = createTeamsApp({
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+      teams: [
+        {
+          id: "custom-team-id",
+          display_name: "Engineering",
+          channels: [
+            {
+              id: "19:custom-general@thread.tacv2",
+              display_name: "General",
+              incoming_webhooks: [{ id: "wh_custom", name: "Custom Hook" }],
+            },
+            {
+              id: "19:ephemeral@thread.tacv2",
+              display_name: "Ephemeral",
+              incoming_webhooks: [{ id: "wh_ephemeral", name: "Temp Hook" }],
+            },
+          ],
+        },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    expect(ms.teams.findOneBy("team_id", "custom-team-id")).toBeDefined();
+    expect(ms.channels.findOneBy("channel_id", "19:custom-general@thread.tacv2")).toBeDefined();
+
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const token = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "ChannelMember.ReadWrite.All Channel.Delete.All Chat.ReadWrite",
+    );
+
+    const stdMemberRes = await app.request(
+      `${base}/v1.0/teams/custom-team-id/channels/19:custom-general@thread.tacv2/members`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: bob.oid }),
+      },
+    );
+    expect(stdMemberRes.status).toBe(400);
+
+    const chatRes = await app.request(`${base}/v1.0/chats`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ chatType: "oneOnOne", members: [{ userId: alice.oid }, { userId: bob.oid }] }),
+    });
+    const chat = (await chatRes.json()) as { id: string };
+    const chatAddMember = await app.request(`${base}/v1.0/chats/${encodeURIComponent(chat.id)}/members`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: "testuser@outlook.com" }),
+    });
+    expect(chatAddMember.status).toBe(400);
+
+    const delChannel = await app.request(`${base}/v1.0/teams/custom-team-id/channels/19:ephemeral@thread.tacv2`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(delChannel.status).toBe(204);
+    const deadHook = await app.request(`${base}/webhooks/teams/wh_ephemeral`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "should fail" }),
+    });
+    expect(deadHook.status).toBe(404);
+
+    const badExpiry = await app.request(`${base}/v1.0/subscriptions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        changeType: "created",
+        notificationUrl: "http://127.0.0.1:9999/notify",
+        resource: "teams/custom-team-id/channels/19:custom-general@thread.tacv2/messages",
+        expirationDateTime: "2020-01-01T00:00:00.000Z",
+      }),
+    });
+    expect(badExpiry.status).toBe(400);
+
+    const redirectServer = await startReceiver(() => ({
+      status: 302,
+      headers: { Location: "http://127.0.0.1:1/private" },
+      body: "",
+    }));
+    const redirectSub = await app.request(`${base}/v1.0/subscriptions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        changeType: "created",
+        notificationUrl: `${redirectServer.url}/redir`,
+        resource: "teams/custom-team-id/channels/19:custom-general@thread.tacv2/messages",
+        expirationDateTime: new Date(Date.now() + 3600_000).toISOString(),
+      }),
+    });
+    expect(redirectSub.status).toBe(400);
+  });
+
+  it("blocks strict-mode simulator spoofing, enforces token principals, and rejects off-origin tenant paths", async () => {
+    const store = new Store();
+    const webhooks = new WebhookDispatcher();
+    const tokenMap: TokenMap = new Map();
+    const app = new Hono();
+    app.use("*", authMiddleware(tokenMap, undefined, { login: "testuser@outlook.com", id: 1, scopes: ["User.Read"] }));
+    microsoftPlugin.register(app as any, store, webhooks, base, tokenMap);
+    microsoftPlugin.seed?.(store, base);
+    seedFromConfig(store, base, {
+      strict_scopes: true,
+      bots: [{ app_id: "bot-strict", app_secret: "bot-secret", name: "StrictBot" }],
+    });
+
+    const forgedSim = await app.request(`${base}/_microsoft/simulate/message`, {
+      method: "POST",
+      headers: { Authorization: "Bearer fabricated-token", "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "spoofed" }),
+    });
+    expect(forgedSim.status).toBe(401);
+
+    const botToken = await issueClientCredentialsToken(
+      app,
+      "bot-strict",
+      "bot-secret",
+      "https://api.botframework.com/.default",
+    );
+    const botOnMe = await app.request(`${base}/v1.0/me`, {
+      headers: { Authorization: `Bearer ${botToken}` },
+    });
+    expect(botOnMe.status).toBe(403);
+
+    const badTenant = await app.request(
+      `${base}/%2F%2Fevil.com/oauth2/v2.0/authorize?client_id=x&redirect_uri=http://localhost:3000/cb`,
+    );
+    expect(badTenant.status).toBe(400);
+    const badHtml = await badTenant.text();
+    expect(badHtml).not.toContain("//evil.com");
   });
 });

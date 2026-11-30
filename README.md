@@ -1564,9 +1564,9 @@ Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Te
 
 ### Microsoft Teams Graph, Bot Framework, and Webhooks
 
-- `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST/PATCH /v1.0/teams`, `.../members` - teams and memberships
-- `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`, `.../members` - channels and memberships
-- `GET/POST/PATCH /v1.0/teams/:teamId/channels/:channelId/messages`, `.../replies`, `.../softDelete` - channel messages and thread replies
+- `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST/PATCH /v1.0/teams` (`POST` returns `202` with `Location` operation polling), `.../operations/:operationId`, `.../members` - teams and memberships
+- `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`, `.../members` - channels and private/shared memberships
+- `GET/POST/PATCH /v1.0/teams/:teamId/channels/:channelId/messages`, `.../replies`, `.../replies/:replyId/softDelete`, `.../softDelete` - channel messages and thread replies (also accepts OData `('id')` paths)
 - `GET /v1.0/me/chats`, `GET/POST/PATCH /v1.0/chats`, `.../members`, `.../messages`, `.../softDelete` - 1:1 and group chats
 - `GET/POST/PATCH/DELETE /v1.0/subscriptions` - Graph change notifications with `validationToken` handshake
 - `POST /v3/conversations`, `POST/PUT/DELETE /v3/conversations/:id/activities/:activityId?`, `GET /v3/conversations/:id/members` - Bot Framework v3 Connector API

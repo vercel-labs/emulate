@@ -8,6 +8,7 @@ import type {
   MicrosoftSubscription,
   MicrosoftTeam,
   MicrosoftTeamMember,
+  MicrosoftTeamOperation,
   MicrosoftTeamsMessage,
   MicrosoftUser,
 } from "./entities.js";
@@ -102,6 +103,35 @@ export function formatGraphUser(
     mail: user.email,
     userPrincipalName: user.preferred_username,
   };
+}
+
+/** Formats a MicrosoftTeamOperation into a Graph teamsAsyncOperation resource. */
+export function formatGraphTeamOperation(op: MicrosoftTeamOperation, baseUrl: string): Record<string, unknown> {
+  return {
+    "@odata.context": `${baseUrl}/v1.0/$metadata#teams('${op.team_id}')/operations/$entity`,
+    id: op.operation_id,
+    operationType: op.operation_type,
+    createdDateTime: op.created_at,
+    status: op.status,
+    lastActionDateTime: op.last_action_at,
+    attemptsCount: op.attempts_count,
+    targetResourceId: op.team_id,
+    targetResourceLocation: op.target_resource_location,
+  };
+}
+
+/** Rewrites OData entity-key segments such as /teams('id') to /teams/id for Hono route matching. */
+export function normalizeODataPath(pathname: string): string {
+  return pathname.replace(
+    /\/(teams|channels|messages|replies|chats|users|operations|subscriptions)\('([^']+)'\)/gi,
+    (_full, entity: string, rawId: string) => {
+      let decoded = rawId;
+      try {
+        decoded = decodeURIComponent(rawId);
+      } catch {}
+      return `/${entity}/${encodeURIComponent(decoded)}`;
+    },
+  );
 }
 
 /** Formats a MicrosoftTeam into a Graph team resource. */

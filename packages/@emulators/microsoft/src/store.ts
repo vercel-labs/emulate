@@ -4,6 +4,7 @@ import type {
   MicrosoftOAuthClient,
   MicrosoftTeam,
   MicrosoftTeamMember,
+  MicrosoftTeamOperation,
   MicrosoftChannel,
   MicrosoftChannelMember,
   MicrosoftChat,
@@ -20,6 +21,7 @@ export interface MicrosoftStore {
   oauthClients: Collection<MicrosoftOAuthClient>;
   teams: Collection<MicrosoftTeam>;
   teamMembers: Collection<MicrosoftTeamMember>;
+  teamOperations: Collection<MicrosoftTeamOperation>;
   channels: Collection<MicrosoftChannel>;
   channelMembers: Collection<MicrosoftChannelMember>;
   chats: Collection<MicrosoftChat>;
@@ -35,6 +37,7 @@ export interface IssuedMicrosoftToken {
   login: string;
   scopes: string[];
   tokenType: "user" | "app" | "bot";
+  audience: string;
   botAppId?: string;
   expiresAt: number;
 }
@@ -46,6 +49,7 @@ export function getMicrosoftStore(store: Store): MicrosoftStore {
     oauthClients: store.collection<MicrosoftOAuthClient>("microsoft.oauth_clients", ["client_id"]),
     teams: store.collection<MicrosoftTeam>("microsoft.teams", ["team_id"]),
     teamMembers: store.collection<MicrosoftTeamMember>("microsoft.team_members", ["member_id", "team_id", "user_oid"]),
+    teamOperations: store.collection<MicrosoftTeamOperation>("microsoft.team_operations", ["operation_id", "team_id"]),
     channels: store.collection<MicrosoftChannel>("microsoft.channels", ["channel_id", "team_id"]),
     channelMembers: store.collection<MicrosoftChannelMember>("microsoft.channel_members", [
       "member_id",

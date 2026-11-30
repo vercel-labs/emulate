@@ -224,7 +224,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
   if (config.teams) {
     const allUsers = ms.users.all();
     for (const t of config.teams) {
-      let team = (t.id ? ms.teams.findOneBy("team_id", t.id) : undefined) ?? resolveTeamRef(ms, t.display_name);
+      let team = t.id ? ms.teams.findOneBy("team_id", t.id) : resolveTeamRef(ms, t.display_name);
       if (!team) {
         const teamId = t.id ?? randomUUID();
         team = ms.teams.insert({
@@ -264,9 +264,9 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
           ? t.channels
           : [{ display_name: "General", description: "General channel" }];
       for (const ch of channelSpecs) {
-        let channel =
-          (ch.id ? ms.channels.findOneBy("channel_id", ch.id) : undefined) ??
-          resolveChannelRef(ms, ch.display_name, team.team_id);
+        let channel = ch.id
+          ? ms.channels.findOneBy("channel_id", ch.id)
+          : resolveChannelRef(ms, ch.display_name, team.team_id);
         if (!channel) {
           channel = ms.channels.insert({
             channel_id: ch.id ?? generateTeamsChannelId(),

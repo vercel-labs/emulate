@@ -10,14 +10,16 @@ import {
   formatGraphMessage,
   formatGraphSubscription,
   formatGraphTeam,
+  formatGraphTeamOperation,
   generateChatId,
   generateMessageId,
   generateTeamsChannelId,
   graphError,
+  normalizeODataPath,
   odataCollectionResponse,
   resolveUserRef,
 } from "../helpers.js";
-import { dispatchGraphChangeNotifications } from "../notifications.js";
+import { dispatchGraphChangeNotifications, validateCallbackUrl } from "../notifications.js";
 import { getMicrosoftStore, type MicrosoftStore } from "../store.js";
 
 function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string | undefined {
@@ -89,6 +91,19 @@ export function teamsRoutes(ctx: RouteContext): void {
   const { app, store, baseUrl } = ctx;
   const ms = () => getMicrosoftStore(store);
 
+  app.use("/v1.0/*", async (c, next) => {
+    const normalized = normalizeODataPath(c.req.path);
+    if (normalized !== c.req.path) {
+      const url = new URL(c.req.url);
+      url.pathname = normalized;
+      const method = c.req.method;
+      const headers = new Headers(c.req.raw.headers);
+      const body = method === "GET" || method === "HEAD" ? undefined : await c.req.arrayBuffer();
+      return app.fetch(new Request(url.toString(), { method, headers, body }));
+    }
+    await next();
+  });
+
   app.get("/v1.0/me/joinedTeams", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
@@ -127,7 +142,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const actingUser = resolveActingUser(c, store);
     const tenantId = actingUser?.tenant_id ?? DEFAULT_TENANT_ID;
 
-    const team = ms().teams.insert({
+    ms().teams.insert({
       team_id: teamId,
       display_name: displayName,
       description: typeof body.description === "string" ? body.description : "",
@@ -165,7 +180,42 @@ export function teamsRoutes(ctx: RouteContext): void {
       });
     }
 
-    return c.json({ "@odata.context": `${baseUrl}/v1.0/$metadata#teams/$entity`, ...formatGraphTeam(team) }, 201);
+    const operationId = randomUUID();
+    const now = new Date().toISOString();
+    ms().teamOperations.insert({
+      operation_id: operationId,
+      team_id: teamId,
+      operation_type: "createTeam",
+      status: "succeeded",
+      attempts_count: 1,
+      target_resource_location: `/teams('${teamId}')`,
+      last_action_at: now,
+    });
+
+    c.header("Location", `${baseUrl}/v1.0/teams('${teamId}')/operations('${operationId}')`);
+    c.header("Content-Location", `${baseUrl}/v1.0/teams('${teamId}')`);
+    return c.body(null, 202);
+  });
+
+  app.get("/v1.0/teams/:teamId/operations", (c) => {
+    const denied = requireMicrosoftAuth(c);
+    if (denied) return denied;
+    const team = ms().teams.findOneBy("team_id", c.req.param("teamId"));
+    if (!team) return graphError(c, 404, "NotFound", "Team not found.");
+    const ops = ms()
+      .teamOperations.findBy("team_id", team.team_id)
+      .map((op) => formatGraphTeamOperation(op, baseUrl));
+    return c.json(odataCollectionResponse(c, baseUrl, `teams('${team.team_id}')/operations`, ops));
+  });
+
+  app.get("/v1.0/teams/:teamId/operations/:operationId", (c) => {
+    const denied = requireMicrosoftAuth(c);
+    if (denied) return denied;
+    const op = ms()
+      .teamOperations.findBy("team_id", c.req.param("teamId"))
+      .find((entry) => entry.operation_id === c.req.param("operationId"));
+    if (!op) return graphError(c, 404, "NotFound", "Operation not found.");
+    return c.json(formatGraphTeamOperation(op, baseUrl));
   });
 
   app.get("/v1.0/teams/:teamId", (c) => {
@@ -330,6 +380,9 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (channel.display_name === "General") {
       return graphError(c, 400, "BadRequest", "General channel cannot be deleted.");
     }
+    for (const wh of ms().incomingWebhooks.findBy("channel_id", channel.channel_id)) {
+      ms().incomingWebhooks.delete(wh.id);
+    }
     ms().channels.delete(channel.id);
     return c.body(null, 204);
   });
@@ -370,6 +423,14 @@ export function teamsRoutes(ctx: RouteContext): void {
           .find((ch) => ch.channel_id === c.req.param("channelId"))
       : undefined;
     if (!team || !channel) return graphError(c, 404, "NotFound", "Channel not found.");
+    if (channel.membership_type === "standard") {
+      return graphError(
+        c,
+        400,
+        "BadRequest",
+        "Cannot modify members of a standard channel; membership is inherited from the team.",
+      );
+    }
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const userRef = extractUserRefFromMemberPayload(body);
     if (!userRef) return graphError(c, 400, "BadRequest", "user@odata.bind or userId is required.");
@@ -397,6 +458,18 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.delete("/v1.0/teams/:teamId/channels/:channelId/members/:membershipId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const channel = ms()
+      .channels.findBy("team_id", c.req.param("teamId"))
+      .find((ch) => ch.channel_id === c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
+    if (channel.membership_type === "standard") {
+      return graphError(
+        c,
+        400,
+        "BadRequest",
+        "Cannot modify members of a standard channel; membership is inherited from the team.",
+      );
+    }
     const member = ms()
       .channelMembers.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.member_id === c.req.param("membershipId"));
@@ -462,7 +535,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       etag: `"${messageId}"`,
     });
 
-    await dispatchGraphChangeNotifications(store, msg, "created");
+    dispatchGraphChangeNotifications(store, msg, "created");
 
     return c.json(
       {
@@ -495,11 +568,11 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
     const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const updated = await updateMessageRecord(ms(), store, msg, raw);
+    const updated = updateMessageRecord(ms(), store, msg, raw);
     return c.json(formatGraphMessage(updated));
   });
 
-  app.post("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/softDelete", async (c) => {
+  app.post("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/softDelete", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
@@ -513,7 +586,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       body: { contentType: "html", content: "" },
       last_modified_at: now,
     })!;
-    await dispatchGraphChangeNotifications(store, updated, "deleted");
+    dispatchGraphChangeNotifications(store, updated, "deleted");
     return c.body(null, 204);
   });
 
@@ -574,7 +647,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       etag: `"${replyId}"`,
     });
 
-    await dispatchGraphChangeNotifications(store, reply, "created");
+    dispatchGraphChangeNotifications(store, reply, "created");
 
     return c.json(
       {
@@ -614,8 +687,31 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!reply) return graphError(c, 404, "NotFound", "Reply not found.");
 
     const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const updated = await updateMessageRecord(ms(), store, reply, raw);
+    const updated = updateMessageRecord(ms(), store, reply, raw);
     return c.json(formatGraphMessage(updated));
+  });
+
+  app.post("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete", (c) => {
+    const denied = requireMicrosoftAuth(c);
+    if (denied) return denied;
+    const reply = ms()
+      .messages.findBy("channel_id", c.req.param("channelId"))
+      .find(
+        (m) =>
+          m.team_id === c.req.param("teamId") &&
+          m.reply_to_id === c.req.param("messageId") &&
+          m.message_id === c.req.param("replyId"),
+      );
+    if (!reply) return graphError(c, 404, "NotFound", "Reply not found.");
+
+    const now = new Date().toISOString();
+    const updated = ms().messages.update(reply.id, {
+      deleted: true,
+      body: { contentType: "html", content: "" },
+      last_modified_at: now,
+    })!;
+    dispatchGraphChangeNotifications(store, updated, "deleted");
+    return c.body(null, 204);
   });
 
   app.get("/v1.0/me/chats", (c) => {
@@ -756,6 +852,9 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (denied) return denied;
     const chat = ms().chats.findOneBy("chat_id", decodeURIComponent(c.req.param("chatId")));
     if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+    if (chat.chat_type === "oneOnOne") {
+      return graphError(c, 400, "BadRequest", "Cannot modify members of a oneOnOne chat.");
+    }
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const userRef = extractUserRefFromMemberPayload(body);
     if (!userRef) return graphError(c, 400, "BadRequest", "user@odata.bind or userId is required.");
@@ -782,8 +881,13 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.delete("/v1.0/chats/:chatId/members/:membershipId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const chat = ms().chats.findOneBy("chat_id", decodeURIComponent(c.req.param("chatId")));
+    if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+    if (chat.chat_type === "oneOnOne") {
+      return graphError(c, 400, "BadRequest", "Cannot modify members of a oneOnOne chat.");
+    }
     const member = ms()
-      .chatMembers.findBy("chat_id", decodeURIComponent(c.req.param("chatId")))
+      .chatMembers.findBy("chat_id", chat.chat_id)
       .find((m) => m.member_id === c.req.param("membershipId"));
     if (!member) return graphError(c, 404, "NotFound", "Chat member not found.");
     ms().chatMembers.delete(member.id);
@@ -836,7 +940,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     });
 
     ms().chats.update(chat.id, { last_updated_at: now });
-    await dispatchGraphChangeNotifications(store, msg, "created");
+    dispatchGraphChangeNotifications(store, msg, "created");
 
     return c.json(
       {
@@ -866,11 +970,11 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
     const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const updated = await updateMessageRecord(ms(), store, msg, raw);
+    const updated = updateMessageRecord(ms(), store, msg, raw);
     return c.json(formatGraphMessage(updated));
   });
 
-  app.post("/v1.0/chats/:chatId/messages/:messageId/softDelete", async (c) => {
+  app.post("/v1.0/chats/:chatId/messages/:messageId/softDelete", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
@@ -884,7 +988,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       body: { contentType: "html", content: "" },
       last_modified_at: now,
     })!;
-    await dispatchGraphChangeNotifications(store, updated, "deleted");
+    dispatchGraphChangeNotifications(store, updated, "deleted");
     return c.body(null, 204);
   });
 
@@ -913,12 +1017,23 @@ export function teamsRoutes(ctx: RouteContext): void {
       );
     }
 
+    const expMs = Date.parse(expirationDateTime);
+    if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+      return graphError(c, 400, "InvalidRequest", "expirationDateTime must be a valid future ISO 8601 timestamp.");
+    }
+
+    const urlError = validateCallbackUrl(notificationUrl);
+    if (urlError) {
+      return graphError(c, 400, "InvalidRequest", urlError);
+    }
+
     const validationToken = randomBytes(16).toString("hex");
     try {
       const target = new URL(notificationUrl);
       target.searchParams.set("validationToken", validationToken);
       const valRes = await fetch(target.toString(), {
         method: "POST",
+        redirect: "error",
         headers: { "Content-Type": "text/plain; charset=utf-8" },
         signal: AbortSignal.timeout(5000),
       });
@@ -964,6 +1079,12 @@ export function teamsRoutes(ctx: RouteContext): void {
     const sub = ms().subscriptions.findOneBy("subscription_id", c.req.param("id"));
     if (!sub) return graphError(c, 404, "ResourceNotFound", "Subscription not found.");
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    if (typeof body.expirationDateTime === "string") {
+      const expMs = Date.parse(body.expirationDateTime);
+      if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+        return graphError(c, 400, "InvalidRequest", "expirationDateTime must be a valid future ISO 8601 timestamp.");
+      }
+    }
     const updated = ms().subscriptions.update(sub.id, {
       expiration_date_time:
         typeof body.expirationDateTime === "string" ? body.expirationDateTime : sub.expiration_date_time,
@@ -981,12 +1102,12 @@ export function teamsRoutes(ctx: RouteContext): void {
   });
 }
 
-async function updateMessageRecord(
+function updateMessageRecord(
   ms: MicrosoftStore,
   store: RouteContext["store"],
   msg: MicrosoftTeamsMessage,
   raw: Record<string, unknown>,
-): Promise<MicrosoftTeamsMessage> {
+): MicrosoftTeamsMessage {
   const now = new Date().toISOString();
   const nextBody =
     raw.body && typeof raw.body === "object"
@@ -1012,6 +1133,6 @@ async function updateMessageRecord(
     etag: `"${generateMessageId()}"`,
   })!;
 
-  await dispatchGraphChangeNotifications(store, updated, "updated");
+  dispatchGraphChangeNotifications(store, updated, "updated");
   return updated;
 }

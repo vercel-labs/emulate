@@ -117,6 +117,9 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
 
   app.get("/:tenant/v2.0/.well-known/openid-configuration", (c) => {
     const tenant = c.req.param("tenant");
+    if (!/^[A-Za-z0-9._-]+$/.test(tenant)) {
+      return c.json({ error: "invalid_tenant", error_description: "Invalid tenant identifier." }, 400);
+    }
     return c.json(
       oidcConfig(
         tenant === "common" || tenant === "organizations" || tenant === "consumers" ? DEFAULT_TENANT_ID : tenant,
@@ -180,8 +183,14 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       ? `Sign in to <strong>${escapeHtml(clientName)}</strong> with your Microsoft account.`
       : "Choose a seeded user to continue.";
 
-    const tenant = c.req.param("tenant");
-    const callbackAction = tenant ? `/${tenant}/oauth2/v2.0/authorize/callback` : "/oauth2/v2.0/authorize/callback";
+    const params = c.req.param();
+    const tenant = "tenant" in params ? params.tenant : undefined;
+    if (tenant !== undefined && !/^[A-Za-z0-9._-]+$/.test(tenant)) {
+      return c.html(renderErrorPage("Invalid tenant", "The tenant identifier is invalid.", SERVICE_LABEL), 400);
+    }
+    const callbackAction = tenant
+      ? `/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize/callback`
+      : "/oauth2/v2.0/authorize/callback";
 
     const users = ms.users.all();
     const userButtons = users
@@ -216,6 +225,11 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
   app.get("/:tenant/oauth2/v2.0/authorize", handleAuthorizeGet);
 
   const handleAuthorizeCallback = async (c: Context) => {
+    const params = c.req.param();
+    const tenant = "tenant" in params ? params.tenant : undefined;
+    if (tenant !== undefined && !/^[A-Za-z0-9._-]+$/.test(tenant)) {
+      return c.html(renderErrorPage("Invalid tenant", "The tenant identifier is invalid.", SERVICE_LABEL), 400);
+    }
     const body = await c.req.parseBody();
     const email = bodyStr(body.email);
     const redirect_uri = bodyStr(body.redirect_uri);
@@ -314,36 +328,52 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     }
 
     const validateClientCredentials = (allowBots = false) => {
-      if (allowBots) {
+      const wantsBotFramework = /(?:^|\s)https:\/\/api\.botframework\.com\/\.default(?:\s|$)/.test(scope);
+      const tryBot = () => {
         const bot = ms.bots.findOneBy("app_id", client_id);
-        if (bot) {
-          if (!constantTimeSecretEqual(client_secret, bot.app_secret)) {
-            return {
-              error: c.json({ error: "invalid_client", error_description: "The client_secret is incorrect." }, 401),
-              bot: undefined,
-            };
-          }
-          return { error: null, bot };
+        if (!bot) return undefined;
+        if (!constantTimeSecretEqual(client_secret, bot.app_secret)) {
+          return {
+            error: c.json({ error: "invalid_client", error_description: "The client_secret is incorrect." }, 401),
+            bot: undefined,
+          };
+        }
+        return { error: null, bot };
+      };
+      const tryClient = () => {
+        const client = ms.oauthClients.findOneBy("client_id", client_id);
+        if (!client) return undefined;
+        if (!constantTimeSecretEqual(client_secret, client.client_secret)) {
+          return {
+            error: c.json({ error: "invalid_client", error_description: "The client_secret is incorrect." }, 401),
+            bot: undefined,
+          };
+        }
+        return { error: null, bot: undefined };
+      };
+
+      if (allowBots && wantsBotFramework) {
+        const botMatch = tryBot();
+        if (botMatch) return botMatch;
+        const clientMatch = tryClient();
+        if (clientMatch) return clientMatch;
+      } else {
+        const clientMatch = tryClient();
+        if (clientMatch) return clientMatch;
+        if (allowBots) {
+          const botMatch = tryBot();
+          if (botMatch) return botMatch;
         }
       }
 
-      if (ms.oauthClients.all().length === 0) return { error: null, bot: undefined };
-
-      const client = ms.oauthClients.findOneBy("client_id", client_id);
-      if (!client) {
-        return {
-          error: c.json({ error: "invalid_client", error_description: "The client_id is incorrect." }, 401),
-          bot: undefined,
-        };
-      }
-      if (!constantTimeSecretEqual(client_secret, client.client_secret)) {
-        return {
-          error: c.json({ error: "invalid_client", error_description: "The client_secret is incorrect." }, 401),
-          bot: undefined,
-        };
+      if (ms.oauthClients.all().length === 0 && (!allowBots || ms.bots.all().length === 0)) {
+        return { error: null, bot: undefined };
       }
 
-      return { error: null, bot: undefined };
+      return {
+        error: c.json({ error: "invalid_client", error_description: "The client_id is incorrect." }, 401),
+        bot: undefined,
+      };
     };
 
     const recordToken = (
@@ -352,6 +382,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       id: number,
       scopes: string[],
       tokenType: "user" | "app" | "bot",
+      audience: string,
       botAppId?: string,
     ) => {
       if (tokenMap) {
@@ -361,6 +392,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         login,
         scopes,
         tokenType,
+        audience,
         botAppId,
         expiresAt: Date.now() + 3600 * 1000,
       });
@@ -418,7 +450,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       const refreshToken = "r_microsoft_" + randomBytes(20).toString("base64url");
       const scopes = pending.scope ? pending.scope.split(/\s+/).filter(Boolean) : [];
 
-      recordToken(accessToken, user.email, user.id, scopes, "user");
+      recordToken(accessToken, user.email, user.id, scopes, "user", pending.clientId);
 
       getRefreshTokens(store).set(refreshToken, {
         email: user.email,
@@ -460,7 +492,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       const newRefreshToken = "r_microsoft_" + randomBytes(20).toString("base64url");
       const scopes = stored.scope ? stored.scope.split(/\s+/).filter(Boolean) : [];
 
-      recordToken(accessToken, user.email, user.id, scopes, "user");
+      recordToken(accessToken, user.email, user.id, scopes, "user", stored.clientId || client_id);
 
       refreshMap.delete(refresh_token);
       refreshMap.set(newRefreshToken, {
@@ -491,7 +523,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       const accessToken = "microsoft_" + randomBytes(20).toString("base64url");
       const scopes = scope ? scope.split(/\s+/).filter(Boolean) : [".default"];
 
-      recordToken(accessToken, client_id, 0, scopes, bot ? "bot" : "app", bot?.app_id);
+      recordToken(accessToken, client_id, 0, scopes, bot ? "bot" : "app", client_id, bot?.app_id);
 
       debug("microsoft.oauth", `[Microsoft client_credentials] issued token for ${client_id}`);
 

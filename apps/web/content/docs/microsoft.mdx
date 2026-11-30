@@ -59,9 +59,9 @@ Set `microsoft.strict_scopes: true` in seed config to enforce issued tokens and 
 
 By default, the emulator seeds an `Engineering` team (`00000000-0000-4000-8000-000000000001`) with `General` (`19:general@thread.tacv2`) and `Random` (`19:random@thread.tacv2`) channels, plus a default incoming webhook at `/webhooks/teams/wh_default`.
 
-- Teams and members: `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST /v1.0/teams`, `GET/PATCH /v1.0/teams/:teamId`, `GET/POST/DELETE /v1.0/teams/:teamId/members`
-- Channels and members: `GET/POST /v1.0/teams/:teamId/channels`, `GET/PATCH/DELETE /v1.0/teams/:teamId/channels/:channelId`, `GET/POST/DELETE /v1.0/teams/:teamId/channels/:channelId/members`
-- Channel messages and replies: `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages`, `GET/PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId`, `POST .../softDelete`, `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies`
+- Teams and members: `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST /v1.0/teams` (`POST` returns `202 Accepted` with a pollable `Location` operation URL), `GET /v1.0/teams/:teamId/operations/:operationId`, `GET/PATCH /v1.0/teams/:teamId`, `GET/POST/DELETE /v1.0/teams/:teamId/members`
+- Channels and members: `GET/POST /v1.0/teams/:teamId/channels`, `GET/PATCH/DELETE /v1.0/teams/:teamId/channels/:channelId`, `GET/POST/DELETE /v1.0/teams/:teamId/channels/:channelId/members` (private/shared channels)
+- Channel messages and replies: `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages`, `GET/PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId`, `POST .../softDelete`, `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies`, `GET/PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId`, `POST .../replies/:replyId/softDelete` (OData entity-key paths such as `teams('...')/channels('...')/messages('...')` are also supported)
 - 1:1 and group chats: `GET /v1.0/me/chats`, `GET /v1.0/users/:userId/chats`, `GET/POST /v1.0/chats`, `GET/PATCH /v1.0/chats/:chatId`, `GET/POST/DELETE /v1.0/chats/:chatId/members`, `GET/POST/PATCH /v1.0/chats/:chatId/messages`, `POST .../softDelete`
 - Change notifications: `GET/POST /v1.0/subscriptions`, `PATCH/DELETE /v1.0/subscriptions/:id` with the Microsoft Graph `validationToken` handshake on creation
 

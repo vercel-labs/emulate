@@ -1,14 +1,59 @@
 import { randomUUID } from "crypto";
 import type { Store } from "@emulators/core";
-import type { MicrosoftBot, MicrosoftTeamsMessage } from "./entities.js";
+import type { MicrosoftBot, MicrosoftSubscription, MicrosoftTeamsMessage } from "./entities.js";
 import { createBotFrameworkToken } from "./auth.js";
 import { getMicrosoftStore } from "./store.js";
+
+const MAX_CONCURRENT_DELIVERIES = 4;
 
 export interface BotActivityDeliveryResult {
   delivery_id: string;
   status_code: number | null;
   success: boolean;
   response_body: unknown;
+}
+
+/** Validates an outbound callback URL (http/https, no embedded credentials, no link-local metadata addresses). */
+export function validateCallbackUrl(rawUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return "Invalid notificationUrl.";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "notificationUrl must use http or https.";
+  }
+  if (parsed.username || parsed.password) {
+    return "notificationUrl cannot contain credentials.";
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "0.0.0.0" || host.startsWith("169.254.") || host.startsWith("fe80:")) {
+    return "notificationUrl points to a disallowed address.";
+  }
+  return null;
+}
+
+async function readDeliveryResponse(response: Response): Promise<{
+  statusCode: number;
+  success: boolean;
+  responseBody: unknown;
+}> {
+  const statusCode = response.status;
+  const text = await response.text();
+  let responseBody: unknown = null;
+  if (text) {
+    try {
+      responseBody = JSON.parse(text);
+    } catch {
+      responseBody = text;
+    }
+  }
+  return {
+    statusCode,
+    success: response.ok,
+    responseBody,
+  };
 }
 
 /** Dispatches a signed Bot Framework Activity payload to a bot messaging endpoint and records the delivery. */
@@ -50,6 +95,7 @@ export async function dispatchBotActivity(
     const jwt = await createBotFrameworkToken(bot.app_id, baseUrl);
     const response = await fetch(bot.messaging_endpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${jwt}`,
@@ -58,16 +104,11 @@ export async function dispatchBotActivity(
       signal: AbortSignal.timeout(10000),
     });
     statusCode = response.status;
-    success = response.ok;
-    const text = await response.text();
-    if (text) {
-      try {
-        responseBody = JSON.parse(text);
-      } catch {
-        responseBody = text;
-      }
-    }
+    const parsed = await readDeliveryResponse(response);
+    success = parsed.success;
+    responseBody = parsed.responseBody;
   } catch (error) {
+    success = false;
     responseBody = { error: error instanceof Error ? error.message : String(error) };
   }
 
@@ -106,12 +147,93 @@ function matchesSubscriptionResource(subResource: string, message: MicrosoftTeam
   return false;
 }
 
-/** Dispatches Microsoft Graph change notifications to matching active subscriptions. */
-export async function dispatchGraphChangeNotifications(
+async function deliverSingleNotification(
+  store: Store,
+  sub: MicrosoftSubscription,
+  changeType: "created" | "updated" | "deleted",
+  resourcePath: string,
+  messageId: string,
+): Promise<void> {
+  const payload = {
+    value: [
+      {
+        subscriptionId: sub.subscription_id,
+        subscriptionExpirationDateTime: sub.expiration_date_time,
+        changeType,
+        resource: resourcePath,
+        clientState: sub.client_state ?? null,
+        tenantId: sub.tenant_id,
+        resourceData: {
+          "@odata.type": "#Microsoft.Graph.chatMessage",
+          "@odata.id": resourcePath,
+          id: messageId,
+        },
+      },
+    ],
+  };
+
+  let statusCode: number | null = null;
+  let success = false;
+  let deliveryInfo: unknown = null;
+
+  const urlError = validateCallbackUrl(sub.notification_url);
+  if (urlError) {
+    deliveryInfo = { error: urlError };
+  } else {
+    try {
+      const response = await fetch(sub.notification_url, {
+        method: "POST",
+        redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      });
+      statusCode = response.status;
+      await response.text();
+      success = response.ok;
+    } catch (error) {
+      success = false;
+      deliveryInfo = { error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  getMicrosoftStore(store).deliveries.insert({
+    delivery_id: randomUUID(),
+    kind: "graph_notification",
+    target_url: sub.notification_url,
+    event_type: `chatMessage.${changeType}`,
+    status_code: statusCode,
+    success,
+    payload,
+    response_body: deliveryInfo,
+    delivered_at: new Date().toISOString(),
+  });
+}
+
+async function deliverNotificationsBounded(
+  store: Store,
+  subs: MicrosoftSubscription[],
+  changeType: "created" | "updated" | "deleted",
+  resourcePath: string,
+  messageId: string,
+): Promise<void> {
+  let index = 0;
+  const workerCount = Math.min(MAX_CONCURRENT_DELIVERIES, subs.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (index < subs.length) {
+      const sub = subs[index++]!;
+      await deliverSingleNotification(store, sub, changeType, resourcePath, messageId);
+    }
+  });
+  await Promise.all(workers);
+}
+
+/** Schedules non-blocking Microsoft Graph change notification delivery with bounded concurrency. */
+export function dispatchGraphChangeNotifications(
   store: Store,
   message: MicrosoftTeamsMessage,
   changeType: "created" | "updated" | "deleted",
-): Promise<void> {
+): void {
   const ms = getMicrosoftStore(store);
   const now = Date.now();
 
@@ -132,60 +254,5 @@ export async function dispatchGraphChangeNotifications(
         : `teams('${message.team_id}')/channels('${message.channel_id}')/messages('${message.message_id}')`
       : `chats('${message.chat_id}')/messages('${message.message_id}')`;
 
-  for (const sub of matching) {
-    const payload = {
-      value: [
-        {
-          subscriptionId: sub.subscription_id,
-          subscriptionExpirationDateTime: sub.expiration_date_time,
-          changeType,
-          resource: resourcePath,
-          clientState: sub.client_state ?? null,
-          tenantId: sub.tenant_id,
-          resourceData: {
-            "@odata.type": "#Microsoft.Graph.chatMessage",
-            "@odata.id": resourcePath,
-            id: message.message_id,
-          },
-        },
-      ],
-    };
-
-    let statusCode: number | null = null;
-    let success = false;
-    let responseBody: unknown = null;
-
-    try {
-      const response = await fetch(sub.notification_url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000),
-      });
-      statusCode = response.status;
-      success = response.ok;
-      const text = await response.text();
-      if (text) {
-        try {
-          responseBody = JSON.parse(text);
-        } catch {
-          responseBody = text;
-        }
-      }
-    } catch (error) {
-      responseBody = { error: error instanceof Error ? error.message : String(error) };
-    }
-
-    ms.deliveries.insert({
-      delivery_id: randomUUID(),
-      kind: "graph_notification",
-      target_url: sub.notification_url,
-      event_type: `chatMessage.${changeType}`,
-      status_code: statusCode,
-      success,
-      payload,
-      response_body: responseBody,
-      delivered_at: new Date().toISOString(),
-    });
-  }
+  void deliverNotificationsBounded(store, matching, changeType, resourcePath, message.message_id);
 }

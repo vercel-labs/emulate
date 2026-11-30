@@ -115,13 +115,21 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       if (acting) memberUsers.push(acting);
     }
 
+    const authBotAppId = c.get("authUser")?.login;
+    const botRef =
+      authBotAppId ??
+      (body.bot && typeof body.bot === "object" && typeof (body.bot as Record<string, unknown>).id === "string"
+        ? ((body.bot as Record<string, unknown>).id as string).replace(/^28:/, "")
+        : undefined) ??
+      "__default_bot__";
+
     const chatType: "oneOnOne" | "group" = isGroup || memberUsers.length > 2 ? "group" : "oneOnOne";
     let chat =
       chatType === "oneOnOne" && memberUsers.length === 1
         ? ms()
             .chats.all()
             .find((ch) => {
-              if (ch.chat_type !== "oneOnOne") return false;
+              if (ch.chat_type !== "oneOnOne" || ch.bot_app_id !== botRef) return false;
               const members = ms().chatMembers.findBy("chat_id", ch.chat_id);
               return members.length === 1 && members[0]?.user_oid === memberUsers[0]!.oid;
             })
@@ -149,6 +157,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         chat_type: chatType,
         topic: typeof body.topicName === "string" ? body.topicName : null,
         tenant_id: tenantId,
+        ...(chatType === "oneOnOne" && memberUsers.length === 1 ? { bot_app_id: botRef } : {}),
         last_updated_at: now,
       });
 
@@ -190,7 +199,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         etag: `"${activityId}"`,
       });
       ms().chats.update(chat.id, { last_updated_at: now });
-      await dispatchGraphChangeNotifications(store, msg, "created");
+      dispatchGraphChangeNotifications(store, msg, "created");
     }
 
     return c.json({ id: chat.chat_id, ...(activityId ? { activityId } : {}), serviceUrl: baseUrl }, 201);
@@ -250,7 +259,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     if (chat) {
       ms().chats.update(chat.id, { last_updated_at: now });
     }
-    await dispatchGraphChangeNotifications(store, msg, "created");
+    dispatchGraphChangeNotifications(store, msg, "created");
     return c.json({ id: messageId }, 200);
   };
 
@@ -280,7 +289,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       last_edited_at: now,
       etag: `"${generateMessageId()}"`,
     })!;
-    await dispatchGraphChangeNotifications(store, updated, "updated");
+    dispatchGraphChangeNotifications(store, updated, "updated");
     return c.json({ id: activityId });
   });
 
@@ -300,7 +309,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       body: { contentType: "text", content: "" },
       last_modified_at: now,
     })!;
-    await dispatchGraphChangeNotifications(store, updated, "deleted");
+    dispatchGraphChangeNotifications(store, updated, "deleted");
     return c.body(null, 200);
   });
 
@@ -333,7 +342,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
 
   app.post("/webhooks/teams/:webhookId", async (c) => {
     const webhook = ms().incomingWebhooks.findOneBy("webhook_id", c.req.param("webhookId"));
-    if (!webhook) {
+    if (!webhook || !ms().channels.findOneBy("channel_id", webhook.channel_id)) {
       return c.text("Webhook not found.", 404);
     }
 
@@ -371,7 +380,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       etag: `"${messageId}"`,
     });
 
-    await dispatchGraphChangeNotifications(store, msg, "created");
+    dispatchGraphChangeNotifications(store, msg, "created");
     return c.text("1", 200);
   });
 
@@ -394,20 +403,30 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     const bot = resolveBot(ms(), typeof body.bot === "string" ? body.bot : undefined);
 
     let team = typeof body.team === "string" ? resolveTeamRef(ms(), body.team) : undefined;
+    if (typeof body.team === "string" && !team) {
+      return graphError(c, 404, "NotFound", `Team '${body.team}' not found.`);
+    }
     const channel = typeof body.channel === "string" ? resolveChannelRef(ms(), body.channel, team?.team_id) : undefined;
+    if (typeof body.channel === "string" && !channel) {
+      return graphError(c, 404, "NotFound", `Channel '${body.channel}' not found.`);
+    }
     if (channel && !team) {
       team = ms().teams.findOneBy("team_id", channel.team_id);
     }
 
     let chat = !channel && typeof body.chat_id === "string" ? ms().chats.findOneBy("chat_id", body.chat_id) : undefined;
+    if (!channel && typeof body.chat_id === "string" && !chat) {
+      return graphError(c, 404, "NotFound", `Chat '${body.chat_id}' not found.`);
+    }
 
     if (!channel && !chat) {
+      const botKey = bot?.app_id ?? "__default_bot__";
       chat = ms()
         .chats.all()
         .find((ch) => {
-          if (ch.chat_type !== "oneOnOne") return false;
+          if (ch.chat_type !== "oneOnOne" || ch.bot_app_id !== botKey) return false;
           const members = ms().chatMembers.findBy("chat_id", ch.chat_id);
-          return members.some((m) => m.user_oid === user.oid);
+          return members.length === 1 && members[0]?.user_oid === user.oid;
         });
       if (!chat) {
         const now = new Date().toISOString();
@@ -417,6 +436,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
           chat_type: "oneOnOne",
           topic: null,
           tenant_id: user.tenant_id,
+          bot_app_id: botKey,
           last_updated_at: now,
         });
         ms().chatMembers.insert({
@@ -483,7 +503,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       ms().chats.update(chat.id, { last_updated_at: now });
     }
 
-    await dispatchGraphChangeNotifications(store, msg, "created");
+    dispatchGraphChangeNotifications(store, msg, "created");
 
     const conversationId = channel
       ? replyToId
@@ -621,7 +641,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       reactions: nextReactions,
       last_modified_at: now,
     })!;
-    await dispatchGraphChangeNotifications(store, updated, "updated");
+    dispatchGraphChangeNotifications(store, updated, "updated");
 
     const bot = resolveBot(ms(), typeof body.bot === "string" ? body.bot : undefined);
     const conversationId = msg.channel_id ?? msg.chat_id ?? "";
