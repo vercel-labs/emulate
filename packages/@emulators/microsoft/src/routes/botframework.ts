@@ -8,6 +8,7 @@ import {
   generateMessageId,
   graphError,
   parseConversationRef,
+  readJsonObject,
   resolveChannelRef,
   resolveTeamRef,
   resolveUserRef,
@@ -109,7 +110,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
   app.post("/v3/conversations", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const isGroup = body.isGroup === true;
     const rawMembers = Array.isArray(body.members) ? body.members : [];
     const memberUsers: MicrosoftUser[] = [];
@@ -221,7 +223,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     if (denied) return denied;
     const { baseId, rootMessageId } = parseConversationRef(c.req.param("conversationId") ?? "");
     const paramActivityId = c.req.param("activityId");
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
 
     const channel = ms().channels.findOneBy("channel_id", baseId);
     const chat = !channel ? ms().chats.findOneBy("chat_id", baseId) : undefined;
@@ -287,7 +290,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       .find((m) => m.message_id === activityId && (m.channel_id === baseId || m.chat_id === baseId));
     if (!msg) return graphError(c, 404, "NotFound", `Activity '${activityId}' not found.`);
 
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const parsed = activityBodyPayload(body);
     const now = new Date().toISOString();
     const updated = ms().messages.update(msg.id, {
@@ -319,6 +323,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       deleted: true,
       body: { contentType: "text", content: "" },
       last_modified_at: now,
+      etag: `"${generateMessageId()}"`,
     })!;
     dispatchGraphChangeNotifications(store, updated, "deleted");
     return c.body(null, 200);
@@ -357,7 +362,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       return c.text("Webhook not found.", 404);
     }
 
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return c.text("Bad payload: JSON object required.", 400);
     const text = typeof body.text === "string" ? body.text : typeof body.summary === "string" ? body.summary : "";
     const subject = typeof body.title === "string" ? body.title : null;
     const attachments = Array.isArray(body.attachments)
@@ -398,7 +404,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
   app.post("/_microsoft/simulate/message", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const text = typeof body.text === "string" ? body.text : "";
     const attachments = Array.isArray(body.attachments)
       ? (body.attachments.filter((a) => a && typeof a === "object") as Array<Record<string, unknown>>)
@@ -564,7 +571,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
   app.post("/_microsoft/simulate/invoke", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const bot = resolveBot(ms(), typeof body.bot === "string" ? body.bot : undefined);
     if (!bot) return graphError(c, 404, "NotFound", "No bot configured.");
 
@@ -623,7 +631,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
   app.post("/_microsoft/simulate/reaction", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const messageId = typeof body.message_id === "string" ? body.message_id : "";
     const reactionType = typeof body.reaction_type === "string" ? body.reaction_type : "";
     const action = body.action === "remove" ? "remove" : "add";
@@ -651,6 +660,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     const updated = ms().messages.update(msg.id, {
       reactions: nextReactions,
       last_modified_at: now,
+      etag: `"${generateMessageId()}"`,
     })!;
     dispatchGraphChangeNotifications(store, updated, "updated");
 

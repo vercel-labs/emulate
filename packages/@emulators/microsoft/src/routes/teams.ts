@@ -3,6 +3,7 @@ import type { Context, RouteContext } from "@emulators/core";
 import type { MicrosoftTeamsMessage, MicrosoftUser } from "../entities.js";
 import { requireMicrosoftAuth, resolveActingUser } from "../auth.js";
 import {
+  compareMessagesNewestFirst,
   DEFAULT_TENANT_ID,
   formatGraphChannel,
   formatGraphChat,
@@ -17,9 +18,10 @@ import {
   graphError,
   normalizeODataPath,
   odataCollectionResponse,
+  readJsonObject,
   resolveUserRef,
 } from "../helpers.js";
-import { dispatchGraphChangeNotifications, validateCallbackDestination } from "../notifications.js";
+import { dispatchGraphChangeNotifications, postValidatedCallback } from "../notifications.js";
 import { getMicrosoftStore, type MicrosoftStore } from "../store.js";
 
 function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string | undefined {
@@ -132,7 +134,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/teams", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
     if (!displayName) {
       return graphError(c, 400, "BadRequest", "displayName is required.");
@@ -231,7 +234,8 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (denied) return denied;
     const team = ms().teams.findOneBy("team_id", c.req.param("teamId"));
     if (!team) return graphError(c, 404, "NotFound", "Team not found.");
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = ms().teams.update(team.id, {
       display_name: typeof body.displayName === "string" ? body.displayName : team.display_name,
       description: typeof body.description === "string" ? body.description : team.description,
@@ -257,7 +261,8 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (denied) return denied;
     const team = ms().teams.findOneBy("team_id", c.req.param("teamId"));
     if (!team) return graphError(c, 404, "NotFound", "Team not found.");
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const userRef = extractUserRefFromMemberPayload(body);
     if (!userRef) return graphError(c, 400, "BadRequest", "user@odata.bind or userId is required.");
     const user = resolveUserRef(ms(), userRef);
@@ -305,7 +310,8 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (denied) return denied;
     const team = ms().teams.findOneBy("team_id", c.req.param("teamId"));
     if (!team) return graphError(c, 404, "NotFound", "Team not found.");
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
     if (!displayName) return graphError(c, 400, "BadRequest", "displayName is required.");
 
@@ -362,7 +368,8 @@ export function teamsRoutes(ctx: RouteContext): void {
       .channels.findBy("team_id", c.req.param("teamId"))
       .find((ch) => ch.channel_id === c.req.param("channelId"));
     if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = ms().channels.update(channel.id, {
       display_name: typeof body.displayName === "string" ? body.displayName : channel.display_name,
       description: typeof body.description === "string" ? body.description : channel.description,
@@ -431,7 +438,8 @@ export function teamsRoutes(ctx: RouteContext): void {
         "Cannot modify members of a standard channel; membership is inherited from the team.",
       );
     }
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const userRef = extractUserRefFromMemberPayload(body);
     if (!userRef) return graphError(c, 400, "BadRequest", "user@odata.bind or userId is required.");
     const user = resolveUserRef(ms(), userRef);
@@ -489,7 +497,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const messages = ms()
       .messages.findBy("channel_id", channel.channel_id)
       .filter((m) => m.reply_to_id === null)
-      .sort((a, b) => Number(a.message_id) - Number(b.message_id))
+      .sort(compareMessagesNewestFirst)
       .map(formatGraphMessage);
 
     return c.json(
@@ -510,7 +518,8 @@ export function teamsRoutes(ctx: RouteContext): void {
       .find((ch) => ch.channel_id === c.req.param("channelId"));
     if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
 
-    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const raw = await readJsonObject(c);
+    if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const parsed = parseMessageBody(raw);
     if (!parsed) return graphError(c, 400, "BadRequest", "body.content or attachments is required.");
 
@@ -567,7 +576,8 @@ export function teamsRoutes(ctx: RouteContext): void {
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
-    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const raw = await readJsonObject(c);
+    if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = updateMessageRecord(ms(), store, msg, raw);
     return c.json(formatGraphMessage(updated));
   });
@@ -585,6 +595,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       deleted: true,
       body: { contentType: "html", content: "" },
       last_modified_at: now,
+      etag: `"${generateMessageId()}"`,
     })!;
     dispatchGraphChangeNotifications(store, updated, "deleted");
     return c.body(null, 204);
@@ -601,7 +612,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const replies = ms()
       .messages.findBy("channel_id", parent.channel_id!)
       .filter((m) => m.reply_to_id === parent.message_id)
-      .sort((a, b) => Number(a.message_id) - Number(b.message_id))
+      .sort(compareMessagesNewestFirst)
       .map(formatGraphMessage);
 
     return c.json(
@@ -622,7 +633,8 @@ export function teamsRoutes(ctx: RouteContext): void {
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
     if (!parent) return graphError(c, 404, "NotFound", "Parent message not found.");
 
-    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const raw = await readJsonObject(c);
+    if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const parsed = parseMessageBody(raw);
     if (!parsed) return graphError(c, 400, "BadRequest", "body.content or attachments is required.");
 
@@ -686,7 +698,8 @@ export function teamsRoutes(ctx: RouteContext): void {
       );
     if (!reply) return graphError(c, 404, "NotFound", "Reply not found.");
 
-    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const raw = await readJsonObject(c);
+    if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = updateMessageRecord(ms(), store, reply, raw);
     return c.json(formatGraphMessage(updated));
   });
@@ -709,6 +722,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       deleted: true,
       body: { contentType: "html", content: "" },
       last_modified_at: now,
+      etag: `"${generateMessageId()}"`,
     })!;
     dispatchGraphChangeNotifications(store, updated, "deleted");
     return c.body(null, 204);
@@ -742,7 +756,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/chats", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const chatType = body.chatType === "group" ? "group" : body.chatType === "meeting" ? "meeting" : "oneOnOne";
     const topic = typeof body.topic === "string" ? body.topic : null;
     const rawMembers = Array.isArray(body.members) ? body.members : [];
@@ -818,7 +833,7 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/chats/:chatId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", decodeURIComponent(c.req.param("chatId")));
+    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
     if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
     return c.json({ "@odata.context": `${baseUrl}/v1.0/$metadata#chats/$entity`, ...formatGraphChat(chat) });
   });
@@ -826,9 +841,10 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.patch("/v1.0/chats/:chatId", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", decodeURIComponent(c.req.param("chatId")));
+    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
     if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = ms().chats.update(chat.id, {
       topic: typeof body.topic === "string" ? body.topic : chat.topic,
       last_updated_at: new Date().toISOString(),
@@ -839,7 +855,7 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/chats/:chatId/members", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", decodeURIComponent(c.req.param("chatId")));
+    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
     if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
     const members = ms()
       .chatMembers.findBy("chat_id", chat.chat_id)
@@ -850,12 +866,13 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/chats/:chatId/members", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", decodeURIComponent(c.req.param("chatId")));
+    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
     if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
     if (chat.chat_type === "oneOnOne") {
       return graphError(c, 400, "BadRequest", "Cannot modify members of a oneOnOne chat.");
     }
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const userRef = extractUserRefFromMemberPayload(body);
     if (!userRef) return graphError(c, 400, "BadRequest", "user@odata.bind or userId is required.");
     const user = resolveUserRef(ms(), userRef);
@@ -881,7 +898,7 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.delete("/v1.0/chats/:chatId/members/:membershipId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", decodeURIComponent(c.req.param("chatId")));
+    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
     if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
     if (chat.chat_type === "oneOnOne") {
       return graphError(c, 400, "BadRequest", "Cannot modify members of a oneOnOne chat.");
@@ -897,12 +914,12 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/chats/:chatId/messages", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", decodeURIComponent(c.req.param("chatId")));
+    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
     if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
 
     const messages = ms()
       .messages.findBy("chat_id", chat.chat_id)
-      .sort((a, b) => Number(a.message_id) - Number(b.message_id))
+      .sort(compareMessagesNewestFirst)
       .map(formatGraphMessage);
 
     return c.json(odataCollectionResponse(c, baseUrl, `chats('${chat.chat_id}')/messages`, messages));
@@ -911,10 +928,11 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/chats/:chatId/messages", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", decodeURIComponent(c.req.param("chatId")));
+    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
     if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
 
-    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const raw = await readJsonObject(c);
+    if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const parsed = parseMessageBody(raw);
     if (!parsed) return graphError(c, 400, "BadRequest", "body.content or attachments is required.");
 
@@ -955,7 +973,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
-      .messages.findBy("chat_id", decodeURIComponent(c.req.param("chatId")))
+      .messages.findBy("chat_id", c.req.param("chatId"))
       .find((m) => m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
     return c.json(formatGraphMessage(msg));
@@ -965,11 +983,12 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
-      .messages.findBy("chat_id", decodeURIComponent(c.req.param("chatId")))
+      .messages.findBy("chat_id", c.req.param("chatId"))
       .find((m) => m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
-    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const raw = await readJsonObject(c);
+    if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = updateMessageRecord(ms(), store, msg, raw);
     return c.json(formatGraphMessage(updated));
   });
@@ -978,7 +997,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
-      .messages.findBy("chat_id", decodeURIComponent(c.req.param("chatId")))
+      .messages.findBy("chat_id", c.req.param("chatId"))
       .find((m) => m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
@@ -987,6 +1006,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       deleted: true,
       body: { contentType: "html", content: "" },
       last_modified_at: now,
+      etag: `"${generateMessageId()}"`,
     })!;
     dispatchGraphChangeNotifications(store, updated, "deleted");
     return c.body(null, 204);
@@ -1002,7 +1022,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/subscriptions", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const resource = typeof body.resource === "string" ? body.resource.trim() : "";
     const changeType = typeof body.changeType === "string" ? body.changeType.trim() : "";
     const notificationUrl = typeof body.notificationUrl === "string" ? body.notificationUrl.trim() : "";
@@ -1022,36 +1043,32 @@ export function teamsRoutes(ctx: RouteContext): void {
       return graphError(c, 400, "InvalidRequest", "expirationDateTime must be a valid future ISO 8601 timestamp.");
     }
 
-    const urlError = await validateCallbackDestination(store, notificationUrl);
-    if (urlError) {
-      return graphError(c, 400, "InvalidRequest", urlError);
-    }
-
     const validationToken = randomBytes(16).toString("hex");
+    let targetUrl: string;
     try {
       const target = new URL(notificationUrl);
       target.searchParams.set("validationToken", validationToken);
-      const valRes = await fetch(target.toString(), {
-        method: "POST",
-        redirect: "error",
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-        signal: AbortSignal.timeout(5000),
-      });
-      const echoed = (await valRes.text()).trim();
-      if (!valRes.ok || echoed !== validationToken) {
-        return graphError(
-          c,
-          400,
-          "ValidationError",
-          "Subscription validation request failed. Notification endpoint must return HTTP 200 with the validationToken.",
-        );
+      targetUrl = target.toString();
+    } catch {
+      return graphError(c, 400, "InvalidRequest", "Invalid notificationUrl.");
+    }
+
+    const valRes = await postValidatedCallback(store, targetUrl, {
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      timeoutMs: 5000,
+    });
+    if (!valRes.ok) {
+      if (valRes.kind === "validation") {
+        return graphError(c, 400, "InvalidRequest", valRes.error);
       }
-    } catch (error) {
+      return graphError(c, 400, "ValidationError", `Subscription validation request failed: ${valRes.error}`);
+    }
+    if (valRes.status < 200 || valRes.status >= 300 || valRes.text.trim() !== validationToken) {
       return graphError(
         c,
         400,
         "ValidationError",
-        `Subscription validation request failed: ${error instanceof Error ? error.message : String(error)}`,
+        "Subscription validation request failed. Notification endpoint must return HTTP 200 with the validationToken.",
       );
     }
 
@@ -1078,7 +1095,8 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (denied) return denied;
     const sub = ms().subscriptions.findOneBy("subscription_id", c.req.param("id"));
     if (!sub) return graphError(c, 404, "ResourceNotFound", "Subscription not found.");
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const body = await readJsonObject(c);
+    if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     if (typeof body.expirationDateTime === "string") {
       const expMs = Date.parse(body.expirationDateTime);
       if (!Number.isFinite(expMs) || expMs <= Date.now()) {

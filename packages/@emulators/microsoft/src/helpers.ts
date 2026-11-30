@@ -47,14 +47,28 @@ export function generateMessageId(): string {
 
 /** Parses a Bot Framework conversation ID that may carry a `;messageid=` thread suffix. */
 export function parseConversationRef(conversationId: string): { baseId: string; rootMessageId: string | null } {
-  const decoded = decodeURIComponent(conversationId);
-  const idx = decoded.indexOf(";messageid=");
+  const idx = conversationId.indexOf(";messageid=");
   if (idx === -1) {
-    return { baseId: decoded, rootMessageId: null };
+    return { baseId: conversationId, rootMessageId: null };
   }
-  const baseId = decoded.slice(0, idx);
-  const rootMessageId = decoded.slice(idx + ";messageid=".length).split(";")[0] || null;
+  const baseId = conversationId.slice(0, idx);
+  const rootMessageId = conversationId.slice(idx + ";messageid=".length).split(";")[0] || null;
   return { baseId, rootMessageId };
+}
+
+/** Parses a request body as a plain JSON object, returning null when missing, malformed, or non-object. */
+export async function readJsonObject(c: Context): Promise<Record<string, unknown> | null> {
+  const parsed: unknown = await c.req.json().catch(() => null);
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+}
+
+/** Sorts Teams messages newest-first by lastModifiedDateTime, breaking ties with the monotonic etag sequence. */
+export function compareMessagesNewestFirst(a: MicrosoftTeamsMessage, b: MicrosoftTeamsMessage): number {
+  const timeDiff = Date.parse(b.last_modified_at ?? b.created_at) - Date.parse(a.last_modified_at ?? a.created_at);
+  if (timeDiff !== 0) return timeDiff;
+  const seqA = Number(a.etag.replace(/^"|"$/g, ""));
+  const seqB = Number(b.etag.replace(/^"|"$/g, ""));
+  return (Number.isFinite(seqB) ? seqB : Number(b.message_id)) - (Number.isFinite(seqA) ? seqA : Number(a.message_id));
 }
 
 /** Returns a Microsoft Graph-shaped error response. */

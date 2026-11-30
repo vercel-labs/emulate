@@ -3,6 +3,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { Hono, Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
 import { getMicrosoftStore, microsoftPlugin, seedFromConfig, type MicrosoftSeedConfig } from "../index.js";
+import { postValidatedCallback } from "../notifications.js";
+
+const dnsLookupMock = vi.hoisted(() => vi.fn());
+
+vi.mock("node:dns/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:dns/promises")>();
+  return {
+    ...actual,
+    lookup: (...args: Parameters<typeof actual.lookup>) =>
+      dnsLookupMock.getMockImplementation() ? dnsLookupMock(...args) : actual.lookup(...args),
+  };
+});
 
 const base = "http://localhost:4005";
 
@@ -82,6 +94,7 @@ async function issueClientCredentialsToken(
 const activeServers: Array<{ close: () => Promise<void> }> = [];
 
 afterEach(async () => {
+  dnsLookupMock.mockReset();
   while (activeServers.length > 0) {
     await activeServers.pop()!.close();
   }
@@ -98,6 +111,7 @@ async function startReceiver(
     headers?: Record<string, string>;
     body?: string;
   },
+  host = "127.0.0.1",
 ) {
   const received: Array<{
     method: string;
@@ -121,12 +135,13 @@ async function startReceiver(
       res.end(out.body ?? "{}");
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => server.listen(0, host, resolve));
   const port = (server.address() as { port: number }).port;
   activeServers.push({
     close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
   });
-  return { url: `http://127.0.0.1:${port}`, received };
+  const formattedHost = host.includes(":") ? `[${host}]` : host;
+  return { url: `http://${formattedHost}:${port}`, port, received };
 }
 
 describe("Microsoft Teams emulation", () => {
@@ -240,6 +255,7 @@ describe("Microsoft Teams emulation", () => {
       "@odata.nextLink"?: string;
     };
     expect(page1.value).toHaveLength(2);
+    expect(page1.value.map((m) => m.body.content)).toEqual(["Message 3", "Message 2"]);
     expect(new URL(page1["@odata.nextLink"]!).searchParams.get("$skiptoken")).toBe("2");
 
     const page2Res = await app.request(page1["@odata.nextLink"]!, {
@@ -247,22 +263,40 @@ describe("Microsoft Teams emulation", () => {
     });
     const page2 = (await page2Res.json()) as { value: Array<{ id: string; body: { content: string } }> };
     expect(page2.value).toHaveLength(1);
-    expect(page2.value[0]!.body.content).toBe("Message 3");
+    expect(page2.value[0]!.body.content).toBe("Message 1");
 
-    const parentId = page1.value[0]!.id;
+    const oldestId = page2.value[0]!.id;
     const replyRes = await app.request(
-      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${parentId}/replies`,
+      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/replies`,
       {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ body: { contentType: "html", content: "<b>Ack</b>" } }),
+        body: JSON.stringify({ body: { contentType: "html", content: "<b>Ack 1</b>" } }),
       },
     );
     expect(replyRes.status).toBe(201);
     const reply = (await replyRes.json()) as { id: string; replyToId: string };
-    expect(reply.replyToId).toBe(parentId);
+    expect(reply.replyToId).toBe(oldestId);
 
-    const patchRes = await app.request(`${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${parentId}`, {
+    const reply2Res = await app.request(
+      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/replies`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ body: { contentType: "text", content: "Ack 2" } }),
+      },
+    );
+    expect(reply2Res.status).toBe(201);
+
+    const latestReplyRes = await app.request(
+      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/replies?$top=1`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    const latestReplies = ((await latestReplyRes.json()) as { value: Array<{ body: { content: string } }> }).value;
+    expect(latestReplies).toHaveLength(1);
+    expect(latestReplies[0]!.body.content).toBe("Ack 2");
+
+    const patchRes = await app.request(`${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}`, {
       method: "PATCH",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ body: { contentType: "text", content: "Message 1 (edited)" } }),
@@ -272,14 +306,20 @@ describe("Microsoft Teams emulation", () => {
     expect(patched.body.content).toBe("Message 1 (edited)");
     expect(patched.lastEditedDateTime).toBeTruthy();
 
+    const afterEditRes = await app.request(`${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages?$top=1`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const afterEdit = ((await afterEditRes.json()) as { value: Array<{ body: { content: string } }> }).value;
+    expect(afterEdit[0]!.body.content).toBe("Message 1 (edited)");
+
     const delReplyRes = await app.request(
-      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${parentId}/replies/${reply.id}/softDelete`,
+      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/replies/${reply.id}/softDelete`,
       { method: "POST", headers: { Authorization: `Bearer ${token}` } },
     );
     expect(delReplyRes.status).toBe(204);
 
     const delRes = await app.request(
-      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${parentId}/softDelete`,
+      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/softDelete`,
       { method: "POST", headers: { Authorization: `Bearer ${token}` } },
     );
     expect(delRes.status).toBe(204);
@@ -324,6 +364,32 @@ describe("Microsoft Teams emulation", () => {
       body: JSON.stringify({ body: { contentType: "text", content: "Hey Bob" } }),
     });
     expect(msgRes.status).toBe(201);
+    const firstChatMsg = (await msgRes.json()) as { id: string };
+
+    const msg2Res = await app.request(`${base}/v1.0/chats/${encodeURIComponent(c1.id)}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ body: { contentType: "text", content: "Second ping" } }),
+    });
+    expect(msg2Res.status).toBe(201);
+
+    const latestChatMsgRes = await app.request(`${base}/v1.0/chats/${encodeURIComponent(c1.id)}/messages?$top=1`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const latestChatMsgs = ((await latestChatMsgRes.json()) as { value: Array<{ body: { content: string } }> }).value;
+    expect(latestChatMsgs).toHaveLength(1);
+    expect(latestChatMsgs[0]!.body.content).toBe("Second ping");
+
+    await app.request(`${base}/v1.0/chats/${encodeURIComponent(c1.id)}/messages/${firstChatMsg.id}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ body: { contentType: "text", content: "Hey Bob (edited)" } }),
+    });
+    const editedChatTopRes = await app.request(`${base}/v1.0/chats/${encodeURIComponent(c1.id)}/messages?$top=1`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const editedChatTop = ((await editedChatTopRes.json()) as { value: Array<{ body: { content: string } }> }).value;
+    expect(editedChatTop[0]!.body.content).toBe("Hey Bob (edited)");
 
     const listChatsRes = await app.request(`${base}/v1.0/me/chats`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -941,6 +1007,110 @@ describe("Microsoft Teams emulation", () => {
       }),
     });
     expect(okSub.status).toBe(201);
+
+    const ipv6Receiver = await startReceiver((req) => {
+      const vt = new URL(req.url, "http://[::1]").searchParams.get("validationToken");
+      return vt ? { status: 200, headers: { "Content-Type": "text/plain" }, body: vt } : { status: 202, body: "" };
+    }, "::1");
+    const ipv6Scoped = createTeamsApp({
+      allowed_callback_hosts: ["::1"],
+    });
+    const ipv6Token = await issueUserToken(ipv6Scoped.app, "testuser@outlook.com", "ChannelMessage.Read.All");
+    const ipv6Sub = await ipv6Scoped.app.request(`${base}/v1.0/subscriptions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ipv6Token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        changeType: "created",
+        notificationUrl: `${ipv6Receiver.url}/hook`,
+        resource,
+        expirationDateTime: exp,
+      }),
+    });
+    expect(ipv6Sub.status).toBe(201);
+
+    const ipv6PortScoped = createTeamsApp({
+      allowed_callback_hosts: [`[::1]:${ipv6Receiver.port}`],
+    });
+    const ipv6PortToken = await issueUserToken(ipv6PortScoped.app, "testuser@outlook.com", "ChannelMessage.Read.All");
+    const ipv6PortSub = await ipv6PortScoped.app.request(`${base}/v1.0/subscriptions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ipv6PortToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        changeType: "created",
+        notificationUrl: `${ipv6Receiver.url}/hook`,
+        resource,
+        expirationDateTime: exp,
+      }),
+    });
+    expect(ipv6PortSub.status).toBe(201);
+
+    const privateScoped = createTeamsApp({
+      allowed_callback_hosts: ["10.0.0.5", "169.254.169.254"],
+    });
+    const privateResult = await postValidatedCallback(privateScoped.store, "http://10.0.0.5:8080/hook", {
+      headers: {},
+      timeoutMs: 50,
+    });
+    expect(privateResult.ok).toBe(false);
+    if (!privateResult.ok) {
+      expect(privateResult.kind).toBe("request");
+    }
+
+    const metadataResult = await postValidatedCallback(privateScoped.store, "http://169.254.169.254/latest/meta-data", {
+      headers: {},
+      timeoutMs: 50,
+    });
+    expect(metadataResult.ok).toBe(false);
+    if (!metadataResult.ok) {
+      expect(metadataResult.kind).toBe("validation");
+    }
+
+    const rebindTrap = await startReceiver((req) => {
+      const vt = new URL(req.url, "http://127.0.0.1").searchParams.get("validationToken");
+      return vt ? { status: 200, headers: { "Content-Type": "text/plain" }, body: vt } : { status: 202, body: "" };
+    });
+    const unallowlisted = createTeamsApp();
+    dnsLookupMock
+      .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }])
+      .mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }]);
+    const rebindResult = await postValidatedCallback(
+      unallowlisted.store,
+      `http://rebind.test:${rebindTrap.port}/hook`,
+      { headers: {}, timeoutMs: 100 },
+    );
+    expect(rebindResult.ok).toBe(false);
+    expect(dnsLookupMock).toHaveBeenCalledTimes(1);
+    expect(rebindTrap.received).toHaveLength(0);
+  });
+
+  it("returns 4xx rather than 500 for null JSON bodies and encoded percent route parameters", async () => {
+    const { app } = createTeamsApp();
+    const token = await issueUserToken(app, "testuser@outlook.com", "Team.Create Chat.ReadWrite");
+
+    for (const req of [
+      { path: "/v1.0/teams", method: "POST" },
+      { path: "/v1.0/teams/00000000-0000-4000-8000-000000000001", method: "PATCH" },
+      { path: "/v1.0/chats", method: "POST" },
+      { path: "/v3/conversations", method: "POST" },
+      { path: "/webhooks/teams/wh_default", method: "POST" },
+    ]) {
+      const res = await app.request(`${base}${req.path}`, {
+        method: req.method,
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: "null",
+      });
+      expect(res.status, `${req.method} ${req.path}`).toBe(400);
+    }
+
+    const badChat = await app.request(`${base}/v1.0/chats/%25`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(badChat.status).toBe(404);
+
+    const badConv = await app.request(`${base}/v3/conversations/%25/members`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(badConv.status).toBe(404);
   });
 
   it("blocks strict-mode simulator spoofing, enforces token principals, and rejects off-origin tenant paths", async () => {

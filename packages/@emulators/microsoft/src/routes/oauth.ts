@@ -298,7 +298,9 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     let body: Record<string, unknown>;
     if (contentType.includes("application/json")) {
       try {
-        body = JSON.parse(rawText);
+        const parsed: unknown = JSON.parse(rawText);
+        body =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
       } catch {
         body = {};
       }
@@ -589,7 +591,9 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     let body: Record<string, unknown>;
     if (contentType.includes("application/json")) {
       try {
-        body = JSON.parse(rawText);
+        const parsed: unknown = JSON.parse(rawText);
+        body =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
       } catch {
         body = {};
       }
@@ -667,8 +671,14 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     let token: string;
     if (contentType.includes("application/json")) {
       try {
-        const parsed = JSON.parse(rawText);
-        token = typeof parsed.token === "string" ? parsed.token : "";
+        const parsed: unknown = JSON.parse(rawText);
+        token =
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          typeof (parsed as Record<string, unknown>).token === "string"
+            ? ((parsed as Record<string, unknown>).token as string)
+            : "";
       } catch {
         token = "";
       }

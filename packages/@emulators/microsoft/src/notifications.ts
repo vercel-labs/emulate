@@ -1,6 +1,8 @@
 import { randomUUID } from "crypto";
 import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP, type LookupFunction } from "node:net";
 import type { Store } from "@emulators/core";
 import type { MicrosoftBot, MicrosoftSubscription, MicrosoftTeamsMessage } from "./entities.js";
 import { createBotFrameworkToken } from "./auth.js";
@@ -15,22 +17,25 @@ export interface BotActivityDeliveryResult {
   response_body: unknown;
 }
 
-function isLoopbackIp(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  if (lower === "::1") return true;
-  if (lower.startsWith("::ffff:")) {
-    const mapped = lower.slice(7);
-    if (isIP(mapped) === 4) return isLoopbackIp(mapped);
-    const hexMatch = mapped.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-    if (hexMatch) {
-      const hi = Number.parseInt(hexMatch[1]!, 16);
-      return hi >> 8 === 127;
+export type CallbackPostResult =
+  | { ok: true; status: number; text: string }
+  | { ok: false; kind: "validation" | "request"; error: string };
+
+interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+function canonicalizeHost(host: string): string {
+  const lower = host.toLowerCase();
+  if (isIP(lower) === 6) {
+    try {
+      return new URL(`http://[${lower}]`).hostname.slice(1, -1);
+    } catch {
+      return lower;
     }
   }
-  if (isIP(lower) === 4) {
-    return lower.startsWith("127.");
-  }
-  return false;
+  return lower;
 }
 
 function parseIpv4Mapped(ip: string): number[] | null {
@@ -49,11 +54,17 @@ function parseIpv4Mapped(ip: string): number[] | null {
   return null;
 }
 
-function isDisallowedIpv4Octets(octets: number[]): boolean {
+function isAlwaysBlockedIpv4Octets(octets: number[]): boolean {
+  const [a = 0, b = 0] = octets;
+  return a === 0 || (a === 169 && b === 254);
+}
+
+function isDisallowedIpv4Octets(octets: number[], allowPrivate: boolean): boolean {
+  if (isAlwaysBlockedIpv4Octets(octets)) return true;
+  if (allowPrivate) return false;
   const [a = 0, b = 0, c = 0] = octets;
-  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 10 || a === 127) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
   if (a === 192 && b === 168) return true;
@@ -64,109 +75,234 @@ function isDisallowedIpv4Octets(octets: number[]): boolean {
   return false;
 }
 
-function isDisallowedIp(ip: string, allowLoopback: boolean): boolean {
-  if (allowLoopback && isLoopbackIp(ip)) return false;
-  const version = isIP(ip);
+function isIpv6LinkLocal(canonicalIpv6: string): boolean {
+  const first = canonicalIpv6.split(":")[0];
+  if (!first) return false;
+  const value = Number.parseInt(first, 16);
+  return !Number.isNaN(value) && value >= 0xfe80 && value <= 0xfebf;
+}
+
+function isDisallowedIp(ip: string, allowPrivate: boolean): boolean {
+  const canonical = canonicalizeHost(ip);
+  const version = isIP(canonical);
   if (version === 4) {
-    return isDisallowedIpv4Octets(ip.split(".").map((n) => Number.parseInt(n, 10)));
+    return isDisallowedIpv4Octets(
+      canonical.split(".").map((n) => Number.parseInt(n, 10)),
+      allowPrivate,
+    );
   }
   if (version === 6) {
-    const mapped = parseIpv4Mapped(ip);
-    if (mapped) return isDisallowedIpv4Octets(mapped);
-    const lower = ip.toLowerCase();
-    if (lower === "::" || lower === "::1") return true;
-    if (lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("ff")) {
+    const mapped = parseIpv4Mapped(canonical);
+    if (mapped) return isDisallowedIpv4Octets(mapped, allowPrivate);
+    if (canonical === "::" || isIpv6LinkLocal(canonical)) return true;
+    if (allowPrivate) return false;
+    if (
+      canonical === "::1" ||
+      canonical.startsWith("fc") ||
+      canonical.startsWith("fd") ||
+      canonical.startsWith("ff") ||
+      canonical.startsWith("100::")
+    ) {
       return true;
     }
-    if (lower.startsWith("100::")) return true;
   }
   return false;
 }
 
-function matchesAllowedHost(url: URL, allowlist: string[]): string | undefined {
-  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+function parseAllowlistEntry(raw: string): { host: string; port?: string } | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("[")) {
+    const match = trimmed.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (!match) return null;
+    return { host: canonicalizeHost(match[1]!), port: match[2] };
+  }
+  if (isIP(trimmed) === 6) {
+    return { host: canonicalizeHost(trimmed) };
+  }
+  const portMatch = trimmed.match(/^([^:]+):(\d+)$/);
+  if (portMatch) {
+    return { host: portMatch[1]!, port: portMatch[2]! };
+  }
+  return { host: trimmed };
+}
+
+function matchesAllowedHost(url: URL, allowlist: string[]): boolean {
+  const hostname = canonicalizeHost(url.hostname.replace(/^\[|\]$/g, ""));
   const effectivePort = url.port || (url.protocol === "https:" ? "443" : "80");
-  const hostWithPort = `${hostname}:${effectivePort}`;
-  for (const entry of allowlist) {
-    const normalized = entry.toLowerCase().replace(/^\[|\]$/g, "");
-    if (normalized === hostWithPort || normalized === hostname) {
-      return normalized;
-    }
+  for (const raw of allowlist) {
+    const entry = parseAllowlistEntry(raw);
+    if (!entry) continue;
+    if (entry.port !== undefined && entry.port !== effectivePort) continue;
+    if (entry.host === hostname) return true;
     if (
-      normalized.startsWith("*.") &&
-      hostname.endsWith(normalized.slice(1)) &&
-      hostname.length > normalized.length - 1
+      entry.host.startsWith("*.") &&
+      hostname.endsWith(entry.host.slice(1)) &&
+      hostname.length > entry.host.length - 1
     ) {
-      return normalized;
+      return true;
     }
   }
-  return undefined;
+  return false;
 }
 
-function isLoopbackAllowlistEntry(entry: string): boolean {
-  const host = entry.split(":")[0] ?? entry;
-  return host === "localhost" || host === "127.0.0.1" || host === "::1";
-}
-
-/** Validates basic callback URL syntax and blocks credentialed or link-local metadata URLs. */
-export function validateCallbackUrl(rawUrl: string): string | null {
+async function resolveValidatedCallback(
+  store: Store,
+  rawUrl: string,
+): Promise<{ ok: true; url: URL; targets: PinnedAddress[] } | { ok: false; error: string }> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    return "Invalid notificationUrl.";
+    return { ok: false, error: "Invalid notificationUrl." };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return "notificationUrl must use http or https.";
+    return { ok: false, error: "notificationUrl must use http or https." };
   }
   if (parsed.username || parsed.password) {
-    return "notificationUrl cannot contain credentials.";
+    return { ok: false, error: "notificationUrl cannot contain credentials." };
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "0.0.0.0" || host.startsWith("169.254.") || host.startsWith("fe80:")) {
-    return "notificationUrl points to a disallowed address.";
-  }
-  return null;
-}
 
-/** Validates a subscription callback destination against the operator allowlist and resolved IP policy. */
-export async function validateCallbackDestination(store: Store, rawUrl: string): Promise<string | null> {
-  const basicError = validateCallbackUrl(rawUrl);
-  if (basicError) return basicError;
-
-  const parsed = new URL(rawUrl);
-  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const hostname = canonicalizeHost(parsed.hostname.replace(/^\[|\]$/g, ""));
   const allowlist = store.getData<string[]>("microsoft.allowed_callback_hosts");
 
-  let allowLoopback = false;
+  let allowPrivate = false;
   if (allowlist !== undefined) {
-    const matched = matchesAllowedHost(parsed, allowlist);
-    if (!matched) {
-      return "notificationUrl host is not permitted by microsoft.allowed_callback_hosts.";
+    if (!matchesAllowedHost(parsed, allowlist)) {
+      return { ok: false, error: "notificationUrl host is not permitted by microsoft.allowed_callback_hosts." };
     }
-    allowLoopback = isLoopbackAllowlistEntry(matched);
+    allowPrivate = true;
   } else if (hostname === "localhost" || hostname.endsWith(".localhost")) {
-    return "Localhost notificationUrl requires explicit configuration in microsoft.allowed_callback_hosts.";
+    return {
+      ok: false,
+      error: "Localhost notificationUrl requires explicit configuration in microsoft.allowed_callback_hosts.",
+    };
   }
 
-  if (isIP(hostname) !== 0) {
-    if (isDisallowedIp(hostname, allowLoopback)) {
-      return "notificationUrl points to a disallowed private or loopback address.";
+  const ipVersion = isIP(hostname);
+  if (ipVersion !== 0) {
+    if (isDisallowedIp(hostname, allowPrivate)) {
+      return { ok: false, error: "notificationUrl points to a disallowed private or loopback address." };
     }
-    return null;
+    return { ok: true, url: parsed, targets: [{ address: hostname, family: ipVersion as 4 | 6 }] };
   }
 
-  let resolved: Array<{ address: string }>;
+  let resolved: Array<{ address: string; family: number }>;
   try {
     resolved = await lookup(hostname, { all: true });
   } catch {
-    return "Could not resolve notificationUrl hostname.";
+    return { ok: false, error: "Could not resolve notificationUrl hostname." };
   }
-  if (resolved.length === 0 || resolved.some((entry) => isDisallowedIp(entry.address, allowLoopback))) {
-    return "notificationUrl resolves to a disallowed private or loopback address.";
+  if (resolved.length === 0 || resolved.some((entry) => isDisallowedIp(entry.address, allowPrivate))) {
+    return { ok: false, error: "notificationUrl resolves to a disallowed private or loopback address." };
   }
 
-  return null;
+  return {
+    ok: true,
+    url: parsed,
+    targets: resolved.map((entry) => ({ address: entry.address, family: entry.family as 4 | 6 })),
+  };
+}
+
+function sendPinnedRequest(
+  url: URL,
+  targets: PinnedAddress[],
+  options: {
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs: number;
+  },
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = url.protocol === "https:";
+    const transport = isHttps ? httpsRequest : httpRequest;
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    let settled = false;
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+
+    const pinnedLookup: LookupFunction = (_host, lookupOpts, cb) => {
+      if (typeof lookupOpts === "object" && lookupOpts?.all) {
+        cb(
+          null,
+          targets.map((t) => ({ address: t.address, family: t.family })),
+        );
+        return;
+      }
+      const first = targets[0]!;
+      cb(null, first.address, first.family);
+    };
+
+    const req = transport(
+      url,
+      {
+        method: "POST",
+        agent: false,
+        headers: options.headers,
+        signal: AbortSignal.timeout(options.timeoutMs),
+        lookup: pinnedLookup,
+        ...(isHttps && isIP(hostname) === 0 ? { servername: hostname } : {}),
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          finish(() => reject(new Error("Redirects are not allowed.")));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+        });
+        res.on("end", () => {
+          finish(() => resolve({ status, text: Buffer.concat(chunks).toString("utf8") }));
+        });
+        res.on("error", (err) => {
+          finish(() => reject(err));
+        });
+      },
+    );
+
+    req.on("error", (err) => {
+      finish(() => reject(err));
+    });
+
+    if (options.body !== undefined) {
+      req.end(options.body);
+    } else {
+      req.end();
+    }
+  });
+}
+
+/** Validates a subscription callback destination, pins its resolved IP addresses, and sends a POST without redirects. */
+export async function postValidatedCallback(
+  store: Store,
+  rawUrl: string,
+  options: {
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs: number;
+  },
+): Promise<CallbackPostResult> {
+  const resolved = await resolveValidatedCallback(store, rawUrl);
+  if (!resolved.ok) {
+    return { ok: false, kind: "validation", error: resolved.error };
+  }
+  try {
+    const response = await sendPinnedRequest(resolved.url, resolved.targets, options);
+    return { ok: true, status: response.status, text: response.text };
+  } catch (error) {
+    return {
+      ok: false,
+      kind: "request",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 async function readDeliveryResponse(response: Response): Promise<{
@@ -311,25 +447,16 @@ async function deliverSingleNotification(
   let success = false;
   let deliveryInfo: unknown = null;
 
-  const urlError = await validateCallbackDestination(store, sub.notification_url);
-  if (urlError) {
-    deliveryInfo = { error: urlError };
+  const result = await postValidatedCallback(store, sub.notification_url, {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    timeoutMs: 10000,
+  });
+  if (result.ok) {
+    statusCode = result.status;
+    success = result.status >= 200 && result.status < 300;
   } else {
-    try {
-      const response = await fetch(sub.notification_url, {
-        method: "POST",
-        redirect: "error",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000),
-      });
-      statusCode = response.status;
-      await response.text();
-      success = response.ok;
-    } catch (error) {
-      success = false;
-      deliveryInfo = { error: error instanceof Error ? error.message : String(error) };
-    }
+    deliveryInfo = { error: result.error };
   }
 
   getMicrosoftStore(store).deliveries.insert({
