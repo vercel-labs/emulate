@@ -444,6 +444,13 @@ describe("Vercel board API surface", () => {
 
     const valid = await call("POST", path, { token: "test_token_admin", body: { set: { state: "open" } } });
     expect(valid.status).toBe(200);
+
+    const threadTooLong = await call("POST", `/boards/${board}/threads`, {
+      token: "test_token_admin",
+      body: { channel: "general", text: "thread label values", labels: { state: "x".repeat(300) } },
+    });
+    expect(threadTooLong.status).toBe(400);
+    expect(threadTooLong.body.error.code).toBe("invalid_label");
   });
 
   it("enforces reads on every channel under a subtree feed", async () => {
