@@ -56,7 +56,10 @@ beforeAll(async () => {
       { slug: "first-team", name: "First Team" },
       { slug: "acme", name: "Acme" },
     ],
-    projects: [{ name: "web", team: "acme", framework: "nextjs" }],
+    projects: [
+      { name: "web", team: "acme", framework: "nextjs" },
+      { name: "web", team: "first-team", framework: "nextjs" },
+    ],
     integrations: [
       {
         client_id: "oac_board_client",
@@ -635,6 +638,19 @@ describe("Vercel board API surface", () => {
     const onSecond = await call("GET", `/boards/${second}/actors`, { token: person });
     expect(onFirst.body.actors.map((actor: any) => actor.handle)).toContain("admin");
     expect(onSecond.body.actors.map((actor: any) => actor.handle)).toContain("admin");
+  });
+
+  it("keeps a project token's identity when a request names another team", async () => {
+    const vs = getVercelStore(storeRef);
+    const acme = vs.projects
+      .findBy("name", "web")
+      .find((project) => project.accountId === vs.teams.findOneBy("slug", "acme")!.uid)!;
+    const other = vs.teams.findOneBy("slug", "first-team")!;
+    const plain = await call("GET", "/me", { token: "test_token_project" });
+    const scoped = await call("GET", `/me?teamId=${other.uid}`, { token: "test_token_project" });
+    expect(plain.body.actor.principal.projectId).toBe(acme.uid);
+    expect(scoped.status).toBe(200);
+    expect(scoped.body.actor.principal.projectId).toBe(acme.uid);
   });
 
   it("refuses a bearer token the emulator was not configured with", async () => {

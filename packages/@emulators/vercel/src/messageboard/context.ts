@@ -82,12 +82,12 @@ export type Identity = {
 };
 
 /** The principal a configured token's login names: `project:<project>:<environment>`, `app:<client-id-or-name>`, or a user. */
-function principalOfLogin(session: Session, login: string, team: VercelTeam | null): Principal | null {
+function principalOfLogin(session: Session, login: string): Principal | null {
   const project = /^project:(.+):([A-Za-z0-9_-]+)$/.exec(login);
   if (project) {
-    const found =
-      projectByIdOrName(session.vs, team?.uid ?? null, project[1]!) ??
-      session.vs.projects.findBy("name", project[1]!)[0];
+    // A token's project is fixed when the emulator is configured: a request's team query
+    // names the board it asks about, never which project it is.
+    const found = projectByIdOrName(session.vs, null, project[1]!);
     if (found) return { type: "project", projectId: found.uid, environment: project[2]! };
   }
   const app = /^app:(.+)$/.exec(login);
@@ -116,7 +116,7 @@ export function identityOf(c: Context, session: Session, team: VercelTeam | null
   if (!raw || !session.tokens?.has(raw)) return fail(c, 401, "not_authenticated", "Authentication required");
   const auth = c.get("authUser") as { login: string } | undefined;
   if (!auth) return fail(c, 401, "not_authenticated", "Authentication required");
-  let principal = principalOfLogin(session, auth.login, team);
+  let principal = principalOfLogin(session, auth.login);
   if (!principal) {
     const user = userByLogin(session.vs, auth.login);
     if (user) principal = { type: "user", userId: user.uid };
