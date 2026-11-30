@@ -110,12 +110,17 @@ export function formatGraphUser(
 ): Record<string, unknown> {
   return {
     ...(includeContext && baseUrl ? { "@odata.context": `${baseUrl}/v1.0/$metadata#users/$entity` } : {}),
-    id: user.oid,
+    businessPhones: [],
     displayName: user.name,
     givenName: user.given_name,
-    surname: user.family_name,
+    jobTitle: null,
     mail: user.email,
+    mobilePhone: null,
+    officeLocation: null,
+    preferredLanguage: null,
+    surname: user.family_name,
     userPrincipalName: user.preferred_username,
+    id: user.oid,
   };
 }
 

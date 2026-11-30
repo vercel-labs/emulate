@@ -301,8 +301,14 @@ describe("Microsoft Teams emulation", () => {
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ body: { contentType: "text", content: "Message 1 (edited)" } }),
     });
-    expect(patchRes.status).toBe(200);
-    const patched = (await patchRes.json()) as { body: { content: string }; lastEditedDateTime: string };
+    expect(patchRes.status).toBe(204);
+
+    const getPatchedRes = await app.request(
+      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    expect(getPatchedRes.status).toBe(200);
+    const patched = (await getPatchedRes.json()) as { body: { content: string }; lastEditedDateTime: string };
     expect(patched.body.content).toBe("Message 1 (edited)");
     expect(patched.lastEditedDateTime).toBeTruthy();
 

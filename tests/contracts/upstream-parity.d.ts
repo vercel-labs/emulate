@@ -11,9 +11,10 @@ export interface ParityTarget {
   version: string;
   live: boolean;
   headers: Record<string, string>;
+  signal: AbortSignal;
 }
 
-export interface LocalParityTarget extends ParityTarget {
+export interface LocalParityTarget extends Omit<ParityTarget, "signal"> {
   close(): Promise<void>;
 }
 

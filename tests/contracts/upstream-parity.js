@@ -7,13 +7,34 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function normalizeForJson(value) {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : normalizeForJson(item)));
+  }
+  const out = {};
+  for (const key of Object.keys(value).sort()) {
+    const normalized = normalizeForJson(value[key]);
+    if (normalized !== undefined) {
+      out[key] = normalized;
+    }
+  }
+  return out;
+}
+
 function canonicalJson(value) {
   if (Array.isArray(value)) {
-    return `[${value.map(canonicalJson).join(",")}]`;
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
   }
   if (isPlainObject(value)) {
-    const keys = Object.keys(value).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
+    const entries = [];
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) {
+        entries.push(`${JSON.stringify(key)}:${canonicalJson(value[key])}`);
+      }
+    }
+    return `{${entries.join(",")}}`;
   }
   return JSON.stringify(value);
 }
@@ -39,7 +60,7 @@ export function readUpstreamManifest(packageJsonPath) {
   };
 }
 
-/** Converts a JSON value into a normalized structural shape for cross-target parity comparison. */
+/** Converts a JSON value into a normalized structural shape while preserving every distinct array item shape. */
 export function describeShape(value) {
   if (value === null || value === undefined) return "null";
   if (typeof value === "boolean") return "boolean";
@@ -49,19 +70,12 @@ export function describeShape(value) {
   }
   if (Array.isArray(value)) {
     if (value.length === 0) return [];
-    const shapes = value.map(describeShape);
-    if (shapes.every(isPlainObject)) {
-      const merged = {};
-      for (const entry of shapes) {
-        for (const [key, val] of Object.entries(entry)) {
-          if (!(key in merged) || merged[key] === "null") {
-            merged[key] = val;
-          }
-        }
-      }
-      return [sortObjectKeys(merged)];
+    const distinct = new Map();
+    for (const item of value) {
+      const shape = describeShape(item);
+      distinct.set(canonicalJson(shape), shape);
     }
-    return [shapes[0]];
+    return [...distinct.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, shape]) => shape);
   }
   if (isPlainObject(value)) {
     const out = {};
@@ -71,14 +85,6 @@ export function describeShape(value) {
     return out;
   }
   return typeof value;
-}
-
-function sortObjectKeys(obj) {
-  const sorted = {};
-  for (const key of Object.keys(obj).sort()) {
-    sorted[key] = obj[key];
-  }
-  return sorted;
 }
 
 /** Reads an HTTP response and extracts its status, selected headers, normalized JSON shape, and parsed body. */
@@ -124,7 +130,36 @@ function diffShapes(emulateShape, upstreamShape, relPath, prefix, nullable, igno
       ];
     }
     const nextRel = relPath ? `${relPath}[]` : "[]";
-    return diffShapes(emulateShape[0], upstreamShape[0], nextRel, prefix, nullable, ignoreUpstream);
+    const diffs = new Set();
+    for (const emuItem of emulateShape) {
+      let best = null;
+      for (const upItem of upstreamShape) {
+        const candidate = diffShapes(emuItem, upItem, nextRel, prefix, nullable, ignoreUpstream);
+        if (candidate.length === 0) {
+          best = [];
+          break;
+        }
+        if (best === null || candidate.length < best.length) {
+          best = candidate;
+        }
+      }
+      for (const d of best ?? []) diffs.add(d);
+    }
+    for (const upItem of upstreamShape) {
+      let best = null;
+      for (const emuItem of emulateShape) {
+        const candidate = diffShapes(emuItem, upItem, nextRel, prefix, nullable, ignoreUpstream);
+        if (candidate.length === 0) {
+          best = [];
+          break;
+        }
+        if (best === null || candidate.length < best.length) {
+          best = candidate;
+        }
+      }
+      for (const d of best ?? []) diffs.add(d);
+    }
+    return [...diffs];
   }
   if (isPlainObject(emulateShape) && isPlainObject(upstreamShape)) {
     const diffs = [];
@@ -149,11 +184,13 @@ function diffShapes(emulateShape, upstreamShape, relPath, prefix, nullable, igno
 
 /** Compares captured scenario steps from emulate against upstream and returns all mismatches. */
 export function diffParityCaptures(emulateSteps, upstreamSteps) {
+  const normalizedEmulate = normalizeForJson(emulateSteps) ?? {};
+  const normalizedUpstream = normalizeForJson(upstreamSteps) ?? {};
   const diffs = [];
-  const names = new Set([...Object.keys(emulateSteps), ...Object.keys(upstreamSteps)]);
+  const names = new Set([...Object.keys(normalizedEmulate), ...Object.keys(normalizedUpstream)]);
   for (const stepName of names) {
-    const emu = emulateSteps[stepName];
-    const up = upstreamSteps[stepName];
+    const emu = normalizedEmulate[stepName];
+    const up = normalizedUpstream[stepName];
     if (!emu) {
       diffs.push(`${stepName}: missing from emulate capture`);
       continue;
@@ -192,6 +229,16 @@ export function diffParityCaptures(emulateSteps, upstreamSteps) {
   return diffs;
 }
 
+function assertAllowedLiveOrigin(manifest, liveBaseUrl) {
+  const expectedOrigin = new URL(manifest.baseUrl).origin;
+  const actualOrigin = new URL(liveBaseUrl).origin;
+  if (actualOrigin !== expectedOrigin && process.env.EMULATE_PARITY_ALLOW_CUSTOM_ORIGIN !== "1") {
+    throw new Error(
+      `Refusing to send ${manifest.tokenEnv} to ${actualOrigin} (expected ${expectedOrigin}). Set EMULATE_PARITY_ALLOW_CUSTOM_ORIGIN=1 to explicitly allow a non-manifest origin.`,
+    );
+  }
+}
+
 /** Registers a Vitest differential parity suite comparing emulate against its manifest-pinned upstream API. */
 export function upstreamParityContract({
   describe,
@@ -207,6 +254,7 @@ export function upstreamParityContract({
   const liveToken = process.env[manifest.tokenEnv];
   const liveBaseUrl = ((manifest.urlEnv && process.env[manifest.urlEnv]) || manifest.baseUrl).replace(/\/+$/, "");
   const recordMode = process.env.EMULATE_PARITY_RECORD === "1";
+  const timeoutMs = liveToken ? 60_000 : 15_000;
 
   describe(`${manifest.name} upstream parity (${manifest.version})`, () => {
     it(
@@ -218,14 +266,23 @@ export function upstreamParityContract({
             `No upstream parity reference for ${manifest.name} (${manifest.version}): set ${manifest.tokenEnv} to diff live or record ${snapshotPath ?? "a snapshot"} with EMULATE_PARITY_RECORD=1.`,
           );
         }
+        if (liveToken) {
+          assertAllowedLiveOrigin(manifest, liveBaseUrl);
+        }
 
+        const controller = new AbortController();
+        const timer = setTimeout(
+          () => controller.abort(new Error("Parity run timed out")),
+          Math.max(1_000, timeoutMs - 500),
+        );
         const localTarget = await createLocalTarget();
         const emulateResults = {};
         const upstreamResults = {};
 
         try {
+          const activeLocal = { ...localTarget, signal: controller.signal };
           for (const scenario of scenarios) {
-            emulateResults[scenario.name] = await scenario.run(localTarget);
+            emulateResults[scenario.name] = normalizeForJson(await scenario.run(activeLocal));
           }
 
           if (liveToken) {
@@ -234,9 +291,10 @@ export function upstreamParityContract({
               version: manifest.version,
               live: true,
               headers: authHeaders(liveToken),
+              signal: controller.signal,
             };
             for (const scenario of scenarios) {
-              upstreamResults[scenario.name] = await scenario.run(upstreamTarget);
+              upstreamResults[scenario.name] = normalizeForJson(await scenario.run(upstreamTarget));
             }
             if (recordMode && snapshotPath) {
               mkdirSync(dirname(snapshotPath), { recursive: true });
@@ -245,7 +303,7 @@ export function upstreamParityContract({
                 JSON.stringify(
                   {
                     package: manifest.name,
-                    baseUrl: manifest.baseUrl,
+                    baseUrl: liveBaseUrl,
                     version: manifest.version,
                     scenarios: upstreamResults,
                   },
@@ -256,8 +314,10 @@ export function upstreamParityContract({
             }
           } else {
             const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
+            expect(snapshot.package).toBe(manifest.name);
+            expect(snapshot.baseUrl).toBe(manifest.baseUrl);
             expect(snapshot.version).toBe(manifest.version);
-            Object.assign(upstreamResults, snapshot.scenarios ?? {});
+            Object.assign(upstreamResults, normalizeForJson(snapshot.scenarios ?? {}));
           }
 
           const allDiffs = [];
@@ -269,10 +329,12 @@ export function upstreamParityContract({
           }
           expect(allDiffs).toEqual([]);
         } finally {
+          clearTimeout(timer);
+          controller.abort();
           await localTarget.close();
         }
       },
-      liveToken ? 60_000 : 15_000,
+      timeoutMs,
     );
   });
 }
