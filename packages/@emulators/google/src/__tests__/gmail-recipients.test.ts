@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Hono, Store, WebhookDispatcher, authMiddleware, type AppEnv, type TokenMap } from "@emulators/core";
 import { googlePlugin, seedFromConfig } from "../index.js";
 import { buildRawMessage } from "../helpers.js";
+import { getGoogleStore } from "../store.js";
 
 const base = "http://localhost:4000";
 const users = { alice: "alice@example.com", bob: "bob@example.com", carol: "carol@example.com" };
@@ -16,12 +17,20 @@ function fixture() {
   googlePlugin.seed?.(store, base);
   seedFromConfig(store, base, { users: Object.values(users).map((email) => ({ email })) });
 
-  async function post(user: keyof typeof users, path: string, body: unknown) {
+  async function send(user: keyof typeof users, method: "POST" | "PUT", path: string, body: unknown) {
     return app.request(`${base}/gmail/v1/users/me${path}`, {
-      method: "POST",
+      method,
       headers: { Authorization: `Bearer ${user}-token`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+  }
+
+  async function post(user: keyof typeof users, path: string, body: unknown) {
+    return send(user, "POST", path, body);
+  }
+
+  async function put(user: keyof typeof users, path: string, body: unknown) {
+    return send(user, "PUT", path, body);
   }
 
   async function get(user: keyof typeof users, path: string) {
@@ -30,7 +39,7 @@ function fixture() {
     });
   }
 
-  return { post, get };
+  return { post, put, get, store };
 }
 
 const plain = { from: users.alice, to: users.bob, subject: "Note" };
@@ -102,5 +111,36 @@ describe("Gmail recipient parsing and limits", () => {
     const { id } = (await draft.json()) as { id: string };
     const sent = await post("alice", "/drafts/send", { id });
     expect(sent.status).toBe(200);
+  });
+
+  it("refuses an oversized recipient field on a draft update", async () => {
+    const { post, put } = fixture();
+    const draft = await post("alice", "/drafts", { message: plain });
+    expect(draft.status).toBe(200);
+    const { id } = (await draft.json()) as { id: string };
+    const started = performance.now();
+    const updated = await put("alice", `/drafts/${id}`, {
+      message: { ...plain, to: '"' + '\\"'.repeat(32_000) },
+    });
+    expect(updated.status).toBe(400);
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  it("re-checks the recipient fields when a stored draft is sent", async () => {
+    const { post, store } = fixture();
+    const draft = await post("alice", "/drafts", { message: plain });
+    const created = (await draft.json()) as { id: string; message: { id: string } };
+    const gs = getGoogleStore(store);
+    const row = gs.messages.findOneBy("gmail_id", created.message.id);
+    expect(row).toBeDefined();
+    gs.messages.update(row!.id, { to: '"' + '\\"'.repeat(32_000) });
+    const sent = await post("alice", "/drafts/send", { id: created.id });
+    expect(sent.status).toBe(400);
+  });
+
+  it("rejects a recipient list made only of commas", async () => {
+    const { post } = fixture();
+    const res = await post("alice", "/messages/send", { ...plain, to: ",,," });
+    expect(res.status).toBe(400);
   });
 });

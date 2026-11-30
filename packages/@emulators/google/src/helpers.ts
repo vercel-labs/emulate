@@ -560,6 +560,8 @@ export function updateStoredMessage(
     in_reply_to: input.in_reply_to ?? parsedRaw?.in_reply_to ?? message.in_reply_to,
     date_header: input.date ?? parsedRaw?.date_header ?? message.date_header,
   };
+  // Draft updates take the same recipient checks a new message does.
+  validateRecipientFields(merged.to, merged.cc, merged.bcc);
 
   const snippet =
     input.snippet?.trim() || deriveSnippet(merged.body_text ?? merged.body_html ?? merged.subject) || merged.subject;
@@ -700,6 +702,9 @@ export function sendDraftMessage(gs: GoogleStore, draft: GoogleDraft): GoogleMes
     return null;
   }
 
+  // A draft can outlive the checks its creation ran (it may predate them, or have been stored before a
+  // limit changed), so sending checks its recipient fields again before anything is delivered.
+  validateRecipientFields(message.to, message.cc, message.bcc);
   const sent = markMessageModified(
     gs,
     message,
@@ -859,8 +864,9 @@ function parseMailboxList(header: string): Mailbox[] | null {
   const mailboxes: Mailbox[] = [];
   let current: HeaderToken[] = [];
   let inGroup = false;
-  const flush = (): boolean => {
-    if (current.length === 0) return true;
+  let lastWasComma = false;
+  const flush = (allowEmpty: boolean): boolean => {
+    if (current.length === 0) return allowEmpty;
     const mailbox = parseMailbox(current);
     if (!mailbox) return false;
     mailboxes.push(mailbox);
@@ -879,17 +885,22 @@ function parseMailboxList(header: string): Mailbox[] | null {
       continue;
     }
     if (isSpecial(token, ";")) {
-      if (!inGroup || !flush()) return null;
+      // A group may name no members (`Group:;`), but a comma with nothing before it is malformed.
+      if (!inGroup || !flush(true)) return null;
       inGroup = false;
+      lastWasComma = false;
       continue;
     }
     if (isSpecial(token, ",")) {
-      if (!flush()) return null;
+      if (!flush(false)) return null;
+      lastWasComma = true;
       continue;
     }
+    lastWasComma = false;
     current.push(token);
   }
-  if (inGroup || !flush()) return null;
+  // A header may end after a group; it may not end on a comma with no address after it.
+  if (inGroup || (current.length === 0 && lastWasComma) || !flush(true)) return null;
   return mailboxes;
 }
 
