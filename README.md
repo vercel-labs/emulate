@@ -580,6 +580,7 @@ okta:
       name: portal_saml
       label: Portal
       sign_on_mode: SAML_2_0
+      external_key: exkportal
       settings:
         signOn:
           ssoAcsUrl: http://localhost:3000/saml/acs

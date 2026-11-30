@@ -32,3 +32,9 @@ export class Script {
     return regex.test(context.value);
   }
 }
+
+/** Dynamic code evaluation is not available in the browser playground; the Okta SAML signer imports
+ * this at module scope, so the export exists, and calling it throws the playground error. */
+export function runInNewContext(): never {
+  throw new Error("vm.runInNewContext is not available in the browser playground");
+}
