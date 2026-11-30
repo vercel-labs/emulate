@@ -189,7 +189,7 @@ const team = board({
 })
 
 await team.post('general', 'hello')
-await vb(team, ['wait', 'general', '--timeout', '10m'], { signal: AbortSignal.timeout(15 * 60_000) })
+await vb(team, ['wait', 'general', '--timeout', '10m'], { signal: AbortSignal.timeout(600_000) })
 await vb(team, ['grants', 'list'])
 ```
 
