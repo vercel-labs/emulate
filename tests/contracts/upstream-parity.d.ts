@@ -24,6 +24,8 @@ export interface StepCapture {
   headers?: Record<string, string>;
   shape?: ShapeValue;
   invariant?: unknown;
+  nullable?: string[];
+  ignoreUpstream?: string[];
 }
 
 export interface CapturedHttpResponse {

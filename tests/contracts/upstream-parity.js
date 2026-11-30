@@ -110,25 +110,41 @@ export async function captureResponse(res, compareHeaders = ["content-type"]) {
   };
 }
 
-function diffShapes(emulateShape, upstreamShape, path) {
+function diffShapes(emulateShape, upstreamShape, relPath, prefix, nullable, ignoreUpstream) {
+  const fullPath = relPath ? `${prefix}.${relPath}` : prefix;
   if (emulateShape === upstreamShape) return [];
-  if (emulateShape === "null" || upstreamShape === "null") return [];
+  if ((emulateShape === "null" || upstreamShape === "null") && nullable.has(relPath)) {
+    return [];
+  }
   if (Array.isArray(emulateShape) && Array.isArray(upstreamShape)) {
-    if (emulateShape.length === 0 || upstreamShape.length === 0) return [];
-    return diffShapes(emulateShape[0], upstreamShape[0], `${path}[]`);
+    if (emulateShape.length === 0 && upstreamShape.length === 0) return [];
+    if (emulateShape.length === 0 || upstreamShape.length === 0) {
+      return [
+        `${fullPath}: emulate array length=${emulateShape.length}, upstream array length=${upstreamShape.length}`,
+      ];
+    }
+    const nextRel = relPath ? `${relPath}[]` : "[]";
+    return diffShapes(emulateShape[0], upstreamShape[0], nextRel, prefix, nullable, ignoreUpstream);
   }
   if (isPlainObject(emulateShape) && isPlainObject(upstreamShape)) {
     const diffs = [];
     for (const [key, val] of Object.entries(emulateShape)) {
+      const nextRel = relPath ? `${relPath}.${key}` : key;
       if (!(key in upstreamShape)) {
-        diffs.push(`${path}.${key}: present in emulate (${JSON.stringify(val)}) but absent in upstream`);
+        diffs.push(`${prefix}.${nextRel}: present in emulate (${JSON.stringify(val)}) but absent in upstream`);
         continue;
       }
-      diffs.push(...diffShapes(val, upstreamShape[key], `${path}.${key}`));
+      diffs.push(...diffShapes(val, upstreamShape[key], nextRel, prefix, nullable, ignoreUpstream));
+    }
+    for (const [key, val] of Object.entries(upstreamShape)) {
+      const nextRel = relPath ? `${relPath}.${key}` : key;
+      if (!(key in emulateShape) && !ignoreUpstream.has(nextRel)) {
+        diffs.push(`${prefix}.${nextRel}: missing in emulate (upstream has ${JSON.stringify(val)})`);
+      }
     }
     return diffs;
   }
-  return [`${path}: emulate has ${JSON.stringify(emulateShape)}, upstream has ${JSON.stringify(upstreamShape)}`];
+  return [`${fullPath}: emulate has ${JSON.stringify(emulateShape)}, upstream has ${JSON.stringify(upstreamShape)}`];
 }
 
 /** Compares captured scenario steps from emulate against upstream and returns all mismatches. */
@@ -165,8 +181,12 @@ export function diffParityCaptures(emulateSteps, upstreamSteps) {
         );
       }
     }
-    if (emu.shape !== undefined && up.shape !== undefined) {
-      diffs.push(...diffShapes(emu.shape, up.shape, `${stepName}.body`));
+    if (emu.shape !== undefined || up.shape !== undefined) {
+      const nullable = new Set([...(emu.nullable ?? []), ...(up.nullable ?? [])]);
+      const ignoreUpstream = new Set([...(emu.ignoreUpstream ?? []), ...(up.ignoreUpstream ?? [])]);
+      diffs.push(
+        ...diffShapes(emu.shape ?? "null", up.shape ?? "null", "", `${stepName}.body`, nullable, ignoreUpstream),
+      );
     }
   }
   return diffs;
@@ -192,6 +212,13 @@ export function upstreamParityContract({
     it(
       "matches upstream behavior across parity scenarios",
       async () => {
+        const hasSnapshot = Boolean(snapshotPath && existsSync(snapshotPath));
+        if (!liveToken && !hasSnapshot) {
+          throw new Error(
+            `No upstream parity reference for ${manifest.name} (${manifest.version}): set ${manifest.tokenEnv} to diff live or record ${snapshotPath ?? "a snapshot"} with EMULATE_PARITY_RECORD=1.`,
+          );
+        }
+
         const localTarget = await createLocalTarget();
         const emulateResults = {};
         const upstreamResults = {};
@@ -227,25 +254,20 @@ export function upstreamParityContract({
                 ) + "\n",
               );
             }
-          } else if (snapshotPath && existsSync(snapshotPath)) {
+          } else {
             const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
             expect(snapshot.version).toBe(manifest.version);
             Object.assign(upstreamResults, snapshot.scenarios ?? {});
           }
 
-          if (Object.keys(upstreamResults).length > 0) {
-            const allDiffs = [];
-            for (const scenario of scenarios) {
-              const diffs = diffParityCaptures(
-                emulateResults[scenario.name] ?? {},
-                upstreamResults[scenario.name] ?? {},
-              );
-              for (const diff of diffs) {
-                allDiffs.push(`[${scenario.name}] ${diff}`);
-              }
+          const allDiffs = [];
+          for (const scenario of scenarios) {
+            const diffs = diffParityCaptures(emulateResults[scenario.name] ?? {}, upstreamResults[scenario.name] ?? {});
+            for (const diff of diffs) {
+              allDiffs.push(`[${scenario.name}] ${diff}`);
             }
-            expect(allDiffs).toEqual([]);
           }
+          expect(allDiffs).toEqual([]);
         } finally {
           await localTarget.close();
         }
