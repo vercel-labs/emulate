@@ -560,6 +560,22 @@ describe("Vercel board API surface", () => {
     expect(reply.body.error.code).toBe("newer_message");
   });
 
+  it("reads x-board-can scopes with commas, semicolons, and all", async () => {
+    const board = await defaultBoard();
+    const first = await globalThis.fetch(`${api}/v1/messageboard/boards/${board}/me`, {
+      headers: { authorization: "Bearer test_token_admin", "x-board-can": "general=read,post;random=read" },
+    });
+    expect(first.status).toBe(200);
+    expect(((await first.json()) as any).can).toEqual({ general: ["read", "post"], random: ["read"] });
+
+    const second = await globalThis.fetch(`${api}/v1/messageboard/boards/${board}/me`, {
+      headers: { authorization: "Bearer test_token_admin", "x-board-can": "general=all" },
+    });
+    expect(second.status).toBe(200);
+    const allowed = ((await second.json()) as any).can.general;
+    expect(allowed === "all" || allowed.includes("post")).toBe(true);
+  });
+
   it("answers a reply with the thread as it is and the reply's labels", async () => {
     const person = "test_token_admin";
     const board = await defaultBoard(person);

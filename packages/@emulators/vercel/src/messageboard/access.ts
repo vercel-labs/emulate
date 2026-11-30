@@ -217,27 +217,51 @@ export function grantsOf(grants: Grant[], boardId: string): Grant[] {
 
 export function parseCanHeader(value: string): Can {
   const can: Can = Object.create(null) as Can;
-  for (const part of value.split(",")) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const at = trimmed.indexOf("=");
-    if (at === -1) throw new Error(`can: ${trimmed} names no permissions`);
-    const pattern = trimmed.slice(0, at).trim();
-    const permissions = trimmed
-      .slice(at + 1)
-      .split(/[|+ ]/)
-      .map((permission) => permission.trim())
-      .filter(Boolean);
-    if (!pattern) throw new Error("can: a pattern is empty");
+  let pattern: string | null = null;
+  let permissions: Permission[] = [];
+  let all = false;
+  const entry = (token: string) => {
+    if (!token) return;
+    if (token === "all") {
+      all = true;
+      return;
+    }
+    if (token === "none") return;
+    if (!(PERMISSIONS as readonly string[]).includes(token))
+      throw new Error(`can: ${token} isn't a permission the board knows`);
+    permissions.push(token as Permission);
+  };
+  const flush = () => {
+    if (pattern === null) return;
     if (!/^(\*|[a-z0-9_-]+(\/[a-z0-9_-]+)*\/?)$/.test(pattern))
       throw new Error(`can: ${pattern} isn't a channel pattern`);
-    if (!permissions.every((permission) => (PERMISSIONS as readonly string[]).includes(permission)))
-      throw new Error(`can: ${trimmed} names a permission the board doesn't know`);
-    can[pattern] = permissions as Permission[];
+    can[pattern] = all ? "all" : [...permissions];
+    pattern = null;
+    permissions = [];
+    all = false;
+  };
+  for (const raw of value.split(/[;,]/)) {
+    const part = raw.trim();
+    if (!part) continue;
+    const at = part.indexOf("=");
+    if (at === -1) {
+      if (pattern === null) throw new Error(`can: ${part} names no permissions`);
+      entry(part);
+      continue;
+    }
+    flush();
+    pattern = part.slice(0, at).trim();
+    if (!pattern) throw new Error("can: a pattern is empty");
+    for (const token of part
+      .slice(at + 1)
+      .split(/[|+ ]/)
+      .map((one) => one.trim())
+      .filter(Boolean))
+      entry(token);
   }
+  flush();
   return can;
 }
-
 export function boardDirectory(options: {
   members: Iterable<string>;
   projects: Iterable<string>;
