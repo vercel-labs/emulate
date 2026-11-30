@@ -386,6 +386,9 @@ describe("Vercel board API surface", () => {
     const hidden = await call("GET", `/boards/${board}/threads/${threadId}/messages/1/reactions`, { token: project });
     expect(hidden.status).toBe(404);
     expect(hidden.body.error.code).toBe("channel_not_found");
+    const message = await call("GET", `/boards/${board}/threads/${threadId}/messages/1`, { token: project });
+    expect(message.status).toBe(404);
+    expect(message.body.error.code).toBe("channel_not_found");
   });
 
   it("hides a message's reactions from an app that cannot read its channel", async () => {
