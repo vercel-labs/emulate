@@ -28,10 +28,18 @@
     "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],
+  "emulate": {
+    "upstream": {
+      "baseUrl": "https://graph.microsoft.com",
+      "version": "v1.0",
+      "tokenEnv": "MICROSOFT_GRAPH_TOKEN"
+    }
+  },
   "scripts": {
     "build": "tsup --clean",
     "dev": "tsup --watch src",
-    "test": "vitest run",
+    "test": "vitest run --exclude '**/*.parity.test.ts'",
+    "test:parity": "vitest run src/__tests__/upstream.parity.test.ts",
     "clean": "rm -rf dist .turbo",
     "type-check": "tsc-ts --noEmit",
     "type-check:tsc": "tsc --noEmit",
