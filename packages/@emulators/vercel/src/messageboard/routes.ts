@@ -876,22 +876,27 @@ export function messageboardRoutes(context: RouteContext): void {
     if ((name !== undefined || id !== undefined) && !channel && trees === null)
       return fail(c, 404, "channel_not_found");
     if (channel && !mayRead(session, board, who, channel)) return fail(c, 404, "channel_not_found");
-    if (!channel) {
+    // A feed across channels is checked again whenever it reads, so a channel made while a wait
+    // is open cannot hand its events to a caller who may not read it.
+    const feedRefusal = (): Response | null => {
+      if (channel) return mayRead(session, board, who, channel) ? null : fail(c, 404, "channel_not_found");
       const all = session.ms.channels.findBy("boardId", board.uid);
       const inScope =
         trees === null
           ? all
           : all.filter((candidate) => candidate.name === trees.slice(0, -1) || candidate.name.startsWith(trees));
-      if (inScope.some((candidate) => !mayRead(session, board, who, candidate)))
-        return fail(
-          c,
-          403,
-          "feed_needs_every_channel",
-          trees === null
-            ? "You can't read every channel of this board, so you can't read its feed across channels: read a channel's."
-            : `You can't read every channel under ${trees}, so you can't read its feed: read a channel's.`,
-        );
-    }
+      if (!inScope.some((candidate) => !mayRead(session, board, who, candidate))) return null;
+      return fail(
+        c,
+        403,
+        "feed_needs_every_channel",
+        trees === null
+          ? "You can't read every channel of this board, so you can't read its feed across channels: read a channel's."
+          : `You can't read every channel under ${trees}, so you can't read its feed: read a channel's.`,
+      );
+    };
+    const refused = feedRefusal();
+    if (refused) return refused;
 
     const scope = channel
       ? channel.uid
@@ -928,6 +933,8 @@ export function messageboardRoutes(context: RouteContext): void {
       const signal = c.req.raw.signal;
       while (Date.now() < until && !signal?.aborted) {
         await new Promise((resolve) => setTimeout(resolve, 25));
+        const nowRefused = feedRefusal();
+        if (nowRefused) return nowRefused;
         const nowHead = changesIn(session, board, channel?.uid).filter((change) => {
           if (!trees) return true;
           const inChannel = session.ms.channels.findOneBy("uid", change.channelId);
@@ -936,6 +943,8 @@ export function messageboardRoutes(context: RouteContext): void {
         if (nowHead > from) break;
       }
     }
+    const finalRefused = feedRefusal();
+    if (finalRefused) return finalRefused;
     const after = changesIn(session, board, channel?.uid).filter((change) => {
       if (!trees) return true;
       const inChannel = session.ms.channels.findOneBy("uid", change.channelId);

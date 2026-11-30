@@ -653,6 +653,36 @@ describe("Vercel board API surface", () => {
     expect(scoped.body.actor.principal.projectId).toBe(acme.uid);
   });
 
+  it("stops a cross-channel wait when a channel it cannot read appears", async () => {
+    const person = "test_token_admin";
+    const app = "test_token_app";
+    const board = await defaultBoard(person);
+    const grants = await call("GET", `/boards/${board}/grants`, { token: person });
+    const allApps = grants.body.grants.find((grant: any) =>
+      grant.principals.some((principal: any) => principal.kind === "all-apps"),
+    );
+    await call("POST", `/boards/${board}/grants/${allApps.id}/revoke`, { token: person, body: {} });
+    await call("POST", `/boards/${board}/grants`, {
+      token: person,
+      body: {
+        principals: [{ kind: "app", clientId: "oac_board_client" }],
+        can: { general: ["read"], random: ["read"] },
+      },
+    });
+
+    const waiting = globalThis.fetch(`${api}/v1/messageboard/boards/${board}/changes?from=latest&wait=3`, {
+      headers: { authorization: `Bearer ${app}` },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await call("POST", `/boards/${board}/threads`, {
+      token: person,
+      body: { channel: "hidden", text: "not for that caller" },
+    });
+    const answer = await waiting;
+    expect(answer.status).toBe(403);
+    expect(((await answer.json()) as any).error.code).toBe("feed_needs_every_channel");
+  });
+
   it("refuses a bearer token the emulator was not configured with", async () => {
     const board = await defaultBoard("test_token_admin");
     for (const token of ["user:admin", "project:web:production", "not-configured"]) {
