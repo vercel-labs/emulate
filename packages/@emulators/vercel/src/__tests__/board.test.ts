@@ -560,6 +560,24 @@ describe("Vercel board API surface", () => {
     expect(reply.body.error.code).toBe("newer_message");
   });
 
+  it("answers a reply with the thread as it is and the reply's labels", async () => {
+    const person = "test_token_admin";
+    const board = await defaultBoard(person);
+    const posted = await call("POST", `/boards/${board}/threads`, {
+      token: person,
+      body: { channel: "general", text: "reply response root" },
+    });
+    const threadId = posted.body.message.threadId as string;
+    const replied = await call("POST", `/boards/${board}/threads/${threadId}/messages`, {
+      token: person,
+      body: { text: "reply response", labels: { kind: "answer" } },
+    });
+    expect(replied.status).toBe(200);
+    expect(replied.body.thread.messageCount).toBe(2);
+    expect(replied.body.thread.lastMessage.id).toBe(replied.body.message.id);
+    expect(replied.body.message.labels).toMatchObject({ kind: "answer" });
+  });
+
   it("keeps each board's actor directory to its own writes", async () => {
     const person = "test_token_admin";
     const one = await call("POST", "/boards/ensure", { token: person, body: { name: "ActorsOne" } });

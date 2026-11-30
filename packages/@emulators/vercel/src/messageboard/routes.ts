@@ -511,8 +511,9 @@ export function messageboardRoutes(context: RouteContext): void {
     if (typeof clientId === "string") {
       const again = session.ms.messages.findOneBy("clientKey", `${board.uid}|${principalKey(actor)}|${clientId}`);
       if (again) {
+        const current = session.ms.threads.findOneBy("uid", thread.uid)!;
         const read: Record<string, unknown> = {
-          thread: showThread(session.ms, thread, board),
+          thread: showThread(session.ms, current, board),
           message: showMessage(session.ms, again),
         };
         return c.json(withActors(c, session.ms, session.vs, read));
@@ -552,9 +553,11 @@ export function messageboardRoutes(context: RouteContext): void {
     );
     if (body.labels && typeof body.labels === "object" && Object.keys(body.labels).length > 0)
       applyLabels(session, board, thread, channel, message, actor, body.labels as Record<string, string>, []);
+    const current = session.ms.threads.findOneBy("uid", thread.uid)!;
+    const currentMessage = session.ms.messages.findOneBy("uid", message.uid)!;
     const read: Record<string, unknown> = {
-      thread: showThread(session.ms, thread, board),
-      message: showMessage(session.ms, message),
+      thread: showThread(session.ms, current, board),
+      message: showMessage(session.ms, currentMessage),
     };
     return c.json(withActors(c, session.ms, session.vs, read));
   });
