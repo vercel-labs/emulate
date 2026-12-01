@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import { createContext as nodeCreateContext, Script as NodeScript } from "node:vm";
 import { Buffer } from "../lib/emulator-browser/buffer.ts";
 import shimCryptoDefault, * as shimCrypto from "../lib/emulator-browser/crypto.ts";
+import * as shimUtil from "../lib/emulator-browser/util.ts";
 import { createContext, Script } from "../lib/emulator-browser/vm.ts";
 import * as shimZlib from "../lib/emulator-browser/zlib.ts";
 
@@ -121,5 +122,22 @@ test("crc32 and deflateSync match node's zlib for the PNG encoder", () => {
     assert.equal(shimZlib.crc32(data), zlib.crc32(data));
     assert.equal(shimZlib.crc32(data, 0x1234abcd), zlib.crc32(data, 0x1234abcd));
     assert.deepEqual(new Uint8Array(zlib.inflateSync(shimZlib.deflateSync(data))), data);
+  }
+});
+
+test("util.deprecate returns the function's result and warns once per code like node", () => {
+  const warn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...parts: unknown[]) => void warnings.push(parts.join(" "));
+  try {
+    const double = shimUtil.deprecate((value: number) => value * 2, "double is deprecated", "TEST_DEP_CODE");
+    const increment = shimUtil.deprecate((value: number) => value + 1, "double is deprecated", "TEST_DEP_CODE");
+    assert.equal(double(2), 4);
+    assert.equal(double(3), 6);
+    assert.equal(increment(1), 2);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /TEST_DEP_CODE.*double is deprecated/);
+  } finally {
+    console.warn = warn;
   }
 });
