@@ -76,6 +76,32 @@ export function randomBytes(size: number): Buffer {
   return Buffer.from(out);
 }
 
+const RAND_MAX = 0xffff_ffff_ffff;
+
+/** A uniform random integer in [min, max), drawn from 48 random bits with rejection like node's crypto.randomInt. */
+export function randomInt(minOrMax: number, max?: number, callback?: unknown): number {
+  if (typeof max === "function" || callback !== undefined) throw unsupported("crypto.randomInt with a callback");
+  const [min, end] = max === undefined ? [0, minOrMax] : [minOrMax, max];
+  if (!Number.isSafeInteger(min)) throw new TypeError(`The "min" argument must be a safe integer. Received ${min}`);
+  if (!Number.isSafeInteger(end)) throw new TypeError(`The "max" argument must be a safe integer. Received ${end}`);
+  if (end <= min) {
+    throw new RangeError(
+      `The value of "max" is out of range. It must be greater than the value of "min" (${min}). Received ${end}`,
+    );
+  }
+  const range = end - min;
+  if (range > RAND_MAX) {
+    throw new RangeError(`The value of "max - min" is out of range. It must be <= ${RAND_MAX}. Received ${range}`);
+  }
+  const limit = RAND_MAX - (RAND_MAX % range);
+  const bytes = new Uint8Array(6);
+  for (;;) {
+    globalThis.crypto.getRandomValues(bytes);
+    const value = bytes.reduce((total, byte) => total * 256 + byte, 0);
+    if (value < limit) return min + (value % range);
+  }
+}
+
 export function randomUUID(): string {
   return globalThis.crypto.randomUUID();
 }
@@ -112,6 +138,7 @@ const nodeCrypto = {
   createHmac,
   randomBytes,
   randomUUID,
+  randomInt,
   timingSafeEqual,
   scryptSync,
   createCipheriv,
