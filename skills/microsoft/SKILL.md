@@ -116,6 +116,7 @@ microsoft:
       given_name: Test
       family_name: User
       tenant_id: 9188040d-6c67-4c5b-b112-36a304b66dad
+      xms_edov: true
   oauth_clients:
     - client_id: example-client-id
       client_secret: example-client-secret
@@ -124,6 +125,8 @@ microsoft:
         - http://localhost:3000/api/auth/callback/microsoft-entra-id
       tenant_id: 9188040d-6c67-4c5b-b112-36a304b66dad
 ```
+
+Set `xms_edov` on a user to add the `xms_edov` optional claim (whether the tenant has verified the email's domain) to their ID tokens. Leave it out to omit the claim.
 
 When no OAuth clients are configured, the emulator accepts any `client_id`. With clients configured, strict validation is enforced for `client_id`, `client_secret`, and `redirect_uri`.
 

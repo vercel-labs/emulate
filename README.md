@@ -1561,6 +1561,8 @@ Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with a
 
 Refresh token requests must include the `client_id` and `client_secret` of the client that received the token. Refresh tokens rotate after successful use. Legacy refresh records without a stored client binding remain supported.
 
+Seed a user with `xms_edov: true` or `xms_edov: false` to add the `xms_edov` optional claim to their ID tokens. It tells an app whether the user's tenant has verified the domain of their email, which apps check before linking accounts by email.
+
 ```bash
 curl -X POST http://localhost:4005/oauth2/v2.0/token \
   -H "Content-Type: application/x-www-form-urlencoded" \

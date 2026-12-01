@@ -48,6 +48,8 @@ Refresh requests require the `client_id` and `client_secret` of the client that 
 
 The `id_token` is an RS256 JWT containing `sub`, `oid`, `tid` (tenant ID), `email`, `name`, `preferred_username`, `ver` ("2.0"), and optional `nonce`.
 
+A seeded user with `xms_edov: true` or `xms_edov: false` also gets the `xms_edov` optional claim, which tells an app whether the tenant has verified the domain of the user's email. Users without the field get no `xms_edov` claim, as with an Entra app that hasn't requested it.
+
 ## Microsoft Graph
 
 The `/v1.0/me` endpoint returns an OData-style response with `displayName`, `mail`, `userPrincipalName`, and `id`.

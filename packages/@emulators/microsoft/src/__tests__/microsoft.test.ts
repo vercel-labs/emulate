@@ -251,6 +251,25 @@ describe("Microsoft plugin integration", () => {
     expect(claims.nonce).toBe("test-nonce");
   });
 
+  it("includes xms_edov in the id_token only for users seeded with it", async () => {
+    seedFromConfig(store, base, {
+      users: [
+        { email: "verified@contoso.com", xms_edov: true },
+        { email: "unverified@contoso.com", xms_edov: false },
+      ],
+    });
+
+    const claimsFor = async (email?: string) => {
+      const { code } = await getAuthCode(app, { email });
+      const body = (await (await exchangeCode(app, code)).json()) as Record<string, unknown>;
+      return decodeJwt(body.id_token as string);
+    };
+
+    expect((await claimsFor("verified@contoso.com")).xms_edov).toBe(true);
+    expect((await claimsFor("unverified@contoso.com")).xms_edov).toBe(false);
+    expect(await claimsFor()).not.toHaveProperty("xms_edov");
+  });
+
   // --- Refresh token flow ---
 
   it("exchanges refresh_token for new access_token with rotated refresh_token", async () => {

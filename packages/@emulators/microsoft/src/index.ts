@@ -14,6 +14,7 @@ export interface MicrosoftSeedConfig {
     given_name?: string;
     family_name?: string;
     tenant_id?: string;
+    xms_edov?: boolean;
   }>;
   oauth_clients?: Array<{
     client_id: string;
@@ -57,6 +58,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         email_verified: true,
         tenant_id: u.tenant_id ?? DEFAULT_TENANT_ID,
         preferred_username: u.email,
+        ...(u.xms_edov !== undefined ? { xms_edov: u.xms_edov } : {}),
       });
     }
   }
