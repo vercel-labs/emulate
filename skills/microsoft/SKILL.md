@@ -116,6 +116,8 @@ microsoft:
       given_name: Test
       family_name: User
       tenant_id: 9188040d-6c67-4c5b-b112-36a304b66dad
+    - email: sam@contoso.com
+      name: Sam Lee
       xms_edov: true
   oauth_clients:
     - client_id: example-client-id
@@ -126,7 +128,7 @@ microsoft:
       tenant_id: 9188040d-6c67-4c5b-b112-36a304b66dad
 ```
 
-Set `xms_edov` on a user to add the `xms_edov` optional claim (whether the tenant has verified the email's domain) to their ID tokens. Leave it out to omit the claim.
+Set `xms_edov` on a user to add the `xms_edov` optional claim (whether the tenant has verified the email's domain) to their ID tokens. Leave it out to omit the claim. Config users whose email already exists, such as the default `testuser@outlook.com`, are skipped, so set it on a user of your own.
 
 When no OAuth clients are configured, the emulator accepts any `client_id`. With clients configured, strict validation is enforced for `client_id`, `client_secret`, and `redirect_uri`.
 
