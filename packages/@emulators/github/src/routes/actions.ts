@@ -9,6 +9,7 @@ import type {
   GitHubRepo,
   GitHubSecret,
   GitHubUser,
+  GitHubVariable,
   GitHubWorkflow,
   GitHubWorkflowRun,
 } from "../entities.js";
@@ -17,7 +18,9 @@ import {
   assertAuthenticatedActor,
   assertRepoAdmin,
   assertRepoPermission,
+  canAccessRepo,
   getActorUser,
+  isOrgMember,
   notFoundResponse,
   ownerLoginOf,
 } from "../route-helpers.js";
@@ -100,6 +103,183 @@ function listRepoSecrets(gh: GitHubStore, repoId: number): GitHubSecret[] {
 
 function listOrgSecrets(gh: GitHubStore, orgId: number): GitHubSecret[] {
   return gh.secrets.all().filter((s) => s.org_id === orgId && s.repo_id === null);
+}
+
+type VariableVisibility = "all" | "private" | "selected";
+
+const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function findRepoVariable(gh: GitHubStore, repoId: number, name: string): GitHubVariable | undefined {
+  return gh.variables.all().find((item) => item.repo_id === repoId && item.org_id === null && item.name === name);
+}
+
+function findOrgVariable(gh: GitHubStore, orgId: number, name: string): GitHubVariable | undefined {
+  return gh.variables.all().find((item) => item.org_id === orgId && item.repo_id === null && item.name === name);
+}
+
+function listRepoVariables(gh: GitHubStore, repoId: number): GitHubVariable[] {
+  return gh.variables
+    .all()
+    .filter((item) => item.repo_id === repoId && item.org_id === null)
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function listOrgVariables(gh: GitHubStore, orgId: number): GitHubVariable[] {
+  return gh.variables
+    .all()
+    .filter((item) => item.org_id === orgId && item.repo_id === null)
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function installationPermissionRank(granted: string | undefined): number {
+  return granted === "write" ? 2 : granted === "read" ? 1 : 0;
+}
+
+function assertInstallationPermission(authUser: AuthUser, name: string, required: "read" | "write") {
+  const need = required === "write" ? 2 : 1;
+  if (installationPermissionRank(authUser.installation?.permissions[name]) < need) throw forbidden();
+}
+
+function isRepoCollaborator(gh: GitHubStore, user: GitHubUser, repo: GitHubRepo): boolean {
+  if (repo.owner_type === "User" && repo.owner_id === user.id) return true;
+  if (repo.owner_type === "Organization" && isOrgMember(gh, user.id, repo.owner_id)) return true;
+  return gh.collaborators.findBy("repo_id", repo.id).some((collaborator) => collaborator.user_id === user.id);
+}
+
+function installationIncludesRepo(authUser: AuthUser, repo: GitHubRepo): boolean {
+  const installation = authUser.installation;
+  if (!installation) return false;
+  if (repo.owner_id !== installation.accountId || repo.owner_type !== installation.accountType) return false;
+  return installation.repositorySelection === "all" || installation.repositoryIds.includes(repo.id);
+}
+
+function assertRepoVariableAccess(
+  gh: GitHubStore,
+  authUser: AuthUser | undefined,
+  repo: GitHubRepo,
+  required: "read" | "write",
+) {
+  if (!authUser) throw unauthorized();
+  if (authUser.installation) {
+    if (!installationIncludesRepo(authUser, repo)) throw forbidden();
+    assertInstallationPermission(authUser, "actions_variables", required);
+    return;
+  }
+  if (!canAccessRepo(gh, authUser, repo)) throw notFoundResponse();
+  const user = getActorUser(gh, authUser);
+  if (!user) throw unauthorized();
+  if (!isRepoCollaborator(gh, user, repo)) throw forbidden();
+}
+
+function assertOrgVariableAccess(
+  gh: GitHubStore,
+  authUser: AuthUser | undefined,
+  org: GitHubOrg,
+  required: "read" | "write",
+) {
+  if (!authUser) throw unauthorized();
+  if (authUser.installation) {
+    const installation = authUser.installation;
+    if (installation.accountType !== "Organization" || installation.accountId !== org.id) throw forbidden();
+    assertInstallationPermission(authUser, "organization_actions_variables", required);
+    return;
+  }
+  assertOrgAdmin(gh, authUser, org);
+}
+
+function parseVariableName(value: unknown): string {
+  if (typeof value !== "string" || !VARIABLE_NAME.test(value) || value.toUpperCase().startsWith("GITHUB_")) {
+    throw new ApiError(422, "Invalid variable name");
+  }
+  return value;
+}
+
+function parseVariableValue(value: unknown): string {
+  if (typeof value !== "string") throw new ApiError(422, "value is required");
+  return value;
+}
+
+function parseVisibility(value: unknown): VariableVisibility {
+  if (value === "all" || value === "private" || value === "selected") return value;
+  throw new ApiError(422, "Invalid visibility");
+}
+
+function parseSelectedRepositoryIds(value: unknown): number[] {
+  if (!Array.isArray(value) || value.some((id) => typeof id !== "number" || !Number.isInteger(id))) {
+    throw new ApiError(422, "selected_repository_ids must be an array of integers");
+  }
+  return [...new Set(value)];
+}
+
+function assertOrgRepositoryIds(gh: GitHubStore, org: GitHubOrg, ids: number[]) {
+  for (const id of ids) {
+    const repo = gh.repos.get(id);
+    if (!repo || repo.owner_type !== "Organization" || repo.owner_id !== org.id) {
+      throw new ApiError(422, "selected_repository_ids must belong to the organization");
+    }
+  }
+}
+
+function variablePage(query: (name: string) => string | undefined) {
+  const page = Math.max(1, parseInt(query("page") ?? "1", 10) || 1);
+  const parsed = parseInt(query("per_page") ?? "10", 10);
+  const per_page = Math.min(30, Math.max(1, Number.isFinite(parsed) && parsed > 0 ? parsed : 10));
+  return { page, per_page };
+}
+
+function pageItems<T>(items: T[], page: number, perPage: number): T[] {
+  return items.slice((page - 1) * perPage, page * perPage);
+}
+
+function formatRepoVariable(item: GitHubVariable) {
+  return {
+    name: item.name,
+    value: item.value,
+    created_at: item.created_at,
+    updated_at: item.updated_at,
+  };
+}
+
+function formatOrgVariable(item: GitHubVariable, orgLogin: string, baseUrl: string) {
+  return {
+    ...formatRepoVariable(item),
+    visibility: item.visibility,
+    selected_repositories_url: `${baseUrl}/orgs/${orgLogin}/actions/variables/${encodeURIComponent(item.name)}/repositories`,
+  };
+}
+
+function orgVariableVisibleToRepo(item: GitHubVariable, repo: GitHubRepo): boolean {
+  if (item.visibility === "all") return true;
+  if (item.visibility === "private") return repo.private;
+  return item.selected_repository_ids.includes(repo.id);
+}
+
+function requireSelectedVisibility(item: GitHubVariable) {
+  if (item.visibility !== "selected") throw new ApiError(409, "Conflict");
+}
+
+function readOrgVariableSelection(
+  gh: GitHubStore,
+  org: GitHubOrg,
+  body: Record<string, unknown>,
+  existing?: GitHubVariable,
+): { visibility: VariableVisibility; selectedIds: number[] } {
+  const visibility = body.visibility === undefined && existing ? existing.visibility : parseVisibility(body.visibility);
+  const hasIds = body.selected_repository_ids !== undefined;
+  if (visibility !== "selected" && hasIds) {
+    throw new ApiError(422, "selected_repository_ids can only be set when visibility is selected");
+  }
+  let selectedIds = existing?.selected_repository_ids ?? [];
+  if (visibility === "selected") {
+    if (hasIds) selectedIds = parseSelectedRepositoryIds(body.selected_repository_ids);
+    else if (!existing || existing.visibility !== "selected") {
+      throw new ApiError(422, "selected_repository_ids is required");
+    }
+  } else {
+    selectedIds = [];
+  }
+  assertOrgRepositoryIds(gh, org, selectedIds);
+  return { visibility, selectedIds };
 }
 
 function deleteJobsForRun(gh: GitHubStore, runId: number) {
@@ -786,6 +966,240 @@ export function actionsRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
     const s = findOrgSecret(gh, org.id, name);
     if (!s) throw notFoundResponse();
     gh.secrets.delete(s.id);
+    return c.body(null, 204);
+  });
+
+  app.get("/repos/:owner/:repo/actions/organization-variables", (c) => {
+    const owner = c.req.param("owner")!;
+    const repoName = c.req.param("repo")!;
+    const repo = lookupRepo(gh, owner, repoName);
+    if (!repo || repo.owner_type !== "Organization") throw notFoundResponse();
+    const org = gh.orgs.get(repo.owner_id);
+    if (!org) throw notFoundResponse();
+    assertRepoVariableAccess(gh, c.get("authUser"), repo, "read");
+    const variables = listOrgVariables(gh, org.id).filter((item) => orgVariableVisibleToRepo(item, repo));
+    const { page, per_page } = variablePage((name) => c.req.query(name));
+    setLinkHeader(c, variables.length, page, per_page);
+    return c.json({
+      total_count: variables.length,
+      variables: pageItems(variables, page, per_page).map(formatRepoVariable),
+    });
+  });
+
+  app.get("/repos/:owner/:repo/actions/variables", (c) => {
+    const owner = c.req.param("owner")!;
+    const repoName = c.req.param("repo")!;
+    const repo = lookupRepo(gh, owner, repoName);
+    if (!repo) throw notFoundResponse();
+    assertRepoVariableAccess(gh, c.get("authUser"), repo, "read");
+    const variables = listRepoVariables(gh, repo.id);
+    const { page, per_page } = variablePage((name) => c.req.query(name));
+    setLinkHeader(c, variables.length, page, per_page);
+    return c.json({
+      total_count: variables.length,
+      variables: pageItems(variables, page, per_page).map(formatRepoVariable),
+    });
+  });
+
+  app.post("/repos/:owner/:repo/actions/variables", async (c) => {
+    const owner = c.req.param("owner")!;
+    const repoName = c.req.param("repo")!;
+    const repo = lookupRepo(gh, owner, repoName);
+    if (!repo) throw notFoundResponse();
+    assertRepoVariableAccess(gh, c.get("authUser"), repo, "write");
+    const body = await parseJsonBody(c);
+    const name = parseVariableName(body.name);
+    const value = parseVariableValue(body.value);
+    if (findRepoVariable(gh, repo.id, name)) throw new ApiError(409, "Variable already exists");
+    gh.variables.insert({
+      repo_id: repo.id,
+      org_id: null,
+      name,
+      value,
+      visibility: "all",
+      selected_repository_ids: [],
+    });
+    return c.body(null, 201);
+  });
+
+  app.get("/repos/:owner/:repo/actions/variables/:name", (c) => {
+    const owner = c.req.param("owner")!;
+    const repoName = c.req.param("repo")!;
+    const repo = lookupRepo(gh, owner, repoName);
+    if (!repo) throw notFoundResponse();
+    assertRepoVariableAccess(gh, c.get("authUser"), repo, "read");
+    const variable = findRepoVariable(gh, repo.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    return c.json(formatRepoVariable(variable));
+  });
+
+  app.patch("/repos/:owner/:repo/actions/variables/:name", async (c) => {
+    const owner = c.req.param("owner")!;
+    const repoName = c.req.param("repo")!;
+    const repo = lookupRepo(gh, owner, repoName);
+    if (!repo) throw notFoundResponse();
+    assertRepoVariableAccess(gh, c.get("authUser"), repo, "write");
+    const variable = findRepoVariable(gh, repo.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    const body = await parseJsonBody(c);
+    const nextName = body.name === undefined ? variable.name : parseVariableName(body.name);
+    const nextValue = body.value === undefined ? variable.value : parseVariableValue(body.value);
+    if (nextName !== variable.name && findRepoVariable(gh, repo.id, nextName)) {
+      throw new ApiError(409, "Variable already exists");
+    }
+    gh.variables.update(variable.id, { name: nextName, value: nextValue });
+    return c.body(null, 204);
+  });
+
+  app.delete("/repos/:owner/:repo/actions/variables/:name", (c) => {
+    const owner = c.req.param("owner")!;
+    const repoName = c.req.param("repo")!;
+    const repo = lookupRepo(gh, owner, repoName);
+    if (!repo) throw notFoundResponse();
+    assertRepoVariableAccess(gh, c.get("authUser"), repo, "write");
+    const variable = findRepoVariable(gh, repo.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    gh.variables.delete(variable.id);
+    return c.body(null, 204);
+  });
+
+  app.get("/orgs/:org/actions/variables", (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFoundResponse();
+    assertOrgVariableAccess(gh, c.get("authUser"), org, "read");
+    const variables = listOrgVariables(gh, org.id);
+    const { page, per_page } = variablePage((name) => c.req.query(name));
+    setLinkHeader(c, variables.length, page, per_page);
+    return c.json({
+      total_count: variables.length,
+      variables: pageItems(variables, page, per_page).map((item) => formatOrgVariable(item, org.login, baseUrl)),
+    });
+  });
+
+  app.post("/orgs/:org/actions/variables", async (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFoundResponse();
+    assertOrgVariableAccess(gh, c.get("authUser"), org, "write");
+    const body = await parseJsonBody(c);
+    const name = parseVariableName(body.name);
+    const value = parseVariableValue(body.value);
+    if (findOrgVariable(gh, org.id, name)) throw new ApiError(409, "Variable already exists");
+    const selection = readOrgVariableSelection(gh, org, body);
+    gh.variables.insert({
+      repo_id: null,
+      org_id: org.id,
+      name,
+      value,
+      visibility: selection.visibility,
+      selected_repository_ids: selection.selectedIds,
+    });
+    return c.body(null, 201);
+  });
+
+  app.get("/orgs/:org/actions/variables/:name/repositories", (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFoundResponse();
+    assertOrgVariableAccess(gh, c.get("authUser"), org, "read");
+    const variable = findOrgVariable(gh, org.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    requireSelectedVisibility(variable);
+    const repos = variable.selected_repository_ids
+      .map((id) => gh.repos.get(id))
+      .filter((repo): repo is GitHubRepo => repo !== undefined);
+    const { page, per_page } = parsePagination(c);
+    setLinkHeader(c, repos.length, page, per_page);
+    return c.json({
+      total_count: repos.length,
+      repositories: pageItems(repos, page, per_page).map((repo) => formatRepo(repo, gh, baseUrl)),
+    });
+  });
+
+  app.put("/orgs/:org/actions/variables/:name/repositories", async (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFoundResponse();
+    assertOrgVariableAccess(gh, c.get("authUser"), org, "write");
+    const variable = findOrgVariable(gh, org.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    requireSelectedVisibility(variable);
+    const body = await parseJsonBody(c);
+    const selectedIds = parseSelectedRepositoryIds(body.selected_repository_ids);
+    assertOrgRepositoryIds(gh, org, selectedIds);
+    gh.variables.update(variable.id, { selected_repository_ids: selectedIds });
+    return c.body(null, 204);
+  });
+
+  app.put("/orgs/:org/actions/variables/:name/repositories/:repository_id", (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFoundResponse();
+    assertOrgVariableAccess(gh, c.get("authUser"), org, "write");
+    const variable = findOrgVariable(gh, org.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    requireSelectedVisibility(variable);
+    const repositoryId = parseInt(c.req.param("repository_id")!, 10);
+    const repo = gh.repos.get(repositoryId);
+    if (!repo || repo.owner_type !== "Organization" || repo.owner_id !== org.id) throw notFoundResponse();
+    if (!variable.selected_repository_ids.includes(repositoryId)) {
+      gh.variables.update(variable.id, {
+        selected_repository_ids: [...variable.selected_repository_ids, repositoryId],
+      });
+    }
+    return c.body(null, 204);
+  });
+
+  app.delete("/orgs/:org/actions/variables/:name/repositories/:repository_id", (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFoundResponse();
+    assertOrgVariableAccess(gh, c.get("authUser"), org, "write");
+    const variable = findOrgVariable(gh, org.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    requireSelectedVisibility(variable);
+    const repositoryId = parseInt(c.req.param("repository_id")!, 10);
+    const repo = gh.repos.get(repositoryId);
+    if (!repo || repo.owner_type !== "Organization" || repo.owner_id !== org.id) throw notFoundResponse();
+    gh.variables.update(variable.id, {
+      selected_repository_ids: variable.selected_repository_ids.filter((id) => id !== repositoryId),
+    });
+    return c.body(null, 204);
+  });
+
+  app.get("/orgs/:org/actions/variables/:name", (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFoundResponse();
+    assertOrgVariableAccess(gh, c.get("authUser"), org, "read");
+    const variable = findOrgVariable(gh, org.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    return c.json(formatOrgVariable(variable, org.login, baseUrl));
+  });
+
+  app.patch("/orgs/:org/actions/variables/:name", async (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFoundResponse();
+    assertOrgVariableAccess(gh, c.get("authUser"), org, "write");
+    const variable = findOrgVariable(gh, org.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    const body = await parseJsonBody(c);
+    const nextName = body.name === undefined ? variable.name : parseVariableName(body.name);
+    const nextValue = body.value === undefined ? variable.value : parseVariableValue(body.value);
+    if (nextName !== variable.name && findOrgVariable(gh, org.id, nextName)) {
+      throw new ApiError(409, "Variable already exists");
+    }
+    const selection = readOrgVariableSelection(gh, org, body, variable);
+    gh.variables.update(variable.id, {
+      name: nextName,
+      value: nextValue,
+      visibility: selection.visibility,
+      selected_repository_ids: selection.selectedIds,
+    });
+    return c.body(null, 204);
+  });
+
+  app.delete("/orgs/:org/actions/variables/:name", (c) => {
+    const org = getOrgByLogin(gh, c.req.param("org")!);
+    if (!org) throw notFoundResponse();
+    assertOrgVariableAccess(gh, c.get("authUser"), org, "write");
+    const variable = findOrgVariable(gh, org.id, c.req.param("name")!);
+    if (!variable) throw notFoundResponse();
+    gh.variables.delete(variable.id);
     return c.body(null, 204);
   });
 }

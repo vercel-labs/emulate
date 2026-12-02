@@ -237,6 +237,13 @@ function deleteRepoCascade(gh: GitHubStore, repo: GitHubRepo) {
   }
 
   delByRepo(gh.secrets);
+  delByRepo(gh.variables);
+  for (const variable of gh.variables.all()) {
+    if (!variable.selected_repository_ids.includes(repoId)) continue;
+    gh.variables.update(variable.id, {
+      selected_repository_ids: variable.selected_repository_ids.filter((id) => id !== repoId),
+    });
+  }
   delByRepo(gh.checkRuns);
   delByRepo(gh.checkSuites);
 
