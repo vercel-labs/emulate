@@ -235,8 +235,11 @@ async function handleRequest(c: Context<AppEnv>, store: Store, configured: URL |
   const stateRoute = STATE_ROUTES.find((route) => route.matches(method, path));
   if (stateRoute) {
     const seq = takeCallSeq(state);
+    const generation = state.generation;
     try {
       const body = await readMediaBody(c);
+      // Reading the body yields, so a reset can replace the job map this handler is about to read and write.
+      if (!isCurrentGeneration(state, { generation })) throw staleStateError();
       const result = stateRoute.handle(
         { method, path, body, query: url.searchParams },
         context(store, state, path, origin, c.req.raw.headers),

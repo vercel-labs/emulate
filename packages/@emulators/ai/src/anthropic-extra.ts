@@ -194,10 +194,16 @@ async function createBatch(
     else errored += 1;
     lines.push(JSON.stringify({ custom_id: item.customId, result: outcome.result }));
     index += 1;
-    if (performance.now() - startedAt >= BATCH_SLOW_ITEM_MS || index % BATCH_CHUNK_SIZE === 0) {
+    const slow = performance.now() - startedAt >= BATCH_SLOW_ITEM_MS;
+    if (index < prepared.length && (slow || index % BATCH_CHUNK_SIZE === 0)) {
       await yieldToEventLoop();
     }
   }
+
+  // The loop checks the generation before it answers each item, but its yields are where a reset can run, and a
+  // reset clears batches and rewinds ids. Reconfirm before this batch takes a slot in state and a response id, so a
+  // reset during the final chunk cannot leave it in fresh state under an id a newer batch already owns.
+  if (!isCurrentGeneration(state, stamp)) throw staleStateError();
 
   const createdAt = iso(CREATED_AT);
   const batch: StoredMessageBatch = {

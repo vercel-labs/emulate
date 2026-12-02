@@ -1,7 +1,10 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { createServer } from "@emulators/core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { StoredMessageBatch } from "../anthropic-extra.js";
+import { resetAiToSeed } from "../dispatch.js";
 import { aiPlugin } from "../index.js";
+import { getAiState } from "../state.js";
 import type { CallRecord } from "../types.js";
 
 vi.mock("@emulators/ai", async () => import("../index.js"));
@@ -406,5 +409,116 @@ describe("anthropic batch processing bounds", () => {
         error: { type: "error", error: { type: "api_error", message: expect.stringContaining("aborted") } },
       },
     });
+  });
+});
+
+describe("anthropic batch writes across a state reset", () => {
+  const origin = "http://localhost:4000";
+
+  /** The batch a reset leaves behind, distinguishable by its single result line. */
+  const keptLine = '{"custom_id":"kept","result":{"type":"succeeded"}}';
+
+  function keptBatch(): StoredMessageBatch {
+    return {
+      id: "msgbatch_1",
+      createdAt: "2024-11-21T00:00:00.000Z",
+      expiresAt: "2024-11-22T00:00:00.000Z",
+      endedAt: "2024-11-21T00:00:00.000Z",
+      counts: { processing: 0, succeeded: 1, errored: 0, canceled: 0, expired: 0 },
+      resultsUrl: `${origin}/v1/messages/batches/msgbatch_1/results`,
+      lines: [keptLine],
+    };
+  }
+
+  function items(count: number) {
+    return Array.from({ length: count }, (_, index) => ({
+      custom_id: `item_${index}`,
+      params: { model: "m", max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+    }));
+  }
+
+  function create(app: ReturnType<typeof createServer>["app"], count: number): Promise<Response> {
+    return app.request(`${origin}/v1/messages/batches`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ requests: items(count) }),
+    });
+  }
+
+  /**
+   * Runs `tick` in the first `setImmediate` the batch loop schedules, which is the only place the loop gives the
+   * event loop up while it answers items. Today that is the yield between chunks, never one after the final item.
+   */
+  function onFirstYield(tick: () => void): { readonly fired: boolean; restore(): void } {
+    const real = globalThis.setImmediate;
+    let fired = false;
+    const spy = vi.spyOn(globalThis, "setImmediate").mockImplementation(((
+      callback: (...args: unknown[]) => void,
+      ...args: unknown[]
+    ) => {
+      if (fired) return real(callback, ...args);
+      return real(() => {
+        fired = true;
+        tick();
+        callback(...args);
+      });
+    }) as typeof setImmediate);
+    return {
+      get fired() {
+        return fired;
+      },
+      restore: () => spy.mockRestore(),
+    };
+  }
+
+  it("does not let a batch overwrite the batches of state that a reset replaced", async () => {
+    const { app, store } = createServer(aiPlugin, { baseUrl: origin });
+    expect(getAiState(store).nextId).toBe(1);
+
+    // 25 answered items are a chunk boundary, so the loop used to yield once more after the last item.
+    const reset = () => {
+      resetAiToSeed(store);
+      getAiState(store).batches.set("msgbatch_1", keptBatch());
+    };
+    const yieldTick = onFirstYield(reset);
+    let response: Response;
+    try {
+      response = await create(app, 25);
+    } finally {
+      yieldTick.restore();
+    }
+    // With no yield after the final item, the reset has no gap to land in, so apply it once the response settled.
+    if (!yieldTick.fired) reset();
+
+    expect(response.status).toBe(200);
+    const batches = [...getAiState(store).batches.values()];
+    expect(batches).toHaveLength(1);
+    expect(batches[0]?.lines).toEqual([keptLine]);
+  });
+
+  it("fails an in-flight batch with a 409 state reset error and persists nothing", async () => {
+    const { app, store } = createServer(aiPlugin, { baseUrl: origin });
+    const yieldTick = onFirstYield(() => resetAiToSeed(store));
+    let response: Response;
+    try {
+      response = await create(app, 50);
+    } finally {
+      yieldTick.restore();
+    }
+
+    expect(yieldTick.fired).toBe(true);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      type: "error",
+      error: { type: "api_error", message: "The emulator state was reset while this request was in progress." },
+    });
+    expect(getAiState(store).batches.size).toBe(0);
+
+    // A batch created after the reset owns its id and counts, with no stale request able to replace it.
+    const after = await create(app, 1);
+    expect(after.status).toBe(200);
+    const created = (await after.json()) as { id: string };
+    expect(created).toMatchObject({ id: "msgbatch_1", request_counts: { processing: 0, succeeded: 1, errored: 0 } });
+    expect(getAiState(store).batches.size).toBe(1);
   });
 });
