@@ -163,9 +163,17 @@ export function slackConversationJoinScope(ch: SlackChannel): SlackScopeRequirem
 }
 
 export async function parseSlackBody(c: Context): Promise<Record<string, unknown>> {
+  const query = Object.fromEntries(new URL(c.req.url).searchParams.entries());
+  // Slack rejects a GET or HEAD body. Query arguments are the whole request.
+  if (c.req.method === "GET" || c.req.method === "HEAD") return query;
+
   const contentType = c.req.header("Content-Type") ?? "";
   const rawText = await c.req.text();
+  // Body values win when the same argument is also in the query string.
+  return { ...query, ...parseSlackEncodedBody(contentType, rawText) };
+}
 
+function parseSlackEncodedBody(contentType: string, rawText: string): Record<string, unknown> {
   if (contentType.includes("application/json")) {
     try {
       const parsed = JSON.parse(rawText) as unknown;
