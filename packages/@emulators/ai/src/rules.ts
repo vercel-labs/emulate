@@ -136,13 +136,15 @@ export function initialBudgets(config: AiConfig): RuleBudgets {
 }
 
 /**
- * The first in-budget match for a token count.
- * An error rule is consumed, so a later create does not see that failure again.
- * A reply rule is left untouched, so counting before create still gets the scripted reply.
+ * The first in-budget match for a token count, judged by the outcome it would produce.
+ * An error outcome, whether the rule's own error or the error variant its seeded pick selects,
+ * is consumed, so a later create does not see that failure again. A reply outcome is left
+ * untouched, including the variant pick, so counting before create still gets the scripted reply.
  */
 export function takeCountingError(
   config: AiConfig,
   budgets: RuleBudgets,
+  variantHits: Map<string, number>,
   request: AIRequest,
 ):
   | { kind: "error"; failure: HttpFailure; matched: RuleSnapshot }
@@ -157,16 +159,57 @@ export function takeCountingError(
       exhausted.push(rule.id);
       continue;
     }
-    if (!rule.error) return { kind: "skipped" };
+    const failure = rule.error ?? selectedVariantError(config.random.seed, rule, variantHits);
+    if (!failure) return { kind: "skipped" };
     const next = remaining === null ? null : remaining - 1;
     budgets.set(rule.id, next);
+    if (rule.error === undefined) advanceVariant(rule, variantHits);
     return {
       kind: "error",
-      failure: rule.error,
+      failure,
       matched: { id: rule.id, remaining: next, rule: structuredClone(rule) },
     };
   }
   return { kind: "none", exhausted };
+}
+
+/** The error of the variant the seeded order picks for this rule's next hit, without spending the hit. */
+function selectedVariantError(seed: number, rule: Rule, variantHits: Map<string, number>): HttpFailure | undefined {
+  const variants = rule.variants;
+  if (!variants || variants.length === 0) return undefined;
+  const hit = variantHits.get(rule.id) ?? 0;
+  return variants[variantIndex(seed, rule.id, hit, variants.length)]?.error;
+}
+
+/** Spends the variant hit a consumed error used, so the next call picks the following variant. */
+function advanceVariant(rule: Rule, variantHits: Map<string, number>): void {
+  variantHits.set(rule.id, (variantHits.get(rule.id) ?? 0) + 1);
+}
+
+/**
+ * The variant a rule's seeded order picks for a hit. Each rule counts its own hits, so
+ * interleaved calls still rotate through the same shuffled order.
+ */
+export function variantIndex(seed: number, ruleId: string, hit: number, length: number): number {
+  if (length <= 1) return 0;
+  let state = (seed ^ hashText(ruleId)) >>> 0;
+  const order = Array.from({ length }, (_, index) => index);
+  for (let index = length - 1; index > 0; index -= 1) {
+    state = (Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) + 0x297a2d39) >>> 0;
+    const swap = state % (index + 1);
+    const value = order[index];
+    order[index] = order[swap];
+    order[swap] = value;
+  }
+  return order[hit % length];
+}
+
+function hashText(value: string): number {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 0x01000193) >>> 0;
+  }
+  return hash;
 }
 
 /** Pick the first rule whose conditions hold and whose budget is not used up, consuming one use atomically. */

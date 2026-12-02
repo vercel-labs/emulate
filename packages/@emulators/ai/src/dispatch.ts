@@ -262,7 +262,7 @@ async function handleRequest(c: Context<AppEnv>, store: Store, configured: URL |
   }
 
   const extra = anthropicExtraRoute(method, path);
-  if (extra) return handleAnthropicExtra(c, store, state, extra, path, url.origin);
+  if (extra) return handleAnthropicExtra(c, store, state, extra, path, origin);
 
   throw unsupportedPath(path);
 }

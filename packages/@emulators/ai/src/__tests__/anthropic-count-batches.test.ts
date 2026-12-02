@@ -1,5 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { createServer } from "@emulators/core";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { aiPlugin } from "../index.js";
 import type { CallRecord } from "../types.js";
 
 vi.mock("@emulators/ai", async () => import("../index.js"));
@@ -109,6 +111,61 @@ describe("anthropic count_tokens", () => {
 
     expect(created.content).toEqual([{ type: "text", text: "scripted" }]);
   });
+
+  it("returns the error a rule's seeded variant selects and spends that variant", async () => {
+    await setRules([
+      {
+        id: "toggler",
+        match: { textContains: "toggle" },
+        times: 2,
+        variants: [
+          { reply: [{ type: "text", text: "fine" }] },
+          { error: { status: 429, message: "Variant slow down." } },
+        ],
+      },
+    ]);
+
+    const first = await client.messages.create({
+      ...hello,
+      max_tokens: 16,
+      messages: [{ role: "user", content: "toggle one" }],
+    });
+    expect(first.content).toEqual([{ type: "text", text: "fine" }]);
+
+    const rejected = await client.messages
+      .countTokens({ ...hello, messages: [{ role: "user", content: "toggle two" }] })
+      .catch((error: { status: number; type: string }) => error);
+    expect(rejected).toMatchObject({ status: 429, type: "rate_limit_error" });
+
+    const spent = await client.messages.countTokens({
+      ...hello,
+      messages: [{ role: "user", content: "toggle three" }],
+    });
+    expect(spent.input_tokens).toBeGreaterThan(0);
+  });
+
+  it("does not spend a reply variant, so the following messages.create still gets it", async () => {
+    await setRules([
+      {
+        id: "reply-variant",
+        match: { textContains: "variant" },
+        variants: [{ reply: [{ type: "text", text: "from the variant" }] }],
+      },
+    ]);
+
+    const counted = await client.messages.countTokens({
+      ...hello,
+      messages: [{ role: "user", content: "variant one" }],
+    });
+    expect(counted.input_tokens).toBeGreaterThan(0);
+
+    const created = await client.messages.create({
+      ...hello,
+      max_tokens: 16,
+      messages: [{ role: "user", content: "variant two" }],
+    });
+    expect(created.content).toEqual([{ type: "text", text: "from the variant" }]);
+  });
 });
 
 describe("anthropic message batches", () => {
@@ -197,5 +254,157 @@ describe("anthropic message batches", () => {
       })
       .catch((error: { status: number; type: string }) => error);
     expect(duplicate).toMatchObject({ status: 400, type: "invalid_request_error" });
+  });
+
+  it("records an item with invalid params as errored and answers its valid siblings", async () => {
+    await setRules([
+      { id: "scripted", match: { textContains: "batch-valid" }, reply: [{ type: "text", text: "from the rule" }] },
+    ]);
+
+    const response = await fetch(`${origin}/v1/messages/batches`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({
+        requests: [
+          {
+            custom_id: "invalid",
+            params: { model: "claude-sonnet-5-5", messages: [{ role: "user", content: "batch-valid" }] },
+          },
+          {
+            custom_id: "valid",
+            params: {
+              model: "claude-sonnet-5-5",
+              max_tokens: 32,
+              messages: [{ role: "user", content: "batch-valid" }],
+            },
+          },
+        ],
+      }),
+    });
+    expect(response.status).toBe(200);
+    const created = (await response.json()) as { id: string; request_counts: Record<string, number> };
+    expect(created.request_counts).toEqual({ processing: 0, succeeded: 1, errored: 1, canceled: 0, expired: 0 });
+
+    const results = await fetch(`${origin}/v1/messages/batches/${created.id}/results`);
+    const items = (await results.text())
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { custom_id: string; result: Record<string, unknown> });
+
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({
+      custom_id: "invalid",
+      result: {
+        type: "errored",
+        error: {
+          type: "error",
+          error: { type: "invalid_request_error", message: "requests.0.params.max_tokens: Expected a number." },
+        },
+      },
+    });
+    expect(items[1]).toMatchObject({
+      custom_id: "valid",
+      result: { type: "succeeded", message: { content: [{ type: "text", text: "from the rule" }] } },
+    });
+  });
+});
+
+describe("anthropic batch results_url", () => {
+  it("links results at the configured public base URL", async () => {
+    const publicBase = "https://ai.example.test";
+    const { app } = createServer(aiPlugin, { baseUrl: publicBase });
+
+    const response = await app.request("http://localhost:4000/v1/messages/batches", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        requests: [
+          { custom_id: "one", params: { model: "m", max_tokens: 8, messages: [{ role: "user", content: "hi" }] } },
+        ],
+      }),
+    });
+    expect(response.status).toBe(200);
+    const created = (await response.json()) as { id: string; results_url: string };
+    expect(created.results_url).toBe(`${publicBase}/v1/messages/batches/${created.id}/results`);
+  });
+});
+
+describe("anthropic batch processing bounds", () => {
+  const origin = "http://localhost:4000";
+
+  function items(count: number) {
+    return Array.from({ length: count }, (_, index) => ({
+      custom_id: `item_${index}`,
+      params: { model: "m", max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+    }));
+  }
+
+  function create(app: ReturnType<typeof createServer>["app"], signal?: AbortSignal): Promise<Response> {
+    return app.request(`${origin}/v1/messages/batches`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ requests: items(40) }),
+      ...(signal === undefined ? {} : { signal }),
+    });
+  }
+
+  async function results(app: ReturnType<typeof createServer>["app"], id: string): Promise<Record<string, unknown>[]> {
+    const response = await app.request(`${origin}/v1/messages/batches/${id}/results`);
+    return (await response.text())
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  }
+
+  it("stops when the time budget runs out and marks the remaining items errored", async () => {
+    const { app } = createServer(aiPlugin, { baseUrl: origin });
+    const now = vi.spyOn(performance, "now");
+    let clock = 0;
+    now.mockImplementation(() => (clock += 4000));
+
+    let response: Response;
+    try {
+      response = await create(app);
+    } finally {
+      now.mockRestore();
+    }
+
+    expect(response.status).toBe(200);
+    const created = (await response.json()) as { id: string; request_counts: Record<string, number> };
+    expect(created.request_counts).toMatchObject({ succeeded: 1, errored: 39 });
+
+    const lines = await results(app, created.id);
+    expect(lines).toHaveLength(40);
+    expect(lines[0]).toMatchObject({ custom_id: "item_0", result: { type: "succeeded" } });
+    expect(lines[1]).toMatchObject({
+      custom_id: "item_1",
+      result: {
+        type: "errored",
+        error: {
+          type: "error",
+          error: { type: "overloaded_error", message: expect.stringContaining("processing budget") },
+        },
+      },
+    });
+  });
+
+  it("stops when the request is aborted and marks the remaining items errored", async () => {
+    const { app } = createServer(aiPlugin, { baseUrl: origin });
+    const controller = new AbortController();
+    controller.abort();
+
+    const response = await create(app, controller.signal);
+    expect(response.status).toBe(200);
+    const created = (await response.json()) as { id: string; request_counts: Record<string, number> };
+    expect(created.request_counts).toEqual({ processing: 0, succeeded: 0, errored: 40, canceled: 0, expired: 0 });
+
+    const lines = await results(app, created.id);
+    expect(lines[0]).toMatchObject({
+      custom_id: "item_0",
+      result: {
+        type: "errored",
+        error: { type: "error", error: { type: "api_error", message: expect.stringContaining("aborted") } },
+      },
+    });
   });
 });

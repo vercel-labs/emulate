@@ -1,6 +1,6 @@
 import type { AppEnv, Context, Store } from "@emulators/core";
 import { CREATED_AT } from "./codec.js";
-import type { CodecContext } from "./codec.js";
+import type { CodecContext, Decoded } from "./codec.js";
 import { decodeMessages, messagesCodec } from "./codecs/anthropic-messages.js";
 import { estimateUsage, strictMissFailure } from "./defaults.js";
 import { decide } from "./engine.js";
@@ -22,6 +22,19 @@ const BATCH_LIMIT = 1000;
 
 /** Anthropic's create limit. A larger body is rejected before any request is answered. */
 const MAX_BATCH_REQUESTS = 100_000;
+
+/**
+ * Wall-clock budget for answering one batch create call. A batch runs inline before the create
+ * response is sent, so this caps how long one request can occupy the event loop. Items left when
+ * the budget runs out are recorded as errored instead of evaluated.
+ */
+const BATCH_BUDGET_MS = 5_000;
+
+/** How many batch items are answered between yields back to the event loop. */
+const BATCH_CHUNK_SIZE = 25;
+
+/** An item that takes at least this long is followed by a yield, so a slow schema cannot starve the loop. */
+const BATCH_SLOW_ITEM_MS = 50;
 
 const CUSTOM_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -76,7 +89,7 @@ export async function handleAnthropicExtra(
   const stamp: CallStamp = { generation: scope.generation, callsGeneration: scope.callsGeneration };
   try {
     if (route.kind === "count") return await countTokens(c, state, path, stamp);
-    return await createBatch(c, store, state, path, origin, stamp);
+    return await createBatch(c, store, state, path, origin, stamp, scope.signal);
   } finally {
     scope.dispose();
   }
@@ -100,7 +113,7 @@ async function countTokens(c: Context<AppEnv>, state: AiState, path: string, sta
   decoded.request.stream = false;
   rememberModel(state, decoded.request.model);
 
-  const injected = takeCountingError(state.config, state.budgets, decoded.request);
+  const injected = takeCountingError(state.config, state.budgets, state.variantHits, decoded.request);
   const call = openCall(state, path, decoded.request);
   if (injected.kind === "error") {
     call.matched = injected.matched;
@@ -132,6 +145,7 @@ async function createBatch(
   path: string,
   origin: string,
   stamp: CallStamp,
+  signal: AbortSignal,
 ): Promise<Response> {
   let body: unknown;
   try {
@@ -153,12 +167,36 @@ async function createBatch(
   const lines: string[] = [];
   let succeeded = 0;
   let errored = 0;
-  for (const item of prepared) {
+  const deadline = performance.now() + BATCH_BUDGET_MS;
+  let stopped: HttpFailure | undefined;
+  for (let index = 0; index < prepared.length; ) {
     if (!isCurrentGeneration(state, stamp)) throw staleStateError();
-    const outcome = answerBatchItem(store, state, path, item, ctx, stamp);
+    if (stopped === undefined) {
+      if (signal.aborted) stopped = abortedFailure();
+      else if (performance.now() >= deadline) stopped = budgetFailure();
+    }
+    if (stopped !== undefined) {
+      const failure = stopped;
+      const end = Math.min(prepared.length, index + BATCH_CHUNK_SIZE);
+      for (; index < end; index += 1) {
+        const item = prepared[index] as PreparedRequest;
+        errored += 1;
+        const result = failedBatchItem(state, path, item, failure, stamp);
+        lines.push(JSON.stringify({ custom_id: item.customId, result }));
+      }
+      if (index < prepared.length) await yieldToEventLoop();
+      continue;
+    }
+    const item = prepared[index] as PreparedRequest;
+    const startedAt = performance.now();
+    const outcome = await answerBatchItem(store, state, path, item, ctx, stamp);
     if (outcome.kind === "succeeded") succeeded += 1;
     else errored += 1;
     lines.push(JSON.stringify({ custom_id: item.customId, result: outcome.result }));
+    index += 1;
+    if (performance.now() - startedAt >= BATCH_SLOW_ITEM_MS || index % BATCH_CHUNK_SIZE === 0) {
+      await yieldToEventLoop();
+    }
   }
 
   const createdAt = iso(CREATED_AT);
@@ -180,11 +218,11 @@ async function createBatch(
   return jsonResponse(wireBatch(batch), 200, takeCallSeq(state));
 }
 
-interface PreparedRequest {
-  customId: string;
-  request: AIRequest;
-  decoded: ReturnType<typeof decodeMessages>;
-}
+/** One batch item: either a decoded request or the client error its params failed validation with. */
+type PreparedRequest = { customId: string; request: AIRequest } & (
+  | { decoded: Decoded; failure?: undefined }
+  | { decoded?: undefined; failure: HttpFailure }
+);
 
 function prepareBatch(body: unknown): PreparedRequest[] {
   if (!isRecord(body)) throw new AiRequestError("Expected a JSON object body.");
@@ -208,11 +246,15 @@ function prepareBatch(body: unknown): PreparedRequest[] {
     }
     if (seen.has(customId)) throw new AiRequestError("Expected a unique custom_id.", `${itemPath}.custom_id`);
     seen.add(customId);
-    let decoded;
+    let decoded: Decoded;
     try {
       decoded = decodeMessages(item.params);
     } catch (error) {
-      rethrowPrefixed(error, `${itemPath}.params`);
+      return {
+        customId,
+        request: placeholderRequest(item.params),
+        failure: prefixedFailure(error, `${itemPath}.params`),
+      };
     }
     if (decoded.request.stream) {
       throw new AiRequestError("Batches do not support streaming.", `${itemPath}.params.stream`);
@@ -221,14 +263,15 @@ function prepareBatch(body: unknown): PreparedRequest[] {
   });
 }
 
-function answerBatchItem(
+async function answerBatchItem(
   store: Store,
   state: AiState,
   path: string,
   item: PreparedRequest,
   ctx: CodecContext,
   stamp: CallStamp,
-): { kind: "succeeded" | "errored"; result: unknown } {
+): Promise<{ kind: "succeeded" | "errored"; result: unknown }> {
+  if (item.failure) return { kind: "errored", result: failedBatchItem(state, path, item, item.failure, stamp) };
   const call = openCall(state, path, item.request);
   rememberModel(state, item.request.model);
   try {
@@ -254,6 +297,40 @@ function answerBatchItem(
     recordCall(state, call, stamp);
     return { kind: "errored", result: { type: "errored", error: messagesCodec.errorBody(failure, `req_${call.seq}`) } };
   }
+}
+
+/** Records one item the batch stopped before answering as an errored result, so counts and the call log cover it. */
+function failedBatchItem(
+  state: AiState,
+  path: string,
+  item: PreparedRequest,
+  failure: HttpFailure,
+  stamp: CallStamp,
+): unknown {
+  const call = openCall(state, path, item.request);
+  call.status = failure.status;
+  recordCall(state, call, stamp);
+  return { type: "errored", error: messagesCodec.errorBody(failure, `req_${call.seq}`) };
+}
+
+/** Lets the event loop run timers, aborts, and other requests between bounded chunks of batch items. */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
+/** The failure recorded for items left when a batch's processing budget ran out. */
+function budgetFailure(): HttpFailure {
+  return {
+    status: 529,
+    message: `The batch exceeded its ${BATCH_BUDGET_MS}ms processing budget before this request ran. Send the remaining requests in a smaller batch.`,
+  };
+}
+
+/** The failure recorded for items left when the client disconnected or the state reset mid-batch. */
+function abortedFailure(): HttpFailure {
+  return { status: 500, message: "The batch request was aborted before this request ran." };
 }
 
 function retrieveBatch(state: AiState, rawId: string): Response {
@@ -393,12 +470,9 @@ function staleStateError(): AiRequestError {
   );
 }
 
-function rethrowPrefixed(error: unknown, prefix: string): never {
-  if (error instanceof AiRequestError) {
-    const param = error.param === undefined ? prefix : `${prefix}.${error.param}`;
-    throw new AiRequestError(error.message, param, error.code, error.status);
-  }
-  throw error;
+function prefixedFailure(error: unknown, prefix: string): HttpFailure {
+  const failure = error instanceof AiRequestError ? failureOf(error) : internalFailure(error);
+  return { ...failure, param: failure.param === undefined ? prefix : `${prefix}.${failure.param}` };
 }
 
 function summaryOf(reply: Reply): string {
