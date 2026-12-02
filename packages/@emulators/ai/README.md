@@ -56,6 +56,8 @@ openai.chat("gpt-x");
 - `POST /v1/chat/completions` — Chat Completions, unary or streamed
 - `POST /v1/responses` — Responses, unary or streamed
 - `POST /v1/messages` — Anthropic Messages, unary or streamed
+- `POST /v1/messages/count_tokens` — Anthropic token count, the same input estimate `usage.input_tokens` reports
+- `POST /v1/messages/batches`, `GET /v1/messages/batches/{id}`, `GET /v1/messages/batches/{id}/results` — Anthropic Message Batches, answered immediately with the same rules as Messages
 - `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` — Gemini text, image, and speech output
 - `GET /v1/responses/{id}` — retrieve a stored response
 - `DELETE /v1/responses/{id}` — delete a stored response

@@ -818,7 +818,7 @@ describe("anthropic messages", () => {
   it("never repeats a request id across consecutive errors on the Messages path family", async () => {
     const ids: string[] = [];
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const response = await fetch(`${origin}/v1/messages/count_tokens`, { method: "POST" });
+      const response = await fetch(`${origin}/v1/messages/not_a_route`, { method: "POST" });
       expect(response.status).toBe(404);
       ids.push(response.headers.get("request-id") ?? "");
     }
@@ -827,7 +827,7 @@ describe("anthropic messages", () => {
   });
 
   it("gives a failed request and the next successful call different ids, matching their bodies", async () => {
-    const missing = await fetch(`${origin}/v1/messages/count_tokens`, { method: "POST" });
+    const missing = await fetch(`${origin}/v1/messages/not_a_route`, { method: "POST" });
     expect(missing.status).toBe(404);
     const missingBody = (await missing.json()) as { request_id: string };
     expect(missingBody.request_id).toBe(missing.headers.get("request-id"));
@@ -859,7 +859,7 @@ describe("anthropic messages", () => {
       status: number;
       type: string;
     }> = [
-      { method: "POST", path: "/v1/messages/count_tokens", status: 404, type: "not_found_error" },
+      { method: "POST", path: "/v1/messages/not_a_route", status: 404, type: "not_found_error" },
       { method: "GET", path: "/v1/messages", status: 404, type: "not_found_error" },
       { method: "DELETE", path: "/v1/messages", status: 404, type: "not_found_error" },
       { method: "POST", path: "/v1/messages/", status: 404, type: "not_found_error" },

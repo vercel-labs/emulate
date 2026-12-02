@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import { zstdDecompressSync } from "node:zlib";
 import type { AppEnv, Context, Hono, Store } from "@emulators/core";
 import type { Codec, CodecContext, Decoded } from "./codec.js";
+import { anthropicExtraRoute, handleAnthropicExtra } from "./anthropic-extra.js";
 import { messagesCodec } from "./codecs/anthropic-messages.js";
 import { gatewayCodec } from "./codecs/gateway.js";
 import { geminiCodec } from "./codecs/gemini.js";
@@ -42,7 +43,7 @@ import type { AIRequest, AiConfig, AiFormat, CallRecord, Delivery, HttpFailure, 
 
 /** The data paths the service answers; the native 404 and startup output name them. */
 export const SUPPORTED_DATA_PATHS =
-  "POST .../chat/completions, POST .../responses, POST .../messages, GET .../models, GET or DELETE .../responses/{id}, POST .../images/generations, POST .../images/edits, POST .../audio/speech, POST .../audio/transcriptions, POST .../audio/translations, POST /v1/text-to-speech/{voice_id}, POST /v1/speech-to-text, POST .../videos, GET .../videos, GET or DELETE .../videos/{id}, GET .../videos/{id}/content, POST .../videos/{id}/remix, POST .../videos/edits, POST .../videos/extensions, POST .../videos/generations, POST .../models/{model}:predictLongRunning, GET .../operations/{id}, GET .../files/{id}:download, POST .../models/{model}:fetchPredictOperation, POST .../decisions, POST .../systemone, POST .../alpha/decisions, POST .../models/{model}:generateContent, POST .../models/{model}:streamGenerateContent, POST .../language-model, POST .../image-model, POST .../speech-model, POST .../transcription-model, POST .../video-model, POST .../video-model/start, POST .../video-model/status, POST .../decision-model";
+  "POST .../chat/completions, POST .../responses, POST .../messages, POST .../messages/count_tokens, POST .../messages/batches, GET .../messages/batches/{id}, GET .../messages/batches/{id}/results, GET .../models, GET or DELETE .../responses/{id}, POST .../images/generations, POST .../images/edits, POST .../audio/speech, POST .../audio/transcriptions, POST .../audio/translations, POST /v1/text-to-speech/{voice_id}, POST /v1/speech-to-text, POST .../videos, GET .../videos, GET or DELETE .../videos/{id}, GET .../videos/{id}/content, POST .../videos/{id}/remix, POST .../videos/edits, POST .../videos/extensions, POST .../videos/generations, POST .../models/{model}:predictLongRunning, GET .../operations/{id}, GET .../files/{id}:download, POST .../models/{model}:fetchPredictOperation, POST .../decisions, POST .../systemone, POST .../alpha/decisions, POST .../models/{model}:generateContent, POST .../models/{model}:streamGenerateContent, POST .../language-model, POST .../image-model, POST .../speech-model, POST .../transcription-model, POST .../video-model, POST .../video-model/start, POST .../video-model/status, POST .../decision-model";
 
 const MEDIA_ROUTES: readonly MediaRoute[] = [
   ...imageRoutes,
@@ -259,6 +260,9 @@ async function handleRequest(c: Context<AppEnv>, store: Store, configured: URL |
     }
     if (method === "GET" && hasSuffix(path, "/models")) return listModels(c, state);
   }
+
+  const extra = anthropicExtraRoute(method, path);
+  if (extra) return handleAnthropicExtra(c, store, state, extra, path, url.origin);
 
   throw unsupportedPath(path);
 }

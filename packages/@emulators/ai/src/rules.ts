@@ -135,6 +135,40 @@ export function initialBudgets(config: AiConfig): RuleBudgets {
   return budgets;
 }
 
+/**
+ * The first in-budget match for a token count.
+ * An error rule is consumed, so a later create does not see that failure again.
+ * A reply rule is left untouched, so counting before create still gets the scripted reply.
+ */
+export function takeCountingError(
+  config: AiConfig,
+  budgets: RuleBudgets,
+  request: AIRequest,
+):
+  | { kind: "error"; failure: HttpFailure; matched: RuleSnapshot }
+  | { kind: "skipped" }
+  | { kind: "none"; exhausted: string[] } {
+  const exhausted: string[] = [];
+  const turn = request.task === undefined || request.task === "text" ? currentTurn(request) : mediaTurn(request);
+  for (const rule of config.rules) {
+    if (!matches(rule.match, request, turn)) continue;
+    const remaining = budgetOf(rule, budgets);
+    if (remaining !== null && remaining <= 0) {
+      exhausted.push(rule.id);
+      continue;
+    }
+    if (!rule.error) return { kind: "skipped" };
+    const next = remaining === null ? null : remaining - 1;
+    budgets.set(rule.id, next);
+    return {
+      kind: "error",
+      failure: rule.error,
+      matched: { id: rule.id, remaining: next, rule: structuredClone(rule) },
+    };
+  }
+  return { kind: "none", exhausted };
+}
+
 /** Pick the first rule whose conditions hold and whose budget is not used up, consuming one use atomically. */
 export function matchRule(config: AiConfig, budgets: RuleBudgets, request: AIRequest): RuleMatchResult {
   const exhausted: string[] = [];
