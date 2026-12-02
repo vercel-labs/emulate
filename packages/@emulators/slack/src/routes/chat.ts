@@ -40,6 +40,17 @@ export function chatRoutes(ctx: RouteContext): void {
       (ss().oauthApps.all().length === 1 ? ss().oauthApps.all()[0]?.app_id : undefined)
     );
   };
+  const messageBotId = (c: Context, authUserId: string) => {
+    const token = c.get("authToken");
+    const authToken = token ? ss().tokens.findOneBy("token", token) : undefined;
+    if (authToken?.token_type !== "bot") return undefined;
+    return (
+      authToken.bot_id ??
+      ss()
+        .bots.all()
+        .find((bot) => bot.user_id === authUserId)?.bot_id
+    );
+  };
   const getAuthSlackUser = (authUser: { login: string }) =>
     ss().users.findOneBy("user_id", authUser.login) ?? ss().users.findOneBy("name", authUser.login);
   const getAuthUserId = (authUser: { login: string }) => getAuthSlackUser(authUser)?.user_id ?? authUser.login;
@@ -184,13 +195,7 @@ export function chatRoutes(ctx: RouteContext): void {
     const ts = generateTs();
     const token = c.get("authToken");
     const authToken = token ? ss().tokens.findOneBy("token", token) : undefined;
-    const bot =
-      authToken?.token_type === "bot"
-        ? ss()
-            .bots.all()
-            .find((bot) => bot.bot_id === authToken.bot_id || bot.user_id === authUserId)
-        : undefined;
-    const botId = authToken?.token_type === "bot" ? (authToken.bot_id ?? bot?.bot_id) : undefined;
+    const botId = messageBotId(c, authUserId);
     const msg = ss().messages.insert({
       ts,
       interaction_app_id: messageAppId(c),
@@ -466,6 +471,8 @@ export function chatRoutes(ctx: RouteContext): void {
       scheduled_message_id: generateSlackId("Q"),
       channel_id: ch.channel_id,
       user: authUserId,
+      team: ch.team_id,
+      bot_id: messageBotId(c, authUserId),
       text: normalizedText.text,
       type: "delayed_message" as const,
       subtype: "bot_message" as const,

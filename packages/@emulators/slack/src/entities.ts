@@ -131,6 +131,7 @@ export interface SlackScheduledMessage extends Entity {
   scheduled_message_id: string;
   channel_id: string;
   user: string;
+  team?: string;
   text: string;
   type: "delayed_message";
   subtype: "bot_message";

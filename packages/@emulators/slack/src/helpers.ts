@@ -208,9 +208,9 @@ export function slackBotMessageFields(
             updated: Math.floor(Date.parse(bot.updated_at) / 1000),
             team_id: teamId,
             icons: {
-              image_36: bot.icons.image_48,
-              image_48: bot.icons.image_48,
-              image_72: bot.icons.image_48,
+              image_36: bot.icons.image_48 || "https://a.slack-edge.com/80588/img/plugins/app/bot_36.png",
+              image_48: bot.icons.image_48 || "https://a.slack-edge.com/80588/img/plugins/app/bot_48.png",
+              image_72: bot.icons.image_48 || "https://a.slack-edge.com/80588/img/plugins/app/service_72.png",
             },
           },
         }
@@ -301,6 +301,8 @@ export function formatSlackPermalink(baseUrl: string, channel: string, msg: Slac
 export function formatSlackScheduledMessage(msg: SlackScheduledMessage) {
   return {
     text: msg.text,
+    user: msg.user,
+    ...(msg.team ? { team: msg.team } : {}),
     type: msg.type,
     subtype: msg.subtype,
     ...(msg.username ? { username: msg.username } : {}),
