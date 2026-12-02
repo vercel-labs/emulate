@@ -142,9 +142,7 @@ describe("Stripe plugin", () => {
       const signature = headers["Stripe-Signature"];
       const match = signature.match(/^t=(\d+),v1=([a-f0-9]{64})$/);
       expect(match).not.toBeNull();
-      const expectedSignature = createHmac("sha256", "whsec_test")
-        .update(`${match![1]}.${raw}`)
-        .digest("hex");
+      const expectedSignature = createHmac("sha256", "whsec_test").update(`${match![1]}.${raw}`).digest("hex");
       expect(match![2]).toBe(expectedSignature);
 
       const delivery = webhooks.getDeliveries()[0]!;
