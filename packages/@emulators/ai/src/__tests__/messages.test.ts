@@ -1213,6 +1213,43 @@ describe("anthropic messages", () => {
       expect(second.content).toEqual([{ type: "text", text: answer }]);
     });
   });
+
+  it("accepts a system turn inside messages the way Claude Code sends it", async () => {
+    await setRules([
+      {
+        id: "list",
+        match: { textContains: "please list files" },
+        reply: [{ type: "text", text: "listed" }],
+      },
+    ]);
+
+    const response = await postMessages(
+      JSON.stringify({
+        model: "claude-sonnet-5-5",
+        max_tokens: 64,
+        system: "You are a coding agent.",
+        messages: [
+          { role: "user", content: "please list files" },
+          {
+            role: "system",
+            content: [{ type: "text", text: "# Environment\nPrimary working directory: /tmp/app" }],
+          },
+        ],
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ content: [{ type: "text", text: "listed" }] });
+    const call = await lastCall();
+    expect(call.messages).toEqual([
+      { role: "system", parts: [{ type: "text", text: "You are a coding agent." }] },
+      { role: "user", parts: [{ type: "text", text: "please list files" }] },
+      {
+        role: "system",
+        parts: [{ type: "text", text: "# Environment\nPrimary working directory: /tmp/app" }],
+      },
+    ]);
+  });
 });
 
 describe("Messages stream fault accounting", () => {
