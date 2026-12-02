@@ -20,6 +20,7 @@ import {
   assertRepoPermission,
   canAccessRepo,
   getActorUser,
+  hasRepoContentsWrite,
   isOrgMember,
   notFoundResponse,
   ownerLoginOf,
@@ -89,12 +90,23 @@ function nextRunNumber(gh: GitHubStore, workflowId: number, repoId: number): num
   return runs.reduce((m, r) => Math.max(m, r.run_number), 0) + 1;
 }
 
+// Actions names are case-insensitive on GitHub and are stored in their canonical uppercase form.
+function canonicalActionsName(name: string): string {
+  return name.toUpperCase();
+}
+
 function findRepoSecret(gh: GitHubStore, repoId: number, name: string): GitHubSecret | undefined {
-  return gh.secrets.all().find((s) => s.repo_id === repoId && s.org_id === null && s.name === name);
+  const canonical = canonicalActionsName(name);
+  return gh.secrets
+    .all()
+    .find((s) => s.repo_id === repoId && s.org_id === null && canonicalActionsName(s.name) === canonical);
 }
 
 function findOrgSecret(gh: GitHubStore, orgId: number, name: string): GitHubSecret | undefined {
-  return gh.secrets.all().find((s) => s.org_id === orgId && s.repo_id === null && s.name === name);
+  const canonical = canonicalActionsName(name);
+  return gh.secrets
+    .all()
+    .find((s) => s.org_id === orgId && s.repo_id === null && canonicalActionsName(s.name) === canonical);
 }
 
 function listRepoSecrets(gh: GitHubStore, repoId: number): GitHubSecret[] {
@@ -110,11 +122,17 @@ type VariableVisibility = "all" | "private" | "selected";
 const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function findRepoVariable(gh: GitHubStore, repoId: number, name: string): GitHubVariable | undefined {
-  return gh.variables.all().find((item) => item.repo_id === repoId && item.org_id === null && item.name === name);
+  const canonical = canonicalActionsName(name);
+  return gh.variables
+    .all()
+    .find((item) => item.repo_id === repoId && item.org_id === null && canonicalActionsName(item.name) === canonical);
 }
 
 function findOrgVariable(gh: GitHubStore, orgId: number, name: string): GitHubVariable | undefined {
-  return gh.variables.all().find((item) => item.org_id === orgId && item.repo_id === null && item.name === name);
+  const canonical = canonicalActionsName(name);
+  return gh.variables
+    .all()
+    .find((item) => item.org_id === orgId && item.repo_id === null && canonicalActionsName(item.name) === canonical);
 }
 
 function listRepoVariables(gh: GitHubStore, repoId: number): GitHubVariable[] {
@@ -169,6 +187,30 @@ function assertRepoVariableAccess(
   const user = getActorUser(gh, authUser);
   if (!user) throw unauthorized();
   if (!isRepoCollaborator(gh, user, repo)) throw forbidden();
+  // User tokens must hold write access (owner, org admin, or push/maintain/admin) for mutations. Read-only
+  // collaborators such as pull and triage keep read access only.
+  if (required === "write" && !hasRepoContentsWrite(gh, user, repo)) throw forbidden();
+}
+
+// Secrets require repository admin access for mutations, so a plain organization member or a read-only
+// collaborator cannot write them.
+function hasRepoAdminAccess(gh: GitHubStore, user: GitHubUser, repo: GitHubRepo): boolean {
+  if (repo.owner_type === "User" && repo.owner_id === user.id) return true;
+  if (repo.owner_type === "Organization" && orgRoleForUser(gh, repo.owner_id, user.id) === "admin") return true;
+  const collaborator = gh.collaborators.findBy("repo_id", repo.id).find((item) => item.user_id === user.id);
+  return collaborator?.permission === "admin" || collaborator?.permission === "maintain";
+}
+
+function assertRepoSecretWrite(gh: GitHubStore, authUser: AuthUser | undefined, repo: GitHubRepo) {
+  if (authUser?.installation) {
+    assertRepoAdmin(gh, authUser, repo);
+    return;
+  }
+  if (!authUser) throw unauthorized();
+  if (!canAccessRepo(gh, authUser, repo)) throw notFoundResponse();
+  const user = getActorUser(gh, authUser);
+  if (!user) throw unauthorized();
+  if (!hasRepoAdminAccess(gh, user, repo)) throw forbidden();
 }
 
 function assertOrgVariableAccess(
@@ -191,7 +233,7 @@ function parseVariableName(value: unknown): string {
   if (typeof value !== "string" || !VARIABLE_NAME.test(value) || value.toUpperCase().startsWith("GITHUB_")) {
     throw new ApiError(422, "Invalid variable name");
   }
-  return value;
+  return canonicalActionsName(value);
 }
 
 function parseVariableValue(value: unknown): string {
@@ -248,10 +290,12 @@ function formatOrgVariable(item: GitHubVariable, orgLogin: string, baseUrl: stri
   };
 }
 
-function orgVariableVisibleToRepo(item: GitHubVariable, repo: GitHubRepo): boolean {
+function orgVariableVisibleToRepo(gh: GitHubStore, org: GitHubOrg, item: GitHubVariable, repo: GitHubRepo): boolean {
   if (item.visibility === "all") return true;
   if (item.visibility === "private") return repo.private;
-  return item.selected_repository_ids.includes(repo.id);
+  if (!item.selected_repository_ids.includes(repo.id)) return false;
+  const selected = gh.repos.get(repo.id);
+  return selected?.owner_type === "Organization" && selected.owner_id === org.id;
 }
 
 function requireSelectedVisibility(item: GitHubVariable) {
@@ -874,7 +918,7 @@ export function actionsRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
     const repoName = c.req.param("repo")!;
     const repo = lookupRepo(gh, owner, repoName);
     if (!repo) throw notFoundResponse();
-    assertRepoAdmin(gh, c.get("authUser"), repo);
+    assertRepoSecretWrite(gh, c.get("authUser"), repo);
     await parseJsonBody(c);
     const name = c.req.param("secret_name")!;
     const existing = findRepoSecret(gh, repo.id, name);
@@ -885,7 +929,7 @@ export function actionsRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
     gh.secrets.insert({
       repo_id: repo.id,
       org_id: null,
-      name,
+      name: canonicalActionsName(name),
       visibility: "all",
     } as Omit<GitHubSecret, "id" | "created_at" | "updated_at">);
     return c.body(null, 201);
@@ -896,7 +940,7 @@ export function actionsRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
     const repoName = c.req.param("repo")!;
     const repo = lookupRepo(gh, owner, repoName);
     if (!repo) throw notFoundResponse();
-    assertRepoAdmin(gh, c.get("authUser"), repo);
+    assertRepoSecretWrite(gh, c.get("authUser"), repo);
     const name = c.req.param("secret_name")!;
     const s = findRepoSecret(gh, repo.id, name);
     if (!s) throw notFoundResponse();
@@ -951,7 +995,7 @@ export function actionsRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
     gh.secrets.insert({
       repo_id: null,
       org_id: org.id,
-      name,
+      name: canonicalActionsName(name),
       visibility: "all",
     } as Omit<GitHubSecret, "id" | "created_at" | "updated_at">);
     return c.body(null, 201);
@@ -977,7 +1021,7 @@ export function actionsRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
     const org = gh.orgs.get(repo.owner_id);
     if (!org) throw notFoundResponse();
     assertRepoVariableAccess(gh, c.get("authUser"), repo, "read");
-    const variables = listOrgVariables(gh, org.id).filter((item) => orgVariableVisibleToRepo(item, repo));
+    const variables = listOrgVariables(gh, org.id).filter((item) => orgVariableVisibleToRepo(gh, org, item, repo));
     const { page, per_page } = variablePage((name) => c.req.query(name));
     setLinkHeader(c, variables.length, page, per_page);
     return c.json({
@@ -1099,13 +1143,18 @@ export function actionsRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
   app.get("/orgs/:org/actions/variables/:name/repositories", (c) => {
     const org = getOrgByLogin(gh, c.req.param("org")!);
     if (!org) throw notFoundResponse();
-    assertOrgVariableAccess(gh, c.get("authUser"), org, "read");
+    const authUser = c.get("authUser");
+    assertOrgVariableAccess(gh, authUser, org, "read");
     const variable = findOrgVariable(gh, org.id, c.req.param("name")!);
     if (!variable) throw notFoundResponse();
     requireSelectedVisibility(variable);
+    // Only repositories the organization still owns and the caller can read are listed. A transferred
+    // repository keeps its ID in older selections, so it is filtered out rather than exposing its metadata.
     const repos = variable.selected_repository_ids
       .map((id) => gh.repos.get(id))
-      .filter((repo): repo is GitHubRepo => repo !== undefined);
+      .filter((repo): repo is GitHubRepo => repo !== undefined)
+      .filter((repo) => repo.owner_type === "Organization" && repo.owner_id === org.id)
+      .filter((repo) => canAccessRepo(gh, authUser, repo));
     const { page, per_page } = parsePagination(c);
     setLinkHeader(c, repos.length, page, per_page);
     return c.json({

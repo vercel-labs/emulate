@@ -4,16 +4,21 @@ import { Store } from "@emulators/core";
 import { WebhookDispatcher } from "@emulators/core";
 import { authMiddleware, createApiErrorHandler, createErrorHandler, type TokenMap } from "@emulators/core";
 import { githubPlugin, seedFromConfig } from "../index.js";
+import { getGitHubStore } from "../store.js";
 
 const base = "http://localhost:4000";
 
-function createTestApp() {
+function createTestApp(options: { strictScopes?: boolean } = {}) {
   const store = new Store();
   const webhooks = new WebhookDispatcher();
   const tokenMap: TokenMap = new Map([
     ["repro_token", { login: "octocat", id: 1, scopes: ["repo", "admin:org"] }],
     ["member-token", { login: "member", id: 2, scopes: ["repo"] }],
     ["outsider-token", { login: "outsider", id: 3, scopes: ["repo"] }],
+    ["puller-token", { login: "puller", id: 4, scopes: ["repo"] }],
+    ["triager-token", { login: "triager", id: 5, scopes: ["repo"] }],
+    ["writer-token", { login: "writer", id: 6, scopes: ["repo"] }],
+    ["adminuser-token", { login: "adminuser", id: 7, scopes: ["repo"] }],
   ]);
 
   const app = new Hono();
@@ -29,7 +34,16 @@ function createTestApp() {
   githubPlugin.register(app as any, store, webhooks, base, tokenMap);
   githubPlugin.seed?.(store, base);
   seedFromConfig(store, base, {
-    users: [{ login: "octocat" }, { login: "member" }, { login: "outsider" }],
+    strict_scopes: options.strictScopes ?? false,
+    users: [
+      { login: "octocat" },
+      { login: "member" },
+      { login: "outsider" },
+      { login: "puller" },
+      { login: "triager" },
+      { login: "writer" },
+      { login: "adminuser" },
+    ],
     orgs: [{ login: "my-org", members: [{ login: "octocat", role: "admin" }, { login: "member" }] }],
     repos: [
       { owner: "octocat", name: "hello-world" },
@@ -68,7 +82,7 @@ function createTestApp() {
     ],
   });
 
-  return { app, tokenMap };
+  return { app, tokenMap, store };
 }
 
 function authHeaders(token = "repro_token"): Record<string, string> {
@@ -365,5 +379,252 @@ describe("GitHub Actions variables", () => {
       body: JSON.stringify({ name: "ORG_APP_2", value: "no", visibility: "all" }),
     });
     expect(orgWriteDenied.status).toBe(403);
+  });
+
+  it("stores variable names in canonical uppercase and matches them case-insensitively", async () => {
+    const created = await app.request(`${base}/repos/octocat/hello-world/actions/variables`, {
+      method: "POST",
+      headers: jsonHeaders(),
+      body: JSON.stringify({ name: "my_var", value: "one" }),
+    });
+    expect(created.status).toBe(201);
+
+    const canonical = await app.request(`${base}/repos/octocat/hello-world/actions/variables/MY_VAR`, {
+      headers: authHeaders(),
+    });
+    expect(canonical.status).toBe(200);
+    expect(await canonical.json()).toMatchObject({ name: "MY_VAR", value: "one" });
+
+    const lowerCaseLookup = await app.request(`${base}/repos/octocat/hello-world/actions/variables/my_var`, {
+      headers: authHeaders(),
+    });
+    expect(lowerCaseLookup.status).toBe(200);
+    expect(await lowerCaseLookup.json()).toMatchObject({ name: "MY_VAR", value: "one" });
+
+    const listed = (await (
+      await app.request(`${base}/repos/octocat/hello-world/actions/variables`, { headers: authHeaders() })
+    ).json()) as { total_count: number; variables: Array<{ name: string }> };
+    expect(listed.total_count).toBe(1);
+    expect(listed.variables.map((item) => item.name)).toEqual(["MY_VAR"]);
+
+    const duplicate = await app.request(`${base}/repos/octocat/hello-world/actions/variables`, {
+      method: "POST",
+      headers: jsonHeaders(),
+      body: JSON.stringify({ name: "My_Var", value: "again" }),
+    });
+    expect(duplicate.status).toBe(409);
+
+    const patched = await app.request(`${base}/repos/octocat/hello-world/actions/variables/my_var`, {
+      method: "PATCH",
+      headers: jsonHeaders(),
+      body: JSON.stringify({ value: "two" }),
+    });
+    expect(patched.status).toBe(204);
+    expect(
+      await (
+        await app.request(`${base}/repos/octocat/hello-world/actions/variables/MY_VAR`, { headers: authHeaders() })
+      ).json(),
+    ).toMatchObject({ name: "MY_VAR", value: "two" });
+
+    const renamed = await app.request(`${base}/repos/octocat/hello-world/actions/variables/MY_VAR`, {
+      method: "PATCH",
+      headers: jsonHeaders(),
+      body: JSON.stringify({ name: "renamed_var" }),
+    });
+    expect(renamed.status).toBe(204);
+    expect(
+      await (
+        await app.request(`${base}/repos/octocat/hello-world/actions/variables/RENAMED_VAR`, {
+          headers: authHeaders(),
+        })
+      ).json(),
+    ).toMatchObject({ name: "RENAMED_VAR" });
+
+    const orgCreated = await app.request(`${base}/orgs/my-org/actions/variables`, {
+      method: "POST",
+      headers: jsonHeaders(),
+      body: JSON.stringify({ name: "org_var", value: "one", visibility: "all" }),
+    });
+    expect(orgCreated.status).toBe(201);
+    const orgGot = await app.request(`${base}/orgs/my-org/actions/variables/ORG_VAR`, { headers: authHeaders() });
+    expect(orgGot.status).toBe(200);
+    expect(await orgGot.json()).toMatchObject({ name: "ORG_VAR", value: "one" });
+    const orgDuplicate = await app.request(`${base}/orgs/my-org/actions/variables`, {
+      method: "POST",
+      headers: jsonHeaders(),
+      body: JSON.stringify({ name: "Org_Var", value: "again", visibility: "all" }),
+    });
+    expect(orgDuplicate.status).toBe(409);
+  });
+
+  for (const strictScopes of [false, true]) {
+    it(`keeps read-only collaborators out of repository Actions variables and secrets (strict_scopes: ${strictScopes})`, async () => {
+      const { app: strictApp } = createTestApp({ strictScopes });
+
+      for (const [username, permission] of [
+        ["puller", "pull"],
+        ["triager", "triage"],
+        ["writer", "push"],
+        ["adminuser", "admin"],
+      ] as const) {
+        const added = await strictApp.request(`${base}/repos/octocat/hello-world/collaborators/${username}`, {
+          method: "PUT",
+          headers: jsonHeaders(),
+          body: JSON.stringify({ permission }),
+        });
+        expect(added.status).toBe(201);
+      }
+
+      const seeded = await strictApp.request(`${base}/repos/octocat/hello-world/actions/variables`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ name: "BASE_VAR", value: "one" }),
+      });
+      expect(seeded.status).toBe(201);
+
+      for (const token of ["puller-token", "triager-token"]) {
+        const created = await strictApp.request(`${base}/repos/octocat/hello-world/actions/variables`, {
+          method: "POST",
+          headers: jsonHeaders(token),
+          body: JSON.stringify({ name: "DENIED_VAR", value: "no" }),
+        });
+        expect(created.status).toBe(403);
+
+        const patched = await strictApp.request(`${base}/repos/octocat/hello-world/actions/variables/BASE_VAR`, {
+          method: "PATCH",
+          headers: jsonHeaders(token),
+          body: JSON.stringify({ value: "no" }),
+        });
+        expect(patched.status).toBe(403);
+
+        const deleted = await strictApp.request(`${base}/repos/octocat/hello-world/actions/variables/BASE_VAR`, {
+          method: "DELETE",
+          headers: authHeaders(token),
+        });
+        expect(deleted.status).toBe(403);
+
+        const secret = await strictApp.request(`${base}/repos/octocat/hello-world/actions/secrets/DENIED_SECRET`, {
+          method: "PUT",
+          headers: jsonHeaders(token),
+          body: JSON.stringify({ encrypted_value: "x", key_id: "k" }),
+        });
+        expect(secret.status).toBe(403);
+
+        const secretDeleted = await strictApp.request(
+          `${base}/repos/octocat/hello-world/actions/secrets/DENIED_SECRET`,
+          { method: "DELETE", headers: authHeaders(token) },
+        );
+        expect(secretDeleted.status).toBe(403);
+      }
+
+      const readOnly = await strictApp.request(`${base}/repos/octocat/hello-world/actions/variables/BASE_VAR`, {
+        headers: authHeaders("puller-token"),
+      });
+      expect(readOnly.status).toBe(200);
+
+      for (const token of ["writer-token", "adminuser-token", "repro_token"]) {
+        const created = await strictApp.request(`${base}/repos/octocat/hello-world/actions/variables`, {
+          method: "POST",
+          headers: jsonHeaders(token),
+          body: JSON.stringify({ name: "ALLOWED_VAR", value: "yes" }),
+        });
+        expect(created.status).toBe(201);
+
+        const patched = await strictApp.request(`${base}/repos/octocat/hello-world/actions/variables/ALLOWED_VAR`, {
+          method: "PATCH",
+          headers: jsonHeaders(token),
+          body: JSON.stringify({ value: "still yes" }),
+        });
+        expect(patched.status).toBe(204);
+
+        const deleted = await strictApp.request(`${base}/repos/octocat/hello-world/actions/variables/ALLOWED_VAR`, {
+          method: "DELETE",
+          headers: authHeaders(token),
+        });
+        expect(deleted.status).toBe(204);
+      }
+
+      const adminSecret = await strictApp.request(`${base}/repos/octocat/hello-world/actions/secrets/ADMIN_SECRET`, {
+        method: "PUT",
+        headers: jsonHeaders("adminuser-token"),
+        body: JSON.stringify({ encrypted_value: "x", key_id: "k" }),
+      });
+      expect(adminSecret.status).toBe(201);
+      const adminSecretDelete = await strictApp.request(
+        `${base}/repos/octocat/hello-world/actions/secrets/ADMIN_SECRET`,
+        { method: "DELETE", headers: authHeaders("adminuser-token") },
+      );
+      expect(adminSecretDelete.status).toBe(204);
+
+      const memberSecret = await strictApp.request(`${base}/repos/my-org/org-repo/actions/secrets/MEMBER_SECRET`, {
+        method: "PUT",
+        headers: jsonHeaders("member-token"),
+        body: JSON.stringify({ encrypted_value: "x", key_id: "k" }),
+      });
+      expect(memberSecret.status).toBe(403);
+    });
+  }
+
+  it("drops transferred repositories from organization variable selections and listings", async () => {
+    const { app: transferApp, store } = createTestApp();
+
+    const privateRepo = (await (
+      await transferApp.request(`${base}/repos/my-org/private-repo`, { headers: authHeaders() })
+    ).json()) as { id: number };
+    const privateRepoId = privateRepo.id;
+
+    const created = await transferApp.request(`${base}/orgs/my-org/actions/variables`, {
+      method: "POST",
+      headers: jsonHeaders(),
+      body: JSON.stringify({
+        name: "CANARY",
+        value: "one",
+        visibility: "selected",
+        selected_repository_ids: [privateRepoId],
+      }),
+    });
+    expect(created.status).toBe(201);
+
+    const before = (await (
+      await transferApp.request(`${base}/orgs/my-org/actions/variables/CANARY/repositories`, {
+        headers: authHeaders(),
+      })
+    ).json()) as { total_count: number; repositories: Array<{ id: number }> };
+    expect(before.repositories.map((repo) => repo.id)).toEqual([privateRepoId]);
+
+    const transferred = await transferApp.request(`${base}/repos/my-org/private-repo/transfer`, {
+      method: "POST",
+      headers: jsonHeaders(),
+      body: JSON.stringify({ new_owner: "outsider" }),
+    });
+    expect(transferred.status).toBe(200);
+    expect(await transferred.json()).toMatchObject({ full_name: "outsider/private-repo", private: true });
+
+    const after = (await (
+      await transferApp.request(`${base}/orgs/my-org/actions/variables/CANARY/repositories`, {
+        headers: authHeaders(),
+      })
+    ).json()) as { total_count: number; repositories: Array<{ id: number }> };
+    expect(after.total_count).toBe(0);
+    expect(after.repositories).toEqual([]);
+
+    const gh = getGitHubStore(store);
+    const variable = gh.variables.findOneBy("name", "CANARY")!;
+    gh.variables.update(variable.id, { selected_repository_ids: [privateRepoId] });
+
+    const stale = (await (
+      await transferApp.request(`${base}/orgs/my-org/actions/variables/CANARY/repositories`, {
+        headers: authHeaders(),
+      })
+    ).json()) as { total_count: number; repositories: Array<{ id: number }> };
+    expect(stale.total_count).toBe(0);
+    expect(stale.repositories).toEqual([]);
+
+    const orgVariables = (await (
+      await transferApp.request(`${base}/repos/my-org/org-repo/actions/organization-variables`, {
+        headers: authHeaders(),
+      })
+    ).json()) as { total_count: number };
+    expect(orgVariables.total_count).toBe(0);
   });
 });
