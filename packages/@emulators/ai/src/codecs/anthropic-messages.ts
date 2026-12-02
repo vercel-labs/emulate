@@ -281,6 +281,8 @@ function decodeUserMessage(content: unknown, path: string): Message[] {
 function decodeMessage(raw: unknown, path: string): Message[] {
   if (!isRecord(raw)) fail("Expected a message object.", path);
   const role = raw.role;
+  // Claude Code sends instruction turns as role "system" inside messages, beside the top-level system field.
+  if (role === "system") return [{ role, parts: decodeContent(raw.content, `${path}.content`) }];
   if (role !== "user" && role !== "assistant") fail('Expected "user" or "assistant".', `${path}.role`);
   if (role === "assistant") return [{ role, parts: decodeContent(raw.content, `${path}.content`) }];
   return decodeUserMessage(raw.content, `${path}.content`);
