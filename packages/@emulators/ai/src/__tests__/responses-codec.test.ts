@@ -6,6 +6,7 @@ import { AiRequestError, defaultErrorType } from "../errors.js";
 import { parseConfig } from "../rules.js";
 import { resetAiState, STORED_RESPONSE_LIMIT } from "../state.js";
 import type { SseFrame } from "../sse.js";
+import { currentTurn } from "../turn.js";
 import type { FinishReason, Reply, ReplyEvent, Usage } from "../types.js";
 
 interface ResponseBody {
@@ -344,6 +345,113 @@ describe("responsesCodec.decode validation", () => {
       call_id: "call_order",
       arguments: '{"id":"ord_1"}',
     });
+  });
+
+  it("keeps a top-level function and a namespace member with the same name apart", () => {
+    const parameters = { type: "object", properties: { id: { type: "string" } } };
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-x",
+      input: "find it",
+      tools: [
+        { type: "function", name: "search", description: "Top-level search", parameters },
+        {
+          type: "namespace",
+          name: "crm",
+          description: "Tools in the crm namespace.",
+          tools: [{ type: "function", name: "search", description: "Search customers", parameters }],
+        },
+      ],
+    });
+
+    expect(decoded.request.tools.map((tool) => tool.name)).toEqual(["search", "crm.search"]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        { type: "tool_call", id: "call_top", name: "search", arguments: '{"id":"top"}' },
+        { type: "tool_call", id: "call_member", name: "crm.search", arguments: '{"id":"member"}' },
+      ],
+      "tool_calls",
+    ) as ResponseBody & { output: Array<Record<string, unknown>> };
+
+    expect(body.output[0]).toMatchObject({ type: "function_call", name: "search", call_id: "call_top" });
+    expect(body.output[0]).not.toHaveProperty("namespace");
+    expect(body.output[1]).toMatchObject({
+      type: "function_call",
+      name: "search",
+      namespace: "crm",
+      call_id: "call_member",
+    });
+  });
+
+  it("keeps members with the same name in two namespaces apart", () => {
+    const parameters = { type: "object", properties: { id: { type: "string" } } };
+    const namespace = (name: string) => ({
+      type: "namespace",
+      name,
+      description: `Tools in the ${name} namespace.`,
+      tools: [{ type: "function", name: "search", description: "Find records", parameters }],
+    });
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-x",
+      input: "find it",
+      tools: [namespace("crm"), namespace("billing")],
+    });
+
+    expect(decoded.request.tools.map((tool) => tool.name)).toEqual(["crm.search", "billing.search"]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        { type: "tool_call", id: "call_crm", name: "crm.search", arguments: "{}" },
+        { type: "tool_call", id: "call_billing", name: "billing.search", arguments: "{}" },
+        { type: "tool_call", id: "call_bare", name: "search", arguments: "{}" },
+      ],
+      "tool_calls",
+    ) as ResponseBody & {
+      tools: Array<{ name: string; tools: Array<{ name: string }> }>;
+      output: Array<Record<string, unknown>>;
+    };
+
+    expect(body.tools.map((tool) => [tool.name, tool.tools.map((member) => member.name)])).toEqual([
+      ["crm", ["search"]],
+      ["billing", ["search"]],
+    ]);
+    expect(body.output[0]).toMatchObject({ name: "search", namespace: "crm", call_id: "call_crm" });
+    expect(body.output[1]).toMatchObject({ name: "search", namespace: "billing", call_id: "call_billing" });
+    expect(body.output[2]).toMatchObject({ name: "search", namespace: "crm", call_id: "call_bare" });
+  });
+
+  it("resolves a qualified tool choice to the namespace member it names", () => {
+    const parameters = { type: "object", properties: { id: { type: "string" } } };
+    const { decoded } = decodedOf({
+      model: "gpt-x",
+      input: "find it",
+      tool_choice: { type: "function", name: "billing.search" },
+      tools: [
+        { type: "namespace", name: "crm", tools: [{ type: "function", name: "search", parameters }] },
+        { type: "namespace", name: "billing", tools: [{ type: "function", name: "search", parameters }] },
+      ],
+    });
+
+    expect(decoded.request.toolChoice).toEqual({ name: "billing.search" });
+    expect(currentTurn(decoded.request).forcedTool?.name).toBe("billing.search");
+  });
+
+  it("keeps the namespace on a replayed function call", () => {
+    const { decoded } = decodedOf({
+      model: "gpt-x",
+      input: [
+        { type: "function_call", call_id: "call_1", name: "search", namespace: "billing", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_1", output: "ok" },
+      ],
+    });
+
+    const parts = decoded.request.messages.flatMap((message) => message.parts);
+    expect(parts.find((part) => part.type === "tool_call")).toMatchObject({ name: "billing.search" });
+    expect(parts.find((part) => part.type === "tool_result")).toMatchObject({ name: "billing.search" });
   });
 
   it("validates text.verbosity", () => {
