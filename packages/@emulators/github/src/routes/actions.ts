@@ -1,3 +1,4 @@
+import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import type { RouteContext, AuthUser } from "@emulators/core";
 import { ApiError, forbidden, parseJsonBody, parsePagination, setLinkHeader, unauthorized } from "@emulators/core";
 import { getGitHubStore } from "../store.js";
@@ -92,6 +93,25 @@ function findRepoSecret(gh: GitHubStore, repoId: number, name: string): GitHubSe
 
 function findOrgSecret(gh: GitHubStore, orgId: number, name: string): GitHubSecret | undefined {
   return gh.secrets.all().find((s) => s.org_id === orgId && s.repo_id === null && s.name === name);
+}
+
+const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
+
+// Derived rather than random so a repository or organization keeps the same key across reset.
+function actionsSecretsPublicKey(scope: "repo" | "org", id: string): { key_id: string; key: string } {
+  const seed = createHash("sha256").update(`github.actions_secrets.${scope}.${id}`).digest();
+  const privateKey = createPrivateKey({
+    key: Buffer.concat([X25519_PKCS8_PREFIX, seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const jwk = createPublicKey(privateKey).export({ format: "jwk" });
+  if (typeof jwk.x !== "string") {
+    throw new Error("Failed to derive an Actions secrets public key");
+  }
+  const raw = Buffer.from(jwk.x, "base64url");
+  const keyId = createHash("sha256").update(raw).digest().readBigUInt64BE(0) % 10n ** 18n;
+  return { key_id: keyId.toString().padStart(18, "0"), key: raw.toString("base64") };
 }
 
 function listRepoSecrets(gh: GitHubStore, repoId: number): GitHubSecret[] {
@@ -672,6 +692,15 @@ export function actionsRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
     });
   });
 
+  app.get("/repos/:owner/:repo/actions/secrets/public-key", (c) => {
+    const owner = c.req.param("owner")!;
+    const repoName = c.req.param("repo")!;
+    const repo = lookupRepo(gh, owner, repoName);
+    if (!repo) throw notFoundResponse();
+    assertRepoPermission(gh, c.get("authUser"), repo, "secrets");
+    return c.json(actionsSecretsPublicKey("repo", repo.full_name));
+  });
+
   app.get("/repos/:owner/:repo/actions/secrets/:secret_name", (c) => {
     const owner = c.req.param("owner")!;
     const repoName = c.req.param("repo")!;
@@ -738,6 +767,14 @@ export function actionsRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
         updated_at: s.updated_at,
       })),
     });
+  });
+
+  app.get("/orgs/:org/actions/secrets/public-key", (c) => {
+    const orgLogin = c.req.param("org")!;
+    const org = getOrgByLogin(gh, orgLogin);
+    if (!org) throw notFoundResponse();
+    assertOrgAdmin(gh, c.get("authUser"), org);
+    return c.json(actionsSecretsPublicKey("org", org.login));
   });
 
   app.get("/orgs/:org/actions/secrets/:secret_name", (c) => {
