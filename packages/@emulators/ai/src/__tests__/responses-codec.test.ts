@@ -250,6 +250,102 @@ describe("responsesCodec.decode validation", () => {
     expect(error.param).toBe("background");
   });
 
+  it("accepts a Codex namespace tool and calls its nested function by name", () => {
+    const parameters = {
+      type: "object",
+      properties: { id: { type: "string" } },
+      required: ["id"],
+    };
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-x",
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] }],
+      tools: [
+        {
+          type: "function",
+          name: "lookup",
+          description: "Top-level lookup",
+          parameters: { type: "object", properties: { city: { type: "string" } } },
+          strict: false,
+        },
+        {
+          type: "namespace",
+          name: "mcp__vh",
+          description: "Tools in the mcp__vh namespace.",
+          tools: [
+            {
+              type: "function",
+              name: "lookup_order",
+              description: "Look up an order",
+              strict: false,
+              parameters,
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(decoded.request.tools).toEqual([
+      {
+        name: "lookup",
+        description: "Top-level lookup",
+        parameters: { type: "object", properties: { city: { type: "string" } } },
+      },
+      {
+        name: "lookup_order",
+        description: "Look up an order",
+        parameters,
+      },
+    ]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        { type: "tool_call", id: "call_top", name: "lookup", arguments: '{"city":"Paris"}' },
+        { type: "tool_call", id: "call_order", name: "lookup_order", arguments: '{"id":"ord_1"}' },
+      ],
+      "tool_calls",
+    ) as ResponseBody & { tools: unknown; output: Array<Record<string, unknown>> };
+
+    expect(body.tools).toEqual([
+      {
+        type: "function",
+        name: "lookup",
+        description: "Top-level lookup",
+        parameters: { type: "object", properties: { city: { type: "string" } } },
+        strict: false,
+      },
+      {
+        type: "namespace",
+        name: "mcp__vh",
+        description: "Tools in the mcp__vh namespace.",
+        tools: [
+          {
+            type: "function",
+            name: "lookup_order",
+            description: "Look up an order",
+            parameters,
+            strict: false,
+          },
+        ],
+      },
+    ]);
+    expect(body.output[0]).toMatchObject({
+      type: "function_call",
+      name: "lookup",
+      call_id: "call_top",
+      arguments: '{"city":"Paris"}',
+    });
+    expect(body.output[0]).not.toHaveProperty("namespace");
+    expect(body.output[1]).toMatchObject({
+      type: "function_call",
+      name: "lookup_order",
+      namespace: "mcp__vh",
+      call_id: "call_order",
+      arguments: '{"id":"ord_1"}',
+    });
+  });
+
   it("validates text.verbosity", () => {
     const error = decodeError({ ...baseBody, text: { verbosity: "loud" } });
     expect(error.message).toBe("Invalid value: 'loud'. Supported values are: 'low', 'medium', and 'high'.");
