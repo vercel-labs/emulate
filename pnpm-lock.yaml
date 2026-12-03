@@ -922,6 +922,12 @@ importers:
       '@emulators/core':
         specifier: workspace:*
         version: link:../core
+      graphql:
+        specifier: ^17.0.0
+        version: 17.0.0
+      openpgp:
+        specifier: ^6.3.2
+        version: 6.3.2
     devDependencies:
       tsc-ts:
         specifier: 0.1.3
@@ -10113,6 +10119,15 @@ packages:
       ws:
         optional: true
       zod:
+        optional: true
+
+  openpgp@6.3.2:
+    resolution: {integrity: sha512-wcZTzHz41LV8Y48zH/JlD1JT8YdNmpWOuMAjQ/podvvCwsjBEU37K3znJh4UQcj3hksE5z9TzvhbUbwzsGvlLQ==}
+    engines: {node: '>= 18.0.0'}
+    peerDependencies:
+      '@openpgp/web-stream-tools': ~0.3.0
+    peerDependenciesMeta:
+      '@openpgp/web-stream-tools':
         optional: true
 
   opentype.js@1.3.4:
@@ -22623,10 +22638,13 @@ snapshots:
       ws: 8.21.0
       zod: 4.6.7
 
+  openpgp@6.3.2: {}
+
   opentype.js@1.3.4:
     dependencies:
       string.prototype.codepointat: 0.2.1
       tiny-inflate: 1.0.3
+
 
   optionator@0.9.4:
     dependencies:

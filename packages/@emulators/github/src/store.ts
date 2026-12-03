@@ -1,6 +1,7 @@
 import { Store, type Collection } from "@emulators/core";
 import type {
   GitHubUser,
+  GitHubGpgKey,
   GitHubOrg,
   GitHubTeam,
   GitHubTeamMember,
@@ -13,6 +14,7 @@ import type {
   GitHubMilestone,
   GitHubComment,
   GitHubReview,
+  GitHubReaction,
   GitHubIssueEvent,
   GitHubBranch,
   GitHubBranchProtection,
@@ -32,6 +34,7 @@ import type {
   GitHubVariable,
   GitHubCheckRun,
   GitHubCheckSuite,
+  GitHubCommitStatus,
   GitHubOAuthApp,
   GitHubApp,
   GitHubAppInstallation,
@@ -41,6 +44,7 @@ import type {
 
 export interface GitHubStore {
   users: Collection<GitHubUser>;
+  gpgKeys: Collection<GitHubGpgKey>;
   orgs: Collection<GitHubOrg>;
   teams: Collection<GitHubTeam>;
   teamMembers: Collection<GitHubTeamMember>;
@@ -53,6 +57,7 @@ export interface GitHubStore {
   milestones: Collection<GitHubMilestone>;
   comments: Collection<GitHubComment>;
   reviews: Collection<GitHubReview>;
+  reactions: Collection<GitHubReaction>;
   issueEvents: Collection<GitHubIssueEvent>;
   branches: Collection<GitHubBranch>;
   branchProtections: Collection<GitHubBranchProtection>;
@@ -72,6 +77,7 @@ export interface GitHubStore {
   variables: Collection<GitHubVariable>;
   checkRuns: Collection<GitHubCheckRun>;
   checkSuites: Collection<GitHubCheckSuite>;
+  commitStatuses: Collection<GitHubCommitStatus>;
   oauthApps: Collection<GitHubOAuthApp>;
   apps: Collection<GitHubApp>;
   appInstallations: Collection<GitHubAppInstallation>;
@@ -82,6 +88,7 @@ export interface GitHubStore {
 export function getGitHubStore(store: Store): GitHubStore {
   return {
     users: store.collection<GitHubUser>("github.users", ["login"]),
+    gpgKeys: store.collection<GitHubGpgKey>("github.gpg_keys", ["user_id", "fingerprint"]),
     orgs: store.collection<GitHubOrg>("github.orgs", ["login"]),
     teams: store.collection<GitHubTeam>("github.teams", ["org_id", "slug"]),
     teamMembers: store.collection<GitHubTeamMember>("github.team_members", ["team_id", "user_id"]),
@@ -94,6 +101,7 @@ export function getGitHubStore(store: Store): GitHubStore {
     milestones: store.collection<GitHubMilestone>("github.milestones", ["repo_id", "number"]),
     comments: store.collection<GitHubComment>("github.comments", ["repo_id"]),
     reviews: store.collection<GitHubReview>("github.reviews", ["repo_id", "pull_number"]),
+    reactions: store.collection<GitHubReaction>("github.reactions", ["repo_id", "subject_id"]),
     issueEvents: store.collection<GitHubIssueEvent>("github.issue_events", ["repo_id", "issue_number"]),
     branches: store.collection<GitHubBranch>("github.branches", ["repo_id"]),
     branchProtections: store.collection<GitHubBranchProtection>("github.branch_protections", ["repo_id"]),
@@ -113,6 +121,7 @@ export function getGitHubStore(store: Store): GitHubStore {
     variables: store.collection<GitHubVariable>("github.variables", ["repo_id", "org_id", "name"]),
     checkRuns: store.collection<GitHubCheckRun>("github.check_runs", ["repo_id", "head_sha"]),
     checkSuites: store.collection<GitHubCheckSuite>("github.check_suites", ["repo_id", "head_sha"]),
+    commitStatuses: store.collection<GitHubCommitStatus>("github.commit_statuses", ["repo_id", "sha"]),
     oauthApps: store.collection<GitHubOAuthApp>("github.oauth_apps", ["client_id"]),
     apps: store.collection<GitHubApp>("github.apps", ["slug"]),
     appInstallations: store.collection<GitHubAppInstallation>("github.app_installations", [
