@@ -130,9 +130,13 @@ AI API coverage:
   In a project config with services, the seed goes under services.<name>.seed, not a top-level ai block.
   Docs: https://emulate.dev/docs/ai
 
-Microsoft OAuth coverage:
+Microsoft OAuth and Teams coverage:
   Refresh tokens are bound to the issuing client and require its client_id and client_secret, or client_secret_basic.
   Legacy refresh records without a stored client binding remain supported.
+  Microsoft Graph Teams covers teams, channels, members, channel messages and replies, chats, subscriptions, and inspector.
+  Bot Framework v3 covers /v3/conversations, activities, members, incoming webhooks, and /_microsoft/simulate/* endpoints.
+  Set microsoft.strict_scopes: true in seed config to enforce issued tokens and Microsoft Graph/Bot Framework scopes.
+  Set microsoft.allowed_callback_hosts to allow local or specific callback hosts for Graph /v1.0/subscriptions.
 
 Webhook signatures:
   Stripe webhook secrets produce a Stripe-Signature header for raw-body verification.

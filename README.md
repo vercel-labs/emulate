@@ -1545,19 +1545,34 @@ Sign in with Apple emulation with authorization code flow, PKCE support, RS256 I
 - `POST /auth/token` - token exchange (authorization code and refresh token grants)
 - `POST /auth/revoke` - token revocation
 
-## Microsoft Entra ID
+## Microsoft Entra ID and Teams
 
-Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, and OIDC discovery.
+Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Teams, and Bot Framework v3 emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, Teams channels/chats/messages, Graph change notifications, incoming webhooks, activity simulators, and an inspector UI.
+
+### OAuth and OIDC
 
 - `GET /.well-known/openid-configuration` - OIDC discovery document
 - `GET /:tenant/v2.0/.well-known/openid-configuration` - tenant-scoped OIDC discovery
-- `GET /discovery/v2.0/keys` - JSON Web Key Set (JWKS)
-- `GET /oauth2/v2.0/authorize` - authorization endpoint (shows user picker)
-- `POST /oauth2/v2.0/token` - token exchange (authorization code, refresh token, client credentials)
+- `GET /v1/.well-known/openidconfiguration` and `GET /botframework/v1/.well-known/openidconfiguration` - Bot Framework OpenID metadata
+- `GET /discovery/v2.0/keys` and `GET /v1/.well-known/keys` - JSON Web Key Set (JWKS)
+- `GET /oauth2/v2.0/authorize` and `GET /:tenant/oauth2/v2.0/authorize` - authorization endpoint (shows user picker)
+- `POST /oauth2/v2.0/token` and `POST /:tenant/oauth2/v2.0/token` - token exchange (authorization code, refresh token, client credentials)
 - `GET /oidc/userinfo` - OpenID Connect user info
-- `GET /v1.0/me` - Microsoft Graph user profile
+- `GET /v1.0/me`, `GET /v1.0/users`, `GET /v1.0/users/:id` - Microsoft Graph user profiles
 - `GET /oauth2/v2.0/logout` - end session / logout
 - `POST /oauth2/v2.0/revoke` - token revocation
+
+### Microsoft Teams Graph, Bot Framework, and Webhooks
+
+- `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST/PATCH /v1.0/teams` (`POST` returns `202` with `Location` operation polling), `.../operations/:operationId`, `.../members` - teams and memberships
+- `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`, `.../members` - channels and private/shared memberships
+- `GET/POST/PATCH /v1.0/teams/:teamId/channels/:channelId/messages`, `.../replies`, `.../replies/:replyId/softDelete`, `.../softDelete` - channel messages and thread replies (also accepts OData `('id')` paths)
+- `GET /v1.0/me/chats`, `GET/POST/PATCH /v1.0/chats`, `.../members`, `.../messages`, `.../softDelete` - 1:1 and group chats
+- `GET/POST/PATCH/DELETE /v1.0/subscriptions` - Graph change notifications with `validationToken` handshake
+- `POST /v3/conversations`, `POST/PUT/DELETE /v3/conversations/:id/activities/:activityId?`, `GET /v3/conversations/:id/members` - Bot Framework v3 Connector API
+- `POST /webhooks/teams/:webhookId` - channel incoming webhooks
+- `POST /_microsoft/simulate/message`, `POST /_microsoft/simulate/invoke`, `POST /_microsoft/simulate/reaction` - inbound Teams activity simulators
+- `GET /` - Microsoft Inspector UI
 
 Refresh token requests must include the `client_id` and `client_secret` of the client that received the token. Refresh tokens rotate after successful use. Legacy refresh records without a stored client binding remain supported.
 
@@ -1925,7 +1940,7 @@ packages/
     twilio/         # Twilio Messaging, Verify, Voice, webhooks
     ai/             # OpenAI Responses, Chat Completions, and Anthropic Messages
     apple/          # Apple Sign In / OIDC
-    microsoft/      # Microsoft Entra ID OAuth 2.0 / OIDC + Graph /me
+    microsoft/      # Microsoft Entra ID OAuth 2.0 / OIDC + Teams Graph & Bot Framework
     aws/            # AWS S3, SQS, IAM, STS
 apps/
   web/              # Documentation site (Next.js)
@@ -1957,6 +1972,6 @@ Tokens are configured in the seed config and map to users. Pass them as `Authori
 
 **Apple**: OIDC authorization code flow with RS256 ID tokens. On first auth per user/client pair, a `user` JSON blob is included.
 
-**Microsoft**: OIDC authorization code flow with PKCE support. Also supports client credentials grants. Microsoft Graph `/v1.0/me` available.
+**Microsoft**: OIDC authorization code flow with PKCE support, client credentials grants for OAuth clients and Teams bots, Microsoft Graph `/v1.0/me`, `/v1.0/users`, Teams channels/chats/messages/subscriptions, Bot Framework v3, incoming webhooks, and optional `microsoft.strict_scopes: true`.
 
 **AWS**: Bearer tokens or IAM access key credentials. Default key pair always seeded: `AKIAIOSFODNN7EXAMPLE` / `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`.

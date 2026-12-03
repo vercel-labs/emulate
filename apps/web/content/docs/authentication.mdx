@@ -88,7 +88,7 @@ On first authorization per user/client pair, a `user` JSON blob is included in t
 
 ## Microsoft Entra ID
 
-The Microsoft emulator supports OIDC discovery, authorization code flow, PKCE, and client credentials grants. It also provides a Microsoft Graph `/v1.0/me` endpoint.
+The Microsoft emulator supports OIDC discovery, authorization code flow, PKCE, and client credentials grants for OAuth clients and Teams bots. It also provides Microsoft Graph (`/v1.0/me`, `/v1.0/users`, Teams, channels, chats, messages, subscriptions) and Bot Framework v3 (`/v3/conversations`) endpoints, with optional `microsoft.strict_scopes: true` enforcement.
 
 ```bash
 curl http://localhost:4005/.well-known/openid-configuration

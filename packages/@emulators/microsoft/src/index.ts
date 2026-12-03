@@ -1,14 +1,88 @@
+import { randomUUID } from "crypto";
 import type { Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getMicrosoftStore } from "./store.js";
-import { generateOid, DEFAULT_TENANT_ID } from "./helpers.js";
+import {
+  DEFAULT_TENANT_ID,
+  generateChatId,
+  generateMessageId,
+  generateOid,
+  generateTeamsChannelId,
+  resolveChannelRef,
+  resolveTeamRef,
+  resolveUserRef,
+} from "./helpers.js";
+import { microsoftAuthMiddleware } from "./auth.js";
 import { oauthRoutes } from "./routes/oauth.js";
+import { teamsRoutes } from "./routes/teams.js";
+import { botFrameworkRoutes } from "./routes/botframework.js";
+import { inspectorRoutes } from "./routes/inspector.js";
 
 export { getMicrosoftStore, type MicrosoftStore } from "./store.js";
 export * from "./entities.js";
 
+export interface MicrosoftSeedTeam {
+  id?: string;
+  display_name: string;
+  description?: string;
+  visibility?: "public" | "private";
+  tenant_id?: string;
+  members?: Array<string | { email: string; roles?: string[] }>;
+  channels?: Array<{
+    id?: string;
+    display_name: string;
+    description?: string;
+    membership_type?: "standard" | "private" | "shared";
+    incoming_webhooks?: Array<{
+      id?: string;
+      name?: string;
+    }>;
+  }>;
+}
+
+export interface MicrosoftSeedChat {
+  id?: string;
+  chat_type?: "oneOnOne" | "group" | "meeting";
+  topic?: string;
+  members: string[];
+  messages?: Array<{
+    from?: string;
+    content: string;
+    content_type?: "text" | "html";
+  }>;
+}
+
+export interface MicrosoftSeedMessage {
+  team?: string;
+  channel?: string;
+  chat?: string;
+  from?: string;
+  subject?: string;
+  content: string;
+  content_type?: "text" | "html";
+  reply_to_id?: string;
+}
+
+export interface MicrosoftSeedBot {
+  app_id: string;
+  app_secret: string;
+  name: string;
+  messaging_endpoint?: string;
+  tenant_id?: string;
+}
+
+export interface MicrosoftSeedIncomingWebhook {
+  id?: string;
+  team?: string;
+  channel: string;
+  name?: string;
+}
+
 export interface MicrosoftSeedConfig {
+  strict_scopes?: boolean;
+  allowed_callback_hosts?: string[];
   users?: Array<{
+    oid?: string;
     email: string;
     name?: string;
     given_name?: string;
@@ -22,12 +96,21 @@ export interface MicrosoftSeedConfig {
     redirect_uris: string[];
     tenant_id?: string;
   }>;
+  teams?: MicrosoftSeedTeam[];
+  chats?: MicrosoftSeedChat[];
+  messages?: MicrosoftSeedMessage[];
+  bots?: MicrosoftSeedBot[];
+  incoming_webhooks?: MicrosoftSeedIncomingWebhook[];
 }
+
+const DEFAULT_TEAM_ID = "00000000-0000-4000-8000-000000000001";
+const DEFAULT_GENERAL_CHANNEL_ID = "19:general@thread.tacv2";
+const DEFAULT_RANDOM_CHANNEL_ID = "19:random@thread.tacv2";
 
 function seedDefaults(store: Store, _baseUrl: string): void {
   const ms = getMicrosoftStore(store);
 
-  ms.users.insert({
+  const defaultUser = ms.users.insert({
     oid: generateOid(),
     email: "testuser@outlook.com",
     name: "Test User",
@@ -37,10 +120,67 @@ function seedDefaults(store: Store, _baseUrl: string): void {
     tenant_id: DEFAULT_TENANT_ID,
     preferred_username: "testuser@outlook.com",
   });
+
+  ms.teams.insert({
+    team_id: DEFAULT_TEAM_ID,
+    display_name: "Engineering",
+    description: "Default engineering team",
+    visibility: "public",
+    tenant_id: DEFAULT_TENANT_ID,
+    is_archived: false,
+  });
+
+  ms.teamMembers.insert({
+    member_id: randomUUID(),
+    team_id: DEFAULT_TEAM_ID,
+    user_oid: defaultUser.oid,
+    display_name: defaultUser.name,
+    email: defaultUser.email,
+    roles: ["owner"],
+  });
+
+  ms.channels.insert({
+    channel_id: DEFAULT_GENERAL_CHANNEL_ID,
+    team_id: DEFAULT_TEAM_ID,
+    display_name: "General",
+    description: "General team channel",
+    membership_type: "standard",
+    is_archived: false,
+  });
+
+  ms.channels.insert({
+    channel_id: DEFAULT_RANDOM_CHANNEL_ID,
+    team_id: DEFAULT_TEAM_ID,
+    display_name: "Random",
+    description: "Random discussions",
+    membership_type: "standard",
+    is_archived: false,
+  });
+
+  ms.incomingWebhooks.insert({
+    webhook_id: "wh_default",
+    team_id: DEFAULT_TEAM_ID,
+    channel_id: DEFAULT_GENERAL_CHANNEL_ID,
+    name: "Default Incoming Webhook",
+    url: "/webhooks/teams/wh_default",
+  });
 }
 
+/** Seeds Microsoft users, OAuth clients, Teams, channels, chats, bots, and webhooks from config. */
 export function seedFromConfig(store: Store, _baseUrl: string, config: MicrosoftSeedConfig): void {
   const ms = getMicrosoftStore(store);
+  const now = new Date().toISOString();
+
+  if (config.strict_scopes !== undefined) {
+    store.setData("microsoft.strict_scopes", config.strict_scopes);
+  }
+
+  if (config.allowed_callback_hosts !== undefined) {
+    store.setData(
+      "microsoft.allowed_callback_hosts",
+      config.allowed_callback_hosts.map((h) => h.trim().toLowerCase()).filter(Boolean),
+    );
+  }
 
   if (config.users) {
     for (const u of config.users) {
@@ -49,7 +189,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
 
       const nameParts = (u.name ?? "").split(/\s+/);
       ms.users.insert({
-        oid: generateOid(),
+        oid: u.oid ?? generateOid(),
         email: u.email,
         name: u.name ?? u.email.split("@")[0],
         given_name: u.given_name ?? nameParts[0] ?? "",
@@ -74,13 +214,213 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
       });
     }
   }
+
+  if (config.bots) {
+    for (const bot of config.bots) {
+      if (ms.bots.findOneBy("app_id", bot.app_id)) continue;
+      ms.bots.insert({
+        app_id: bot.app_id,
+        app_secret: bot.app_secret,
+        bot_id: `28:${bot.app_id}`,
+        name: bot.name,
+        messaging_endpoint: bot.messaging_endpoint,
+        tenant_id: bot.tenant_id ?? DEFAULT_TENANT_ID,
+      });
+    }
+  }
+
+  if (config.teams) {
+    const allUsers = ms.users.all();
+    for (const t of config.teams) {
+      let team = t.id ? ms.teams.findOneBy("team_id", t.id) : resolveTeamRef(ms, t.display_name);
+      if (!team) {
+        const teamId = t.id ?? randomUUID();
+        team = ms.teams.insert({
+          team_id: teamId,
+          display_name: t.display_name,
+          description: t.description ?? "",
+          visibility: t.visibility ?? "public",
+          tenant_id: t.tenant_id ?? DEFAULT_TENANT_ID,
+          is_archived: false,
+        });
+      }
+
+      const memberSpecs =
+        t.members && t.members.length > 0
+          ? t.members
+          : allUsers.map((u, i) => ({ email: u.email, roles: i === 0 ? ["owner"] : [] }));
+      for (const spec of memberSpecs) {
+        const ref = typeof spec === "string" ? spec : spec.email;
+        const roles = typeof spec === "string" ? [] : (spec.roles ?? []);
+        const user = resolveUserRef(ms, ref);
+        if (!user) continue;
+        const already = ms.teamMembers.findBy("team_id", team.team_id).some((m) => m.user_oid === user.oid);
+        if (!already) {
+          ms.teamMembers.insert({
+            member_id: randomUUID(),
+            team_id: team.team_id,
+            user_oid: user.oid,
+            display_name: user.name,
+            email: user.email,
+            roles,
+          });
+        }
+      }
+
+      const channelSpecs =
+        t.channels && t.channels.length > 0
+          ? t.channels
+          : [{ display_name: "General", description: "General channel" }];
+      for (const ch of channelSpecs) {
+        let channel = ch.id
+          ? ms.channels.findOneBy("channel_id", ch.id)
+          : resolveChannelRef(ms, ch.display_name, team.team_id);
+        if (!channel) {
+          channel = ms.channels.insert({
+            channel_id: ch.id ?? generateTeamsChannelId(),
+            team_id: team.team_id,
+            display_name: ch.display_name,
+            description: ch.description ?? "",
+            membership_type: ch.membership_type ?? "standard",
+            is_archived: false,
+          });
+        }
+        if (ch.incoming_webhooks) {
+          for (const wh of ch.incoming_webhooks) {
+            const webhookId = wh.id ?? `wh_${randomUUID().slice(0, 8)}`;
+            if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) continue;
+            ms.incomingWebhooks.insert({
+              webhook_id: webhookId,
+              team_id: team.team_id,
+              channel_id: channel.channel_id,
+              name: wh.name ?? `${channel.display_name} Webhook`,
+              url: `/webhooks/teams/${webhookId}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (config.chats) {
+    for (const ch of config.chats) {
+      const resolved = ch.members
+        .map((ref) => resolveUserRef(ms, ref))
+        .filter((u): u is NonNullable<typeof u> => Boolean(u));
+      if (resolved.length === 0) continue;
+      const chatType = ch.chat_type ?? (resolved.length === 2 ? "oneOnOne" : "group");
+      const chatId =
+        ch.id ??
+        generateChatId(
+          chatType,
+          resolved.map((u) => u.oid),
+        );
+      if (ms.chats.findOneBy("chat_id", chatId)) continue;
+      ms.chats.insert({
+        chat_id: chatId,
+        chat_type: chatType,
+        topic: chatType === "oneOnOne" ? null : (ch.topic ?? null),
+        tenant_id: resolved[0]!.tenant_id,
+        last_updated_at: now,
+      });
+      for (const user of resolved) {
+        ms.chatMembers.insert({
+          member_id: randomUUID(),
+          chat_id: chatId,
+          user_oid: user.oid,
+          display_name: user.name,
+          email: user.email,
+          roles: ["owner"],
+        });
+      }
+      if (ch.messages) {
+        for (const msg of ch.messages) {
+          const sender = (msg.from ? resolveUserRef(ms, msg.from) : undefined) ?? resolved[0]!;
+          const messageId = generateMessageId();
+          ms.messages.insert({
+            message_id: messageId,
+            scope_type: "chat",
+            chat_id: chatId,
+            reply_to_id: null,
+            message_type: "message",
+            subject: null,
+            body: { contentType: msg.content_type ?? "text", content: msg.content },
+            from_user_oid: sender.oid,
+            from_display_name: sender.name,
+            attachments: [],
+            mentions: [],
+            reactions: [],
+            deleted: false,
+            last_modified_at: null,
+            last_edited_at: null,
+            etag: `"${messageId}"`,
+          });
+        }
+      }
+    }
+  }
+
+  if (config.incoming_webhooks) {
+    const defaultTeam = ms.teams.all()[0];
+    for (const wh of config.incoming_webhooks) {
+      const team = wh.team ? resolveTeamRef(ms, wh.team) : defaultTeam;
+      const channel = resolveChannelRef(ms, wh.channel, team?.team_id);
+      if (!channel) continue;
+      const webhookId = wh.id ?? `wh_${randomUUID().slice(0, 8)}`;
+      if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) continue;
+      ms.incomingWebhooks.insert({
+        webhook_id: webhookId,
+        team_id: channel.team_id,
+        channel_id: channel.channel_id,
+        name: wh.name ?? `${channel.display_name} Webhook`,
+        url: `/webhooks/teams/${webhookId}`,
+      });
+    }
+  }
+
+  if (config.messages) {
+    const defaultTeam = ms.teams.all()[0];
+    const defaultUser = ms.users.all()[0];
+    for (const msg of config.messages) {
+      const sender = (msg.from ? resolveUserRef(ms, msg.from) : undefined) ?? defaultUser;
+      const team = msg.team ? resolveTeamRef(ms, msg.team) : defaultTeam;
+      const channel = msg.channel ? resolveChannelRef(ms, msg.channel, team?.team_id) : undefined;
+      const chat = msg.chat ? ms.chats.findOneBy("chat_id", msg.chat) : undefined;
+      if (!channel && !chat) continue;
+      const messageId = generateMessageId();
+      ms.messages.insert({
+        message_id: messageId,
+        scope_type: channel ? "channel" : "chat",
+        team_id: channel?.team_id,
+        channel_id: channel?.channel_id,
+        chat_id: chat?.chat_id,
+        reply_to_id: msg.reply_to_id ?? null,
+        message_type: "message",
+        subject: msg.subject ?? null,
+        body: { contentType: msg.content_type ?? "text", content: msg.content },
+        from_user_oid: sender?.oid,
+        from_display_name: sender?.name ?? "System",
+        attachments: [],
+        mentions: [],
+        reactions: [],
+        deleted: false,
+        last_modified_at: null,
+        last_edited_at: null,
+        etag: `"${messageId}"`,
+      });
+    }
+  }
 }
 
 export const microsoftPlugin: ServicePlugin = {
   name: "microsoft",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
+    app.use("*", microsoftAuthMiddleware(app, store));
     oauthRoutes(ctx);
+    teamsRoutes(ctx);
+    botFrameworkRoutes(ctx);
+    inspectorRoutes(ctx);
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);
