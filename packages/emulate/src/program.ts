@@ -26,6 +26,8 @@ Framework adapters:
 
 MCP:
   Run 'npx emulate mcp' for stdio tools backed by CLI commands.
+  Supports protocol 2026-07-28 and legacy versions. Stop runs immediately,
+  list runs alongside a pending start, and other commands queue in order.
 
 Networking:
   Built-in and custom listeners bind to 127.0.0.1 by default.
