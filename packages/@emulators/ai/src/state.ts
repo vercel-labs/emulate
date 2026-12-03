@@ -1,5 +1,6 @@
 import type { Store } from "@emulators/core";
 import { initialBudgets, parseConfig, type RuleBudgets } from "./rules.js";
+import type { StoredMessageBatch } from "./anthropic-extra.js";
 import type { VideoJob } from "./media/jobs.js";
 import type { AiConfig, CallRecord, Delivery, StoredResponse } from "./types.js";
 
@@ -21,6 +22,7 @@ export interface AiState {
   calls: CallRecord[];
   responses: Map<string, StoredResponse>;
   jobs: Map<string, VideoJob>;
+  batches: Map<string, StoredMessageBatch>;
   seenModels: Set<string>;
   nextId: number;
 }
@@ -44,6 +46,7 @@ const CALL_SEQ_KEY = "ai.state.callSeq";
 const CALLS_KEY = "ai.state.calls";
 const RESPONSES_KEY = "ai.state.responses";
 const JOBS_KEY = "ai.state.jobs";
+const BATCHES_KEY = "ai.state.batches";
 const SEEN_MODELS_KEY = "ai.state.seenModels";
 const NEXT_ID_KEY = "ai.state.nextId";
 const SEED_KEY = "ai.seed";
@@ -151,6 +154,14 @@ class StoreBackedAiState implements AiState {
     this.store.setData(JOBS_KEY, value);
   }
 
+  get batches(): Map<string, StoredMessageBatch> {
+    return this.read(BATCHES_KEY, () => new Map<string, StoredMessageBatch>());
+  }
+
+  set batches(value: Map<string, StoredMessageBatch>) {
+    this.store.setData(BATCHES_KEY, value);
+  }
+
   get seenModels(): Set<string> {
     return this.read(SEEN_MODELS_KEY, () => new Set<string>());
   }
@@ -202,7 +213,7 @@ export function setAiConfig(state: AiState, config: AiConfig): void {
 }
 
 /**
- * Resets an instance's rules, budgets, variant positions, ids, call record, stored responses, and video jobs.
+ * Resets an instance's rules, budgets, variant positions, ids, call record, stored responses, video jobs, and message batches.
  * Aborts any stream still running under the previous generation.
  */
 export function resetAiState(store: Store, config: AiConfig): AiState {
@@ -216,6 +227,7 @@ export function resetAiState(store: Store, config: AiConfig): AiState {
   state.calls = [];
   state.responses.clear();
   state.jobs.clear();
+  state.batches.clear();
   state.seenModels.clear();
   state.nextId = 1;
   return state;
