@@ -70,15 +70,37 @@ export function escapeXml(str: string): string {
 
 const XML_ENTITIES: Record<string, string> = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
 
+// Decoders raise this for XML they cannot accept, and handlers answer 400
+// MalformedXML instead of letting a RangeError surface as a 500.
+export class MalformedXmlError extends Error {
+  constructor(message = "Malformed XML") {
+    super(message);
+    this.name = "MalformedXmlError";
+  }
+}
+
+// XML 1.0 allows code points up to U+10FFFF except NUL and the surrogate range.
+// Every other numeric reference makes the document ill-formed, not the text.
+function decodeCharacterReference(ref: string): string {
+  const hex = ref.startsWith("#x");
+  const code = Number.parseInt(ref.slice(hex ? 2 : 1), hex ? 16 : 10);
+  if (!Number.isInteger(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+    throw new MalformedXmlError(`Invalid XML character reference &${ref};`);
+  }
+  return String.fromCodePoint(code);
+}
+
 // Decodes one pass of XML character and entity references. Numeric references are
 // decoded to their code point, so `&#38;lt;` becomes the literal text `&lt;` rather
-// than `<`.
+// than `<`. A bare `&` or a reference this decoder does not understand is rejected,
+// because XML requires every `&` to start a valid reference.
 export function unescapeXml(str: string): string {
-  return str.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g, (_, ref: string) => {
-    if (ref.startsWith("#x")) return String.fromCodePoint(parseInt(ref.slice(2), 16));
-    if (ref.startsWith("#")) return String.fromCodePoint(parseInt(ref.slice(1), 10));
-    return XML_ENTITIES[ref];
-  });
+  if (/&(?!(?:#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);)/.test(str)) {
+    throw new MalformedXmlError("Invalid XML character reference");
+  }
+  return str.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g, (_, ref: string) =>
+    ref.startsWith("#") ? decodeCharacterReference(ref) : XML_ENTITIES[ref],
+  );
 }
 
 export function parseQueryString(body: string): Record<string, string> {

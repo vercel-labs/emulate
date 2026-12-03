@@ -2,7 +2,15 @@ import type { Context } from "@emulators/core";
 import type { AppEnv, RouteContext } from "@emulators/core";
 import type { S3Object } from "../entities.js";
 import { getAwsStore } from "../store.js";
-import { awsXmlResponse, awsErrorXml, decodeS3ObjectBody, md5, escapeXml, unescapeXml } from "../helpers.js";
+import {
+  awsXmlResponse,
+  awsErrorXml,
+  decodeS3ObjectBody,
+  md5,
+  escapeXml,
+  unescapeXml,
+  MalformedXmlError,
+} from "../helpers.js";
 
 // Handlers are reused across multiple routes (root paths + legacy `/s3/` aliases,
 // with and without trailing slashes). Parameterizing on the bucket/key path pattern
@@ -15,6 +23,7 @@ type S3ObjectContext = Context<AppEnv, "/:bucket/:key">;
 // bodies keep the same sandbox headers the shared `c.file()` helper adds.
 const RENDERS_AS_PAGE = /html|xml|xsl|rdf|svg/i;
 const PRECONDITION_FAILED = "At least one of the pre-conditions you specified did not hold";
+const MALFORMED_XML = "The XML you provided was not well-formed or did not validate against our published schema.";
 
 // S3 lists keys in ascending UTF-8 byte order, which differs from locale-aware
 // collation (localeCompare puts "a" before "B").
@@ -22,23 +31,32 @@ function compareKeys(a: string, b: string): number {
   return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 }
 
-// Parses a comma-separated entity-tag list. The emulator issues strong MD5 ETags,
-// so a `W/` prefix is still compared against the stored value.
-function parseETagList(header: string): string[] {
-  return header
+// Parses a comma-separated entity-tag list. Tags may be quoted or bare, because
+// clients send a bare MD5 in DeleteObjects and in some conditional headers.
+// Only an unquoted `*` that makes up the whole value is the wildcard; `"*"` is a
+// literal opaque tag that matches nothing but an ETag of `*`.
+type EntityTag = { weak: boolean; opaque: string };
+
+function parseETagList(value: string): EntityTag[] {
+  return value
     .split(",")
-    .map((tag) =>
-      tag
-        .trim()
-        .replace(/^W\//i, "")
-        .replace(/^"(.*)"$/, "$1"),
-    )
-    .filter((tag) => tag.length > 0);
+    .map((tag) => tag.trim())
+    .filter((tag) => tag.length > 0)
+    .map((tag) => {
+      const weak = /^W\//i.test(tag);
+      const withoutPrefix = weak ? tag.slice(2).trim() : tag;
+      const quoted = /^"(.*)"$/.exec(withoutPrefix);
+      return { weak, opaque: quoted ? quoted[1] : withoutPrefix };
+    })
+    .filter((tag) => tag.opaque.length > 0);
 }
 
-function etagMatches(header: string, etag: string): boolean {
-  const tags = parseETagList(header);
-  return tags.includes("*") || tags.includes(etag);
+// RFC 9110 §13.1: If-Match uses the strong comparison (a weak tag never matches),
+// while If-None-Match uses the weak comparison (a weak tag matches its strong form).
+function etagMatches(value: string, etag: string, comparison: "strong" | "weak"): boolean {
+  const trimmed = value.trim();
+  if (trimmed === "*") return true;
+  return parseETagList(trimmed).some((tag) => (comparison === "strong" && tag.weak ? false : tag.opaque === etag));
 }
 
 // Write conditions for PutObject and CopyObject. If-Match on a missing key reports
@@ -49,13 +67,13 @@ function failedWritePrecondition(c: Context<AppEnv>, existing: S3Object | undefi
     if (!existing) {
       return awsErrorXml(c, "NoSuchKey", "The specified key does not exist.", 404);
     }
-    if (!etagMatches(ifMatch, existing.etag)) {
+    if (!etagMatches(ifMatch, existing.etag, "strong")) {
       return awsErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
     }
   }
 
   const ifNoneMatch = c.req.header("If-None-Match");
-  if (ifNoneMatch !== undefined && existing && etagMatches(ifNoneMatch, existing.etag)) {
+  if (ifNoneMatch !== undefined && existing && etagMatches(ifNoneMatch, existing.etag, "weak")) {
     return awsErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
   }
   return undefined;
@@ -78,7 +96,7 @@ function evaluateReadConditions(c: Context<AppEnv>, obj: S3Object, prefix: strin
 
   const ifMatch = header("if-match");
   if (ifMatch !== undefined) {
-    if (!etagMatches(ifMatch, obj.etag)) return "failed";
+    if (!etagMatches(ifMatch, obj.etag, "strong")) return "failed";
   } else {
     const unmodifiedSince = parseHttpDate(header("if-unmodified-since"));
     if (unmodifiedSince !== undefined && modified > unmodifiedSince) return "failed";
@@ -86,7 +104,7 @@ function evaluateReadConditions(c: Context<AppEnv>, obj: S3Object, prefix: strin
 
   const ifNoneMatch = header("if-none-match");
   if (ifNoneMatch !== undefined) {
-    return etagMatches(ifNoneMatch, obj.etag) ? "not-modified" : "pass";
+    return etagMatches(ifNoneMatch, obj.etag, "weak") ? "not-modified" : "pass";
   }
 
   const modifiedSince = parseHttpDate(header("if-modified-since"));
@@ -117,6 +135,120 @@ function parseRange(header: string | undefined, total: number): ByteRange | "uns
 
 function writeObjectBody(body: Uint8Array): Pick<S3Object, "body_base64" | "body"> {
   return { body_base64: Buffer.from(body).toString("base64"), body: undefined };
+}
+
+// --- Minimal XML reader for the DeleteObjects request body ---
+
+type XmlElement = { name: string; text: string; children: XmlElement[] };
+
+type DeleteObjectsEntry = { key: string; etag?: string };
+type DeleteObjectsRequest = { entries: DeleteObjectsEntry[]; quiet: boolean };
+
+// An opening tag without nested angle brackets, with optional attributes and a
+// self-closing slash. Attribute values are irrelevant here, only their presence is.
+const XML_OPEN_TAG = /^<([A-Za-z_][\w.:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/;
+
+// Parses one XML document into a shallow element tree. CDATA sections are kept as
+// literal text, comments are dropped, and every other markup declaration (DOCTYPE,
+// ENTITY, ...) is rejected so a body cannot smuggle a DTD through. Unbalanced or
+// unparseable markup throws MalformedXmlError, which the handler answers with 400.
+function parseXmlDocument(source: string): XmlElement {
+  const stack: XmlElement[] = [];
+  let root: XmlElement | undefined;
+  let offset = 0;
+
+  const appendText = (text: string, literal: boolean) => {
+    if (text.length === 0) return;
+    const parent = stack[stack.length - 1];
+    if (!parent) {
+      if (text.trim().length > 0) throw new MalformedXmlError("Text outside the root element");
+      return;
+    }
+    // Character references inside ordinary text are decoded exactly once; CDATA
+    // content is already literal and must not be unescaped.
+    parent.text += literal ? text : unescapeXml(text);
+  };
+
+  while (offset < source.length) {
+    if (source[offset] !== "<") {
+      const nextTag = source.indexOf("<", offset);
+      const stop = nextTag === -1 ? source.length : nextTag;
+      appendText(source.slice(offset, stop), false);
+      offset = stop;
+      continue;
+    }
+
+    if (source.startsWith("<![CDATA[", offset)) {
+      const end = source.indexOf("]]>", offset + 9);
+      if (end === -1) throw new MalformedXmlError("Unterminated CDATA section");
+      appendText(source.slice(offset + 9, end), true);
+      offset = end + 3;
+      continue;
+    }
+
+    if (source.startsWith("<!--", offset)) {
+      const end = source.indexOf("-->", offset + 4);
+      if (end === -1) throw new MalformedXmlError("Unterminated comment");
+      offset = end + 3;
+      continue;
+    }
+
+    if (source.startsWith("<?", offset)) {
+      const end = source.indexOf("?>", offset + 2);
+      if (end === -1) throw new MalformedXmlError("Unterminated processing instruction");
+      offset = end + 2;
+      continue;
+    }
+
+    if (source.startsWith("<!", offset)) {
+      throw new MalformedXmlError("Unsupported markup declaration");
+    }
+
+    if (source.startsWith("</", offset)) {
+      const end = source.indexOf(">", offset + 2);
+      if (end === -1) throw new MalformedXmlError("Unterminated closing tag");
+      const name = source.slice(offset + 2, end).trim();
+      const open = stack.pop();
+      if (open?.name !== name) throw new MalformedXmlError("Mismatched closing tag");
+      offset = end + 1;
+      continue;
+    }
+
+    const tag = XML_OPEN_TAG.exec(source.slice(offset));
+    if (!tag) throw new MalformedXmlError("Unterminated opening tag");
+    const element: XmlElement = { name: tag[1], text: "", children: [] };
+    const parent = stack[stack.length - 1];
+    if (parent) {
+      parent.children.push(element);
+    } else if (root) {
+      throw new MalformedXmlError("Multiple root elements");
+    } else {
+      root = element;
+    }
+    offset += tag[0].length;
+    if (tag[3] !== "/") stack.push(element);
+  }
+
+  if (!root || stack.length > 0) throw new MalformedXmlError("Unbalanced elements");
+  return root;
+}
+
+function parseDeleteObjectsRequest(source: string): DeleteObjectsRequest {
+  const root = parseXmlDocument(source);
+  if (root.name !== "Delete") throw new MalformedXmlError("Missing Delete root element");
+
+  const entries: DeleteObjectsEntry[] = [];
+  for (const child of root.children) {
+    if (child.name !== "Object") continue;
+    const key = child.children.find((element) => element.name === "Key");
+    if (!key || key.children.length > 0) throw new MalformedXmlError("An Object is missing a valid Key");
+    const etag = child.children.find((element) => element.name === "ETag");
+    if (etag && etag.children.length > 0) throw new MalformedXmlError("An ETag contains nested elements");
+    entries.push({ key: key.text, etag: etag?.text });
+  }
+
+  const quiet = root.children.some((element) => element.name === "Quiet" && /^(true|1)$/i.test(element.text.trim()));
+  return { entries, quiet };
 }
 
 export function s3Routes(ctx: RouteContext): void {
@@ -276,8 +408,9 @@ ${prefixesXml}
   };
 
   // DeleteObjects (POST /:bucket?delete). The request body is a small XML document and
-  // the emulator has no XML parser dependency, so keys and ETags are read with
-  // targeted patterns and each character reference is decoded exactly once.
+  // the emulator has no XML parser dependency, so this reader accepts the subset S3
+  // sends (a <Delete> root with <Object> children, CDATA, comments) and rejects
+  // everything else as MalformedXML instead of guessing at the bytes.
   const handleDeleteObjects = async (c: S3BucketContext) => {
     const bucketName = c.req.param("bucket");
     const bucket = aws().s3Buckets.findOneBy("bucket_name", bucketName);
@@ -286,23 +419,21 @@ ${prefixesXml}
     }
 
     const xml = await c.req.text();
-    const entries = [...xml.matchAll(/<Object>([\s\S]*?)<\/Object>/g)].map((match) => {
-      const etagElement = /<ETag\s*\/>|<ETag>([\s\S]*?)<\/ETag>/.exec(match[1]);
-      return {
-        key: unescapeXml(/<Key>([\s\S]*?)<\/Key>/.exec(match[1])?.[1] ?? ""),
-        etag: etagElement ? unescapeXml(etagElement[1] ?? "") : undefined,
-      };
-    });
-    if (entries.length === 0 || entries.length > 1000) {
-      return awsErrorXml(
-        c,
-        "MalformedXML",
-        "The XML you provided was not well-formed or did not validate against our published schema.",
-        400,
-      );
+    let request: DeleteObjectsRequest;
+    try {
+      request = parseDeleteObjectsRequest(xml);
+    } catch (error) {
+      if (error instanceof MalformedXmlError) {
+        return awsErrorXml(c, "MalformedXML", MALFORMED_XML, 400);
+      }
+      throw error;
     }
 
-    const quiet = /<Quiet>\s*true\s*<\/Quiet>/i.test(xml);
+    const { entries, quiet } = request;
+    if (entries.length === 0 || entries.length > 1000) {
+      return awsErrorXml(c, "MalformedXML", MALFORMED_XML, 400);
+    }
+
     const objects = aws().s3Objects.findBy("bucket_name", bucketName);
     const results: string[] = [];
 
@@ -312,7 +443,7 @@ ${prefixesXml}
       if (etag !== undefined) {
         failure = !obj
           ? { code: "NoSuchKey", message: "The specified key does not exist." }
-          : etagMatches(etag, obj.etag)
+          : etagMatches(etag, obj.etag, "strong")
             ? undefined
             : { code: "PreconditionFailed", message: PRECONDITION_FAILED };
       }
@@ -615,10 +746,12 @@ ${results.join("\n")}
 
     if (range) {
       headers["Content-Length"] = String(range.end - range.start + 1);
-      headers["Content-Range"] = `bytes ${range.start}-${range.end}/${obj.content_length}`;
+      // A ranged GET is partial content, but HeadObject answers 200 with the range
+      // length and no Content-Range, matching S3.
+      if (!head) headers["Content-Range"] = `bytes ${range.start}-${range.end}/${obj.content_length}`;
     }
 
-    const status = range ? 206 : 200;
+    const status = range && !head ? 206 : 200;
     if (head) {
       return c.body(null, status, headers);
     }

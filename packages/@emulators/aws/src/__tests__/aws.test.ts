@@ -420,6 +420,9 @@ describe("AWS plugin - S3 conditional reads and byte ranges", () => {
     ["If-None-Match matches", () => ({ "If-None-Match": etag }), 304],
     ["If-None-Match matches weakly", () => ({ "If-None-Match": `W/${etag}` }), 304],
     ["If-None-Match differs", () => ({ "If-None-Match": '"0"' }), 200],
+    ["If-None-Match quoted star is a literal tag", () => ({ "If-None-Match": '"*"' }), 200],
+    ["If-Match quoted star is a literal tag", () => ({ "If-Match": '"*"' }), 412],
+    ["If-Match ignores a weak tag", () => ({ "If-Match": `W/${etag}` }), 412],
     ["If-Modified-Since at Last-Modified", () => ({ "If-Modified-Since": lastModified }), 304],
     ["If-Modified-Since in the past", () => ({ "If-Modified-Since": hourAgo() }), 200],
     ["If-Unmodified-Since at Last-Modified", () => ({ "If-Unmodified-Since": lastModified }), 200],
@@ -508,12 +511,18 @@ describe("AWS plugin - S3 conditional reads and byte ranges", () => {
     expect((await get({ Range: "bytes=0-1", "If-Match": '"0"' })).status).toBe(412);
   });
 
-  it("returns the range length on HEAD", async () => {
+  it("returns the range length on HEAD without a Content-Range header", async () => {
     const res = await get({ Range: "bytes=0-3" }, "HEAD");
-    expect(res.status).toBe(206);
+    expect(res.status).toBe(200);
     expect(res.headers.get("Content-Length")).toBe("4");
-    expect(res.headers.get("Content-Range")).toBe("bytes 0-3/10");
+    expect(res.headers.get("Content-Range")).toBeNull();
     expect(await res.text()).toBe("");
+  });
+
+  it("returns 416 for an unsatisfiable range on HEAD", async () => {
+    const res = await get({ Range: "bytes=10-" }, "HEAD");
+    expect(res.status).toBe(416);
+    expect(res.headers.get("Content-Range")).toBe("bytes */10");
   });
 
   it("keeps sandbox headers on object bodies", async () => {
@@ -681,6 +690,36 @@ describe("AWS plugin - S3 DeleteObjects", () => {
     const res = await deleteObjects("<Delete><Object><Key>&#38;lt;</Key></Object></Delete>");
     expect(await res.text()).toContain("<Deleted><Key>&amp;lt;</Key></Deleted>");
     expect(await exists(encodeURIComponent("<"))).toBe(true);
+  });
+
+  it("deletes the key inside a CDATA section", async () => {
+    await put("cdata/fixture.txt");
+    const res = await deleteObjects("<Delete><Object><Key><![CDATA[cdata/fixture.txt]]></Key></Object></Delete>");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("<Deleted><Key>cdata/fixture.txt</Key></Deleted>");
+    expect(await exists("cdata/fixture.txt")).toBe(false);
+  });
+
+  it.each(["&#xD800;", "&#0;", "&#x110000;"])("rejects the invalid character reference %s", async (reference) => {
+    await put("kept.txt");
+    const res = await deleteObjects(`<Delete><Object><Key>${reference}</Key></Object></Delete>`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>MalformedXML</Code>");
+    expect(await exists("kept.txt")).toBe(true);
+  });
+
+  it("rejects a document type declaration", async () => {
+    const res = await deleteObjects(
+      '<?xml version="1.0"?><!DOCTYPE Delete [<!ENTITY x "a">]><Delete><Object><Key>&x;</Key></Object></Delete>',
+    );
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>MalformedXML</Code>");
+  });
+
+  it("rejects an unbalanced document", async () => {
+    const res = await deleteObjects("<Delete><Object><Key><![CDATA[a</Key></Object></Delete>");
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>MalformedXML</Code>");
   });
 
   it("reports only errors in quiet mode", async () => {
