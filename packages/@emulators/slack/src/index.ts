@@ -1,8 +1,8 @@
 import type { Context, Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getSlackStore } from "./store.js";
-import { generateSlackId, slackError } from "./helpers.js";
-import { isSlackTokenRevoked, slackRequestToken } from "./tokens.js";
+import { generateSlackId, isSlackStrictScopes, slackError } from "./helpers.js";
+import { isSlackTokenInvalidated, isSlackTokenRevoked, slackRequestToken } from "./tokens.js";
 import type { SlackOAuthApp, SlackPresence, SlackTokenType, SlackUserProfile } from "./entities.js";
 import { authRoutes } from "./routes/auth.js";
 import { appsRoutes } from "./routes/apps.js";
@@ -386,6 +386,10 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
   }
 }
 
+function slackWebApiAcceptsGet(method: string, path: string): boolean {
+  return method.toUpperCase() === "POST" && (path === "/api" || path.startsWith("/api/"));
+}
+
 export const slackPlugin: ServicePlugin = {
   name: "slack",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
@@ -396,27 +400,64 @@ export const slackPlugin: ServicePlugin = {
       if (c.req.path.startsWith("/api/") && token && isSlackTokenRevoked(store, token)) {
         return slackError(c, "token_revoked");
       }
+      // auth.revoke leaves the token invalid in every mode, so the fallback user does not take over.
+      if (c.req.path.startsWith("/api/") && token && isSlackTokenInvalidated(store, token)) {
+        return slackError(c, "invalid_auth");
+      }
+      // In strict mode an unknown token is invalid credentials instead of the fallback user. oauth.v2.access takes
+      // HTTP Basic client credentials, not a Slack token, so it is not checked.
+      if (
+        c.req.path.startsWith("/api/") &&
+        token &&
+        isSlackStrictScopes(store) &&
+        !(c.req.path === "/api/oauth.v2.access" && /^Basic\s/i.test(c.req.header("Authorization") ?? "")) &&
+        !getSlackStore(store).tokens.findOneBy("token", token) &&
+        !tokenMap?.has(token)
+      ) {
+        return slackError(c, "invalid_auth");
+      }
       applySlackTokenAuth(c, store);
       await next();
     });
 
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
-    authRoutes(ctx);
-    appsRoutes(ctx);
-    chatRoutes(ctx);
-    conversationsRoutes(ctx);
-    usersRoutes(ctx);
-    reactionsRoutes(ctx);
-    teamRoutes(ctx);
-    oauthRoutes(ctx);
-    webhookRoutes(ctx);
-    filesRoutes(ctx);
-    pinsRoutes(ctx);
-    bookmarksRoutes(ctx);
-    viewsRoutes(ctx);
-    interactionRoutes(ctx);
-    eventRetryRoutes(ctx);
-    inspectorRoutes(ctx);
+    // Slack accepts Web API arguments as a GET query string, a POST body, or both.
+    // Mirror each /api POST route onto GET. Leave block-actions simulation and other non-API routes alone.
+    const originalOn = app.on;
+    app.on = ((
+      method: string,
+      path: string,
+      ...handlers: Parameters<Hono<AppEnv>["on"]> extends [string, string, ...infer Rest] ? Rest : never
+    ) => {
+      const registered = originalOn.call(app, method, path, ...handlers);
+      if (
+        slackWebApiAcceptsGet(method, path) &&
+        !app.routeTable.some((route) => route.method === "GET" && route.path === path)
+      ) {
+        originalOn.call(app, "GET", path, ...handlers);
+      }
+      return registered;
+    }) as Hono<AppEnv>["on"];
+    try {
+      authRoutes(ctx);
+      appsRoutes(ctx);
+      chatRoutes(ctx);
+      conversationsRoutes(ctx);
+      usersRoutes(ctx);
+      reactionsRoutes(ctx);
+      teamRoutes(ctx);
+      oauthRoutes(ctx);
+      webhookRoutes(ctx);
+      filesRoutes(ctx);
+      pinsRoutes(ctx);
+      bookmarksRoutes(ctx);
+      viewsRoutes(ctx);
+      interactionRoutes(ctx);
+      eventRetryRoutes(ctx);
+      inspectorRoutes(ctx);
+    } finally {
+      app.on = originalOn;
+    }
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);

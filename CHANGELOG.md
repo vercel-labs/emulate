@@ -1,8 +1,84 @@
 # Changelog
 
-## 0.13.0
+## 0.15.0
 
 <!-- release:start -->
+
+### New Features
+
+- Added **OpenAI and xAI image generation** to `@emulators/ai` (`images/generations` and `images/edits`) with deterministic PNG, JPEG, WebP, GIF, and SVG output, streamed partial images, multipart and JSON edits, and task-based rule matching (#423)
+- Added **OpenAI and ElevenLabs audio** to `@emulators/ai`, covering OpenAI speech (file and SSE), transcriptions, translations, Chat Completions audio input and output, and ElevenLabs text to speech and speech to text (#424)
+- Added **OpenAI, xAI, and Veo video jobs** (Gemini API and Vertex AI) to `@emulators/ai` with a deterministic poll state machine, H.264 MP4 output, and `video` and `video_error` rule events (#425)
+- Added **decision models** to `@emulators/ai` for OpenAI, Gemini, TypeSafe (including zstd request bodies), OpenRouter, and Perplexity, with deterministic probabilities and scripted decision rules (#426)
+- Added **Gemini `generateContent` and `streamGenerateContent`** to `@emulators/ai` with text, function calling, structured output, thoughts, and `IMAGE` and `AUDIO` response modalities (#427)
+- Added the **AI Gateway protocol** (`/v4/ai` across language, image, speech, transcription, video, and decisions) and **Chat Completions image output** (`message.images`) to `@emulators/ai` (#434)
+- Added an **in-browser emulator playground** at `/playground` running all emulators in a service worker with request consoles and five interactive flows, plus a combined Next.js example app in `examples/playground` (#412)
+
+### Improvements
+
+- Added **`fallbackUser`** to framework adapter entries so embedded emulators can map unknown bearer tokens to a default user (#412)
+- Updated the **docs site** with the Vercel Labs header lockup and OG card generator using content-hashed image URLs (#440, #441, #442, #443)
+
+### Bug Fixes
+
+- Sandboxed **uploaded files** served by Vercel Blob, S3, Google Drive, and Slack via `c.file`, setting `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` for HTML, XML, XSL, RDF, SVG, and untyped responses (#412)
+- Validated **OAuth callback redirect URIs** against registered clients in Apple, GitHub, Google, Slack, and Vercel, and restricted `form_post` actions and Stripe checkout cancel links to `http` and `https` URLs (#412)
+- Fixed **multipart field parsing** in `@emulators/ai` to append repeated fields in place instead of copying on each repeat (#439)
+
+### Contributors
+
+- @lahfir
+- @ctate
+
+<!-- release:end -->
+
+## 0.14.0
+
+### New Features
+
+- Added the **AI emulator** (`@emulators/ai`) with an engine, SSE writer, seeded rules, attachment decoding, and Chat Completions, Responses, and Anthropic Messages codecs, so the OpenAI and Anthropic SDKs run against deterministic local endpoints (#339, #340, #341, #345)
+- Registered the **ai service** with data and control routes, an inspector, startup hints, and contract tests that drive the OpenAI and AI SDKs (#342)
+- Added an **external backend** option so the AWS emulator forwards S3, SQS, IAM, STS, and KMS to an AWS-compatible endpoint while Cognito and the inspector stay local (#411)
+- Added **STS web identity and KMS encryption** to the AWS emulator (#398)
+- Added **opt-in Stripe API key checks** (#390)
+- Matched **GitHub** visibility, OAuth revocation, and token handling to the real API (#388)
+- Matched **Okta** sign-in, session revocation, and token handling to the real API (#389)
+- Matched **Linear** webhook deliveries and the Agent Interaction API (#394)
+- Refused **Twilio** messages and calls from inactive accounts (#392)
+
+### Improvements
+
+- Added **opt-in service settings** to core so plugins can opt out of rate limiting, abort on client disconnect, and render their own error bodies; rate limits, auth errors, and unmatched routes now share one renderer (#338)
+- Rejected unknown **Slack** tokens in strict mode, added `auth.revoke`, and accepted `markdown_text` in chat writes (#391, #407)
+- Added a **MongoDB Atlas agent skill** (#395)
+- Improved **docs accessibility** and the chat input's `field-sizing` behavior (#356)
+- Type-checked with **tsc-ts** (#355)
+
+### Bug Fixes
+
+- Fixed **core route patterns** so trailing and inner `*` match as wildcards while a star inside a segment stays literal (#408)
+- Fixed **default base URLs** to advertise the listening host instead of localhost when a specific address is bound (#409)
+- Fixed **busy port detection** so an emulator no longer starts on a port it does not own (#410)
+- Redacted **AWS backend credentials** from the inspector and client-facing errors, and rejected URL userinfo at startup (#414)
+
+### Contributors
+
+- @lahfir
+- @ctate
+- @Railly
+
+## 0.13.1
+
+### Improvements
+
+- Upgraded the build to **TypeScript 7**, with `tsc` emitting package declarations and `rolldown-plugin-dts` bundling the `emulate` API types. `@emulators/*` packages now ship one `.d.ts` file per module instead of a single bundled file; the `types` entry points and exported types are unchanged (#346)
+- Kept **declarations current in watch mode** so `dev` builds re-emit types when type-only source files change (#352)
+
+### Contributors
+
+- @ctate
+
+## 0.13.0
 
 ### New Features
 
@@ -15,8 +91,6 @@
 ### Contributors
 
 - @lahfir
-
-<!-- release:end -->
 
 ## 0.12.3
 

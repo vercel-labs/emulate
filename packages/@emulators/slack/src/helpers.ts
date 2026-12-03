@@ -163,9 +163,17 @@ export function slackConversationJoinScope(ch: SlackChannel): SlackScopeRequirem
 }
 
 export async function parseSlackBody(c: Context): Promise<Record<string, unknown>> {
+  const query = Object.fromEntries(new URL(c.req.url).searchParams.entries());
+  // Slack rejects a GET or HEAD body. Query arguments are the whole request.
+  if (c.req.method === "GET" || c.req.method === "HEAD") return query;
+
   const contentType = c.req.header("Content-Type") ?? "";
   const rawText = await c.req.text();
+  // Body values win when the same argument is also in the query string.
+  return { ...query, ...parseSlackEncodedBody(contentType, rawText) };
+}
 
+function parseSlackEncodedBody(contentType: string, rawText: string): Record<string, unknown> {
   if (contentType.includes("application/json")) {
     try {
       const parsed = JSON.parse(rawText) as unknown;
@@ -413,6 +421,22 @@ export function parseSlackRichMessageFields(body: Record<string, unknown>): Slac
   return { fields, providedFields };
 }
 
+/**
+ * Reads the message text from `text`, or from `markdown_text`, which Slack accepts in place of
+ * `text` and `blocks` and rejects alongside either with markdown_text_conflict. `text` is
+ * undefined when the request sets neither.
+ */
+export function parseSlackMessageText(
+  body: Record<string, unknown>,
+  fields: SlackRichMessageFields,
+): { text?: string; error?: string } {
+  const text = typeof body.text === "string" ? body.text : undefined;
+  const markdownText = typeof body.markdown_text === "string" ? body.markdown_text : "";
+  if (!markdownText) return { text };
+  if (text || (fields.blocks?.length ?? 0) > 0) return { error: "markdown_text_conflict" };
+  return { text: markdownText };
+}
+
 export function hasSlackMessageContent(text: string, fields: SlackRichMessageFields): boolean {
   return text.length > 0 || (fields.blocks?.length ?? 0) > 0 || (fields.attachments?.length ?? 0) > 0;
 }
@@ -468,7 +492,7 @@ function parseSlackObject(value: unknown, error: string): ParsedField<SlackJsonO
   return { value: parsed };
 }
 
-function parseSlackBoolean(value: unknown): boolean | undefined {
+export function parseSlackBoolean(value: unknown): boolean | undefined {
   if (typeof value === "boolean") return value;
   if (typeof value === "number") {
     if (value === 1) return true;

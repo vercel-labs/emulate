@@ -87,6 +87,74 @@ describe("Stripe plugin", () => {
       expect(headers["X-GitHub-Delivery"]).toBeUndefined();
       expect(headers["X-Hub-Signature-256"]).toBeUndefined();
     });
+
+    it("delivers checkout completion as a Stripe Event and keeps the id on redelivery", async () => {
+      const { app: stripeApp, webhooks } = createTestApp();
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+      vi.stubGlobal("fetch", mockFetch);
+      webhooks.register({
+        url: "https://hooks.example/stripe",
+        events: ["checkout.session.completed"],
+        active: true,
+        secret: "whsec_test",
+        owner: "stripe",
+      });
+
+      const createRes = await stripeApp.request(`${base}/v1/checkout/sessions`, {
+        method: "POST",
+        headers: auth(),
+        body: JSON.stringify({ mode: "payment", success_url: "https://example.com/success" }),
+      });
+      expect(createRes.status).toBe(200);
+      const session = (await createRes.json()) as { id: string };
+
+      const completeRes = await stripeApp.request(`${base}/checkout/${session.id}/complete`, { method: "POST" });
+      expect(completeRes.status).toBeGreaterThanOrEqual(300);
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      const [, init] = mockFetch.mock.calls[0]!;
+      const raw = (init as RequestInit).body as string;
+      const event = JSON.parse(raw) as {
+        id: string;
+        object: string;
+        type: string;
+        created: number;
+        api_version: string;
+        livemode: boolean;
+        pending_webhooks: number;
+        request: { id: string | null; idempotency_key: string | null };
+        data: { object: { id: string; object: string; status: string } };
+      };
+      expect(event.object).toBe("event");
+      expect(event.id).toMatch(/^evt_/);
+      expect(event.type).toBe("checkout.session.completed");
+      expect(event.created).toEqual(expect.any(Number));
+      expect(event.api_version).toBe("2024-12-18.acacia");
+      expect(event.livemode).toBe(false);
+      expect(event.pending_webhooks).toBe(1);
+      expect(event.request.id).toMatch(/^req_/);
+      expect(event.request.idempotency_key).toBeNull();
+      expect(event.data.object.id).toBe(session.id);
+      expect(event.data.object.object).toBe("checkout.session");
+      expect(event.data.object.status).toBe("complete");
+
+      const headers = (init as RequestInit).headers as Record<string, string>;
+      const signature = headers["Stripe-Signature"];
+      const match = signature.match(/^t=(\d+),v1=([a-f0-9]{64})$/);
+      expect(match).not.toBeNull();
+      const expectedSignature = createHmac("sha256", "whsec_test").update(`${match![1]}.${raw}`).digest("hex");
+      expect(match![2]).toBe(expectedSignature);
+
+      const delivery = webhooks.getDeliveries()[0]!;
+      await webhooks.redeliver(delivery.id);
+      const redelivered = JSON.parse((mockFetch.mock.calls[1]![1] as RequestInit).body as string) as { id: string };
+      expect(redelivered.id).toBe(event.id);
+
+      const getRes = await stripeApp.request(`${base}/v1/events/${event.id}`, { headers: auth() });
+      expect(getRes.status).toBe(200);
+      const fetched = (await getRes.json()) as { id: string; object: string; type: string };
+      expect(fetched).toEqual(event);
+    });
   });
 
   describe("customers", () => {
