@@ -232,7 +232,7 @@ describe("webhook installation enrichment", () => {
     expect(body.installation.node_id).toBeTruthy();
     expect(headers["Content-Type"]).toBe("application/json");
     expect(headers["X-GitHub-Event"]).toBe("issues");
-    expect(headers["X-GitHub-Delivery"]).toBe("1");
+    expect(headers["X-GitHub-Delivery"]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   });
 
   it("does not include installation when no app is installed", async () => {
@@ -431,6 +431,53 @@ describe("webhook installation enrichment", () => {
     expect(excludedCall).toBeDefined();
     const excludedBody = JSON.parse((excludedCall![1] as RequestInit).body as string);
     expect(excludedBody.installation).toBeUndefined();
+  });
+
+  it("uses the same GUID for a repo webhook delivery header and its stored delivery record", async () => {
+    const { app } = createTestApp();
+
+    const hookResponse = await app.request(`${base}/repos/octocat/hello-world/hooks`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "web",
+        events: ["issues"],
+        config: { url: "https://hooks.example/guid-delivery" },
+      }),
+    });
+    expect(hookResponse.status).toBe(201);
+    const hook = (await hookResponse.json()) as { id: number };
+
+    await app.request(`${base}/repos/octocat/hello-world/issues`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "GUID delivery" }),
+    });
+
+    const deliveryCall = mockFetch.mock.calls.find((c) => c[0] === "https://hooks.example/guid-delivery");
+    expect(deliveryCall).toBeDefined();
+    const deliveredHeaders = (deliveryCall![1] as RequestInit).headers as Record<string, string>;
+    const guidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    expect(deliveredHeaders["X-GitHub-Delivery"]).toMatch(guidPattern);
+
+    const listResponse = await app.request(`${base}/repos/octocat/hello-world/hooks/${hook.id}/deliveries`, {
+      headers: authHeaders(),
+    });
+    expect(listResponse.status).toBe(200);
+    const deliveries = (await listResponse.json()) as Array<{ id: number; guid: string; url: string }>;
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]!.guid).toMatch(guidPattern);
+    expect(deliveries[0]!.guid).toBe(deliveredHeaders["X-GitHub-Delivery"]);
+    expect(deliveries[0]!.url).toBe(
+      `${base}/repos/octocat/hello-world/hooks/${hook.id}/deliveries/${deliveries[0]!.id}`,
+    );
+
+    const detailResponse = await app.request(
+      `${base}/repos/octocat/hello-world/hooks/${hook.id}/deliveries/${deliveries[0]!.id}`,
+      { headers: authHeaders() },
+    );
+    expect(detailResponse.status).toBe(200);
+    expect(((await detailResponse.json()) as { guid: string }).guid).toBe(deliveries[0]!.guid);
   });
 });
 
@@ -1012,6 +1059,46 @@ describe("app webhook_url delivery", () => {
     const body = JSON.parse((appCall![1] as RequestInit).body as string);
     expect(body.installation).toBeDefined();
     expect(body.installation.id).toBe(55);
+  });
+
+  it("gives each app webhook delivery its own GUID, even within the same millisecond", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    try {
+      const { app } = createTestApp({
+        users: [{ login: "octocat" }],
+        repos: [{ owner: "octocat", name: "hello-world" }],
+        apps: [
+          {
+            app_id: 550,
+            slug: "delivery-app",
+            name: "Delivery App",
+            private_key: "fake-key",
+            events: ["issues"],
+            webhook_url: "https://delivery.example/webhook",
+            installations: [{ installation_id: 57, account: "octocat", repository_selection: "all" }],
+          },
+        ],
+      });
+
+      for (const title of ["First delivery", "Second delivery"]) {
+        await app.request(`${base}/repos/octocat/hello-world/issues`, {
+          method: "POST",
+          headers: { ...authHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify({ title }),
+        });
+      }
+
+      const ids = mockFetch.mock.calls
+        .filter((c) => c[0] === "https://delivery.example/webhook")
+        .map((c) => ((c[1] as RequestInit).headers as Record<string, string>)["X-GitHub-Delivery"]);
+      expect(ids).toHaveLength(2);
+      for (const id of ids) {
+        expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+      }
+      expect(new Set(ids).size).toBe(2);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("signs app webhook delivery with webhook_secret", async () => {

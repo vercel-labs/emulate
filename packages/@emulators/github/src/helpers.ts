@@ -1,4 +1,4 @@
-import { randomBytes } from "crypto";
+import { createHash, randomBytes } from "crypto";
 import type {
   GitHubUser,
   GitHubOrg,
@@ -35,6 +35,14 @@ export function generateNodeId(type: string, id: number): string {
 
 export function generateSha(): string {
   return randomBytes(20).toString("hex");
+}
+
+// Delivery records store only a numeric id, so derive a stable v5-style GUID from it. The same value backs the
+// X-GitHub-Delivery header and the deliveries API guid field, matching GitHub's format without changing storage.
+export function webhookDeliveryGuid(deliveryId: number): string {
+  const digest = createHash("sha256").update(`emulate-github-delivery:${deliveryId}`).digest("hex");
+  const variant = ((Number.parseInt(digest.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, "0");
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-${variant}${digest.slice(18, 20)}-${digest.slice(20, 32)}`;
 }
 
 export function timestamp(): string {
