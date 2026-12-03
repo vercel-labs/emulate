@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { LinearClient } from "@linear/sdk";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono, Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
@@ -976,6 +976,123 @@ describe("Linear emulator", () => {
     expect(deliveries[0].event).toBe("Issue");
     expect(deliveries[0].action).toBe("create");
     expect(deliveries[0].headers["Linear-Signature"]).toBeDefined();
+  });
+
+  it("includes actor.type in entity webhook payloads and signs the final payload", async () => {
+    const secret = "test-secret";
+    const captured: Array<{ headers: Record<string, string>; body: string }> = [];
+    globalThis.fetch = async (_input, init) => {
+      captured.push({ headers: init?.headers as Record<string, string>, body: String(init?.body) });
+      return new Response(null, { status: 200 });
+    };
+    seedFromConfig(store, base, {
+      webhooks: [
+        {
+          label: "Local receiver",
+          url: "http://127.0.0.1:1/linear",
+          resource_types: ["Issue"],
+          all_public_teams: true,
+          secret,
+        },
+      ],
+    });
+    const team = getLinearStore(store).teams.findOneBy("key", "ENG")!;
+
+    const created = await gql(
+      app,
+      `mutation($input: IssueCreateInput!) { issueCreate(input: $input) { issue { id } } }`,
+      { input: { teamId: team.linear_id, title: "Broken checkout" } },
+    );
+    expect(created.status).toBe(200);
+    const issueId = ((await created.json()) as any).data.issueCreate.issue.id;
+
+    const updated = await gql(
+      app,
+      `mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
+      { id: issueId, input: { title: "Checkout restored" } },
+    );
+    expect(updated.status).toBe(200);
+
+    expect(captured).toHaveLength(2);
+    for (const { headers, body } of captured) {
+      const payload = JSON.parse(body) as any;
+      expect(payload.actor).toMatchObject({
+        id: expect.any(String),
+        type: "user",
+        name: expect.any(String),
+        displayName: expect.any(String),
+        email: expect.any(String),
+      });
+      expect(headers["Linear-Signature"]).toBe(createHmac("sha256", secret).update(body).digest("hex"));
+    }
+  });
+
+  it("includes actor.type on every entity webhook emitter", async () => {
+    const captured: Array<Record<string, any>> = [];
+    globalThis.fetch = async (_input, init) => {
+      captured.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 200 });
+    };
+    seedFromConfig(store, base, {
+      webhooks: [
+        {
+          label: "All entity events",
+          url: "http://127.0.0.1:1/linear",
+          resource_types: ["*"],
+          all_public_teams: true,
+        },
+      ],
+    });
+    const team = getLinearStore(store).teams.findOneBy("key", "ENG")!;
+
+    const created = await gql(
+      app,
+      `mutation($input: IssueCreateInput!) { issueCreate(input: $input) { issue { id } } }`,
+      { input: { teamId: team.linear_id, title: "Webhook coverage" } },
+    );
+    const issueId = ((await created.json()) as any).data.issueCreate.issue.id;
+    await gql(
+      app,
+      `mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success } }`,
+      { id: issueId, input: { priority: 1 } },
+    );
+    const commented = await gql(
+      app,
+      `mutation($input: CommentCreateInput!) { commentCreate(input: $input) { comment { id } } }`,
+      { input: { issueId, body: "Webhook comment" } },
+    );
+    const commentId = ((await commented.json()) as any).data.commentCreate.comment.id;
+    await gql(
+      app,
+      `mutation($id: String!, $input: CommentUpdateInput!) { commentUpdate(id: $id, input: $input) { success } }`,
+      { id: commentId, input: { body: "Webhook comment edited" } },
+    );
+    await gql(app, `mutation($id: String!) { commentDelete(id: $id) { success } }`, { id: commentId });
+    const labeled = await gql(
+      app,
+      `mutation($input: IssueLabelCreateInput!) { issueLabelCreate(input: $input) { issueLabel { id } } }`,
+      { input: { teamId: team.linear_id, name: "Webhook label" } },
+    );
+    const labelId = ((await labeled.json()) as any).data.issueLabelCreate.issueLabel.id;
+    await gql(
+      app,
+      `mutation($id: String!, $input: IssueLabelUpdateInput!) { issueLabelUpdate(id: $id, input: $input) { success } }`,
+      { id: labelId, input: { name: "Webhook label edited" } },
+    );
+    await gql(app, `mutation($id: String!) { issueLabelDelete(id: $id) { success } }`, { id: labelId });
+    await gql(app, `mutation($id: String!) { issueDelete(id: $id) { success } }`, { id: issueId });
+
+    expect(captured).toHaveLength(9);
+    expect(new Set(captured.map((payload) => payload.type))).toEqual(new Set(["Issue", "Comment", "IssueLabel"]));
+    for (const payload of captured) {
+      expect(payload.actor).toMatchObject({
+        id: expect.any(String),
+        type: "user",
+        name: expect.any(String),
+        displayName: expect.any(String),
+        email: expect.any(String),
+      });
+    }
   });
 
   it("stores webhook deliveries for issue label mutations", async () => {
