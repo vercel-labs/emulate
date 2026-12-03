@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "crypto";
+import { randomBytes, randomUUID } from "crypto";
 import type {
   GitHubUser,
   GitHubOrg,
@@ -27,6 +27,7 @@ import type {
   GitHubTree,
   GitHubApp,
 } from "./entities.js";
+import type { WebhookDispatcher } from "@emulators/core";
 import type { GitHubStore } from "./store.js";
 
 export function generateNodeId(type: string, id: number): string {
@@ -37,12 +38,42 @@ export function generateSha(): string {
   return randomBytes(20).toString("hex");
 }
 
-// Delivery records store only a numeric id, so derive a stable v5-style GUID from it. The same value backs the
-// X-GitHub-Delivery header and the deliveries API guid field, matching GitHub's format without changing storage.
-export function webhookDeliveryGuid(deliveryId: number): string {
-  const digest = createHash("sha256").update(`emulate-github-delivery:${deliveryId}`).digest("hex");
-  const variant = ((Number.parseInt(digest.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, "0");
-  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-5${digest.slice(13, 16)}-${variant}${digest.slice(18, 20)}-${digest.slice(20, 32)}`;
+// Delivery ids restart at 1 for every dispatcher and again after a reset, so a GUID derived from the id alone
+// repeats across emulator instances and resets. Each delivery instead gets one random UUID, tracked per dispatcher
+// so the X-GitHub-Delivery header and the deliveries API guid stay identical while instances and resets diverge.
+const deliveryGuids = new WeakMap<WebhookDispatcher, Map<number, string>>();
+
+function deliveryGuidsFor(webhooks: WebhookDispatcher): Map<number, string> {
+  let guids = deliveryGuids.get(webhooks);
+  if (!guids) {
+    guids = new Map();
+    deliveryGuids.set(webhooks, guids);
+  }
+  return guids;
+}
+
+// Called once per delivery while its headers are built. A fresh UUID also covers reused ids after a dispatcher
+// reset, and a redelivery is a new delivery record that gets its own GUID just as GitHub does.
+export function createWebhookDeliveryGuid(webhooks: WebhookDispatcher, deliveryId: number): string {
+  const guids = deliveryGuidsFor(webhooks);
+  const guid = randomUUID();
+  guids.set(deliveryId, guid);
+  // The dispatcher keeps only the most recent 1000 deliveries, so older GUIDs are unreachable. Bound the map too.
+  if (guids.size > 1000) {
+    for (const id of guids.keys()) {
+      if (guids.size <= 1000) break;
+      guids.delete(id);
+    }
+  }
+  return guid;
+}
+
+export function webhookDeliveryGuid(webhooks: WebhookDispatcher, deliveryId: number): string {
+  const guids = deliveryGuidsFor(webhooks);
+  const existing = guids.get(deliveryId);
+  if (existing) return existing;
+  // Deliveries always record their GUID while sending, so this only covers a delivery that never reached headers.
+  return createWebhookDeliveryGuid(webhooks, deliveryId);
 }
 
 export function timestamp(): string {

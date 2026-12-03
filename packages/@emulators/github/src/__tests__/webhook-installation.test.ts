@@ -479,6 +479,68 @@ describe("webhook installation enrichment", () => {
     expect(detailResponse.status).toBe(200);
     expect(((await detailResponse.json()) as { guid: string }).guid).toBe(deliveries[0]!.guid);
   });
+
+  it("keeps delivery GUIDs globally unique across instances and resets while matching the stored guid", async () => {
+    const guidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    const hookUrl = (suffix: string) => `https://hooks.example/unique-guid-${suffix}`;
+
+    async function createHook(app: ReturnType<typeof createTestApp>["app"], url: string) {
+      const response = await app.request(`${base}/repos/octocat/hello-world/hooks`, {
+        method: "POST",
+        headers: { ...authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "web", events: ["issues"], config: { url } }),
+      });
+      expect(response.status).toBe(201);
+      return ((await response.json()) as { id: number }).id;
+    }
+
+    async function deliver(app: ReturnType<typeof createTestApp>["app"], hookId: number, url: string) {
+      mockFetch.mockClear();
+      await app.request(`${base}/repos/octocat/hello-world/issues`, {
+        method: "POST",
+        headers: { ...authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Unique GUID" }),
+      });
+
+      const deliveryCall = mockFetch.mock.calls.find((c) => c[0] === url);
+      expect(deliveryCall).toBeDefined();
+      const headerGuid = ((deliveryCall![1] as RequestInit).headers as Record<string, string>)["X-GitHub-Delivery"];
+
+      const listResponse = await app.request(`${base}/repos/octocat/hello-world/hooks/${hookId}/deliveries`, {
+        headers: authHeaders(),
+      });
+      expect(listResponse.status).toBe(200);
+      const deliveries = (await listResponse.json()) as Array<{ id: number; guid: string }>;
+      expect(deliveries).toHaveLength(1);
+      return { headerGuid, storedGuid: deliveries[0]!.guid };
+    }
+
+    const first = createTestApp();
+    const firstHook = await createHook(first.app, hookUrl("first"));
+    const firstDelivery = await deliver(first.app, firstHook, hookUrl("first"));
+
+    // A second, independent emulator instance starts its own delivery ids at 1.
+    const second = createTestApp();
+    const secondHook = await createHook(second.app, hookUrl("second"));
+    const secondDelivery = await deliver(second.app, secondHook, hookUrl("second"));
+
+    // A reset clears deliveries and restarts delivery ids while keeping the same dispatcher.
+    first.store.reset();
+    first.webhooks.clear();
+    seedFromConfig(first.store, base, {
+      users: [{ login: "octocat" }],
+      repos: [{ owner: "octocat", name: "hello-world" }],
+    });
+    const resetHook = await createHook(first.app, hookUrl("reset"));
+    const resetDelivery = await deliver(first.app, resetHook, hookUrl("reset"));
+
+    for (const { headerGuid, storedGuid } of [firstDelivery, secondDelivery, resetDelivery]) {
+      expect(headerGuid).toMatch(guidPattern);
+      expect(storedGuid).toBe(headerGuid);
+    }
+    const guids = [firstDelivery.headerGuid, secondDelivery.headerGuid, resetDelivery.headerGuid];
+    expect(new Set(guids).size).toBe(3);
+  });
 });
 
 describe("GitHub App installation token flow", () => {

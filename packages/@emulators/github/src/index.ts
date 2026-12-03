@@ -14,7 +14,7 @@ import { getGitHubStore } from "./store.js";
 import type { GitHubStore } from "./store.js";
 import { isRevokedToken } from "./tokens.js";
 import type { GitHubAppInstallation } from "./entities.js";
-import { generateNodeId, webhookDeliveryGuid } from "./helpers.js";
+import { createWebhookDeliveryGuid, generateNodeId } from "./helpers.js";
 import { usersRoutes } from "./routes/users.js";
 import { reposRoutes } from "./routes/repos.js";
 import { issuesRoutes } from "./routes/issues.js";
@@ -649,7 +649,7 @@ export const githubPlugin: ServicePlugin = {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
         "X-GitHub-Event": event,
-        "X-GitHub-Delivery": webhookDeliveryGuid(deliveryId),
+        "X-GitHub-Delivery": createWebhookDeliveryGuid(webhooks, deliveryId),
       };
       if (subscription.secret) {
         const hmac = createHmac("sha256", subscription.secret).update(body).digest("hex");
