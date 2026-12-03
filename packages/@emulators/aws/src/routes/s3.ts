@@ -144,18 +144,124 @@ type XmlElement = { name: string; text: string; children: XmlElement[] };
 type DeleteObjectsEntry = { key: string; etag?: string };
 type DeleteObjectsRequest = { entries: DeleteObjectsEntry[]; quiet: boolean };
 
-// An opening tag without nested angle brackets, with optional attributes and a
-// self-closing slash. Attribute values are irrelevant here, only their presence is.
-const XML_OPEN_TAG = /^<([A-Za-z_][\w.:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/;
+// DeleteObjects bodies are small documents: at most 1000 objects, a handful of fields
+// each. These limits bound the work a single request can cause, so a large or deeply
+// nested body is refused as soon as it crosses a limit instead of being parsed whole.
+const MAX_DELETE_OBJECTS_BYTES = 2 * 1024 * 1024;
+const MAX_DELETE_OBJECTS = 1000;
+const MAX_XML_ELEMENTS = 5000;
+const MAX_XML_DEPTH = 8;
+
+// Raised when the body is larger than MAX_DELETE_OBJECTS_BYTES. The handler answers it
+// with MaxMessageLengthExceeded instead of MalformedXML.
+class XmlBodyTooLargeError extends Error {
+  constructor() {
+    super("Request body is larger than the DeleteObjects size limit");
+    this.name = "XmlBodyTooLargeError";
+  }
+}
+
+// Reads the request body under a byte limit. A declared Content-Length is checked before
+// the stream is touched, and the stream itself is read chunk by chunk with the same limit
+// enforced on the running total, so an oversized or endless payload is rejected without
+// ever being buffered whole.
+async function readBoundedBody(c: Context<AppEnv>, limit: number): Promise<string> {
+  const declared = c.req.header("Content-Length");
+  if (declared !== undefined) {
+    const length = Number(declared);
+    if (!Number.isInteger(length) || length < 0) throw new MalformedXmlError("Invalid Content-Length header");
+    if (length > limit) {
+      await c.req.raw.body?.cancel().catch(() => {});
+      throw new XmlBodyTooLargeError();
+    }
+  }
+
+  const body = c.req.raw.body;
+  if (body === null) return "";
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value === undefined) continue;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw new XmlBodyTooLargeError();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+// XML name characters, matching the ASCII subset S3 clients send. Kept as code point
+// comparisons so tag scanning never runs a regular expression.
+function isNameStartChar(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x5f || code === 0x3a;
+}
+
+function isNameChar(code: number): boolean {
+  return isNameStartChar(code) || (code >= 0x30 && code <= 0x39) || code === 0x2d || code === 0x2e;
+}
+
+function isXmlSpace(code: number): boolean {
+  return code === 0x20 || code === 0x9 || code === 0xa || code === 0xd;
+}
+
+type OpenTag = { name: string; selfClosing: boolean; next: number };
+
+// Scans one opening tag that starts at the `<` at `start`. Attribute values are skipped by
+// jumping to the closing quote, so the document is read in a single forward pass with no
+// regex backtracking and no substring copies of the remaining source.
+function scanOpenTag(source: string, start: number): OpenTag {
+  let index = start + 1;
+  if (!isNameStartChar(source.charCodeAt(index))) throw new MalformedXmlError("Unterminated opening tag");
+  const nameStart = index;
+  index += 1;
+  while (index < source.length && isNameChar(source.charCodeAt(index))) index += 1;
+  const name = source.slice(nameStart, index);
+
+  for (;;) {
+    const spaceStart = index;
+    while (index < source.length && isXmlSpace(source.charCodeAt(index))) index += 1;
+    const spaced = index > spaceStart;
+    const code = source.charCodeAt(index);
+
+    if (code === 0x3e) return { name, selfClosing: false, next: index + 1 };
+    if (code === 0x2f) {
+      if (source.charCodeAt(index + 1) === 0x3e) return { name, selfClosing: true, next: index + 2 };
+      throw new MalformedXmlError("Malformed opening tag");
+    }
+    if (!spaced || !isNameStartChar(code)) throw new MalformedXmlError("Malformed opening tag");
+
+    index += 1;
+    while (index < source.length && isNameChar(source.charCodeAt(index))) index += 1;
+    if (source.charCodeAt(index) !== 0x3d) throw new MalformedXmlError("Malformed attribute");
+    index += 1;
+    while (index < source.length && isXmlSpace(source.charCodeAt(index))) index += 1;
+
+    const quote = source[index];
+    if (quote !== '"' && quote !== "'") throw new MalformedXmlError("Unquoted attribute value");
+    const end = source.indexOf(quote, index + 1);
+    if (end === -1) throw new MalformedXmlError("Unterminated attribute value");
+    index = end + 1;
+  }
+}
 
 // Parses one XML document into a shallow element tree. CDATA sections are kept as
 // literal text, comments are dropped, and every other markup declaration (DOCTYPE,
 // ENTITY, ...) is rejected so a body cannot smuggle a DTD through. Unbalanced or
 // unparseable markup throws MalformedXmlError, which the handler answers with 400.
+// Depth, element count, and object count are checked as each opening tag is read, so a
+// document that breaks a limit stops being parsed at the tag that breaks it.
 function parseXmlDocument(source: string): XmlElement {
   const stack: XmlElement[] = [];
   let root: XmlElement | undefined;
   let offset = 0;
+  let elements = 0;
+  let objects = 0;
 
   const appendText = (text: string, literal: boolean) => {
     if (text.length === 0) return;
@@ -214,9 +320,17 @@ function parseXmlDocument(source: string): XmlElement {
       continue;
     }
 
-    const tag = XML_OPEN_TAG.exec(source.slice(offset));
-    if (!tag) throw new MalformedXmlError("Unterminated opening tag");
-    const element: XmlElement = { name: tag[1], text: "", children: [] };
+    const tag = scanOpenTag(source, offset);
+    offset = tag.next;
+
+    elements += 1;
+    if (elements > MAX_XML_ELEMENTS) throw new MalformedXmlError("Too many elements");
+    if (tag.name === "Object") {
+      objects += 1;
+      if (objects > MAX_DELETE_OBJECTS) throw new MalformedXmlError("Too many objects");
+    }
+
+    const element: XmlElement = { name: tag.name, text: "", children: [] };
     const parent = stack[stack.length - 1];
     if (parent) {
       parent.children.push(element);
@@ -225,8 +339,10 @@ function parseXmlDocument(source: string): XmlElement {
     } else {
       root = element;
     }
-    offset += tag[0].length;
-    if (tag[3] !== "/") stack.push(element);
+    if (!tag.selfClosing) {
+      if (stack.length + 1 > MAX_XML_DEPTH) throw new MalformedXmlError("Document nests too deeply");
+      stack.push(element);
+    }
   }
 
   if (!root || stack.length > 0) throw new MalformedXmlError("Unbalanced elements");
@@ -418,11 +534,13 @@ ${prefixesXml}
       return awsErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
     }
 
-    const xml = await c.req.text();
     let request: DeleteObjectsRequest;
     try {
-      request = parseDeleteObjectsRequest(xml);
+      request = parseDeleteObjectsRequest(await readBoundedBody(c, MAX_DELETE_OBJECTS_BYTES));
     } catch (error) {
+      if (error instanceof XmlBodyTooLargeError) {
+        return awsErrorXml(c, "MaxMessageLengthExceeded", "Your request was too big.", 400);
+      }
       if (error instanceof MalformedXmlError) {
         return awsErrorXml(c, "MalformedXML", MALFORMED_XML, 400);
       }
@@ -430,7 +548,7 @@ ${prefixesXml}
     }
 
     const { entries, quiet } = request;
-    if (entries.length === 0 || entries.length > 1000) {
+    if (entries.length === 0) {
       return awsErrorXml(c, "MalformedXML", MALFORMED_XML, 400);
     }
 

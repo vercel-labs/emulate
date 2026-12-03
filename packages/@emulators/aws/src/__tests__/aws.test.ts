@@ -630,10 +630,10 @@ describe("AWS plugin - S3 DeleteObjects", () => {
     ).headers.get("ETag")!;
   const exists = async (key: string) =>
     (await app.request(`${base}/emulate-default/${key}`, { method: "HEAD", headers: authHeaders() })).status === 200;
-  const deleteObjects = (body: string, bucket = "emulate-default") =>
+  const deleteObjects = (body: string, bucket = "emulate-default", headers: Record<string, string> = {}) =>
     app.request(`${base}/${bucket}?delete`, {
       method: "POST",
-      headers: { ...authHeaders(), "Content-Type": "application/xml" },
+      headers: { ...authHeaders(), "Content-Type": "application/xml", ...headers },
       body,
     });
 
@@ -742,6 +742,73 @@ describe("AWS plugin - S3 DeleteObjects", () => {
 
   it("rejects a payload without objects", async () => {
     const res = await deleteObjects("<Delete></Delete>");
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>MalformedXML</Code>");
+  });
+
+  it("accepts exactly the maximum number of objects", async () => {
+    const objects = Array.from({ length: 1000 }, (_, index) => `<Object><Key>bulk/${index}</Key></Object>`).join("");
+    const res = await deleteObjects(`<Delete>${objects}</Delete>`);
+    expect(res.status).toBe(200);
+  });
+
+  it("rejects more than 1000 objects", async () => {
+    const objects = Array.from({ length: 1001 }, (_, index) => `<Object><Key>bulk/${index}</Key></Object>`).join("");
+    const res = await deleteObjects(`<Delete>${objects}</Delete>`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>MalformedXML</Code>");
+  });
+
+  it("rejects a document with more elements than the reader allows", async () => {
+    const body = `<Delete>${"<Tag/>".repeat(5000)}</Delete>`;
+    const res = await deleteObjects(body);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>MalformedXML</Code>");
+  });
+
+  it("rejects a body over the DeleteObjects size limit", async () => {
+    const body = `<Delete>${" ".repeat(2 * 1024 * 1024)}</Delete>`;
+    const res = await deleteObjects(body, "emulate-default", {
+      "Content-Length": String(Buffer.byteLength(body)),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>MaxMessageLengthExceeded</Code>");
+  });
+
+  it("rejects an oversized body that arrives without a content length", async () => {
+    const chunk = new TextEncoder().encode(`<Delete>${" ".repeat(64 * 1024)}`);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let index = 0; index < 40; index += 1) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const request = new Request(`${base}/emulate-default?delete`, {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/xml" },
+      body: stream,
+      duplex: "half",
+    } as RequestInit & { duplex: string });
+
+    const res = await app.request(request);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>MaxMessageLengthExceeded</Code>");
+  });
+
+  it("rejects thousands of unmatched Object tags quickly", async () => {
+    const body = `<Delete>${"<Object>".repeat(5000)}</Delete>`;
+    const started = performance.now();
+    const res = await deleteObjects(body);
+    const elapsed = performance.now() - started;
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>MalformedXML</Code>");
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it("rejects deeply nested XML", async () => {
+    const depth = 20;
+    const body = `<Delete>${"<Nested>".repeat(depth)}${"</Nested>".repeat(depth)}</Delete>`;
+    const res = await deleteObjects(body);
     expect(res.status).toBe(400);
     expect(await res.text()).toContain("<Code>MalformedXML</Code>");
   });
