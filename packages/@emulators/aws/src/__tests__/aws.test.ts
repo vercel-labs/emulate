@@ -700,6 +700,17 @@ describe("AWS plugin - S3 DeleteObjects", () => {
     expect(await exists("cdata/fixture.txt")).toBe(false);
   });
 
+  it("accepts whitespace around the equals sign in an attribute", async () => {
+    await put("spaced/attribute.txt");
+    const res = await deleteObjects(
+      '<Delete xmlns = "http://s3.amazonaws.com/doc/2006-03-01/">' +
+        "<Object><Key>spaced/attribute.txt</Key></Object></Delete>",
+    );
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain("<Deleted><Key>spaced/attribute.txt</Key></Deleted>");
+    expect(await exists("spaced/attribute.txt")).toBe(false);
+  });
+
   it.each(["&#xD800;", "&#0;", "&#x110000;"])("rejects the invalid character reference %s", async (reference) => {
     await put("kept.txt");
     const res = await deleteObjects(`<Delete><Object><Key>${reference}</Key></Object></Delete>`);

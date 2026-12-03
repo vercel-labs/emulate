@@ -238,6 +238,8 @@ function scanOpenTag(source: string, start: number): OpenTag {
 
     index += 1;
     while (index < source.length && isNameChar(source.charCodeAt(index))) index += 1;
+    // XML 1.0 allows space around `=` (Eq ::= S? '=' S?), so both sides are skipped.
+    while (index < source.length && isXmlSpace(source.charCodeAt(index))) index += 1;
     if (source.charCodeAt(index) !== 0x3d) throw new MalformedXmlError("Malformed attribute");
     index += 1;
     while (index < source.length && isXmlSpace(source.charCodeAt(index))) index += 1;
