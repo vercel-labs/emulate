@@ -9,6 +9,7 @@ import {
   GetObjectCommand,
   HeadObjectCommand,
   DeleteObjectCommand,
+  DeleteObjectsCommand,
   CopyObjectCommand,
   ListObjectsV2Command,
 } from "@aws-sdk/client-s3";
@@ -198,6 +199,85 @@ describe("AWS plugin - real @aws-sdk/client-s3 E2E", () => {
     expect(keys).not.toContain("page-02.txt");
     expect(keys).toContain("page-03.txt");
     expect(keys).toContain("page-04.txt");
+  });
+
+  it("PutObject honors IfNoneMatch and IfMatch", async () => {
+    const Bucket = "emulate-default";
+    const Key = "e2e/conditional.txt";
+    await s3.send(new DeleteObjectCommand({ Bucket, Key }));
+    const created = await s3.send(new PutObjectCommand({ Bucket, Key, Body: "one", IfNoneMatch: "*" }));
+    await expect(s3.send(new PutObjectCommand({ Bucket, Key, Body: "two", IfNoneMatch: "*" }))).rejects.toMatchObject({
+      $metadata: { httpStatusCode: 412 },
+    });
+    const swapped = await s3.send(new PutObjectCommand({ Bucket, Key, Body: "two", IfMatch: created.ETag }));
+    await expect(
+      s3.send(new PutObjectCommand({ Bucket, Key, Body: "stale", IfMatch: created.ETag })),
+    ).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } });
+    const got = await s3.send(new GetObjectCommand({ Bucket, Key }));
+    expect(got.ETag).toBe(swapped.ETag);
+    expect(await streamToString(got.Body)).toBe("two");
+  });
+
+  it("GetObject and HeadObject honor conditions and ranges", async () => {
+    const Bucket = "emulate-default";
+    const Key = "e2e/read.txt";
+    const { ETag } = await s3.send(new PutObjectCommand({ Bucket, Key, Body: "abcdefghij" }));
+
+    await expect(s3.send(new GetObjectCommand({ Bucket, Key, IfNoneMatch: ETag }))).rejects.toMatchObject({
+      $metadata: { httpStatusCode: 304 },
+    });
+    await expect(s3.send(new HeadObjectCommand({ Bucket, Key, IfMatch: '"0"' }))).rejects.toMatchObject({
+      $metadata: { httpStatusCode: 412 },
+    });
+
+    const ranged = await s3.send(new GetObjectCommand({ Bucket, Key, Range: "bytes=2-4", IfMatch: ETag }));
+    expect(ranged.$metadata.httpStatusCode).toBe(206);
+    expect(ranged.ContentRange).toBe("bytes 2-4/10");
+    expect(await streamToString(ranged.Body)).toBe("cde");
+  });
+
+  it("CopyObject honors source conditions", async () => {
+    const Bucket = "emulate-default";
+    const { ETag } = await s3.send(new PutObjectCommand({ Bucket, Key: "e2e/space source.txt", Body: "copy me" }));
+    await expect(
+      s3.send(
+        new CopyObjectCommand({
+          Bucket,
+          Key: "e2e/copy-dst.txt",
+          CopySource: `${Bucket}/${encodeURIComponent("e2e/space source.txt")}`,
+          CopySourceIfNoneMatch: ETag,
+        }),
+      ),
+    ).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } });
+    await s3.send(
+      new CopyObjectCommand({
+        Bucket,
+        Key: "e2e/copy-dst.txt",
+        CopySource: `${Bucket}/${encodeURIComponent("e2e/space source.txt")}`,
+        CopySourceIfMatch: ETag,
+      }),
+    );
+    const got = await s3.send(new GetObjectCommand({ Bucket, Key: "e2e/copy-dst.txt" }));
+    expect(await streamToString(got.Body)).toBe("copy me");
+  });
+
+  it("DeleteObjects deletes only objects whose ETag matches", async () => {
+    const Bucket = "emulate-default";
+    const { ETag } = await s3.send(new PutObjectCommand({ Bucket, Key: "e2e/del-a", Body: "a" }));
+    await s3.send(new PutObjectCommand({ Bucket, Key: "e2e/del-b", Body: "b" }));
+    const res = await s3.send(
+      new DeleteObjectsCommand({
+        Bucket,
+        Delete: {
+          Objects: [
+            { Key: "e2e/del-a", ETag },
+            { Key: "e2e/del-b", ETag: '"00000000000000000000000000000000"' },
+          ],
+        },
+      }),
+    );
+    expect((res.Deleted ?? []).map((d) => d.Key)).toEqual(["e2e/del-a"]);
+    expect(res.Errors?.[0]).toMatchObject({ Key: "e2e/del-b", Code: "PreconditionFailed" });
   });
 
   it("createPresignedPost uploads a file", async () => {
