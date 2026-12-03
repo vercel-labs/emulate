@@ -1,0 +1,166 @@
+import { formatGid } from "../../domain/ids.js";
+import type { ComputedFilter } from "../../domain/search.js";
+import { getRuntimeSettings, getShopifyStore } from "../../store/collections.js";
+import type { ShopifyMedia, ShopifyMetafield } from "../../store/entities.js";
+import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
+import { tagMedia, type StorefrontContext } from "../context.js";
+
+export function resolveStoreUrl(baseUrl: string, pathOrUrl: string): string {
+  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  const cleanBase = baseUrl.replace(/\/+$/, "");
+  const cleanPath = pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`;
+  return `${cleanBase}${cleanPath}`;
+}
+
+export function resolveAssetUrl(ctx: StorefrontContext, pathOrUrl: string): string {
+  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  const settings = getRuntimeSettings(ctx.store);
+  const base = (settings.imageBaseUrl ?? ctx.baseUrl).replace(/\/+$/, "");
+  const cleanPath = pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`;
+  return `${base}${cleanPath}`;
+}
+
+export interface ImageRecord {
+  id: string;
+  rawUrl: string;
+  altText: string | null;
+  width: number;
+  height: number;
+}
+
+export function mediaToImageRecord(media: ShopifyMedia): ImageRecord {
+  return {
+    id: formatGid("ImageSource", media.id),
+    rawUrl: media.preview_url ?? media.url,
+    altText: media.alt,
+    width: media.width,
+    height: media.height,
+  };
+}
+
+export function formatFilter(ctx: StorefrontContext, filter: ComputedFilter) {
+  const ss = getShopifyStore(ctx.store);
+  return {
+    id: filter.id,
+    label: filter.label,
+    type: filter.type,
+    presentation: filter.presentation,
+    values: filter.values.map((v) => {
+      const swatchMedia = v.swatchImageMediaId ? ss.media.get(v.swatchImageMediaId) : undefined;
+      return {
+        id: v.id,
+        label: v.label,
+        count: v.count,
+        input: v.input,
+        image: swatchMedia ? tagMedia(swatchMedia) : null,
+        swatch:
+          v.swatchColor || swatchMedia
+            ? {
+                color: v.swatchColor ?? null,
+                image: swatchMedia ? tagMedia(swatchMedia) : null,
+              }
+            : null,
+      };
+    }),
+  };
+}
+
+function appendTransformParams(url: string, transform?: Record<string, unknown> | null): string {
+  if (!transform) return url;
+  const params = new URLSearchParams();
+  if (typeof transform.maxWidth === "number") params.set("width", String(transform.maxWidth));
+  if (typeof transform.maxHeight === "number") params.set("height", String(transform.maxHeight));
+  if (typeof transform.crop === "string") params.set("crop", transform.crop.toLowerCase());
+  const qs = params.toString();
+  if (!qs) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}${qs}`;
+}
+
+export const sharedResolvers: FieldResolverMap<StorefrontContext> = {
+  Image: {
+    id: (img: ImageRecord) => img.id,
+    altText: (img: ImageRecord) => img.altText,
+    width: (img: ImageRecord) => img.width,
+    height: (img: ImageRecord) => img.height,
+    thumbhash: () => null,
+    url: (img: ImageRecord, args: { transform?: Record<string, unknown> | null }, ctx) =>
+      appendTransformParams(resolveAssetUrl(ctx, img.rawUrl), args.transform),
+    originalSrc: (img: ImageRecord, _args, ctx) => resolveAssetUrl(ctx, img.rawUrl),
+    src: (img: ImageRecord, _args, ctx) => resolveAssetUrl(ctx, img.rawUrl),
+    transformedSrc: (
+      img: ImageRecord,
+      args: { maxWidth?: number | null; maxHeight?: number | null; crop?: string | null },
+      ctx,
+    ) => appendTransformParams(resolveAssetUrl(ctx, img.rawUrl), args),
+  },
+
+  MediaImage: {
+    id: (node: { entity: ShopifyMedia }) => formatGid("MediaImage", node.entity.id),
+    alt: (node: { entity: ShopifyMedia }) => node.entity.alt,
+    mediaContentType: () => "IMAGE",
+    image: (node: { entity: ShopifyMedia }) => mediaToImageRecord(node.entity),
+    previewImage: (node: { entity: ShopifyMedia }) => mediaToImageRecord(node.entity),
+    presentation: () => null,
+  },
+
+  Video: {
+    id: (node: { entity: ShopifyMedia }) => formatGid("Video", node.entity.id),
+    alt: (node: { entity: ShopifyMedia }) => node.entity.alt,
+    mediaContentType: () => "VIDEO",
+    previewImage: (node: { entity: ShopifyMedia }) => mediaToImageRecord(node.entity),
+    sources: (node: { entity: ShopifyMedia }, _args, ctx) =>
+      node.entity.sources.map((s) => ({
+        url: resolveAssetUrl(ctx, s.url),
+        mimeType: s.mime_type,
+        format: s.format,
+        width: s.width,
+        height: s.height,
+      })),
+    presentation: () => null,
+  },
+
+  ExternalVideo: {
+    id: (node: { entity: ShopifyMedia }) => formatGid("ExternalVideo", node.entity.id),
+    alt: (node: { entity: ShopifyMedia }) => node.entity.alt,
+    mediaContentType: () => "EXTERNAL_VIDEO",
+    previewImage: (node: { entity: ShopifyMedia }) => mediaToImageRecord(node.entity),
+    embedUrl: (node: { entity: ShopifyMedia }, _args, ctx) => resolveAssetUrl(ctx, node.entity.url),
+    embeddedUrl: (node: { entity: ShopifyMedia }, _args, ctx) => resolveAssetUrl(ctx, node.entity.url),
+    originUrl: (node: { entity: ShopifyMedia }, _args, ctx) => resolveAssetUrl(ctx, node.entity.url),
+    host: (node: { entity: ShopifyMedia }) => (/vimeo/i.test(node.entity.url) ? "VIMEO" : "YOUTUBE"),
+    presentation: () => null,
+  },
+
+  Model3d: {
+    id: (node: { entity: ShopifyMedia }) => formatGid("Model3d", node.entity.id),
+    alt: (node: { entity: ShopifyMedia }) => node.entity.alt,
+    mediaContentType: () => "MODEL_3D",
+    previewImage: (node: { entity: ShopifyMedia }) => mediaToImageRecord(node.entity),
+    sources: (node: { entity: ShopifyMedia }, _args, ctx) =>
+      node.entity.sources.map((s) => ({
+        url: resolveAssetUrl(ctx, s.url),
+        mimeType: s.mime_type,
+        format: s.format,
+        filesize: 0,
+      })),
+    presentation: () => null,
+  },
+
+  Metafield: {
+    id: (node: { entity: ShopifyMetafield }) => formatGid("Metafield", node.entity.id),
+    namespace: (node: { entity: ShopifyMetafield }) => node.entity.namespace,
+    key: (node: { entity: ShopifyMetafield }) => node.entity.key,
+    value: (node: { entity: ShopifyMetafield }) => node.entity.value,
+    type: (node: { entity: ShopifyMetafield }) => node.entity.type,
+    description: (node: { entity: ShopifyMetafield }) => node.entity.description,
+    list: (node: { entity: ShopifyMetafield }) => node.entity.type.startsWith("list."),
+    createdAt: (node: { entity: ShopifyMetafield }) => node.entity.created_at,
+    updatedAt: (node: { entity: ShopifyMetafield }) => node.entity.updated_at,
+    reference: () => null,
+    references: () => ({
+      edges: [],
+      nodes: [],
+      pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null },
+    }),
+  },
+};

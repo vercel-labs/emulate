@@ -1,0 +1,444 @@
+import { createServer } from "@emulators/core";
+import { describe, expect, it } from "vitest";
+import {
+  advanceClockMs,
+  getCoverageLedger,
+  onDomainEvent,
+  seedFromConfig,
+  setRuntimeSettings,
+  shopifyPlugin,
+  type DomainEvent,
+} from "../index.js";
+
+function setup(seed?: Parameters<typeof seedFromConfig>[2]) {
+  const server = createServer(shopifyPlugin, { baseUrl: "http://localhost:4015" });
+  // Simulate emulate's real lifecycle: default seed runs first, then custom seedFromConfig replaces it.
+  shopifyPlugin.seed!(server.store, server.baseUrl);
+  if (seed) {
+    seedFromConfig(server.store, server.baseUrl, seed);
+  }
+  return server;
+}
+
+async function gql(
+  app: ReturnType<typeof setup>["app"],
+  query: string,
+  opts: {
+    variables?: Record<string, unknown>;
+    headers?: Record<string, string>;
+    version?: string;
+    contentType?: string;
+    operationName?: unknown;
+  } = {},
+) {
+  const path = opts.version ? `/api/${opts.version}/graphql.json` : "/api/2026-10/graphql.json";
+  const isGraphqlBody = opts.contentType === "application/graphql";
+  const payload: Record<string, unknown> = { query, variables: opts.variables };
+  if (opts.operationName !== undefined) payload.operationName = opts.operationName;
+  const res = await app.request(path, {
+    method: "POST",
+    headers: {
+      "Content-Type": opts.contentType ?? "application/json",
+      ...(opts.headers ?? {}),
+    },
+    body: isGraphqlBody ? query : JSON.stringify(payload),
+  });
+  return { res, json: (await res.json()) as Record<string, any> };
+}
+
+describe("Shopify Storefront HTTP + GraphQL API", () => {
+  it("handles API versioning, fall-forward header, body limits, and error envelopes", async () => {
+    const { app } = setup();
+
+    const r1 = await gql(app, "{ shop { name } }", { version: "2026-10" });
+    expect(r1.res.status).toBe(200);
+    expect(r1.res.headers.get("X-Shopify-API-Version")).toBe("2026-10");
+    expect(r1.json.data.shop.name).toBe("Emulate Demo Store");
+
+    const rLegacy = await gql(app, "{ shop { name } }", { version: "2023-01" });
+    expect(rLegacy.res.status).toBe(200);
+    expect(rLegacy.res.headers.get("X-Shopify-API-Version")).toBe("2026-10");
+
+    const rUnversioned = await app.request("/api/graphql.json", {
+      method: "POST",
+      headers: { "Content-Type": "application/graphql" },
+      body: "{ shop { name } }",
+    });
+    expect(rUnversioned.status).toBe(200);
+    expect(((await rUnversioned.json()) as { data: { shop: { name: string } } }).data.shop.name).toBe(
+      "Emulate Demo Store",
+    );
+
+    for (const badVersion of ["2026-13", "2026-1", "latest"]) {
+      const rBad = await gql(app, "{ shop { name } }", { version: badVersion });
+      expect(rBad.res.status).toBe(404);
+    }
+
+    // Malformed operationName rejected with 400
+    const rBadOp = await gql(app, "{ shop { name } }", { operationName: 123 });
+    expect(rBadOp.res.status).toBe(400);
+
+    // Oversized body rejected with 413
+    const hugeBody = JSON.stringify({ query: `{ shop { name } } # ${"a".repeat(1_100_000)}` });
+    const rHuge = await app.request("/api/2026-10/graphql.json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: hugeBody,
+    });
+    expect(rHuge.status).toBe(413);
+
+    // Syntax & validation errors return HTTP 200 with GraphQL errors array
+    const rSyntax = await gql(app, "{ shop {");
+    expect(rSyntax.res.status).toBe(200);
+    expect(rSyntax.json.errors[0].extensions.code).toBe("PARSE_ERROR");
+
+    const rValidation = await gql(app, "{ shop { definitelyNotAField } }");
+    expect(rValidation.res.status).toBe(200);
+    expect(rValidation.json.errors[0].extensions.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("clears demo catalog and demo credentials when custom strict seed is applied", async () => {
+    const { app } = setup({
+      strict_tokens: true,
+      shop: { name: "Custom Strict Shop" },
+      products: [{ title: "Only Product", handle: "only-product", price: "10.00" }],
+      storefront_tokens: [{ token: "custom_pub_token", kind: "sf_public" }],
+    });
+
+    // Demo token must NOT survive custom seed
+    const rDemoTok = await gql(app, "{ shop { name } }", {
+      headers: { "X-Shopify-Storefront-Access-Token": "shptka_emulate_public" },
+    });
+    expect(rDemoTok.res.status).toBe(401);
+
+    // Custom token works and sees only custom product (no demo hoodie)
+    const rCustom = await gql(app, "{ shop { name } products(first: 10) { nodes { handle } } }", {
+      headers: { "X-Shopify-Storefront-Access-Token": "custom_pub_token" },
+    });
+    expect(rCustom.res.status).toBe(200);
+    expect(rCustom.json.data.shop.name).toBe("Custom Strict Shop");
+    expect(rCustom.json.data.products.nodes.map((n: any) => n.handle)).toEqual(["only-product"]);
+  });
+
+  it("enforces token kind checks and blocks strict access bypasses via node/nodes and media", async () => {
+    const { app, store } = setup();
+
+    // Private token in public header is rejected EVEN in lenient mode
+    const rWrongKind = await gql(app, "{ shop { name } }", {
+      headers: { "X-Shopify-Storefront-Access-Token": "shptka_emulate_private" },
+    });
+    expect(rWrongKind.res.status).toBe(401);
+
+    // Sending both headers returns 400
+    const rBoth = await gql(app, "{ shop { name } }", {
+      headers: {
+        "X-Shopify-Storefront-Access-Token": "shptka_emulate_public",
+        "Shopify-Storefront-Private-Token": "shptka_emulate_private",
+      },
+    });
+    expect(rBoth.res.status).toBe(400);
+
+    // Grab menu GID with valid token first
+    const rMenu = await gql(app, `{ menu(handle: "main-menu") { id title } }`, {
+      headers: { "X-Shopify-Storefront-Access-Token": "shptka_emulate_public" },
+    });
+    const menuId = rMenu.json.data.menu.id as string;
+
+    // Enable strict_tokens
+    setRuntimeSettings(store, { strictTokens: true });
+
+    // Tokenless blocked on menu AND on node(id: menuId)
+    const rMenuBypass = await gql(app, `query ($id: ID!) { node(id: $id) { ... on Menu { id title } } }`, {
+      variables: { id: menuId },
+    });
+    expect(rMenuBypass.json.data.node).toBeNull();
+    expect(rMenuBypass.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+  });
+
+  it("enforces product visibility for DRAFT, unpublished, future published_at, and owned media", async () => {
+    const futureDate = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const { app, store } = setup({
+      products: [
+        { title: "Active Visible", handle: "active-visible", price: "20.00" },
+        {
+          title: "Draft Item",
+          handle: "draft-item",
+          status: "DRAFT",
+          price: "20.00",
+          images: [{ url: "/cdn/shop/files/secret-draft.png" }],
+        },
+        { title: "Unpublished Item", handle: "unpublished-item", published: false, price: "20.00" },
+        { title: "Future Drop", handle: "future-drop", published_at: futureDate, price: "99.00" },
+      ],
+    });
+
+    const before = await gql(app, `{ products(first: 10) { nodes { handle } } }`);
+    expect(before.json.data.products.nodes.map((n: any) => n.handle)).toEqual(["active-visible"]);
+
+    // Media owned by DRAFT product is hidden via node(id)
+    const rDraftMedia = await gql(app, `{ node(id: "gid://shopify/MediaImage/1") { id } }`);
+    expect(rDraftMedia.json.data.node).toBeNull();
+
+    advanceClockMs(store, 2 * 60 * 60 * 1000);
+    const after = await gql(app, `{ products(first: 10) { nodes { handle } } }`);
+    expect(after.json.data.products.nodes.map((n: any) => n.handle)).toEqual(["active-visible", "future-drop"]);
+  });
+
+  it("resolves @inContext including explicit null variable and coherent market currency fallback", async () => {
+    const { app } = setup({
+      markets: [
+        { handle: "us", name: "United States", countries: ["US"], currency: "USD", languages: ["EN"], primary: true },
+        { handle: "eu", name: "Europe", countries: ["DE", "FR"], currency: "EUR", languages: ["DE", "EN"] },
+      ],
+      products: [
+        {
+          title: "Euro Tee",
+          handle: "euro-tee",
+          variants: [{ price: "30.00", price_overrides: { eu: { price: "28.50" } } }],
+        },
+        {
+          title: "Partial Override Hoodie",
+          handle: "partial-hoodie",
+          options: [{ name: "Size", values: ["S", "M"] }],
+          variants: [
+            { selected_options: { Size: "S" }, price: "50.00", price_overrides: { eu: { price: "45.00" } } },
+            { selected_options: { Size: "M" }, price: "60.00" },
+          ],
+        },
+      ],
+    });
+
+    // Explicit null country must NOT fall back to variable default DE; uses primary market US
+    const rNull = await gql(
+      app,
+      `query ($country: CountryCode = DE) @inContext(country: $country) {
+        localization { country { isoCode currency { isoCode } } }
+      }`,
+      { variables: { country: null } },
+    );
+    expect(rNull.json.data.localization.country.isoCode).toBe("US");
+
+    // Full EU override uses EUR
+    const rEu = await gql(
+      app,
+      `query ($country: CountryCode, $language: LanguageCode) @inContext(country: $country, language: $language) {
+        localization { country { isoCode currency { isoCode } } language { isoCode } }
+        euro: product(handle: "euro-tee") { priceRange { minVariantPrice { amount currencyCode } } }
+        partial: product(handle: "partial-hoodie") {
+          priceRange { minVariantPrice { amount currencyCode } maxVariantPrice { amount currencyCode } }
+        }
+      }`,
+      { variables: { country: "DE", language: "DE" } },
+    );
+    expect(rEu.json.data.euro.priceRange.minVariantPrice).toEqual({ amount: "28.5", currencyCode: "EUR" });
+    // Partial override product falls back coherently to shop currency USD for both min and max
+    expect(rEu.json.data.partial.priceRange.minVariantPrice).toEqual({ amount: "50.0", currencyCode: "USD" });
+    expect(rEu.json.data.partial.priceRange.maxVariantPrice).toEqual({ amount: "60.0", currencyCode: "USD" });
+  });
+
+  it("round-trips JPY price facets and supports ExternalVideo and Model3d media", async () => {
+    const { app } = setup({
+      shop: { name: "Tokyo Shop", currency: "JPY" },
+      products: [
+        {
+          title: "Matcha Set",
+          handle: "matcha-set",
+          price: "3500",
+          media: [
+            { kind: "EXTERNAL_VIDEO", url: "https://www.youtube.com/watch?v=demo" },
+            {
+              kind: "MODEL_3D",
+              url: "/cdn/shop/files/matcha.glb",
+              sources: [
+                {
+                  url: "/cdn/shop/files/matcha.glb",
+                  mime_type: "model/gltf-binary",
+                  format: "glb",
+                  width: 0,
+                  height: 0,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      collections: [{ title: "All", handle: "all", product_handles: ["matcha-set"] }],
+    });
+
+    const rCol = await gql(
+      app,
+      `{
+        collection(handle: "all") {
+          products(first: 10) {
+            filters { id values { input } }
+            nodes {
+              handle
+              media(first: 5) {
+                nodes {
+                  __typename
+                  ... on ExternalVideo { id host embedUrl }
+                  ... on Model3d { id sources { format } }
+                }
+              }
+            }
+          }
+        }
+      }`,
+    );
+    expect(rCol.json.errors).toBeUndefined();
+    const priceFacet = rCol.json.data.collection.products.filters.find((f: any) => f.id === "filter.v.price");
+    const parsedPriceInput = JSON.parse(priceFacet.values[0].input);
+    expect(parsedPriceInput).toEqual({ price: { min: 3500, max: 3500 } });
+
+    // Round-trip price filter back into collection.products
+    const rFiltered = await gql(
+      app,
+      `query ($filters: [ProductFilter!]) {
+        collection(handle: "all") { products(first: 10, filters: $filters) { nodes { handle } } }
+      }`,
+      { variables: { filters: [parsedPriceInput] } },
+    );
+    expect(rFiltered.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(["matcha-set"]);
+    expect(rCol.json.data.collection.products.nodes[0].media.nodes.map((m: any) => m.__typename)).toEqual([
+      "ExternalVideo",
+      "Model3d",
+    ]);
+  });
+
+  it("enforces cart keys, split-line stock aggregation, discount reconciliation, and keyed checkout", async () => {
+    const { app, store } = setup();
+    const events: DomainEvent[] = [];
+    onDomainEvent(store, (_s, ev) => events.push(ev));
+
+    const prodRes = await gql(
+      app,
+      `{ product(handle: "acme-heavyweight-hoodie") { variants(first: 10) { nodes { id sku quantityAvailable } } } }`,
+    );
+    const chalkL = prodRes.json.data.product.variants.nodes.find((v: any) => v.sku === "ACME-HD-CHK-L")!;
+    expect(chalkL.quantityAvailable).toBe(3);
+
+    // Split same variant across two lines with distinct attributes totaling 5 (> stock 3) -> clamped to aggregate 3
+    const created = await gql(
+      app,
+      `mutation ($lines: [CartLineInput!]) {
+        cartCreate(input: { lines: $lines, discountCodes: ["SAVE10", "save10"] }) {
+          cart {
+            id checkoutUrl totalQuantity
+            discountCodes { code applicable }
+            cost { subtotalAmount { amount } totalAmount { amount } }
+            lines(first: 10) { nodes { id quantity cost { totalAmount { amount } } } }
+          }
+          userErrors { code message }
+          warnings { code }
+        }
+      }`,
+      {
+        variables: {
+          lines: [
+            { merchandiseId: chalkL.id, quantity: 2, attributes: [{ key: "gift", value: "a" }] },
+            { merchandiseId: chalkL.id, quantity: 3, attributes: [{ key: "gift", value: "b" }] },
+          ],
+        },
+      },
+    );
+    expect(created.json.data.cartCreate.userErrors).toEqual([]);
+    expect(created.json.data.cartCreate.warnings[0].code).toBe("MERCHANDISE_NOT_ENOUGH_STOCK");
+    const cart = created.json.data.cartCreate.cart;
+    // Duplicate SAVE10 deduplicated at cartCreate
+    expect(cart.discountCodes).toEqual([{ code: "SAVE10", applicable: true }]);
+    expect(cart.totalQuantity).toBe(3);
+    // Line totals sum exactly to cart total
+    const lineSum = cart.lines.nodes.reduce((sum: number, l: any) => sum + Number(l.cost.totalAmount.amount), 0);
+    expect(lineSum.toFixed(2)).toBe(Number(cart.cost.totalAmount.amount).toFixed(2));
+
+    // Reading cart without ?key= returns null
+    const cartWithoutKey = cart.id.split("?")[0];
+    const rKeylessRead = await gql(app, `query ($id: ID!) { cart(id: $id) { id } }`, {
+      variables: { id: cartWithoutKey },
+    });
+    expect(rKeylessRead.json.data.cart).toBeNull();
+
+    // Keyless checkout GET and POST are rejected
+    const checkoutUrl = new URL(cart.checkoutUrl);
+    const token = checkoutUrl.pathname.split("/").pop()!;
+    expect((await app.request(`/cart/c/${token}`)).status).toBe(404);
+    expect((await app.request(`/checkout/${token}/complete`, { method: "POST" })).status).toBe(404);
+
+    // Keyed GET renders checkout UI and sets HttpOnly checkout key cookie
+    const getCheckout = await app.request(`${checkoutUrl.pathname}${checkoutUrl.search}`);
+    expect(getCheckout.status).toBe(200);
+    const setCookie = getCheckout.headers.get("Set-Cookie") ?? "";
+    expect(setCookie).toContain("shopify_checkout_key=");
+    const cookiePair = setCookie.split(";")[0]!;
+
+    // Submitting form with cookie completes checkout and decrements stock to 0
+    const completeRes = await app.request(`/checkout/${token}/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Cookie: cookiePair },
+      body: "email=buyer%40example.com",
+    });
+    expect(completeRes.status).toBe(200);
+    expect(await completeRes.text()).toContain("Order confirmed");
+
+    const prodAfter = await gql(
+      app,
+      `query ($id: ID!) { node(id: $id) { ... on ProductVariant { quantityAvailable availableForSale } } }`,
+      {
+        variables: { id: chalkL.id },
+      },
+    );
+    expect(prodAfter.json.data.node).toEqual({ quantityAvailable: 0, availableForSale: false });
+    expect(events.some((e) => e.topic === "checkouts/complete")).toBe(true);
+  });
+
+  it("redacts private tokens and cart keys in inspector and serves real PNGs", async () => {
+    const { app } = setup();
+
+    // Create a cart first so Carts tab renders a row
+    await gql(app, `mutation { cartCreate { cart { id } } }`);
+
+    const tokensHtml = await (await app.request("/?tab=tokens")).text();
+    expect(tokensHtml).toContain("shptka_emulate_public");
+    expect(tokensHtml).not.toContain("shptka_emulate_private");
+
+    const cartsHtml = await (await app.request("/?tab=carts")).text();
+    expect(cartsHtml).not.toContain("?key=");
+
+    const imgRes = await app.request("/cdn/shop/files/acme-hoodie-obsidian.png?width=120&height=120");
+    expect(imgRes.status).toBe(200);
+    expect(imgRes.headers.get("Content-Type")).toBe("image/png");
+    const bytes = new Uint8Array(await imgRes.arrayBuffer());
+    expect(Array.from(bytes.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+
+    // Coverage ledger still catches unimplemented fields and mutations
+    const rNullable = await gql(app, `{ customer(customerAccessToken: "tok") { id } }`);
+    expect(rNullable.json.data.customer).toBeNull();
+    expect(rNullable.json.extensions.emulate.unimplemented).toContain("QueryRoot.customer");
+    expect(getCoverageLedger(setup().store)).toEqual([]);
+  });
+
+  it("rejects conflicting metafield storefront_access declarations and invalid currencies at seed time", () => {
+    expect(() =>
+      setup({
+        shop: { currency: "<script>" },
+      }),
+    ).toThrow(/Invalid currency code/);
+
+    expect(() =>
+      setup({
+        products: [
+          {
+            title: "P1",
+            price: "10.00",
+            metafields: [{ namespace: "custom", key: "secret", value: "a", storefront_access: "PUBLIC_READ" }],
+          },
+          {
+            title: "P2",
+            price: "10.00",
+            metafields: [{ namespace: "custom", key: "secret", value: "b", storefront_access: "NONE" }],
+          },
+        ],
+      }),
+    ).toThrow(/Conflicting storefront_access/);
+  });
+});

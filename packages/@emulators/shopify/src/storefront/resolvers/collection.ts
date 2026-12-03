@@ -1,0 +1,85 @@
+import { getCollectionProducts } from "../../domain/catalog.js";
+import { getStorefrontMetafield } from "../../domain/content.js";
+import { formatGid } from "../../domain/ids.js";
+import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
+import {
+  applyProductFilters,
+  computeProductFacets,
+  sortProducts,
+  type ProductFilterInput,
+} from "../../domain/search.js";
+import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
+import { getShopifyStore } from "../../store/collections.js";
+import type { ShopifyCollection } from "../../store/entities.js";
+import { tagMetafield, tagProduct, type StorefrontContext } from "../context.js";
+import { formatFilter, mediaToImageRecord, resolveStoreUrl } from "./shared.js";
+
+function truncateText(text: string, truncateAt?: number | null): string {
+  if (!truncateAt || truncateAt <= 0 || text.length <= truncateAt) return text;
+  if (truncateAt <= 3) return text.slice(0, truncateAt);
+  return `${text.slice(0, truncateAt - 3)}...`;
+}
+
+export const collectionResolvers: FieldResolverMap<StorefrontContext> = {
+  Collection: {
+    id: (node: { entity: ShopifyCollection }) => formatGid("Collection", node.entity.id),
+    handle: (node: { entity: ShopifyCollection }) => node.entity.handle,
+    title: (node: { entity: ShopifyCollection }) => node.entity.title,
+    description: (node: { entity: ShopifyCollection }, args: { truncateAt?: number | null }) =>
+      truncateText(node.entity.description, args.truncateAt),
+    descriptionHtml: (node: { entity: ShopifyCollection }) => node.entity.description_html,
+    updatedAt: (node: { entity: ShopifyCollection }) => node.entity.updated_at_override,
+    onlineStoreUrl: (node: { entity: ShopifyCollection }, _args, ctx) =>
+      resolveStoreUrl(ctx.baseUrl, `/collections/${node.entity.handle}`),
+    trackingParameters: () => null,
+    seo: (node: { entity: ShopifyCollection }) => ({
+      title: node.entity.seo_title,
+      description: node.entity.seo_description,
+    }),
+    image: (node: { entity: ShopifyCollection }, _args, ctx) => {
+      if (!node.entity.image_media_id) return null;
+      const m = getShopifyStore(ctx.store).media.get(node.entity.image_media_id);
+      return m ? mediaToImageRecord(m) : null;
+    },
+    products: (
+      node: { entity: ShopifyCollection },
+      args: ConnectionArgs & {
+        filters?: ProductFilterInput[] | null;
+        sortKey?: string | null;
+        reverse?: boolean | null;
+      },
+      ctx,
+    ) => {
+      const baseProducts = getCollectionProducts(ctx.store, node.entity);
+      const facets = computeProductFacets(ctx.store, baseProducts, ctx.locale);
+      const filtered = applyProductFilters(ctx.store, baseProducts, args.filters, ctx.locale);
+      const sorted = sortProducts(ctx.store, filtered, args.sortKey ?? "COLLECTION_DEFAULT", args.reverse, ctx.locale);
+      const connection = paginateKeyset(sorted.map(tagProduct), args, (p) => String(p.entity.id));
+      return {
+        ...connection,
+        filters: facets.map((f) => formatFilter(ctx, f)),
+      };
+    },
+    metafield: (node: { entity: ShopifyCollection }, args: { namespace?: string | null; key: string }, ctx) => {
+      const mf = getStorefrontMetafield(
+        ctx.store,
+        formatGid("Collection", node.entity.id),
+        "COLLECTION",
+        args.namespace,
+        args.key,
+      );
+      return mf ? tagMetafield(mf, "COLLECTION") : null;
+    },
+    metafields: (
+      node: { entity: ShopifyCollection },
+      args: { identifiers: Array<{ namespace?: string | null; key: string }> },
+      ctx,
+    ) => {
+      const gid = formatGid("Collection", node.entity.id);
+      return args.identifiers.map((ident) => {
+        const mf = getStorefrontMetafield(ctx.store, gid, "COLLECTION", ident.namespace, ident.key);
+        return mf ? tagMetafield(mf, "COLLECTION") : null;
+      });
+    },
+  },
+};
