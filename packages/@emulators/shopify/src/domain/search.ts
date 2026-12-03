@@ -11,7 +11,7 @@ import {
   isProductAvailableForSale,
 } from "./catalog.js";
 import { currencyMinorDigits, parseDecimalToMinorUnits } from "./money.js";
-import { getShop, type LocaleContext } from "./shop.js";
+import { getShop, resolveVariantPricingSet, type LocaleContext } from "./shop.js";
 
 export interface ProductFilterInput {
   available?: boolean | null;
@@ -108,12 +108,20 @@ function parseWordTerm(raw: string, allowedFields: Set<string>): QueryAst {
     return { kind: "not", child: parseWordTerm(raw.slice(1), allowedFields) };
   }
 
-  const fieldMatch = raw.match(/^([a-zA-Z0-9_.]+)(:|<=|>=|<|>)(.+)$/);
+  const fieldMatch = raw.match(/^([a-zA-Z0-9_.]+)(?::(<=|>=|<|>)|(:|<=|>=|<|>))(.+)$/);
   if (fieldMatch) {
-    const [, rawField, op, rawVal] = fieldMatch;
+    const [, rawField, colonCompOp, directOp, rawVal] = fieldMatch;
     const field = rawField!.toLowerCase();
     if (allowedFields.has(field)) {
       let cleaned = stripQuotes(rawVal!);
+      let op = (colonCompOp ?? directOp) as ":" | "<" | "<=" | ">" | ">=";
+      if (op === ":") {
+        const quotedComp = cleaned.match(/^(<=|>=|<|>)(.+)$/);
+        if (quotedComp) {
+          op = quotedComp[1] as "<" | "<=" | ">" | ">=";
+          cleaned = quotedComp[2]!;
+        }
+      }
       let prefix = false;
       if (cleaned.endsWith("*") && cleaned.length > 1) {
         prefix = true;
@@ -122,7 +130,7 @@ function parseWordTerm(raw: string, allowedFields: Set<string>): QueryAst {
       return {
         kind: "term",
         field,
-        op: op as ":" | "<" | "<=" | ">" | ">=",
+        op,
         value: cleaned,
         prefix,
       };
@@ -280,11 +288,16 @@ function evalProductAst(
         }
         case "variants.price": {
           const shop = getShop(store);
-          const targetMinor = parseDecimalToMinorUnits(ast.value, shop.currency);
-          const range = getProductPriceRange(store, product.id, locale);
-          return (
-            compareNumeric(range.minMinor, ast.op, targetMinor) || compareNumeric(range.maxMinor, ast.op, targetMinor)
-          );
+          const variants = getProductVariants(store, product.id);
+          if (variants.length === 0) return false;
+          const { currency, prices } = resolveVariantPricingSet(variants, locale, shop.currency);
+          let targetMinor: number;
+          try {
+            targetMinor = parseDecimalToMinorUnits(ast.value, currency);
+          } catch {
+            return false;
+          }
+          return variants.some((v) => compareNumeric(prices.get(v.id)!.priceMinor, ast.op, targetMinor));
         }
         default:
           return true;
@@ -664,7 +677,7 @@ export function runSearch(
   locale: LocaleContext,
 ): { items: SearchItem[]; productFilters: ComputedFilter[] } {
   const ss = getShopifyStore(store);
-  const wantedTypes = new Set(args.types && args.types.length > 0 ? args.types : ["PRODUCT"]);
+  const wantedTypes = new Set(args.types !== undefined && args.types !== null ? args.types : ["PRODUCT"]);
   const prefixLastWord = args.prefix === "LAST";
   const items: SearchItem[] = [];
   let facets: ComputedFilter[] = [];
@@ -726,7 +739,9 @@ export function runPredictiveSearch(
   const ss = getShopifyStore(store);
   const limit = Math.min(Math.max(args.limit ?? 10, 1), 10);
   const types = new Set(
-    args.types && args.types.length > 0 ? args.types : ["PRODUCT", "COLLECTION", "PAGE", "ARTICLE", "QUERY"],
+    args.types !== undefined && args.types !== null
+      ? args.types
+      : ["PRODUCT", "COLLECTION", "PAGE", "ARTICLE", "QUERY"],
   );
   const qLower = args.query.trim().toLowerCase();
 

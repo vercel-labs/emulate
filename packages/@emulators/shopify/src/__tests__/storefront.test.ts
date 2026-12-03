@@ -441,4 +441,170 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
       }),
     ).toThrow(/Conflicting storefront_access/);
   });
+
+  it("rejects exponential acyclic fragment chains before execution", async () => {
+    const { app } = setup();
+
+    // Deep acyclic binary fragment chain branching through Product.variants -> ProductVariant.product
+    const deepChain = `
+      query DeepBomb {
+        products(first: 1) { nodes { ...F0 } }
+      }
+      fragment F0 on Product { a: variants(first: 1) { nodes { product { ...F1 } } } b: variants(first: 1) { nodes { product { ...F1 } } } }
+      fragment F1 on Product { a: variants(first: 1) { nodes { product { ...F2 } } } b: variants(first: 1) { nodes { product { ...F2 } } } }
+      fragment F2 on Product { a: variants(first: 1) { nodes { product { ...F3 } } } b: variants(first: 1) { nodes { product { ...F3 } } } }
+      fragment F3 on Product { a: variants(first: 1) { nodes { product { ...F4 } } } b: variants(first: 1) { nodes { product { ...F4 } } } }
+      fragment F4 on Product { a: variants(first: 1) { nodes { product { ...F5 } } } b: variants(first: 1) { nodes { product { ...F5 } } } }
+      fragment F5 on Product { a: variants(first: 1) { nodes { product { ...F6 } } } b: variants(first: 1) { nodes { product { ...F6 } } } }
+      fragment F6 on Product { a: variants(first: 1) { nodes { product { ...F7 } } } b: variants(first: 1) { nodes { product { ...F7 } } } }
+      fragment F7 on Product { a: variants(first: 1) { nodes { product { ...F8 } } } b: variants(first: 1) { nodes { product { ...F8 } } } }
+      fragment F8 on Product { id title }
+    `;
+    const rDeep = await gql(app, deepChain);
+    expect(rDeep.res.status).toBe(200);
+    expect(rDeep.json.data).toBeUndefined();
+    expect(rDeep.json.errors[0].extensions.code).toBe("MAX_COMPLEXITY_EXCEEDED");
+
+    // Shallow wide binary fragment chain (depth <= 20, but > 1,500 expanded fields via aliases)
+    const wideChain = `
+      query WideBomb {
+        products(first: 1) { nodes { ...W0 } }
+      }
+      fragment W0 on Product { a: variants(first: 1) { nodes { product { ...W1 } } } b: variants(first: 1) { nodes { product { ...W1 } } } c: variants(first: 1) { nodes { product { ...W1 } } } d: variants(first: 1) { nodes { product { ...W1 } } } e: variants(first: 1) { nodes { product { ...W1 } } } }
+      fragment W1 on Product { a: variants(first: 1) { nodes { product { ...W2 } } } b: variants(first: 1) { nodes { product { ...W2 } } } c: variants(first: 1) { nodes { product { ...W2 } } } d: variants(first: 1) { nodes { product { ...W2 } } } e: variants(first: 1) { nodes { product { ...W2 } } } }
+      fragment W2 on Product { a: variants(first: 1) { nodes { product { ...W3 } } } b: variants(first: 1) { nodes { product { ...W3 } } } c: variants(first: 1) { nodes { product { ...W3 } } } d: variants(first: 1) { nodes { product { ...W3 } } } e: variants(first: 1) { nodes { product { ...W3 } } } }
+      fragment W3 on Product { id title handle vendor productType description descriptionHtml updatedAt createdAt }
+    `;
+    const rWide = await gql(app, wideChain);
+    expect(rWide.res.status).toBe(200);
+    expect(rWide.json.data).toBeUndefined();
+    expect(rWide.json.errors[0].extensions.code).toBe("MAX_COMPLEXITY_EXCEEDED");
+  });
+
+  it("enforces strict_scopes on predictiveSearch without empty-types fallback and honors storefront_tokens: []", async () => {
+    const { app } = setup({
+      strict_tokens: true,
+      strict_scopes: true,
+      products: [{ title: "Scoped Jacket", handle: "scoped-jacket", price: "45.00" }],
+      collections: [{ title: "Outerwear", handle: "outerwear", product_handles: ["scoped-jacket"] }],
+      storefront_tokens: [
+        { token: "tok_checkouts_only", kind: "sf_public", scopes: ["unauthenticated_read_checkouts"] },
+      ],
+    });
+
+    const rPred = await gql(
+      app,
+      `{ predictiveSearch(query: "scoped", types: [PRODUCT, COLLECTION]) { products { handle } collections { handle } } }`,
+      { headers: { "X-Shopify-Storefront-Access-Token": "tok_checkouts_only" } },
+    );
+    expect(rPred.res.status).toBe(200);
+    expect(rPred.json.data.predictiveSearch).toBeNull();
+    expect(rPred.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+
+    // Empty storefront_tokens array leaves zero valid tokens instead of seeding defaults
+    const { app: noTokApp } = setup({
+      strict_tokens: true,
+      storefront_tokens: [],
+      products: [{ title: "Tokenless Only", price: "10.00" }],
+    });
+    const rNoTok = await gql(noTokApp, "{ shop { name } }", {
+      headers: { "X-Shopify-Storefront-Access-Token": "shptka_emulate_public" },
+    });
+    expect(rNoTok.res.status).toBe(401);
+  });
+
+  it("supports variants.price:>=35 queries and renders zero-decimal JPY checkout amounts accurately", async () => {
+    const { app } = setup({
+      shop: { name: "Osaka Store", currency: "JPY" },
+      products: [
+        { title: "Budget Mug", handle: "budget-mug", price: "20" },
+        { title: "Premium Tea", handle: "premium-tea", price: "3500" },
+      ],
+    });
+
+    const rPrice = await gql(app, `{ products(first: 10, query: "variants.price:>=35") { nodes { handle } } }`);
+    expect(rPrice.json.errors).toBeUndefined();
+    expect(rPrice.json.data.products.nodes.map((n: any) => n.handle)).toEqual(["premium-tea"]);
+
+    const varRes = await gql(app, `{ product(handle: "premium-tea") { variants(first: 1) { nodes { id } } } }`);
+    const varId = varRes.json.data.product.variants.nodes[0].id as string;
+    const cartRes = await gql(
+      app,
+      `mutation ($id: ID!) { cartCreate(input: { lines: [{ merchandiseId: $id, quantity: 1 }] }) { cart { checkoutUrl } } }`,
+      { variables: { id: varId } },
+    );
+    const url = new URL(cartRes.json.data.cartCreate.cart.checkoutUrl);
+    const checkoutHtml = await (await app.request(`${url.pathname}${url.search}`)).text();
+    expect(checkoutHtml).toContain("¥3500");
+    expect(checkoutHtml).toContain("Pay ¥3500");
+    expect(checkoutHtml).not.toContain("$35.00");
+  });
+
+  it("enforces nested collection/product scopes, search(types: []), nodes(ids) limit, multi-op strictCoverage, and middle-variant price equality", async () => {
+    const { app, store } = setup({
+      strict_tokens: true,
+      strict_scopes: true,
+      products: [
+        {
+          title: "Tiered Pack",
+          handle: "tiered-pack",
+          options: [{ name: "Tier", values: ["Basic", "Mid", "Pro"] }],
+          variants: [
+            { selected_options: { Tier: "Basic" }, price: "20.00" },
+            { selected_options: { Tier: "Mid" }, price: "35.00" },
+            { selected_options: { Tier: "Pro" }, price: "50.00" },
+          ],
+        },
+      ],
+      collections: [{ title: "Bundles", handle: "bundles", product_handles: ["tiered-pack"] }],
+      storefront_tokens: [
+        { token: "tok_col_only", kind: "sf_public", scopes: ["unauthenticated_read_collection_listings"] },
+        { token: "tok_prod_only", kind: "sf_public", scopes: ["unauthenticated_read_product_listings"] },
+      ],
+    });
+
+    // Collection-only token cannot traverse Collection.products
+    const rNested = await gql(
+      app,
+      `{ predictiveSearch(query: "bundles", types: [COLLECTION]) { collections { handle products(first: 5) { nodes { handle } } } } }`,
+      { headers: { "X-Shopify-Storefront-Access-Token": "tok_col_only" } },
+    );
+    expect(rNested.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+
+    // search(types: []) returns empty instead of defaulting to products
+    const rEmptySearch = await gql(
+      app,
+      `{ search(query: "tiered", first: 5, types: []) { totalCount nodes { __typename } } }`,
+      { headers: { "X-Shopify-Storefront-Access-Token": "tok_prod_only" } },
+    );
+    expect(rEmptySearch.json.errors).toBeUndefined();
+    expect(rEmptySearch.json.data.search.totalCount).toBe(0);
+
+    // Exact match on middle-priced variant (20, 35, 50) matches variants.price:35
+    const rMid = await gql(app, `{ products(first: 5, query: "variants.price:35") { nodes { handle } } }`, {
+      headers: { "X-Shopify-Storefront-Access-Token": "tok_prod_only" },
+    });
+    expect(rMid.json.data.products.nodes.map((n: any) => n.handle)).toEqual(["tiered-pack"]);
+
+    // nodes(ids) rejects more than 250 IDs
+    const tooManyIds = Array.from({ length: 251 }, (_, i) => `gid://shopify/Product/${i + 1}`);
+    const rTooMany = await gql(app, `query ($ids: [ID!]!) { nodes(ids: $ids) { id } }`, {
+      variables: { ids: tooManyIds },
+      headers: { "X-Shopify-Storefront-Access-Token": "tok_prod_only" },
+    });
+    expect(rTooMany.json.errors[0].extensions.code).toBe("MAX_COMPLEXITY_EXCEEDED");
+
+    // Multi-operation document with strictCoverage checks ONLY the selected operation
+    setRuntimeSettings(store, { strictCoverage: true });
+    const multiOp = `
+      query Supported { shop { name } }
+      query Unselected { customer(customerAccessToken: "x") { id } }
+    `;
+    const rMulti = await gql(app, multiOp, {
+      operationName: "Supported",
+      headers: { "X-Shopify-Storefront-Access-Token": "tok_prod_only" },
+    });
+    expect(rMulti.json.errors).toBeUndefined();
+    expect(rMulti.json.data.shop.name).toBe("Emulate Shop");
+  });
 });

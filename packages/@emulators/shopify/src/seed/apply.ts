@@ -246,7 +246,7 @@ export function applyShopifySeed(store: Store, _baseUrl: string, config: Shopify
   }
 
   const tokens =
-    config.storefront_tokens && config.storefront_tokens.length > 0
+    config.storefront_tokens !== undefined
       ? config.storefront_tokens
       : [
           {

@@ -206,6 +206,15 @@ describe("Shopify domain invariants", () => {
     expect(
       filterProductsByQuery(store, visible, "NOT vendor:Northwind AND variants.price<=35", locale).map((p) => p.handle),
     ).toEqual(["acme-graphic-tee", "acme-ripstop-cap"]);
+    // Documented Shopify colon-comparison syntax (variants.price:>=35, variants.price:<=30, malformed value)
+    expect(filterProductsByQuery(store, visible, "variants.price:>=35", locale).map((p) => p.handle)).toEqual([
+      "acme-heavyweight-hoodie",
+    ]);
+    expect(filterProductsByQuery(store, visible, "variants.price:<=28", locale).map((p) => p.handle)).toEqual([
+      "acme-ripstop-cap",
+      "acme-canvas-tote",
+    ]);
+    expect(filterProductsByQuery(store, visible, "variants.price:notanumber", locale)).toEqual([]);
 
     const facets = computeProductFacets(store, visible, locale);
     const vendorFacet = facets.find((f) => f.id === "filter.p.vendor")!;

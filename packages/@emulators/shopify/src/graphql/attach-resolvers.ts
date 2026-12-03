@@ -18,6 +18,18 @@ export interface ExecutionTrackerContext {
   store: Store;
   auth: StorefrontAuthResult;
   unimplemented: Set<string>;
+  resolverCalls: number;
+}
+
+const MAX_RUNTIME_RESOLVER_CALLS = 15_000;
+
+function chargeResolverCall(context: ExecutionTrackerContext): void {
+  context.resolverCalls += 1;
+  if (context.resolverCalls > MAX_RUNTIME_RESOLVER_CALLS) {
+    throw new GraphQLError(`Query execution exceeded maximum resolver call budget of ${MAX_RUNTIME_RESOLVER_CALLS}.`, {
+      extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
+    });
+  }
 }
 
 export type FieldResolverMap<TContext> = Record<string, Record<string, GraphQLFieldResolver<any, TContext, any>>>;
@@ -69,6 +81,7 @@ export function attachResolvers<TContext extends ExecutionTrackerContext>(
 
       if (explicit) {
         field.resolve = (source, args, context, info) => {
+          chargeResolverCall(context);
           const denied = checkStorefrontFieldAccess(context.auth, context.store, coordinate);
           if (denied) {
             throw new GraphQLError(denied, {
@@ -82,6 +95,7 @@ export function attachResolvers<TContext extends ExecutionTrackerContext>(
 
       if (typeName === mutationTypeName) {
         field.resolve = (_source, _args, context) => {
+          chargeResolverCall(context);
           context.unimplemented.add(coordinate);
           recordCoverageHit(context.store, coordinate, "not_implemented_error");
           throw new GraphQLError(`Mutation '${coordinate}' is not implemented by the Shopify emulator.`, {
@@ -92,6 +106,7 @@ export function attachResolvers<TContext extends ExecutionTrackerContext>(
       }
 
       field.resolve = (source, _args, context) => {
+        chargeResolverCall(context);
         const denied = checkStorefrontFieldAccess(context.auth, context.store, coordinate);
         if (denied) {
           throw new GraphQLError(denied, {

@@ -171,7 +171,14 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
 
     node: (_src, args: { id: string }, ctx) => lookupNodeByGid(ctx, args.id),
 
-    nodes: (_src, args: { ids: string[] }, ctx) => args.ids.map((id) => lookupNodeByGid(ctx, id)),
+    nodes: (_src, args: { ids: string[] }, ctx) => {
+      if (args.ids.length > 250) {
+        throw new GraphQLError(`Requesting ${args.ids.length} nodes exceeds the maximum allowed limit of 250.`, {
+          extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
+        });
+      }
+      return args.ids.map((id) => lookupNodeByGid(ctx, id));
+    },
 
     product: (_src, args: { handle?: string | null; id?: string | null }, ctx) => {
       const ss = getShopifyStore(ctx.store);
@@ -473,7 +480,16 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       },
       ctx,
     ) => {
-      const requestedTypes = args.types && args.types.length > 0 ? args.types : ["PRODUCT"];
+      const requestedTypes = args.types !== undefined && args.types !== null ? args.types : ["PRODUCT"];
+      if (requestedTypes.length === 0) {
+        return {
+          edges: [],
+          nodes: [],
+          pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null },
+          totalCount: 0,
+          productFilters: [],
+        };
+      }
       const allowedTypes = requestedTypes.filter((t) => {
         const resource = t === "PRODUCT" ? "Product" : t === "PAGE" ? "Page" : "Article";
         return checkStorefrontResourceAccess(ctx.auth, ctx.store, resource) === null;
@@ -499,13 +515,28 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
 
     predictiveSearch: (_src, args: { query: string; limit?: number | null; types?: string[] | null }, ctx) => {
       const requestedTypes =
-        args.types && args.types.length > 0 ? args.types : ["PRODUCT", "COLLECTION", "PAGE", "ARTICLE", "QUERY"];
+        args.types !== undefined && args.types !== null
+          ? args.types
+          : ["PRODUCT", "COLLECTION", "PAGE", "ARTICLE", "QUERY"];
+      if (requestedTypes.length === 0) {
+        return { products: [], collections: [], pages: [], articles: [], queries: [] };
+      }
       const allowedTypes = requestedTypes.filter((t) => {
-        if (t === "QUERY") return true;
         const resource =
-          t === "PRODUCT" ? "Product" : t === "COLLECTION" ? "Collection" : t === "PAGE" ? "Page" : "Article";
+          t === "PRODUCT" || t === "QUERY"
+            ? "Product"
+            : t === "COLLECTION"
+              ? "Collection"
+              : t === "PAGE"
+                ? "Page"
+                : "Article";
         return checkStorefrontResourceAccess(ctx.auth, ctx.store, resource) === null;
       });
+      if (allowedTypes.length === 0) {
+        throw new GraphQLError("Access denied for requested predictive search resource types.", {
+          extensions: { code: "ACCESS_DENIED" },
+        });
+      }
       const res = runPredictiveSearch(ctx.store, { ...args, types: allowedTypes }, ctx.locale);
       return {
         products: res.products.map(tagProduct),

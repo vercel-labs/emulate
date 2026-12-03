@@ -29,6 +29,7 @@ export interface StorefrontContext extends ExecutionTrackerContext {
   locale: LocaleContext;
   auth: StorefrontAuthResult;
   unimplemented: Set<string>;
+  resolverCalls: number;
 }
 
 export type TaggedNode =

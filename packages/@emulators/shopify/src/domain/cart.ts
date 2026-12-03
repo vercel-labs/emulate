@@ -409,6 +409,13 @@ export function createCart(
   });
 
   const { lines, userErrors, warnings } = validateAndMergeLines(store, [], input?.lines ?? [], token);
+  if (input?.note && input.note.length > 5000) {
+    userErrors.push({
+      code: "NOTE_TOO_LONG",
+      field: ["input", "note"],
+      message: "Cart note cannot exceed 5000 characters.",
+    });
+  }
   if (userErrors.length > 0) {
     return { cart: null, userErrors, warnings: [] };
   }
@@ -685,6 +692,13 @@ export function cartNoteUpdate(store: Store, cartGid: string, note: string): Car
     return {
       cart: null,
       userErrors: [{ code: "INVALID", field: ["cartId"], message: "The specified cart does not exist." }],
+      warnings: [],
+    };
+  }
+  if (note.length > 5000) {
+    return {
+      cart,
+      userErrors: [{ code: "NOTE_TOO_LONG", field: ["note"], message: "Cart note cannot exceed 5000 characters." }],
       warnings: [],
     };
   }

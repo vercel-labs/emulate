@@ -7,7 +7,7 @@ import {
   type CheckoutLineItem,
 } from "@emulators/core";
 import { completeCartCheckout, computeCartPricing, getCartByToken } from "../domain/cart.js";
-import { formatStorefrontAmount } from "../domain/money.js";
+import { currencyMinorDigits, formatStorefrontAmount } from "../domain/money.js";
 import { getShop } from "../domain/shop.js";
 import { getShopifyStore } from "../store/collections.js";
 
@@ -75,6 +75,7 @@ export function checkoutRoutes({ app, store }: RouteContext): void {
           subtotal: pricing.subtotalMinor,
           total: pricing.totalMinor,
           currency: pricing.currency,
+          minorDigits: currencyMinorDigits(pricing.currency),
           sessionId: cart.token,
         },
         SERVICE_LABEL,

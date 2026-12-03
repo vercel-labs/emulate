@@ -7,6 +7,7 @@ import { STOREFRONT_SCHEMA_VERSION } from "../storefront/schema.generated.js";
 import { isValidShopifyVersion, resolveServedApiVersion } from "./version.js";
 
 const MAX_BODY_BYTES = 1_048_576;
+const MAX_RESPONSE_BYTES = 5_242_880;
 
 interface ParsedBody {
   query: string;
@@ -24,6 +25,41 @@ async function readBoundedText(
       return { ok: false, status: 413, message: `Request body exceeds maximum size of ${MAX_BODY_BYTES} bytes.` };
     }
   }
+
+  const stream = c.req.raw.body;
+  if (stream) {
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return {
+            ok: false,
+            status: 413,
+            message: `Request body exceeds maximum size of ${MAX_BODY_BYTES} bytes.`,
+          };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const decoder = new TextDecoder("utf-8");
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, text: decoder.decode(merged) };
+  }
+
   const text = await c.req.text();
   if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) {
     return { ok: false, status: 413, message: `Request body exceeds maximum size of ${MAX_BODY_BYTES} bytes.` };
@@ -139,10 +175,32 @@ export function storefrontRoutes({ app, store, baseUrl }: RouteContext): void {
         }),
         auth,
         unimplemented: new Set<string>(),
+        resolverCalls: 0,
       }),
     });
 
-    return c.json(result, 200);
+    const serialized = JSON.stringify(result);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_RESPONSE_BYTES) {
+      return c.json(
+        {
+          errors: [
+            {
+              message: `Response size exceeds maximum allowed budget of ${MAX_RESPONSE_BYTES} bytes.`,
+              extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
+            },
+          ],
+        },
+        200,
+      );
+    }
+
+    return new Response(serialized, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Shopify-API-Version": servedVersion,
+      },
+    });
   };
 
   app.post("/api/:version/graphql.json", (c) => handleRequest(c, c.req.param("version")));

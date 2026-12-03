@@ -1,13 +1,27 @@
 import {
   execute,
+  getNamedType,
+  getNullableType,
+  isInterfaceType,
+  isListType,
+  isObjectType,
+  Kind,
   parse,
+  SchemaMetaFieldDef,
   TypeInfo,
+  TypeMetaFieldDef,
   validate,
   visit,
   visitWithTypeInfo,
+  type ArgumentNode,
   type DocumentNode,
+  type FieldNode,
   type FormattedExecutionResult,
+  type FragmentDefinitionNode,
+  type GraphQLNamedType,
   type GraphQLSchema,
+  type OperationDefinitionNode,
+  type SelectionSetNode,
 } from "graphql";
 import { getRuntimeSettings } from "../store/collections.js";
 import type { ExecutionTrackerContext } from "./attach-resolvers.js";
@@ -15,36 +29,202 @@ import { extractInContextDirective, selectOperation, type ExtractedInContext } f
 
 const MAX_CACHED_DOCUMENTS = 256;
 const MAX_CACHED_QUERY_BYTES = 65_536;
-const MAX_SELECTION_DEPTH = 20;
-const MAX_FIELD_SELECTIONS = 500;
+const MAX_EXPANDED_DEPTH = 20;
+const MAX_EXPANDED_FIELDS = 1_500;
+const MAX_EXPANDED_COST = 50_000;
+const MAX_CARDINALITY = 250;
 
 const validatedDocumentCache = new Map<string, DocumentNode>();
 
-function checkDocumentComplexity(document: DocumentNode): string | null {
-  let maxDepth = 0;
-  let currentDepth = 0;
-  let fieldCount = 0;
+interface SelectionStats {
+  maxDepth: number;
+  expandedFields: number;
+  expandedCost: number;
+}
 
-  visit(document, {
-    SelectionSet: {
-      enter() {
-        currentDepth++;
-        if (currentDepth > maxDepth) maxDepth = currentDepth;
-      },
-      leave() {
-        currentDepth--;
-      },
-    },
-    Field() {
-      fieldCount++;
-    },
-  });
+function clampAdd(a: number, b: number, cap: number): number {
+  const sum = a + b;
+  return sum > cap ? cap : sum;
+}
 
-  if (maxDepth > MAX_SELECTION_DEPTH) {
-    return `Query selection depth ${maxDepth} exceeds maximum allowed depth of ${MAX_SELECTION_DEPTH}.`;
+function clampMul(a: number, b: number, cap: number): number {
+  const prod = a * b;
+  return prod > cap ? cap : prod;
+}
+
+function resolveIntArg(
+  args: readonly ArgumentNode[] | undefined,
+  names: readonly string[],
+  operation: OperationDefinitionNode,
+  variables?: Record<string, unknown>,
+): number | null {
+  if (!args) return null;
+  for (const name of names) {
+    const arg = args.find((a) => a.name.value === name);
+    if (!arg) continue;
+    if (arg.value.kind === Kind.INT) {
+      const n = Number.parseInt(arg.value.value, 10);
+      if (Number.isFinite(n) && n >= 0) return n;
+    } else if (arg.value.kind === Kind.VARIABLE) {
+      const varName = arg.value.name.value;
+      if (variables && Object.prototype.hasOwnProperty.call(variables, varName)) {
+        const raw = variables[varName];
+        if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+      } else {
+        const varDef = operation.variableDefinitions?.find((v) => v.variable.name.value === varName);
+        if (varDef?.defaultValue?.kind === Kind.INT) {
+          const n = Number.parseInt(varDef.defaultValue.value, 10);
+          if (Number.isFinite(n) && n >= 0) return n;
+        }
+      }
+    }
   }
-  if (fieldCount > MAX_FIELD_SELECTIONS) {
-    return `Query selects ${fieldCount} fields, exceeding maximum allowed limit of ${MAX_FIELD_SELECTIONS}.`;
+  return null;
+}
+
+function resolveIdsArrayLength(
+  args: readonly ArgumentNode[] | undefined,
+  variables?: Record<string, unknown>,
+): number | null {
+  if (!args) return null;
+  const arg = args.find((a) => a.name.value === "ids");
+  if (!arg) return null;
+  if (arg.value.kind === Kind.LIST) return arg.value.values.length;
+  if (arg.value.kind === Kind.VARIABLE && variables) {
+    const raw = variables[arg.value.name.value];
+    if (Array.isArray(raw)) return raw.length;
+  }
+  return null;
+}
+
+/**
+ * Computes expanded depth, field count, and list-weighted execution cost for the selected
+ * operation while following fragment spreads via O(AST) memoized DAG DP.
+ */
+function checkOperationComplexity(
+  schema: GraphQLSchema,
+  document: DocumentNode,
+  operation: OperationDefinitionNode,
+  variables?: Record<string, unknown>,
+): string | null {
+  const fragments = new Map<string, FragmentDefinitionNode>();
+  for (const def of document.definitions) {
+    if (def.kind === Kind.FRAGMENT_DEFINITION) {
+      fragments.set(def.name.value, def);
+    }
+  }
+
+  const rootType =
+    operation.operation === "mutation"
+      ? schema.getMutationType()
+      : operation.operation === "subscription"
+        ? schema.getSubscriptionType()
+        : schema.getQueryType();
+  if (!rootType) return null;
+
+  const memo = new Map<string, SelectionStats>();
+  const visiting = new Set<string>();
+  const fieldCap = MAX_EXPANDED_FIELDS + 1;
+  const costCap = MAX_EXPANDED_COST + 1;
+  const depthCap = MAX_EXPANDED_DEPTH + 1;
+
+  function fieldMultiplier(
+    parentType: GraphQLNamedType | undefined,
+    fieldNode: FieldNode,
+    fieldReturnType: ReturnType<typeof getNullableType> | undefined,
+    hasConnectionArgs: boolean,
+  ): number {
+    if (!fieldNode.selectionSet) return 1;
+    if (hasConnectionArgs) {
+      const explicit = resolveIntArg(fieldNode.arguments, ["first", "last"], operation, variables);
+      return Math.max(1, Math.min(explicit ?? 10, MAX_CARDINALITY));
+    }
+    if (fieldReturnType && isListType(fieldReturnType)) {
+      if (parentType && parentType.name.endsWith("Connection")) {
+        return 1;
+      }
+      const idsLen = resolveIdsArrayLength(fieldNode.arguments, variables);
+      if (idsLen !== null) return Math.max(1, Math.min(idsLen, MAX_CARDINALITY));
+      return 5;
+    }
+    return 1;
+  }
+
+  function analyzeSelectionSet(
+    selectionSet: SelectionSetNode,
+    parentType: GraphQLNamedType | undefined,
+  ): SelectionStats {
+    let maxDepth = 0;
+    let expandedFields = 0;
+    let expandedCost = 0;
+
+    const fieldMap =
+      parentType && (isObjectType(parentType) || isInterfaceType(parentType)) ? parentType.getFields() : undefined;
+
+    for (const sel of selectionSet.selections) {
+      if (sel.kind === Kind.FIELD) {
+        const fieldName = sel.name.value;
+        const fieldDef =
+          fieldName === "__schema" && parentType === schema.getQueryType()
+            ? SchemaMetaFieldDef
+            : fieldName === "__type" && parentType === schema.getQueryType()
+              ? TypeMetaFieldDef
+              : fieldMap?.[fieldName];
+        const unwrapped = fieldDef ? getNullableType(fieldDef.type) : undefined;
+        const childNamedType = fieldDef ? getNamedType(fieldDef.type) : undefined;
+        const hasConnectionArgs = Boolean(fieldDef?.args.some((a) => a.name === "first" || a.name === "last"));
+
+        let child: SelectionStats = { maxDepth: 0, expandedFields: 0, expandedCost: 0 };
+        if (sel.selectionSet) {
+          child = analyzeSelectionSet(sel.selectionSet, childNamedType);
+        }
+
+        const mult = fieldMultiplier(parentType, sel, unwrapped, hasConnectionArgs);
+        const depth = Math.min(depthCap, 1 + child.maxDepth);
+        if (depth > maxDepth) maxDepth = depth;
+        expandedFields = clampAdd(expandedFields, clampAdd(1, child.expandedFields, fieldCap), fieldCap);
+        const weighted = clampMul(mult, child.expandedCost, costCap);
+        expandedCost = clampAdd(expandedCost, clampAdd(1, weighted, costCap), costCap);
+      } else if (sel.kind === Kind.INLINE_FRAGMENT) {
+        const targetType = sel.typeCondition ? schema.getType(sel.typeCondition.name.value) : parentType;
+        const child = analyzeSelectionSet(sel.selectionSet, targetType);
+        if (child.maxDepth > maxDepth) maxDepth = child.maxDepth;
+        expandedFields = clampAdd(expandedFields, child.expandedFields, fieldCap);
+        expandedCost = clampAdd(expandedCost, child.expandedCost, costCap);
+      } else if (sel.kind === Kind.FRAGMENT_SPREAD) {
+        const fragName = sel.name.value;
+        let child = memo.get(fragName);
+        if (!child) {
+          if (visiting.has(fragName)) {
+            return { maxDepth: depthCap, expandedFields: fieldCap, expandedCost: costCap };
+          }
+          const frag = fragments.get(fragName);
+          if (!frag) continue;
+          visiting.add(fragName);
+          const fragType = schema.getType(frag.typeCondition.name.value);
+          child = analyzeSelectionSet(frag.selectionSet, fragType);
+          visiting.delete(fragName);
+          memo.set(fragName, child);
+        }
+        if (child.maxDepth > maxDepth) maxDepth = child.maxDepth;
+        expandedFields = clampAdd(expandedFields, child.expandedFields, fieldCap);
+        expandedCost = clampAdd(expandedCost, child.expandedCost, costCap);
+      }
+    }
+
+    return { maxDepth, expandedFields, expandedCost };
+  }
+
+  const stats = analyzeSelectionSet(operation.selectionSet, rootType);
+
+  if (stats.maxDepth > MAX_EXPANDED_DEPTH) {
+    return `Expanded query depth exceeds maximum allowed depth of ${MAX_EXPANDED_DEPTH}.`;
+  }
+  if (stats.expandedFields > MAX_EXPANDED_FIELDS) {
+    return `Expanded query field count exceeds maximum allowed limit of ${MAX_EXPANDED_FIELDS}.`;
+  }
+  if (stats.expandedCost > MAX_EXPANDED_COST) {
+    return `Expanded query cost exceeds maximum allowed budget of ${MAX_EXPANDED_COST}.`;
   }
   return null;
 }
@@ -83,18 +263,6 @@ export async function executeShopifyGraphQL<TContext extends ExecutionTrackerCon
       };
     }
 
-    const complexityErr = checkDocumentComplexity(document);
-    if (complexityErr) {
-      return {
-        errors: [
-          {
-            message: complexityErr,
-            extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
-          },
-        ],
-      };
-    }
-
     const validationErrors = validate(schema, document);
     if (validationErrors.length > 0) {
       return {
@@ -116,16 +284,71 @@ export async function executeShopifyGraphQL<TContext extends ExecutionTrackerCon
   }
 
   const operation = selectOperation(document, payload.operationName);
+  if (!operation) {
+    return {
+      errors: [
+        {
+          message: payload.operationName
+            ? `Unknown operation named "${payload.operationName}".`
+            : "Must provide operation name if query contains multiple operations.",
+          extensions: { code: "VALIDATION_ERROR" },
+        },
+      ],
+    };
+  }
+
+  const complexityErr = checkOperationComplexity(schema, document, operation, payload.variables);
+  if (complexityErr) {
+    return {
+      errors: [
+        {
+          message: complexityErr,
+          extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
+        },
+      ],
+    };
+  }
+
   const inContext = extractInContextDirective(operation, payload.variables);
   const contextValue = buildContext(inContext);
 
   // In strictCoverage mode, statically verify every selected field on resolved domain types
-  // so unimplemented fields inside null parents or empty connections are caught deterministically.
+  // for the selected operation and its reachable fragments only.
   if (implementedFieldsByType && getRuntimeSettings(contextValue.store).strictCoverage) {
+    const fragmentMap = new Map<string, FragmentDefinitionNode>();
+    for (const def of document.definitions) {
+      if (def.kind === Kind.FRAGMENT_DEFINITION) {
+        fragmentMap.set(def.name.value, def);
+      }
+    }
+    const reachable = new Set<string>();
+    const collectSpreads = (node: OperationDefinitionNode | FragmentDefinitionNode) => {
+      visit(node, {
+        FragmentSpread(spread) {
+          const name = spread.name.value;
+          if (reachable.has(name)) return;
+          reachable.add(name);
+          const target = fragmentMap.get(name);
+          if (target) collectSpreads(target);
+        },
+      });
+    };
+    collectSpreads(operation);
+
+    const scopedDocument: DocumentNode = {
+      kind: Kind.DOCUMENT,
+      definitions: [
+        operation,
+        ...Array.from(reachable)
+          .map((name) => fragmentMap.get(name))
+          .filter((def): def is FragmentDefinitionNode => Boolean(def)),
+      ],
+    };
+
     const typeInfo = new TypeInfo(schema);
     const missing: string[] = [];
     visit(
-      document,
+      scopedDocument,
       visitWithTypeInfo(typeInfo, {
         Field(node) {
           const fieldName = node.name.value;
