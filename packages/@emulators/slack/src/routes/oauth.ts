@@ -12,7 +12,7 @@ import {
   debug,
 } from "@emulators/core";
 import { getSlackStore } from "../store.js";
-import { generateSlackId } from "../helpers.js";
+import { generateSlackId, parseSlackBody } from "../helpers.js";
 import type { SlackBot, SlackInstallation, SlackOAuthApp, SlackUser } from "../entities.js";
 import type { SlackStore } from "../store.js";
 
@@ -142,19 +142,7 @@ export function oauthRoutes({ app, store, tokenMap }: RouteContext): void {
 
   // oauth.v2.access - token exchange
   app.post("/api/oauth.v2.access", async (c) => {
-    const contentType = c.req.header("Content-Type") ?? "";
-    const rawText = await c.req.text();
-
-    let body: Record<string, unknown>;
-    if (contentType.includes("application/json")) {
-      try {
-        body = JSON.parse(rawText);
-      } catch {
-        body = {};
-      }
-    } else {
-      body = Object.fromEntries(new URLSearchParams(rawText));
-    }
+    const body = await parseSlackBody(c);
 
     const code = typeof body.code === "string" ? body.code : "";
     const basicAuth = parseBasicAuth(c.req.header("Authorization"));
