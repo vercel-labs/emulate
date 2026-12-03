@@ -310,6 +310,67 @@ describe("anthropic message batches", () => {
       result: { type: "succeeded", message: { content: [{ type: "text", text: "from the rule" }] } },
     });
   });
+
+  it("records an item that sets stream as errored and answers its valid siblings", async () => {
+    await setRules([
+      { id: "scripted", match: { textContains: "batch-valid" }, reply: [{ type: "text", text: "from the rule" }] },
+    ]);
+
+    const response = await fetch(`${origin}/v1/messages/batches`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({
+        requests: [
+          {
+            custom_id: "streaming",
+            params: {
+              model: "claude-sonnet-5-5",
+              max_tokens: 32,
+              stream: true,
+              messages: [{ role: "user", content: "batch-valid" }],
+            },
+          },
+          {
+            custom_id: "valid",
+            params: {
+              model: "claude-sonnet-5-5",
+              max_tokens: 32,
+              messages: [{ role: "user", content: "batch-valid" }],
+            },
+          },
+        ],
+      }),
+    });
+    expect(response.status).toBe(200);
+    const created = (await response.json()) as { id: string; request_counts: Record<string, number> };
+    expect(created.request_counts).toEqual({ processing: 0, succeeded: 1, errored: 1, canceled: 0, expired: 0 });
+
+    const results = await fetch(`${origin}/v1/messages/batches/${created.id}/results`);
+    const items = (await results.text())
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { custom_id: string; result: Record<string, unknown> });
+
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({
+      custom_id: "streaming",
+      result: {
+        type: "errored",
+        error: {
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            message: "requests.0.params.stream: Batches do not support streaming.",
+          },
+          request_id: expect.stringMatching(/^req_/),
+        },
+      },
+    });
+    expect(items[1]).toMatchObject({
+      custom_id: "valid",
+      result: { type: "succeeded", message: { content: [{ type: "text", text: "from the rule" }] } },
+    });
+  });
 });
 
 describe("anthropic batch results_url", () => {

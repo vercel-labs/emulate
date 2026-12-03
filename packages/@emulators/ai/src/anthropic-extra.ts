@@ -262,8 +262,17 @@ function prepareBatch(body: unknown): PreparedRequest[] {
         failure: prefixedFailure(error, `${itemPath}.params`),
       };
     }
+    // Anthropic validates each item's params on its own, so an item that asks for streaming is reported as an
+    // errored result and its siblings still run instead of failing the whole batch create call.
     if (decoded.request.stream) {
-      throw new AiRequestError("Batches do not support streaming.", `${itemPath}.params.stream`);
+      return {
+        customId,
+        request: decoded.request,
+        failure: prefixedFailure(
+          new AiRequestError("Batches do not support streaming.", "stream"),
+          `${itemPath}.params`,
+        ),
+      };
     }
     return { customId, request: decoded.request, decoded };
   });
