@@ -28,6 +28,13 @@ const actionBlocks = [
   },
 ];
 const option = (value: string) => ({ text: { type: "plain_text", text: value }, value });
+const sharedActionBlocks = (blockId: string, value: string) => [
+  {
+    type: "actions",
+    block_id: blockId,
+    elements: [{ type: "button", action_id: "open", text: { type: "plain_text", text: "Open" }, value }],
+  },
+];
 const inputBlocks = [
   {
     type: "input",
@@ -272,6 +279,58 @@ describe("Slack interactions", () => {
         is_ephemeral: false,
       },
       actions: [{ type: "button", block_id: "buttons", action_id: "open", value: "item-42" }],
+    });
+  });
+
+  it("prefers a top-level button when an attachment reuses its action_id and label", async () => {
+    const setup = configure(createSlackTestApp());
+    const received = receiver();
+    const posted = await post(setup, "/api/chat.postMessage", {
+      channel: "general",
+      text: "Pick one",
+      blocks: sharedActionBlocks("header", "header-value"),
+      attachments: [{ color: "#d00", blocks: sharedActionBlocks("footer", "footer-value") }],
+    });
+    const clicked = await post(setup, "/_slack/simulate/block-actions", {
+      channel: posted.channel,
+      message_ts: posted.ts,
+      action_id: "open",
+      user: "admin",
+    });
+    expect(clicked.ok).toBe(true);
+    expect(received.payloads[0]).toMatchObject({
+      container: { type: "message", is_ephemeral: false },
+      actions: [{ type: "button", block_id: "header", action_id: "open", value: "header-value" }],
+    });
+    expect(received.payloads[0]!.container).not.toHaveProperty("attachment_id");
+  });
+
+  it("selects the attachment button that reuses a top-level action_id when block_id is supplied", async () => {
+    const setup = configure(createSlackTestApp());
+    const received = receiver();
+    const posted = await post(setup, "/api/chat.postMessage", {
+      channel: "general",
+      text: "Pick one",
+      blocks: sharedActionBlocks("header", "header-value"),
+      attachments: [{ color: "#d00", blocks: sharedActionBlocks("footer", "footer-value") }],
+    });
+    const clicked = await post(setup, "/_slack/simulate/block-actions", {
+      channel: posted.channel,
+      message_ts: posted.ts,
+      action_id: "open",
+      block_id: "footer",
+      user: "admin",
+    });
+    expect(clicked.ok).toBe(true);
+    expect(received.payloads[0]).toMatchObject({
+      container: {
+        type: "message_attachment",
+        message_ts: posted.ts,
+        attachment_id: 1,
+        channel_id: posted.channel,
+        is_ephemeral: false,
+      },
+      actions: [{ type: "button", block_id: "footer", action_id: "open", value: "footer-value" }],
     });
   });
 

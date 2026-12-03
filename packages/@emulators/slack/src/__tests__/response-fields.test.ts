@@ -100,6 +100,12 @@ describe("Slack plugin - response fields", () => {
     expect(page).toMatchObject({ ok: false, error: "invalid_cursor" });
   });
 
+  it("rejects a non-string conversations.members cursor instead of restarting from page one", async () => {
+    const page = await call("conversations.members", { channel, limit: 1, cursor: 42 });
+
+    expect(page).toMatchObject({ ok: false, error: "invalid_cursor" });
+  });
+
   it("clamps conversations.members limits to the Slack bounds", async () => {
     const invited = await call("conversations.invite", { channel, users: userIds.join(",") });
     expect(invited.ok).toBe(true);

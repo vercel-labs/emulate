@@ -910,6 +910,8 @@ export function conversationsRoutes(ctx: RouteContext): void {
     if (!canReadConversation(ch, authSlackUser, authUserId)) return slackError(c, "not_in_channel");
 
     const limit = Math.min(Math.max(Math.trunc(Number(body.limit)) || 100, 1), 1000);
+    if (body.cursor !== undefined && body.cursor !== null && typeof body.cursor !== "string")
+      return slackError(c, "invalid_cursor");
     const cursor = typeof body.cursor === "string" ? body.cursor : "";
     let start = 0;
     if (cursor) {

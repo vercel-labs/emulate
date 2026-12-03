@@ -104,19 +104,31 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
         return elements.filter(isObject).map((element) => ({ block, element, index, attachmentId }));
       });
     const attachments = Array.isArray(message.attachments) ? message.attachments : [];
-    const candidates = [
-      ...actionCandidates(message.blocks),
-      ...attachments.flatMap((attachment, index) =>
-        actionCandidates(isObject(attachment) ? attachment.blocks : undefined, index + 1),
-      ),
-    ];
     const selectors = ["action_id", "text", "url"].filter((key) => typeof body[key] === "string" && body[key]);
     if (!selectors.length) return slackError(c, "invalid_arguments");
-    const matches = candidates.filter(({ element }) =>
-      selectors.every(
-        (key) => (key === "text" && isObject(element.text) ? element.text.text : element[key]) === body[key],
+    const selectCandidates = (candidates: ReturnType<typeof actionCandidates>) =>
+      candidates.filter(({ element }) =>
+        selectors.every(
+          (key) => (key === "text" && isObject(element.text) ? element.text.text : element[key]) === body[key],
+        ),
+      );
+    const topLevel = selectCandidates(actionCandidates(message.blocks));
+    const attachmentLevel = selectCandidates(
+      attachments.flatMap((attachment, index) =>
+        actionCandidates(isObject(attachment) ? attachment.blocks : undefined, index + 1),
       ),
     );
+    const blockId = typeof body.block_id === "string" && body.block_id ? body.block_id : undefined;
+    let matches: typeof topLevel;
+    if (blockId !== undefined) {
+      matches = [...topLevel, ...attachmentLevel].filter(
+        ({ block, index }) => (block.block_id ?? `block_${index}`) === blockId,
+      );
+    } else if (topLevel.length) {
+      matches = topLevel;
+    } else {
+      matches = attachmentLevel;
+    }
     if (!matches.length) return slackError(c, "action_not_found");
     if (matches.length > 1) return slackError(c, "ambiguous_action");
     const { block, element, index, attachmentId } = matches[0]!;
