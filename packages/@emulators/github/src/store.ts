@@ -31,6 +31,7 @@ import type {
   GitHubJob,
   GitHubArtifact,
   GitHubSecret,
+  GitHubVariable,
   GitHubCheckRun,
   GitHubCheckSuite,
   GitHubCommitStatus,
@@ -73,6 +74,7 @@ export interface GitHubStore {
   jobs: Collection<GitHubJob>;
   artifacts: Collection<GitHubArtifact>;
   secrets: Collection<GitHubSecret>;
+  variables: Collection<GitHubVariable>;
   checkRuns: Collection<GitHubCheckRun>;
   checkSuites: Collection<GitHubCheckSuite>;
   commitStatuses: Collection<GitHubCommitStatus>;
@@ -116,6 +118,7 @@ export function getGitHubStore(store: Store): GitHubStore {
     jobs: store.collection<GitHubJob>("github.jobs", ["run_id"]),
     artifacts: store.collection<GitHubArtifact>("github.artifacts", ["run_id", "repo_id"]),
     secrets: store.collection<GitHubSecret>("github.secrets", ["repo_id", "org_id"]),
+    variables: store.collection<GitHubVariable>("github.variables", ["repo_id", "org_id", "name"]),
     checkRuns: store.collection<GitHubCheckRun>("github.check_runs", ["repo_id", "head_sha"]),
     checkSuites: store.collection<GitHubCheckSuite>("github.check_suites", ["repo_id", "head_sha"]),
     commitStatuses: store.collection<GitHubCommitStatus>("github.commit_statuses", ["repo_id", "sha"]),

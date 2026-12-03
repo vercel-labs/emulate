@@ -589,6 +589,7 @@ curl "http://localhost:4001/search/issues?q=repo:octocat/hello-world+is:open"
 # Jobs: list, get, logs
 # Artifacts: list, get, delete
 # Secrets: repo + org CRUD
+# Variables: repo and org CRUD, including visibility and selected repositories
 ```
 
 ### Checks

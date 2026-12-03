@@ -3,6 +3,7 @@ import { renderCardPage, renderCheckoutPage, escapeHtml, escapeAttr } from "@emu
 import type { CheckoutLineItem } from "@emulators/core";
 import { getStripeStore } from "../store.js";
 import { stripeId, toUnixTimestamp, parseStripeBody, stripeError, stripeList } from "../helpers.js";
+import { dispatchStripeEvent } from "../events.js";
 import type { StripeCheckoutSession } from "../entities.js";
 
 const SERVICE_LABEL = "Stripe";
@@ -143,12 +144,7 @@ export function checkoutSessionRoutes({ app, store, webhooks, baseUrl }: RouteCo
     }
     const updated = ss.checkoutSessions.update(session.id, { status: "expired" })!;
 
-    await webhooks.dispatch(
-      "checkout.session.expired",
-      undefined,
-      { type: "checkout.session.expired", data: { object: formatSession(updated, baseUrl) } },
-      "stripe",
-    );
+    await dispatchStripeEvent(webhooks, store, "checkout.session.expired", formatSession(updated, baseUrl));
 
     return c.json(formatSession(updated, baseUrl));
   });
@@ -227,12 +223,7 @@ export function checkoutSessionRoutes({ app, store, webhooks, baseUrl }: RouteCo
 
     const updated = ss.checkoutSessions.update(session.id, { status: "complete", payment_status: "paid" })!;
 
-    await webhooks.dispatch(
-      "checkout.session.completed",
-      undefined,
-      { type: "checkout.session.completed", data: { object: formatSession(updated, baseUrl) } },
-      "stripe",
-    );
+    await dispatchStripeEvent(webhooks, store, "checkout.session.completed", formatSession(updated, baseUrl));
 
     if (session.success_url) {
       const url = session.success_url.replace("{CHECKOUT_SESSION_ID}", updated.stripe_id);
