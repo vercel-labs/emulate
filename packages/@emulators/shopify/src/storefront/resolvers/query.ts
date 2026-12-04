@@ -513,7 +513,16 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       };
     },
 
-    predictiveSearch: (_src, args: { query: string; limit?: number | null; types?: string[] | null }, ctx) => {
+    predictiveSearch: (
+      _src,
+      args: {
+        query: string;
+        limit?: number | null;
+        types?: string[] | null;
+        unavailableProducts?: string | null;
+      },
+      ctx,
+    ) => {
       const requestedTypes =
         args.types !== undefined && args.types !== null
           ? args.types

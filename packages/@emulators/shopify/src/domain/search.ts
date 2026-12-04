@@ -319,21 +319,29 @@ export function filterProductsByQuery(
   return products.filter((p) => evalProductAst(store, p, ast, locale, Boolean(options.prefixLastWord)));
 }
 
-function filterGroupKey(filter: ProductFilterInput): string | null {
-  if (filter.available !== undefined && filter.available !== null) return "available";
-  if (filter.price) return "price";
-  if (filter.productVendor) return "productVendor";
-  if (filter.productType) return "productType";
-  if (filter.tag) return "tag";
-  if (filter.variantOption) return `variantOption:${filter.variantOption.name.toLowerCase()}`;
-  if (filter.category) return "category";
-  if (filter.productMetafield)
-    return `productMetafield:${filter.productMetafield.namespace}.${filter.productMetafield.key}`;
-  if (filter.variantMetafield)
-    return `variantMetafield:${filter.variantMetafield.namespace}.${filter.variantMetafield.key}`;
-  if (filter.taxonomyMetafield)
-    return `taxonomyMetafield:${filter.taxonomyMetafield.namespace}.${filter.taxonomyMetafield.key}`;
-  return null;
+/**
+ * Returns every filter group a single ProductFilter contributes to. A filter may set several
+ * fields at once, and each field belongs to its own group so the fields are ANDed together.
+ */
+function filterGroupKeys(filter: ProductFilterInput): string[] {
+  const keys: string[] = [];
+  if (filter.available !== undefined && filter.available !== null) keys.push("available");
+  if (filter.price) keys.push("price");
+  if (filter.productVendor) keys.push("productVendor");
+  if (filter.productType) keys.push("productType");
+  if (filter.tag) keys.push("tag");
+  if (filter.variantOption) keys.push(`variantOption:${filter.variantOption.name.toLowerCase()}`);
+  if (filter.category) keys.push("category");
+  if (filter.productMetafield) {
+    keys.push(`productMetafield:${filter.productMetafield.namespace}.${filter.productMetafield.key}`);
+  }
+  if (filter.variantMetafield) {
+    keys.push(`variantMetafield:${filter.variantMetafield.namespace}.${filter.variantMetafield.key}`);
+  }
+  if (filter.taxonomyMetafield) {
+    keys.push(`taxonomyMetafield:${filter.taxonomyMetafield.namespace}.${filter.taxonomyMetafield.key}`);
+  }
+  return keys;
 }
 
 function resolveProductsPricingSet(
@@ -346,69 +354,71 @@ function resolveProductsPricingSet(
   return resolveVariantPricingSet(allVariants, locale, shop.currency);
 }
 
-function matchesSingleFilter(
+function matchesFilterGroup(
   store: Store,
   product: ShopifyProduct,
   filter: ProductFilterInput,
+  groupKey: string,
   pricingSet: { currency: string; prices: Map<number, ResolvedVariantPrice> },
 ): boolean {
-  if (filter.available !== undefined && filter.available !== null) {
-    return isProductAvailableForSale(store, product.id) === filter.available;
+  switch (groupKey) {
+    case "available":
+      return isProductAvailableForSale(store, product.id) === filter.available;
+    case "price": {
+      const variants = getProductVariants(store, product.id);
+      if (variants.length === 0) return false;
+      const min =
+        filter.price!.min !== undefined && filter.price!.min !== null
+          ? parseDecimalToMinorUnits(filter.price!.min, pricingSet.currency)
+          : null;
+      const max =
+        filter.price!.max !== undefined && filter.price!.max !== null
+          ? parseDecimalToMinorUnits(filter.price!.max, pricingSet.currency)
+          : null;
+      return variants.some((v) => {
+        const resolved = pricingSet.prices.get(v.id);
+        if (!resolved) return false;
+        const priceMinor = resolved.priceMinor;
+        if (min !== null && priceMinor < min) return false;
+        if (max !== null && priceMinor > max) return false;
+        return true;
+      });
+    }
+    case "productVendor":
+      return product.vendor.toLowerCase() === filter.productVendor!.toLowerCase();
+    case "productType":
+      return product.product_type.toLowerCase() === filter.productType!.toLowerCase();
+    case "tag":
+      return product.tags.some((t) => t.toLowerCase() === filter.tag!.toLowerCase());
+    case "category":
+      if (!product.category) return false;
+      return (
+        product.category.id === filter.category!.id ||
+        product.category.ancestors.some((a) => a.id === filter.category!.id)
+      );
+    default:
+      break;
   }
-  if (filter.price) {
-    const variants = getProductVariants(store, product.id);
-    if (variants.length === 0) return false;
-    const min =
-      filter.price.min !== undefined && filter.price.min !== null
-        ? parseDecimalToMinorUnits(filter.price.min, pricingSet.currency)
-        : null;
-    const max =
-      filter.price.max !== undefined && filter.price.max !== null
-        ? parseDecimalToMinorUnits(filter.price.max, pricingSet.currency)
-        : null;
-    return variants.some((v) => {
-      const resolved = pricingSet.prices.get(v.id);
-      if (!resolved) return false;
-      const priceMinor = resolved.priceMinor;
-      if (min !== null && priceMinor < min) return false;
-      if (max !== null && priceMinor > max) return false;
-      return true;
-    });
-  }
-  if (filter.productVendor) {
-    return product.vendor.toLowerCase() === filter.productVendor.toLowerCase();
-  }
-  if (filter.productType) {
-    return product.product_type.toLowerCase() === filter.productType.toLowerCase();
-  }
-  if (filter.tag) {
-    return product.tags.some((t) => t.toLowerCase() === filter.tag!.toLowerCase());
-  }
-  if (filter.variantOption) {
+
+  if (groupKey.startsWith("variantOption:")) {
     const matrix = getProductMatrix(store, product.id);
-    const wantName = filter.variantOption.name.toLowerCase();
-    const wantVal = filter.variantOption.value.toLowerCase();
+    const wantName = filter.variantOption!.name.toLowerCase();
+    const wantVal = filter.variantOption!.value.toLowerCase();
     return getProductVariants(store, product.id).some((v) =>
       matrix
         .selectedOptionsForVariant(v)
         .some((so) => so.name.toLowerCase() === wantName && so.value.toLowerCase() === wantVal),
     );
   }
-  if (filter.category) {
-    if (!product.category) return false;
-    return (
-      product.category.id === filter.category.id || product.category.ancestors.some((a) => a.id === filter.category!.id)
-    );
-  }
-  if (filter.productMetafield) {
+  if (groupKey.startsWith("productMetafield:")) {
     recordCoverageHit(store, "ProductFilter.productMetafield", "unknown_filter");
     return true;
   }
-  if (filter.variantMetafield) {
+  if (groupKey.startsWith("variantMetafield:")) {
     recordCoverageHit(store, "ProductFilter.variantMetafield", "unknown_filter");
     return true;
   }
-  if (filter.taxonomyMetafield) {
+  if (groupKey.startsWith("taxonomyMetafield:")) {
     recordCoverageHit(store, "ProductFilter.taxonomyMetafield", "unknown_filter");
     return true;
   }
@@ -416,7 +426,9 @@ function matchesSingleFilter(
 }
 
 /**
- * Applies Shopify ProductFilter semantics: OR within the same filter group, AND across groups.
+ * Applies Shopify ProductFilter semantics: every field set on a filter constrains the results
+ * (AND), separate filters of the same type are combined with OR, and different filter types are
+ * combined with AND.
  */
 export function applyProductFilters(
   store: Store,
@@ -428,21 +440,21 @@ export function applyProductFilters(
 
   const groups = new Map<string, ProductFilterInput[]>();
   for (const filter of filters) {
-    const key = filterGroupKey(filter);
-    if (!key) continue;
-    let list = groups.get(key);
-    if (!list) {
-      list = [];
-      groups.set(key, list);
+    for (const key of filterGroupKeys(filter)) {
+      let list = groups.get(key);
+      if (!list) {
+        list = [];
+        groups.set(key, list);
+      }
+      list.push(filter);
     }
-    list.push(filter);
   }
 
   const pricingSet = resolveProductsPricingSet(store, products, locale);
 
   return products.filter((product) => {
-    for (const group of groups.values()) {
-      if (!group.some((f) => matchesSingleFilter(store, product, f, pricingSet))) {
+    for (const [key, group] of groups) {
+      if (!group.some((f) => matchesFilterGroup(store, product, f, key, pricingSet))) {
         return false;
       }
     }
@@ -753,7 +765,12 @@ export function runSearch(
 
 export function runPredictiveSearch(
   store: Store,
-  args: { query: string; limit?: number | null; types?: readonly string[] | null },
+  args: {
+    query: string;
+    limit?: number | null;
+    types?: readonly string[] | null;
+    unavailableProducts?: string | null;
+  },
   locale: LocaleContext,
 ): {
   products: ShopifyProduct[];
@@ -776,10 +793,21 @@ export function runPredictiveSearch(
     ? filterProductsByQuery(store, getVisibleStorefrontProducts(store), args.query, locale, {
         mode: "search",
         prefixLastWord: true,
-      }).slice(0, limit)
+      })
     : [];
 
-  const products = types.has("PRODUCT") ? matchedProducts : [];
+  // Match search() semantics: HIDE drops unavailable products and LAST keeps relevance order while
+  // demoting unavailable products. Both are applied before the limit so the result set stays full.
+  let productResults = matchedProducts;
+  if (args.unavailableProducts === "HIDE") {
+    productResults = matchedProducts.filter((p) => isProductAvailableForSale(store, p.id));
+  } else if (args.unavailableProducts === "LAST") {
+    productResults = [...matchedProducts].sort(
+      (a, b) => Number(!isProductAvailableForSale(store, a.id)) - Number(!isProductAvailableForSale(store, b.id)),
+    );
+  }
+
+  const products = types.has("PRODUCT") ? productResults.slice(0, limit) : [];
 
   const collections = types.has("COLLECTION")
     ? getVisibleStorefrontCollections(store)
@@ -801,6 +829,8 @@ export function runPredictiveSearch(
         .slice(0, limit)
     : [];
 
+  // `unavailableProducts` controls product results only, so query suggestions keep using the full
+  // match set and are not reordered or dropped based on inventory.
   const queries =
     types.has("QUERY") && qLower
       ? matchedProducts.slice(0, 4).map((p) => ({

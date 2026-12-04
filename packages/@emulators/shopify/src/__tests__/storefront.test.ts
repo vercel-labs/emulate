@@ -763,4 +763,58 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
     );
     expect(rRoundTrip.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(["jp-item", "usd-item"]);
   });
+
+  it("applies unavailableProducts HIDE, LAST, and SHOW to predictiveSearch product results", async () => {
+    const { app } = setup({
+      products: [
+        { title: "Shirt In Stock", handle: "shirt-in-stock", price: "10.00" },
+        { title: "Shirt Sold Out", handle: "shirt-sold-out", price: "10.00", inventory_quantity: 0 },
+        { title: "Shirt Last Stock", handle: "shirt-last-stock", price: "10.00" },
+      ],
+    });
+
+    const handles = async (args: string) => {
+      const r = await gql(app, `{ predictiveSearch(query: "shirt", types: [PRODUCT]${args}) { products { handle } } }`);
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.predictiveSearch.products.map((p: any) => p.handle);
+    };
+
+    // SHOW (and the default) keep catalog order, including the out-of-stock product.
+    expect(await handles("")).toEqual(["shirt-in-stock", "shirt-sold-out", "shirt-last-stock"]);
+    expect(await handles(", unavailableProducts: SHOW")).toEqual([
+      "shirt-in-stock",
+      "shirt-sold-out",
+      "shirt-last-stock",
+    ]);
+    // HIDE excludes out-of-stock products.
+    expect(await handles(", unavailableProducts: HIDE")).toEqual(["shirt-in-stock", "shirt-last-stock"]);
+    // LAST demotes out-of-stock products instead of dropping them.
+    expect(await handles(", unavailableProducts: LAST")).toEqual([
+      "shirt-in-stock",
+      "shirt-last-stock",
+      "shirt-sold-out",
+    ]);
+    // Availability handling runs before the limit so hidden products do not consume result slots.
+    expect(await handles(", unavailableProducts: HIDE, limit: 2")).toEqual(["shirt-in-stock", "shirt-last-stock"]);
+    expect(await handles(", unavailableProducts: LAST, limit: 2")).toEqual(["shirt-in-stock", "shirt-last-stock"]);
+
+    // Query suggestions are not product results, so availability does not drop or reorder them.
+    const rQueries = await gql(
+      app,
+      `{ predictiveSearch(query: "shirt", types: [PRODUCT, QUERY], unavailableProducts: HIDE) {
+        products { handle }
+        queries { text }
+      } }`,
+    );
+    expect(rQueries.json.errors).toBeUndefined();
+    expect(rQueries.json.data.predictiveSearch.products.map((p: any) => p.handle)).toEqual([
+      "shirt-in-stock",
+      "shirt-last-stock",
+    ]);
+    expect(rQueries.json.data.predictiveSearch.queries.map((q: any) => q.text)).toEqual([
+      "shirt in stock",
+      "shirt sold out",
+      "shirt last stock",
+    ]);
+  });
 });

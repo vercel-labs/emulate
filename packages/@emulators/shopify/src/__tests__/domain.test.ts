@@ -13,7 +13,7 @@ import {
 } from "../domain/search.js";
 import { resolveLocaleContext } from "../domain/shop.js";
 import { buildVariantMatrix, encodeVariantCombinations } from "../domain/variant-matrix.js";
-import { shopifyPlugin } from "../index.js";
+import { shopifyPlugin, seedFromConfig } from "../index.js";
 import { getShopifyStore } from "../store/collections.js";
 
 /**
@@ -228,6 +228,70 @@ describe("Shopify domain invariants", () => {
         (p) => p.handle,
       ),
     ).toEqual(["acme-ripstop-cap"]);
+  });
+
+  it("evaluates every field set on a single ProductFilter while preserving OR and AND grouping", () => {
+    const { store } = createServer(shopifyPlugin);
+    shopifyPlugin.seed!(store, "http://localhost:4015");
+    seedFromConfig(store, "http://localhost:4015", {
+      products: [
+        {
+          title: "Vendor A In Stock",
+          handle: "vendor-a-in-stock",
+          vendor: "VendorA",
+          product_type: "Apparel",
+          price: "10.00",
+          inventory_quantity: 5,
+        },
+        {
+          title: "Vendor A Sold Out",
+          handle: "vendor-a-sold-out",
+          vendor: "VendorA",
+          product_type: "Accessories",
+          price: "10.00",
+          inventory_quantity: 0,
+        },
+        {
+          title: "Vendor B In Stock",
+          handle: "vendor-b-in-stock",
+          vendor: "VendorB",
+          product_type: "Accessories",
+          price: "10.00",
+          inventory_quantity: 5,
+        },
+      ],
+    });
+
+    const ss = getShopifyStore(store);
+    const visible = ss.products.all().filter((p) => isProductVisibleOnStorefront(store, p));
+    const locale = resolveLocaleContext(store);
+    const handles = (filters: Parameters<typeof applyProductFilters>[2]) =>
+      applyProductFilters(store, visible, filters, locale).map((p) => p.handle);
+
+    // Both fields of one filter must AND: availability alone would also return Vendor B.
+    expect(handles([{ available: true, productVendor: "VendorA" }])).toEqual(["vendor-a-in-stock"]);
+    expect(handles([{ available: false, productVendor: "VendorA" }])).toEqual(["vendor-a-sold-out"]);
+    expect(handles([{ available: true, productVendor: "VendorB" }])).toEqual(["vendor-b-in-stock"]);
+
+    // Two non-availability fields on one filter also AND together.
+    expect(handles([{ productVendor: "VendorA", productType: "Accessories" }])).toEqual(["vendor-a-sold-out"]);
+
+    // Separate filters of the same type still OR, including when each carries another field.
+    expect(handles([{ productVendor: "VendorA" }, { productVendor: "VendorB" }])).toEqual([
+      "vendor-a-in-stock",
+      "vendor-a-sold-out",
+      "vendor-b-in-stock",
+    ]);
+    expect(
+      handles([
+        { available: true, productVendor: "VendorA" },
+        { available: true, productVendor: "VendorB" },
+      ]),
+    ).toEqual(["vendor-a-in-stock", "vendor-b-in-stock"]);
+
+    // Different filter types still AND, whether combined in one entry or split across entries.
+    expect(handles([{ available: true }, { productVendor: "VendorA" }])).toEqual(["vendor-a-in-stock"]);
+    expect(handles([{ available: true, productVendor: "VendorA", productType: "Accessories" }])).toEqual([]);
   });
 
   it("enforces keyset pagination invariants and cursor stability", () => {
