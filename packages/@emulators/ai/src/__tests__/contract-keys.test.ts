@@ -290,4 +290,122 @@ describe("OpenRouter API keys", () => {
     expect(() => parseConfig({ keys: [{ name: "x", extra: true }] })).toThrow('keys[0]: unknown key "extra"');
     expect(() => parseConfig({ managementKey: "" })).toThrow("managementKey: expected a non-empty string");
   });
+
+  it("caps the retained key count and rejects oversized string fields", async () => {
+    const seeds = Array.from({ length: 1000 }, (_, index) => ({
+      name: `capped-${index}`,
+      key: `capped-token-${index}`,
+    }));
+    const app = createApp({ keys: seeds });
+
+    const rejected = await send(app, "POST", "/api/v1/keys", { name: "one-too-many" });
+    expect(rejected.status).toBe(429);
+    const failure = await json<KeyError>(rejected);
+    expect(failure.error.code).toBe(429);
+    expect(failure.error.message).toContain("at most 1000 API keys");
+
+    const lastPage = await json<{ data: KeyRecord[] }>(
+      await send(app, "GET", "/api/v1/keys?offset=900", undefined, "test"),
+    );
+    expect(lastPage.data).toHaveLength(100);
+    const beyondLast = await json<{ data: KeyRecord[] }>(
+      await send(app, "GET", "/api/v1/keys?offset=1000", undefined, "test"),
+    );
+    expect(beyondLast.data).toHaveLength(0);
+
+    const fresh = createApp();
+    const oversized = [
+      { name: "x".repeat(257) },
+      { name: "ok", workspace_id: "w".repeat(256) },
+      { name: "ok", creator_user_id: "c".repeat(256) },
+      { name: "ok", external: { user: "u".repeat(513) } },
+    ];
+    for (const body of oversized) {
+      const response = await send(fresh, "POST", "/api/v1/keys", body);
+      expect(response.status).toBe(400);
+      expect((await json<KeyError>(response)).error.code).toBe(400);
+    }
+    const listed = await json<{ data: KeyRecord[] }>(await send(fresh, "GET", "/api/v1/keys", undefined, "test"));
+    expect(listed.data).toHaveLength(0);
+  });
+
+  it("stores expires_at in canonical ISO form and rejects padded, invalid, or oversized values", async () => {
+    const app = createApp();
+
+    const created = await send(app, "POST", "/api/v1/keys", {
+      name: "expiring",
+      expires_at: "  2030-01-02T03:04:05Z  ",
+    });
+    expect(created.status).toBe(201);
+    const body = await json<{ data: KeyRecord; key: string }>(created);
+    expect(body.data.expires_at).toBe("2030-01-02T03:04:05.000Z");
+
+    const fetched = await json<{ data: KeyRecord }>(
+      await send(app, "GET", `/api/v1/keys/${body.data.hash}`, undefined, "test"),
+    );
+    expect(fetched.data.expires_at).toBe(new Date("2030-01-02T03:04:05Z").toISOString());
+
+    const patched = await json<{ data: KeyRecord }>(
+      await send(app, "PATCH", `/api/v1/keys/${body.data.hash}`, { expires_at: " 2031-06-07T08:09:10Z " }, "test"),
+    );
+    expect(patched.data.expires_at).toBe("2031-06-07T08:09:10.000Z");
+
+    for (const expires_at of ["", "   ", "not-a-date", "2020-13-45T99:99:99Z", "9".repeat(65)]) {
+      const response = await send(app, "POST", "/api/v1/keys", { name: "bad-expiry", expires_at });
+      expect(response.status).toBe(400);
+      expect((await json<KeyError>(response)).error.code).toBe(400);
+    }
+  });
+
+  it("pages matching keys in slices of at most 100 without overlap", async () => {
+    const seeds = Array.from({ length: 105 }, (_, index) => ({ name: `paged-${index}` }));
+    const app = createApp({ keys: seeds });
+
+    const first = await json<{ data: KeyRecord[] }>(await send(app, "GET", "/api/v1/keys?offset=0", undefined, "test"));
+    const second = await json<{ data: KeyRecord[] }>(
+      await send(app, "GET", "/api/v1/keys?offset=100", undefined, "test"),
+    );
+
+    expect(first.data).toHaveLength(100);
+    expect(second.data).toHaveLength(5);
+    const firstNames = first.data.map((key) => key.name);
+    const secondNames = second.data.map((key) => key.name);
+    expect(secondNames.some((name) => firstNames.includes(name))).toBe(false);
+    expect(new Set([...firstNames, ...secondNames]).size).toBe(105);
+  });
+
+  it("validates every supplied PATCH field before mutating the stored key", async () => {
+    const app = createApp();
+    const created = await json<{ data: KeyRecord }>(
+      await send(app, "POST", "/api/v1/keys", {
+        name: "atomic-key",
+        limit: 10,
+        expires_at: "2030-01-01T00:00:00Z",
+      }),
+    );
+
+    for (const patch of [
+      { name: "renamed-key", limit: -1 },
+      { name: "renamed-key", expires_at: "not-a-date" },
+      { disabled: true, include_byok_in_limit: "yes" },
+      { workspace_id: "w".repeat(256), name: "renamed-key" },
+    ]) {
+      const response = await send(app, "PATCH", `/api/v1/keys/${created.data.hash}`, patch, "test");
+      expect(response.status).toBe(400);
+      expect((await json<KeyError>(response)).error.code).toBe(400);
+    }
+
+    const fetched = await json<{ data: KeyRecord }>(
+      await send(app, "GET", `/api/v1/keys/${created.data.hash}`, undefined, "test"),
+    );
+    expect(fetched.data).toMatchObject({
+      name: "atomic-key",
+      limit: 10,
+      disabled: false,
+      include_byok_in_limit: false,
+      workspace_id: "default",
+      expires_at: "2030-01-01T00:00:00.000Z",
+      updated_at: null,
+    });
+  });
 });

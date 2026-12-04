@@ -1,10 +1,14 @@
 import type { CodecContext } from "../codec.js";
 import {
+  canonicalExpiresAt,
   hashApiKey,
   keyRemaining,
   KEY_CREATED_AT,
   KEY_PREFIX,
+  KEY_TEXT_LIMITS,
   KEY_UPDATED_AT,
+  MAX_EXPIRES_AT_LENGTH,
+  MAX_OPENROUTER_KEYS,
   maskApiKey,
   type ProvisionedKey,
 } from "../keys.js";
@@ -21,6 +25,9 @@ const KEY_PATH = /(?:^|\/)keys\/([^/]+)$/;
 const CURRENT_KEY_PATH = /(?:^|\/)key$/;
 const RESET_VALUES: readonly string[] = ["daily", "weekly", "monthly"];
 const MAX_LIMIT = 1_000_000;
+
+/** OpenRouter pages keys in fixed 100-item slices; a longer page would make the next offset overlap the previous one. */
+const MAX_KEY_PAGE = 100;
 
 /** OpenRouter's error envelope: the HTTP status and a message, as `openrouterError` uses for decisions. */
 function openrouterError(failure: HttpFailure): unknown {
@@ -82,22 +89,31 @@ function booleanField(value: unknown, key: string): boolean {
 
 function timestampField(value: unknown): string | null {
   if (value === null) return null;
-  if (typeof value !== "string" || Number.isNaN(Date.parse(value))) {
+  if (typeof value !== "string") {
     fail("Expected 'expires_at' to be an ISO 8601 timestamp, or null.", "expires_at");
   }
-  return value;
+  const canonical = canonicalExpiresAt(value);
+  if (canonical === null) {
+    fail(
+      `Expected 'expires_at' to be an ISO 8601 timestamp of at most ${MAX_EXPIRES_AT_LENGTH} characters, or null.`,
+      "expires_at",
+    );
+  }
+  return canonical;
 }
 
-function optionalText(value: unknown, key: string): string | null {
+function optionalText(value: unknown, key: string, maxLength: number): string | null {
   if (value === null) return null;
-  return text(value, key, 255);
+  return text(value, key, maxLength);
 }
 
 function externalUser(value: unknown): string | null {
   if (value === null) return null;
   if (!isRecord(value)) fail("Expected 'external' to be an object.", "external");
-  if (value.api_key !== undefined) text(value.api_key, "external.api_key", 512);
-  return text(value.user, "external.user", 512);
+  if (value.api_key !== undefined) {
+    text(value.api_key, "external.api_key", KEY_TEXT_LIMITS.external_api_key);
+  }
+  return text(value.user, "external.user", KEY_TEXT_LIMITS.external_user);
 }
 
 /** A key record as the API returns it, with the remaining limit derived from usage. */
@@ -112,10 +128,18 @@ function mintKey(ctx: CodecContext): string {
 
 function createKey(body: MediaBody, ctx: CodecContext): StateResult {
   authorize(ctx);
+  if (ctx.state.keys.size >= MAX_OPENROUTER_KEYS) {
+    fail(
+      `Expected at most ${MAX_OPENROUTER_KEYS} API keys; delete one before creating another.`,
+      undefined,
+      "too_many_keys",
+      429,
+    );
+  }
   const value = jsonBody(body);
   const record: ProvisionedKey = {
     hash: "",
-    name: text(value.name, "name", 256),
+    name: text(value.name, "name", KEY_TEXT_LIMITS.name),
     label: "",
     disabled: false,
     limit: value.limit === undefined ? null : limitField(value.limit),
@@ -125,9 +149,14 @@ function createKey(body: MediaBody, ctx: CodecContext): StateResult {
         ? false
         : booleanField(value.include_byok_in_limit, "include_byok_in_limit"),
     expires_at: value.expires_at === undefined ? null : timestampField(value.expires_at),
-    workspace_id: value.workspace_id === undefined ? "default" : text(value.workspace_id, "workspace_id", 255),
+    workspace_id:
+      value.workspace_id === undefined
+        ? "default"
+        : text(value.workspace_id, "workspace_id", KEY_TEXT_LIMITS.workspace_id),
     creator_user_id:
-      value.creator_user_id === undefined ? null : optionalText(value.creator_user_id, "creator_user_id"),
+      value.creator_user_id === undefined
+        ? null
+        : optionalText(value.creator_user_id, "creator_user_id", KEY_TEXT_LIMITS.creator_user_id),
     external_user: value.external === undefined ? null : externalUser(value.external),
     created_at: KEY_CREATED_AT,
     updated_at: null,
@@ -175,7 +204,10 @@ function listKeys(query: URLSearchParams, ctx: CodecContext): StateResult {
       (workspace === null || record.workspace_id === workspace) &&
       (creator === null || record.creator_user_id === creator),
   );
-  return { kind: "json", value: { data: records.slice(offset).map(publicKey) } };
+  return {
+    kind: "json",
+    value: { data: records.slice(offset, offset + MAX_KEY_PAGE).map(publicKey) },
+  };
 }
 
 function lookup(ctx: CodecContext, hash: string): ProvisionedKey {
@@ -184,22 +216,32 @@ function lookup(ctx: CodecContext, hash: string): ProvisionedKey {
   return record;
 }
 
+/**
+ * Validates every supplied update field, including `expires_at`, so a caller can apply the patch only once all of it
+ * passed and a rejected field leaves the stored record untouched.
+ */
+function validateKeyPatch(value: Record<string, unknown>): Partial<ProvisionedKey> {
+  const patch: Partial<ProvisionedKey> = {};
+  if (value.name !== undefined) patch.name = text(value.name, "name", KEY_TEXT_LIMITS.name);
+  if (value.disabled !== undefined) patch.disabled = booleanField(value.disabled, "disabled");
+  if (value.limit !== undefined) patch.limit = limitField(value.limit);
+  if (value.limit_reset !== undefined) patch.limit_reset = resetField(value.limit_reset);
+  if (value.include_byok_in_limit !== undefined) {
+    patch.include_byok_in_limit = booleanField(value.include_byok_in_limit, "include_byok_in_limit");
+  }
+  if (value.workspace_id !== undefined) {
+    patch.workspace_id = text(value.workspace_id, "workspace_id", KEY_TEXT_LIMITS.workspace_id);
+  }
+  if (value.expires_at !== undefined) patch.expires_at = timestampField(value.expires_at);
+  if (Object.keys(patch).length === 0) fail("No update fields provided", "body", "invalid_request");
+  return patch;
+}
+
 function updateKey(body: MediaBody, ctx: CodecContext, hash: string): StateResult {
   authorize(ctx);
   const record = lookup(ctx, hash);
-  const value = jsonBody(body);
-  const accepted = ["name", "disabled", "limit", "limit_reset", "include_byok_in_limit", "workspace_id"].filter(
-    (key) => value[key] !== undefined,
-  );
-  if (accepted.length === 0) fail("No update fields provided", "body", "invalid_request");
-  if (value.name !== undefined) record.name = text(value.name, "name", 256);
-  if (value.disabled !== undefined) record.disabled = booleanField(value.disabled, "disabled");
-  if (value.limit !== undefined) record.limit = limitField(value.limit);
-  if (value.limit_reset !== undefined) record.limit_reset = resetField(value.limit_reset);
-  if (value.include_byok_in_limit !== undefined) {
-    record.include_byok_in_limit = booleanField(value.include_byok_in_limit, "include_byok_in_limit");
-  }
-  if (value.workspace_id !== undefined) record.workspace_id = text(value.workspace_id, "workspace_id", 255);
+  const patch = validateKeyPatch(jsonBody(body));
+  Object.assign(record, patch);
   record.updated_at = KEY_UPDATED_AT;
   return { kind: "json", value: { data: publicKey(record) } };
 }

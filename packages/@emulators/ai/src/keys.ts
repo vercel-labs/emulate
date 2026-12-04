@@ -11,6 +11,22 @@ export const KEY_UPDATED_AT = new Date(1_730_003_600_000).toISOString();
 /** The plaintext prefix of a minted key. The hash of the whole token addresses the record. */
 export const KEY_PREFIX = "sk-or-v1-";
 
+/** The most API keys the emulator keeps at once, so repeated creates cannot grow the store without bound. */
+export const MAX_OPENROUTER_KEYS = 1000;
+
+/** The longest `expires_at` input read before parsing, in characters. */
+export const MAX_EXPIRES_AT_LENGTH = 64;
+
+/** Length ceilings for the string fields of a key record. */
+export const KEY_TEXT_LIMITS = {
+  name: 256,
+  label: 255,
+  workspace_id: 255,
+  creator_user_id: 255,
+  external_user: 512,
+  external_api_key: 512,
+} as const;
+
 /** The stored metadata for one provisioned OpenRouter API key. The plaintext secret is never kept. */
 export interface ProvisionedKey {
   hash: string;
@@ -58,7 +74,24 @@ export function hashApiKey(key: string): string {
 
 /** The label OpenRouter shows for a key: the start and end of its secret, never the whole value. */
 export function maskApiKey(key: string): string {
-  return key.length > 18 ? `${key.slice(0, 12)}...${key.slice(-4)}` : key;
+  const masked = key.length > 18 ? `${key.slice(0, 12)}...${key.slice(-4)}` : key;
+  return masked.slice(0, KEY_TEXT_LIMITS.label);
+}
+
+/** The largest absolute millisecond value a JavaScript Date can represent. */
+const MAX_TIME_VALUE = 8.64e15;
+
+/**
+ * Canonicalizes an `expires_at` input: trims surrounding whitespace, bounds the input length, rejects values that
+ * are not real timestamps, and returns the ISO 8601 form the key store keeps. Returns null for a value a caller must
+ * reject, leaving each caller to raise its own error shape.
+ */
+export function canonicalExpiresAt(raw: string): string | null {
+  const value = raw.trim();
+  if (value.length === 0 || value.length > MAX_EXPIRES_AT_LENGTH) return null;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed) || Math.abs(parsed) > MAX_TIME_VALUE) return null;
+  return new Date(parsed).toISOString();
 }
 
 /** A stable token for a seeded key that names no explicit secret. */
@@ -165,8 +198,9 @@ function parseReset(raw: unknown, key: string, path: string): AiApiKeyReset | nu
 
 function expectTimestamp(raw: unknown, key: string, path: string): string {
   const value = expectString(raw, key, true, path);
-  if (Number.isNaN(Date.parse(value))) throw new AiConfigError("expected an ISO 8601 timestamp", `${path}.${key}`);
-  return value;
+  const canonical = canonicalExpiresAt(value);
+  if (canonical === null) throw new AiConfigError("expected an ISO 8601 timestamp", `${path}.${key}`);
+  return canonical;
 }
 
 function expectString(raw: unknown, key: string, nonEmpty: boolean, path: string): string {
