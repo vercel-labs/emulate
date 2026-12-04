@@ -314,9 +314,7 @@ describe("OpenRouter API keys", () => {
     expect((await send(app, "POST", "/api/v1/keys", { name: "seeded" }, "tenant-key")).status).toBe(403);
     expect((await send(app, "POST", "/api/v1/keys", { name: "seeded" }, "mgmt-key")).status).toBe(201);
 
-    const listed = await json<{ data: KeyRecord[] }>(
-      await send(app, "GET", "/api/v1/keys", undefined, "mgmt-key"),
-    );
+    const listed = await json<{ data: KeyRecord[] }>(await send(app, "GET", "/api/v1/keys", undefined, "mgmt-key"));
     expect(listed.data.map((key) => key.name)).toEqual(["tenant", "seeded"]);
   });
 
