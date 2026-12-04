@@ -81,7 +81,6 @@ interface PreparedState {
   seeds: Map<string, Record<string, unknown> | undefined>;
   generatedSecrets: readonly GeneratedSecret[];
 }
-const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const isNonEmptyString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
@@ -204,6 +203,7 @@ export function createAdapterRuntime(
   let initPromise: Promise<void> | null = null;
   let preparationPromise: Promise<PreparedState> | null = null;
   let pendingSave: Promise<void> = Promise.resolve();
+  let lastPersisted: string | null = null;
   let closed = false;
   let closing: Promise<void> | undefined;
   const active = new Set<Promise<Response>>();
@@ -289,23 +289,53 @@ export function createAdapterRuntime(
     }
     return preparationPromise;
   }
+  function queueSave(task: () => Promise<void>): Promise<void> {
+    pendingSave = pendingSave.catch(() => {}).then(task);
+    return pendingSave;
+  }
+  function serializeSnapshot(
+    targetApps: Map<string, ServiceApp>,
+    generatedSecrets: readonly GeneratedSecret[],
+    failClosed = false,
+  ): string | undefined {
+    try {
+      return JSON.stringify(takeSnapshot(targetApps, generatedSecrets));
+    } catch (error) {
+      if (failClosed) throw error;
+      debug("persistence", "save failed: %o", error);
+      return undefined;
+    }
+  }
+  async function writeSnapshot(data: string, failClosed: boolean): Promise<void> {
+    if (!persistence) return;
+    try {
+      await persistence.save(data);
+      lastPersisted = data;
+    } catch (error) {
+      if (failClosed) throw error;
+      debug("persistence", "save failed: %o", error);
+    }
+  }
   function enqueueSave(
     targetApps: Map<string, ServiceApp> | null = apps,
     generatedSecrets: readonly GeneratedSecret[] = [],
     failClosed = false,
   ): Promise<void> {
     if (!persistence || !targetApps) return pendingSave;
-    pendingSave = pendingSave
-      .catch(() => {})
-      .then(async () => {
-        try {
-          await persistence.save(JSON.stringify(takeSnapshot(targetApps, generatedSecrets)));
-        } catch (error) {
-          if (failClosed) throw error;
-          debug("persistence", "save failed: %o", error);
-        }
-      });
-    return pendingSave;
+    return queueSave(async () => {
+      const data = serializeSnapshot(targetApps, generatedSecrets, failClosed);
+      if (data !== undefined) await writeSnapshot(data, failClosed);
+    });
+  }
+  function saveIfChanged(
+    targetApps: Map<string, ServiceApp>,
+    generatedSecrets: readonly GeneratedSecret[],
+  ): Promise<void> {
+    if (!persistence) return pendingSave;
+    return queueSave(async () => {
+      const data = serializeSnapshot(targetApps, generatedSecrets);
+      if (data !== undefined && data !== lastPersisted) await writeSnapshot(data, false);
+    });
   }
   async function initApps(origin: string, mountPath: string): Promise<Map<string, ServiceApp>> {
     let prepared = await getPreparation();
@@ -390,6 +420,8 @@ export function createAdapterRuntime(
         }
         if (persistence)
           await enqueueSave(serviceApps, prepared.generatedSecrets, hasCustom || prepared.generatedSecrets.length > 0);
+      } else if (persistence) {
+        lastPersisted = serializeSnapshot(serviceApps, prepared.generatedSecrets) ?? null;
       }
       return serviceApps;
     } catch (error) {
@@ -429,8 +461,7 @@ export function createAdapterRuntime(
     } as RequestInit & { duplex: string });
     const rawResponse = await service.app.fetch(strippedReq);
     const response = await rewriteResponse(rawResponse, servicePath(mountPath, serviceName), !service.custom);
-    if (persistence && !service.custom && MUTATING_METHODS.has(req.method))
-      enqueueSave(serviceApps, (await getPreparation()).generatedSecrets);
+    if (persistence && !service.custom) saveIfChanged(serviceApps, (await getPreparation()).generatedSecrets);
     return response;
   }
   return {
