@@ -830,10 +830,7 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
     });
 
     const predictive = async (args: string) => {
-      const r = await gql(
-        app,
-        `{ predictiveSearch(query: "item"${args}) { queries { text } products { handle } } }`,
-      );
+      const r = await gql(app, `{ predictiveSearch(query: "item"${args}) { queries { text } products { handle } } }`);
       expect(r.json.errors).toBeUndefined();
       return {
         queries: r.json.data.predictiveSearch.queries.map((q: any) => q.text),
