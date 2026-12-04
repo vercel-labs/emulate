@@ -1,4 +1,5 @@
 import { AiConfigError } from "./errors.js";
+import { parseApiKeySeeds } from "./keys.js";
 import { currentTurn, type Turn } from "./turn.js";
 import type {
   AIRequest,
@@ -32,7 +33,17 @@ const DEFAULT_TIMING: Timing = { ttftMs: 0, chunkDelayMs: 0 };
 const DEFAULT_SEED = 1;
 const MAX_TIMER_MS = 2_147_483_647;
 
-const CONFIG_KEYS = new Set(["port", "baseUrl", "strict", "timing", "random", "models", "rules"]);
+const CONFIG_KEYS = new Set([
+  "port",
+  "baseUrl",
+  "strict",
+  "timing",
+  "random",
+  "models",
+  "rules",
+  "keys",
+  "managementKey",
+]);
 const RANDOM_KEYS = new Set(["seed"]);
 const VARIANT_KEYS = new Set(["reply", "error", "finish", "timing", "fault"]);
 const TIMING_KEYS = new Set(["ttftMs", "chunkDelayMs"]);
@@ -110,6 +121,9 @@ export function parseConfig(raw: unknown): AiConfig {
   };
   const random = parseRandom(configRaw.random);
   const models = parseModels(configRaw.models);
+  const keys = configRaw.keys === undefined ? undefined : parseApiKeySeeds(configRaw.keys, "keys");
+  const managementKey =
+    configRaw.managementKey === undefined ? undefined : expectString(configRaw.managementKey, "managementKey", true);
 
   if (configRaw.port !== undefined) {
     const port = expectInteger(configRaw.port, "port", 1);
@@ -123,7 +137,15 @@ export function parseConfig(raw: unknown): AiConfig {
   const rules = (rulesRaw ?? []).map((rule, index) => parseRule(rule, `rules[${index}]`));
   assertUniqueRuleIds(rules);
 
-  return { strict, timing, random, models, rules };
+  return {
+    strict,
+    timing,
+    random,
+    models,
+    rules,
+    ...(keys === undefined ? {} : { keys }),
+    ...(managementKey === undefined ? {} : { managementKey }),
+  };
 }
 
 /** Build the initial budgets from each rule's `times`; entries are null for unlimited rules. */

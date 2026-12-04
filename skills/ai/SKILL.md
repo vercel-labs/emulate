@@ -40,7 +40,7 @@ const ai = await createEmulator({
 
 ## Point Clients at the Emulator
 
-Any path prefix works, such as `/v1` or `/api/v1`. The format is selected from the end of the path, so `.../chat/completions` uses Chat Completions, `.../responses` uses Responses, and `.../messages` uses Anthropic Messages. The Anthropic SDK appends `/v1/messages`, so point it at the origin without `/v1`. API keys are accepted but never required, stored, or logged. Any model id is accepted and echoed back. Every generation response carries a deterministic request id: `x-request-id` on the OpenAI routes and `request-id` on the Anthropic Messages route.
+Any path prefix works, such as `/v1` or `/api/v1`. The format is selected from the end of the path, so `.../chat/completions` uses Chat Completions, `.../responses` uses Responses, and `.../messages` uses Anthropic Messages. The Anthropic SDK appends `/v1/messages`, so point it at the origin without `/v1`. API keys are accepted but never required or logged, and generation routes accept any key. OpenRouter key management routes keep hashed key metadata when a test provisions keys. Any model id is accepted and echoed back. Every generation response carries a deterministic request id: `x-request-id` on the OpenAI routes and `request-id` on the Anthropic Messages route.
 
 ### Official OpenAI SDK
 
@@ -621,6 +621,24 @@ ai:
         - type: decision
           answers: { damaged: 0.97, team: billing, urgency: 2 }
 ```
+
+### OpenRouter API keys
+
+Provision keys the way OpenRouter's management API does. `POST /v1/keys` returns the new secret once as `key` and its record as `data`; `GET /v1/keys` lists records, `GET`, `PATCH`, and `DELETE /v1/keys/{hash}` address one by `data.hash`, and `GET /v1/key` reports the key that sent the request (a Bearer token is required). Errors are `{ "error": { "code": 404, "message": "Resource not found" } }`.
+
+Seed keys and a management key to keep secrets stable across runs:
+
+```yaml
+ai:
+  managementKey: ops-management-key
+  keys:
+    - name: tenant-a
+      key: tenant-a-key
+      limit: 10
+      limit_reset: monthly
+```
+
+The key routes accept any token unless `managementKey` is set; then only that token may create, list, read, update, or delete keys, while `GET /v1/key` still reports provisioned keys. Runtime-created keys are cleared by `POST /_ai/reset`, and seeded keys are restored.
 
 ### Strict mode
 

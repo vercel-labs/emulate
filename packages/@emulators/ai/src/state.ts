@@ -1,4 +1,5 @@
 import type { Store } from "@emulators/core";
+import { seedApiKeys, type ProvisionedKey } from "./keys.js";
 import { initialBudgets, parseConfig, type RuleBudgets } from "./rules.js";
 import type { StoredMessageBatch } from "./anthropic-extra.js";
 import type { VideoJob } from "./media/jobs.js";
@@ -24,6 +25,7 @@ export interface AiState {
   jobs: Map<string, VideoJob>;
   batches: Map<string, StoredMessageBatch>;
   batchBytesInFlight: number;
+  keys: Map<string, ProvisionedKey>;
   seenModels: Set<string>;
   nextId: number;
 }
@@ -48,6 +50,7 @@ const CALLS_KEY = "ai.state.calls";
 const RESPONSES_KEY = "ai.state.responses";
 const JOBS_KEY = "ai.state.jobs";
 const BATCHES_KEY = "ai.state.batches";
+const KEYS_KEY = "ai.state.keys";
 const SEEN_MODELS_KEY = "ai.state.seenModels";
 const NEXT_ID_KEY = "ai.state.nextId";
 const SEED_KEY = "ai.seed";
@@ -172,6 +175,14 @@ class StoreBackedAiState implements AiState {
     this.liveBatchBytesInFlight = value;
   }
 
+  get keys(): Map<string, ProvisionedKey> {
+    return this.read(KEYS_KEY, () => new Map<string, ProvisionedKey>());
+  }
+
+  set keys(value: Map<string, ProvisionedKey>) {
+    this.store.setData(KEYS_KEY, value);
+  }
+
   get seenModels(): Set<string> {
     return this.read(SEEN_MODELS_KEY, () => new Set<string>());
   }
@@ -238,6 +249,7 @@ export function resetAiState(store: Store, config: AiConfig): AiState {
   state.responses.clear();
   state.jobs.clear();
   state.batches.clear();
+  state.keys = seedApiKeys(config);
   state.seenModels.clear();
   state.nextId = 1;
   return state;
