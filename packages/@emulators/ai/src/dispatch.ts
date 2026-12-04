@@ -318,15 +318,24 @@ async function replaceRules(c: Context<AppEnv>, state: AiState): Promise<Respons
   }
   let config: AiConfig;
   try {
-    config = parseConfig(stripBudgets(body));
+    config = parseConfig(stripRuleBody(body));
   } catch (error) {
     if (error instanceof AiConfigError) {
       throw new AiRequestError(error.message, error.path, "invalid_config");
     }
     throw error;
   }
-  setAiConfig(state, config);
+  setAiConfig(state, keepSecrets(state.config, config));
   return c.json(configView(state));
+}
+
+function keepSecrets(current: AiConfig, replacement: AiConfig): AiConfig {
+  const { managementKey, keys } = current;
+  return {
+    ...replacement,
+    ...(managementKey === undefined ? {} : { managementKey }),
+    ...(keys === undefined ? {} : { keys }),
+  };
 }
 
 function configView(state: AiState) {
@@ -851,10 +860,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function stripBudgets(body: unknown): unknown {
-  if (Array.isArray(body)) return body.map(stripRemaining);
-  if (!isRecord(body) || !Array.isArray(body.rules)) return body;
-  return { ...body, rules: body.rules.map(stripRemaining) };
+function stripRuleBody(body: unknown): unknown {
+  const stripped = stripSecrets(body);
+  if (Array.isArray(stripped)) return stripped.map(stripRemaining);
+  if (!isRecord(stripped) || !Array.isArray(stripped.rules)) return stripped;
+  return { ...stripped, rules: stripped.rules.map(stripRemaining) };
+}
+
+function stripSecrets(body: unknown): unknown {
+  if (!isRecord(body)) return body;
+  const { managementKey: _managementKey, keys: _keys, ...rest } = body;
+  return rest;
 }
 
 function stripRemaining(rule: unknown): unknown {

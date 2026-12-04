@@ -281,6 +281,45 @@ describe("OpenRouter API keys", () => {
     expect(seeded.data).toMatchObject({ label: "seed-token", limit: 3 });
   });
 
+  it("keeps the management key and seeded keys when the rules are replaced", async () => {
+    const app = createApp({
+      managementKey: "mgmt-key",
+      keys: [{ name: "tenant", key: "tenant-key" }],
+    });
+
+    const rules = await json<Record<string, unknown>>(await send(app, "GET", "/_ai/rules"));
+    expect((await send(app, "PUT", "/_ai/rules", rules)).status).toBe(200);
+
+    const anonymous = await send(app, "POST", "/api/v1/keys", { name: "round-trip" });
+    expect(anonymous.status).toBe(401);
+    expect(await json<KeyError>(anonymous)).toEqual({
+      error: { code: 401, message: "Missing Authentication header" },
+    });
+    expect((await send(app, "POST", "/api/v1/keys", { name: "round-trip" }, "tenant-key")).status).toBe(403);
+    expect((await send(app, "POST", "/api/v1/keys", { name: "round-trip" }, "mgmt-key")).status).toBe(201);
+
+    const injected = {
+      rules: [],
+      managementKey: "override",
+      keys: [{ name: "injected", key: "injected-key" }],
+    };
+    expect((await send(app, "PUT", "/_ai/rules", injected)).status).toBe(200);
+    expect((await send(app, "POST", "/api/v1/keys", { name: "rules-only" })).status).toBe(401);
+    expect((await send(app, "POST", "/api/v1/keys", { name: "rules-only" }, "override")).status).toBe(403);
+    expect((await send(app, "POST", "/api/v1/keys", { name: "rules-only" }, "mgmt-key")).status).toBe(201);
+
+    expect((await send(app, "POST", "/_ai/reset")).status).toBe(200);
+    expect((await send(app, "POST", "/api/v1/keys", { name: "seeded" })).status).toBe(401);
+    expect((await send(app, "POST", "/api/v1/keys", { name: "seeded" }, "injected-key")).status).toBe(403);
+    expect((await send(app, "POST", "/api/v1/keys", { name: "seeded" }, "tenant-key")).status).toBe(403);
+    expect((await send(app, "POST", "/api/v1/keys", { name: "seeded" }, "mgmt-key")).status).toBe(201);
+
+    const listed = await json<{ data: KeyRecord[] }>(
+      await send(app, "GET", "/api/v1/keys", undefined, "mgmt-key"),
+    );
+    expect(listed.data.map((key) => key.name)).toEqual(["tenant", "seeded"]);
+  });
+
   it("validates seeded keys at startup with their config path", () => {
     expect(() => parseConfig({ keys: [{ name: "x", limit_reset: "yearly" }] })).toThrow(AiConfigError);
     expect(() => parseConfig({ keys: [{ name: "x", limit_reset: "yearly" }] })).toThrow(
