@@ -694,4 +694,73 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
     expect(rRepeated.json.data).toBeUndefined();
     expect(rRepeated.json.errors[0].extensions.code).toBe("MAX_COMPLEXITY_EXCEEDED");
   });
+
+  it("returns predictiveSearch QUERY suggestions without PRODUCT type and keeps partial-override price facets order-independent", async () => {
+    const { app } = setup({
+      shop: { name: "Global Store", currency: "USD" },
+      markets: [
+        { handle: "us", name: "US", countries: ["US"], currency: "USD", languages: ["EN"], primary: true },
+        { handle: "jp", name: "Japan", countries: ["JP"], currency: "JPY", languages: ["JA", "EN"] },
+      ],
+      products: [
+        {
+          title: "JP Override Item",
+          handle: "jp-item",
+          variants: [{ price: "35.00", price_overrides: { jp: { price: "3500" } } }],
+        },
+        {
+          title: "USD Only Item",
+          handle: "usd-item",
+          variants: [{ price: "40.00" }],
+        },
+      ],
+      collections: [
+        { title: "JP First", handle: "jp-first", product_handles: ["jp-item", "usd-item"] },
+        { title: "USD First", handle: "usd-first", product_handles: ["usd-item", "jp-item"] },
+      ],
+    });
+
+    // predictiveSearch with types: [QUERY] returns query suggestions while keeping products empty
+    const rQueryOnly = await gql(
+      app,
+      `{ predictiveSearch(query: "item", types: [QUERY]) { products { handle } queries { text } } }`,
+    );
+    expect(rQueryOnly.json.errors).toBeUndefined();
+    expect(rQueryOnly.json.data.predictiveSearch.products).toEqual([]);
+    expect(rQueryOnly.json.data.predictiveSearch.queries.map((q: any) => q.text)).toEqual([
+      "jp override item",
+      "usd only item",
+    ]);
+
+    // Price facet range is identical (USD 35..40) regardless of product ordering under @inContext(country: JP)
+    const facetQuery = `
+      query ($handle: String!) @inContext(country: JP) {
+        collection(handle: $handle) {
+          products(first: 10) {
+            filters { id values { input } }
+          }
+        }
+      }
+    `;
+    const rA = await gql(app, facetQuery, { variables: { handle: "jp-first" } });
+    const rB = await gql(app, facetQuery, { variables: { handle: "usd-first" } });
+    const priceA = JSON.parse(
+      rA.json.data.collection.products.filters.find((f: any) => f.id === "filter.v.price").values[0].input,
+    );
+    const priceB = JSON.parse(
+      rB.json.data.collection.products.filters.find((f: any) => f.id === "filter.v.price").values[0].input,
+    );
+    expect(priceA).toEqual({ price: { min: 35, max: 40 } });
+    expect(priceB).toEqual({ price: { min: 35, max: 40 } });
+
+    // Round-trip facet input returns both products cleanly
+    const rRoundTrip = await gql(
+      app,
+      `query ($filters: [ProductFilter!]) @inContext(country: JP) {
+        collection(handle: "jp-first") { products(first: 10, filters: $filters) { nodes { handle } } }
+      }`,
+      { variables: { filters: [priceA] } },
+    );
+    expect(rRoundTrip.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(["jp-item", "usd-item"]);
+  });
 });

@@ -4,14 +4,13 @@ import type { ShopifyArticle, ShopifyCollection, ShopifyPage, ShopifyProduct } f
 import {
   getCollectionsForProduct,
   getProductMatrix,
-  getProductPriceRange,
   getProductVariants,
   getVisibleStorefrontCollections,
   getVisibleStorefrontProducts,
   isProductAvailableForSale,
 } from "./catalog.js";
 import { currencyMinorDigits, parseDecimalToMinorUnits } from "./money.js";
-import { getShop, resolveVariantPricingSet, type LocaleContext } from "./shop.js";
+import { getShop, resolveVariantPricingSet, type LocaleContext, type ResolvedVariantPrice } from "./shop.js";
 
 export interface ProductFilterInput {
   available?: boolean | null;
@@ -337,30 +336,40 @@ function filterGroupKey(filter: ProductFilterInput): string | null {
   return null;
 }
 
+function resolveProductsPricingSet(
+  store: Store,
+  products: readonly ShopifyProduct[],
+  locale: LocaleContext,
+): { currency: string; prices: Map<number, ResolvedVariantPrice> } {
+  const shop = getShop(store);
+  const allVariants = products.flatMap((p) => getProductVariants(store, p.id));
+  return resolveVariantPricingSet(allVariants, locale, shop.currency);
+}
+
 function matchesSingleFilter(
   store: Store,
   product: ShopifyProduct,
   filter: ProductFilterInput,
-  locale: LocaleContext,
+  pricingSet: { currency: string; prices: Map<number, ResolvedVariantPrice> },
 ): boolean {
   if (filter.available !== undefined && filter.available !== null) {
     return isProductAvailableForSale(store, product.id) === filter.available;
   }
   if (filter.price) {
-    const shop = getShop(store);
     const variants = getProductVariants(store, product.id);
     if (variants.length === 0) return false;
-    const { currency, prices } = resolveVariantPricingSet(variants, locale, shop.currency);
     const min =
       filter.price.min !== undefined && filter.price.min !== null
-        ? parseDecimalToMinorUnits(filter.price.min, currency)
+        ? parseDecimalToMinorUnits(filter.price.min, pricingSet.currency)
         : null;
     const max =
       filter.price.max !== undefined && filter.price.max !== null
-        ? parseDecimalToMinorUnits(filter.price.max, currency)
+        ? parseDecimalToMinorUnits(filter.price.max, pricingSet.currency)
         : null;
     return variants.some((v) => {
-      const priceMinor = prices.get(v.id)!.priceMinor;
+      const resolved = pricingSet.prices.get(v.id);
+      if (!resolved) return false;
+      const priceMinor = resolved.priceMinor;
       if (min !== null && priceMinor < min) return false;
       if (max !== null && priceMinor > max) return false;
       return true;
@@ -429,9 +438,11 @@ export function applyProductFilters(
     list.push(filter);
   }
 
+  const pricingSet = resolveProductsPricingSet(store, products, locale);
+
   return products.filter((product) => {
     for (const group of groups.values()) {
-      if (!group.some((f) => matchesSingleFilter(store, product, f, locale))) {
+      if (!group.some((f) => matchesSingleFilter(store, product, f, pricingSet))) {
         return false;
       }
     }
@@ -470,24 +481,27 @@ export function computeProductFacets(
   });
 
   if (products.length > 0) {
-    const ranges = products.map((p) => getProductPriceRange(store, p.id, locale));
-    const scale = 10 ** currencyMinorDigits(ranges[0]!.currency);
-    const minPrice = Math.min(...ranges.map((r) => r.minMinor)) / scale;
-    const maxPrice = Math.max(...ranges.map((r) => r.maxMinor)) / scale;
-    filters.push({
-      id: "filter.v.price",
-      label: "Price",
-      type: "PRICE_RANGE",
-      presentation: "TEXT",
-      values: [
-        {
-          id: "filter.v.price",
-          label: "Price",
-          count: products.length,
-          input: JSON.stringify({ price: { min: minPrice, max: maxPrice } }),
-        },
-      ],
-    });
+    const { currency, prices } = resolveProductsPricingSet(store, products, locale);
+    const minorValues = Array.from(prices.values()).map((p) => p.priceMinor);
+    if (minorValues.length > 0) {
+      const scale = 10 ** currencyMinorDigits(currency);
+      const minPrice = Math.min(...minorValues) / scale;
+      const maxPrice = Math.max(...minorValues) / scale;
+      filters.push({
+        id: "filter.v.price",
+        label: "Price",
+        type: "PRICE_RANGE",
+        presentation: "TEXT",
+        values: [
+          {
+            id: "filter.v.price",
+            label: "Price",
+            count: products.length,
+            input: JSON.stringify({ price: { min: minPrice, max: maxPrice } }),
+          },
+        ],
+      });
+    }
   }
 
   const vendorCounts = new Map<string, number>();
@@ -594,7 +608,13 @@ export function sortProducts(
   const list = [...products];
   const key = sortKey ?? "ID";
 
-  const minPriceOf = (p: ShopifyProduct) => getProductPriceRange(store, p.id, locale).minMinor;
+  const priceSet = key === "PRICE" ? resolveProductsPricingSet(store, list, locale) : null;
+  const minPriceOf = (p: ShopifyProduct) => {
+    if (!priceSet) return 0;
+    const variants = getProductVariants(store, p.id);
+    if (variants.length === 0) return 0;
+    return Math.min(...variants.map((v) => priceSet.prices.get(v.id)?.priceMinor ?? 0));
+  };
 
   if (key !== "MANUAL" && key !== "COLLECTION_DEFAULT" && key !== "RELEVANCE") {
     list.sort((a, b) => {
@@ -751,12 +771,15 @@ export function runPredictiveSearch(
   );
   const qLower = args.query.trim().toLowerCase();
 
-  const products = types.has("PRODUCT")
+  const needProducts = types.has("PRODUCT") || (types.has("QUERY") && Boolean(qLower));
+  const matchedProducts = needProducts
     ? filterProductsByQuery(store, getVisibleStorefrontProducts(store), args.query, locale, {
         mode: "search",
         prefixLastWord: true,
       }).slice(0, limit)
     : [];
+
+  const products = types.has("PRODUCT") ? matchedProducts : [];
 
   const collections = types.has("COLLECTION")
     ? getVisibleStorefrontCollections(store)
@@ -780,7 +803,7 @@ export function runPredictiveSearch(
 
   const queries =
     types.has("QUERY") && qLower
-      ? products.slice(0, 4).map((p) => ({
+      ? matchedProducts.slice(0, 4).map((p) => ({
           text: p.title.toLowerCase(),
           styledText: p.title.toLowerCase(),
         }))
