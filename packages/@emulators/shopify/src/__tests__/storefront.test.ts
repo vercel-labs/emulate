@@ -231,9 +231,23 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
       { variables: { country: "DE", language: "DE" } },
     );
     expect(rEu.json.data.euro.priceRange.minVariantPrice).toEqual({ amount: "28.5", currencyCode: "EUR" });
-    // Partial override product falls back coherently to shop currency USD for both min and max
-    expect(rEu.json.data.partial.priceRange.minVariantPrice).toEqual({ amount: "50.0", currencyCode: "USD" });
-    expect(rEu.json.data.partial.priceRange.maxVariantPrice).toEqual({ amount: "60.0", currencyCode: "USD" });
+    // Partial override product falls back coherently to shop currency USD for BOTH priceRange and individual variants
+    const rPartialVars = await gql(
+      app,
+      `query ($country: CountryCode) @inContext(country: $country) {
+        partial: product(handle: "partial-hoodie") {
+          priceRange { minVariantPrice { amount currencyCode } maxVariantPrice { amount currencyCode } }
+          variants(first: 10) { nodes { title price { amount currencyCode } } }
+        }
+      }`,
+      { variables: { country: "DE" } },
+    );
+    expect(rPartialVars.json.data.partial.priceRange.minVariantPrice).toEqual({ amount: "50.0", currencyCode: "USD" });
+    expect(rPartialVars.json.data.partial.priceRange.maxVariantPrice).toEqual({ amount: "60.0", currencyCode: "USD" });
+    expect(rPartialVars.json.data.partial.variants.nodes.map((v: any) => v.price)).toEqual([
+      { amount: "50.0", currencyCode: "USD" },
+      { amount: "60.0", currencyCode: "USD" },
+    ]);
   });
 
   it("round-trips JPY price facets and supports ExternalVideo and Model3d media", async () => {
@@ -606,5 +620,78 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
     });
     expect(rMulti.json.errors).toBeUndefined();
     expect(rMulti.json.data.shop.name).toBe("Emulate Shop");
+  });
+
+  it("handles ArticleAuthor non-null fields, per-variant price filters, untracked inventory nulls, and pre-validation field limits", async () => {
+    const { app } = setup({
+      products: [
+        {
+          title: "Gap Price Item",
+          handle: "gap-price-item",
+          options: [{ name: "Edition", values: ["Mini", "Max"] }],
+          variants: [
+            { selected_options: { Edition: "Mini" }, price: "30.00" },
+            { selected_options: { Edition: "Max" }, price: "80.00" },
+          ],
+        },
+        {
+          title: "Digital Download",
+          handle: "digital-download",
+          variants: [{ price: "15.00", tracked: false, inventory_quantity: 0 }],
+        },
+      ],
+      blogs: [
+        {
+          handle: "news",
+          title: "News",
+          articles: [{ handle: "hello", title: "Hello", content: "Body", author_name: "Editorial" }],
+        },
+      ],
+    });
+
+    // 1. ArticleAuthor.email and lastName are non-null String! even for single-word names
+    const rAuthor = await gql(
+      app,
+      `{
+        blog(handle: "news") { authors { name firstName lastName email } }
+        articles(first: 5) { nodes { author { name firstName lastName email } authorV2 { name firstName lastName email } } }
+      }`,
+    );
+    expect(rAuthor.json.errors).toBeUndefined();
+    expect(rAuthor.json.data.articles.nodes[0].author).toEqual({
+      name: "Editorial",
+      firstName: "Editorial",
+      lastName: "",
+      email: "editorial@emulate.local",
+    });
+    expect(rAuthor.json.data.articles.nodes[0].authorV2.email).toBe("editorial@emulate.local");
+    expect(rAuthor.json.data.blog.authors).toHaveLength(1);
+
+    // 2. Price filter checks individual variants (30 and 80 must NOT match 40..60)
+    const rGap = await gql(
+      app,
+      `{ search(query: "Gap", first: 10, productFilters: [{ price: { min: 40, max: 60 } }]) { totalCount nodes { __typename } } }`,
+    );
+    expect(rGap.json.errors).toBeUndefined();
+    expect(rGap.json.data.search.totalCount).toBe(0);
+
+    // 3. Untracked inventory returns availableForSale: true and null quantityAvailable / totalInventory
+    const rUntracked = await gql(
+      app,
+      `{ product(handle: "digital-download") { availableForSale totalInventory variants(first: 1) { nodes { availableForSale quantityAvailable } } } }`,
+    );
+    expect(rUntracked.json.errors).toBeUndefined();
+    expect(rUntracked.json.data.product).toEqual({
+      availableForSale: true,
+      totalInventory: null,
+      variants: { nodes: [{ availableForSale: true, quantityAvailable: null }] },
+    });
+
+    // 4. Whole-document pre-validation field guard rejects > 500 repeated scalar fields before validate()
+    const repeated = `{ shop { ${Array.from({ length: 550 }, () => "name").join(" ")} } }`;
+    const rRepeated = await gql(app, repeated);
+    expect(rRepeated.res.status).toBe(200);
+    expect(rRepeated.json.data).toBeUndefined();
+    expect(rRepeated.json.errors[0].extensions.code).toBe("MAX_COMPLEXITY_EXCEEDED");
   });
 });

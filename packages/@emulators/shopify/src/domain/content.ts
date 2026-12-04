@@ -79,6 +79,7 @@ export interface CreateArticleInput {
   excerpt?: string | null;
   excerpt_html?: string | null;
   author_name?: string;
+  author_email?: string;
   tags?: string[];
   image_url?: string | null;
   seo_title?: string | null;
@@ -110,6 +111,14 @@ export function createArticle(store: Store, input: CreateArticleInput): ShopifyA
   const content = input.content ?? (input.content_html ? input.content_html.replace(/<[^>]+>/g, " ").trim() : "");
   const contentHtml = input.content_html ?? (content ? `<p>${content}</p>` : "");
 
+  const authorName = input.author_name ?? "Editorial";
+  const authorSlug =
+    authorName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ".")
+      .replace(/^\.+|\.+$/g, "") || "editorial";
+  const authorEmail = input.author_email ?? `${authorSlug}@emulate.local`;
+
   return insertRow(ss.articles, {
     blog_id: input.blog_id,
     handle,
@@ -118,7 +127,8 @@ export function createArticle(store: Store, input: CreateArticleInput): ShopifyA
     content_html: contentHtml,
     excerpt: input.excerpt ?? null,
     excerpt_html: input.excerpt_html ?? (input.excerpt ? `<p>${input.excerpt}</p>` : null),
-    author_name: input.author_name ?? "Editorial",
+    author_name: authorName,
+    author_email: authorEmail,
     tags: input.tags ?? [],
     image_media_id: imageMediaId,
     seo_title: input.seo_title ?? null,

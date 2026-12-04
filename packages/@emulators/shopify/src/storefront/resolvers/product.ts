@@ -15,7 +15,7 @@ import { getStorefrontMetafield } from "../../domain/content.js";
 import { formatGid } from "../../domain/ids.js";
 import { moneyV2 } from "../../domain/money.js";
 import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
-import { getShop, resolveVariantPrice } from "../../domain/shop.js";
+import { getShop, resolveVariantPricingSet } from "../../domain/shop.js";
 import type { SelectedOptionInput } from "../../domain/variant-matrix.js";
 import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import { getShopifyStore } from "../../store/collections.js";
@@ -125,11 +125,8 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       const shop = getShop(ctx.store);
       const variants = [...getProductVariants(ctx.store, node.entity.id)];
       if (args.sortKey === "PRICE") {
-        variants.sort(
-          (a, b) =>
-            resolveVariantPrice(a, ctx.locale, shop.currency).priceMinor -
-              resolveVariantPrice(b, ctx.locale, shop.currency).priceMinor || a.id - b.id,
-        );
+        const { prices } = resolveVariantPricingSet(variants, ctx.locale, shop.currency);
+        variants.sort((a, b) => prices.get(a.id)!.priceMinor - prices.get(b.id)!.priceMinor || a.id - b.id);
       } else if (args.sortKey === "TITLE") {
         variants.sort((a, b) => a.title.localeCompare(b.title) || a.id - b.id);
       } else if (args.sortKey === "SKU") {
@@ -269,7 +266,7 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       return qty <= 0 && node.entity.inventory_policy === "CONTINUE";
     },
     quantityAvailable: (node: { entity: ShopifyVariant }, _args, ctx) =>
-      getVariantQuantityAvailable(ctx.store, node.entity),
+      isVariantTracked(ctx.store, node.entity) ? getVariantQuantityAvailable(ctx.store, node.entity) : null,
     requiresShipping: (node: { entity: ShopifyVariant }) => node.entity.requires_shipping,
     taxable: (node: { entity: ShopifyVariant }) => node.entity.taxable,
     weight: (node: { entity: ShopifyVariant }) => node.entity.weight,
@@ -277,22 +274,30 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
     requiresComponents: () => false,
     price: (node: { entity: ShopifyVariant }, _args, ctx) => {
       const shop = getShop(ctx.store);
-      const resolved = resolveVariantPrice(node.entity, ctx.locale, shop.currency);
+      const siblings = getProductVariants(ctx.store, node.entity.product_id);
+      const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
+      const resolved = prices.get(node.entity.id)!;
       return moneyV2(resolved.priceMinor, resolved.currency);
     },
     priceV2: (node: { entity: ShopifyVariant }, _args, ctx) => {
       const shop = getShop(ctx.store);
-      const resolved = resolveVariantPrice(node.entity, ctx.locale, shop.currency);
+      const siblings = getProductVariants(ctx.store, node.entity.product_id);
+      const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
+      const resolved = prices.get(node.entity.id)!;
       return moneyV2(resolved.priceMinor, resolved.currency);
     },
     compareAtPrice: (node: { entity: ShopifyVariant }, _args, ctx) => {
       const shop = getShop(ctx.store);
-      const resolved = resolveVariantPrice(node.entity, ctx.locale, shop.currency);
+      const siblings = getProductVariants(ctx.store, node.entity.product_id);
+      const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
+      const resolved = prices.get(node.entity.id)!;
       return resolved.compareAtMinor !== null ? moneyV2(resolved.compareAtMinor, resolved.currency) : null;
     },
     compareAtPriceV2: (node: { entity: ShopifyVariant }, _args, ctx) => {
       const shop = getShop(ctx.store);
-      const resolved = resolveVariantPrice(node.entity, ctx.locale, shop.currency);
+      const siblings = getProductVariants(ctx.store, node.entity.product_id);
+      const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
+      const resolved = prices.get(node.entity.id)!;
       return resolved.compareAtMinor !== null ? moneyV2(resolved.compareAtMinor, resolved.currency) : null;
     },
     selectedOptions: (node: { entity: ShopifyVariant }, _args, ctx) =>

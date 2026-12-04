@@ -153,8 +153,11 @@ export function isProductAvailableForSale(store: Store, productId: number): bool
   return getProductVariants(store, productId).some((v) => isVariantAvailableForSale(store, v));
 }
 
-export function getProductTotalInventory(store: Store, productId: number): number {
-  return getProductVariants(store, productId).reduce((sum, v) => sum + getVariantQuantityAvailable(store, v), 0);
+export function getProductTotalInventory(store: Store, productId: number): number | null {
+  const variants = getProductVariants(store, productId);
+  const tracked = variants.filter((v) => isVariantTracked(store, v));
+  if (tracked.length === 0) return null;
+  return tracked.reduce((sum, v) => sum + getVariantQuantityAvailable(store, v), 0);
 }
 
 export function getProductMatrix(store: Store, productId: number): VariantMatrix {

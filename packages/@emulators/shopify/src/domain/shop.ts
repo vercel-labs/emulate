@@ -182,26 +182,3 @@ export function resolveVariantPricingSet(
   }
   return { currency, prices };
 }
-
-export function resolveVariantPrice(
-  variant: ShopifyVariant,
-  locale: LocaleContext,
-  shopCurrency: string,
-): ResolvedVariantPrice {
-  const override = Object.prototype.hasOwnProperty.call(variant.price_overrides, locale.market.handle)
-    ? variant.price_overrides[locale.market.handle]
-    : undefined;
-  if (override) {
-    return {
-      priceMinor: override.price_minor,
-      compareAtMinor: override.compare_at_minor,
-      currency: locale.market.currency,
-    };
-  }
-  const currency = locale.market.primary ? locale.market.currency : shopCurrency;
-  return {
-    priceMinor: variant.price_minor,
-    compareAtMinor: variant.compare_at_minor,
-    currency,
-  };
-}

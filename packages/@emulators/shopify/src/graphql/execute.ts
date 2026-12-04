@@ -29,12 +29,52 @@ import { extractInContextDirective, selectOperation, type ExtractedInContext } f
 
 const MAX_CACHED_DOCUMENTS = 256;
 const MAX_CACHED_QUERY_BYTES = 65_536;
+const MAX_PARSE_TOKENS = 4_000;
+const MAX_RAW_DEPTH = 20;
+const MAX_RAW_FIELDS = 500;
+const MAX_RAW_DEFINITIONS = 100;
 const MAX_EXPANDED_DEPTH = 20;
 const MAX_EXPANDED_FIELDS = 1_500;
 const MAX_EXPANDED_COST = 50_000;
 const MAX_CARDINALITY = 250;
 
 const validatedDocumentCache = new Map<string, DocumentNode>();
+
+/**
+ * Cheap whole-document syntactic guard executed BEFORE validate() so oversized documents
+ * with repeated fields or excessive definitions cannot trigger quadratic validation work.
+ */
+function checkRawDocumentLimits(document: DocumentNode): string | null {
+  if (document.definitions.length > MAX_RAW_DEFINITIONS) {
+    return `Query document defines ${document.definitions.length} definitions, exceeding maximum of ${MAX_RAW_DEFINITIONS}.`;
+  }
+  let maxDepth = 0;
+  let currentDepth = 0;
+  let fieldCount = 0;
+
+  visit(document, {
+    SelectionSet: {
+      enter() {
+        currentDepth++;
+        if (currentDepth > maxDepth) maxDepth = currentDepth;
+      },
+      leave() {
+        currentDepth--;
+      },
+    },
+    Field() {
+      fieldCount++;
+    },
+  });
+
+  if (maxDepth > MAX_RAW_DEPTH) {
+    return `Query selection depth ${maxDepth} exceeds maximum allowed depth of ${MAX_RAW_DEPTH}.`;
+  }
+  if (fieldCount > MAX_RAW_FIELDS) {
+    return `Query document selects ${fieldCount} fields, exceeding maximum allowed limit of ${MAX_RAW_FIELDS}.`;
+  }
+  return null;
+}
 
 interface SelectionStats {
   maxDepth: number;
@@ -250,14 +290,27 @@ export async function executeShopifyGraphQL<TContext extends ExecutionTrackerCon
   let document = validatedDocumentCache.get(payload.query);
   if (!document) {
     try {
-      document = parse(payload.query);
+      document = parse(payload.query, { maxTokens: MAX_PARSE_TOKENS });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const isTokenLimit = /Syntax Error: Document contains more that|maxTokens|more than \d+ tokens/i.test(message);
       return {
         errors: [
           {
             message,
-            extensions: { code: "PARSE_ERROR" },
+            extensions: { code: isTokenLimit ? "MAX_COMPLEXITY_EXCEEDED" : "PARSE_ERROR" },
+          },
+        ],
+      };
+    }
+
+    const rawLimitErr = checkRawDocumentLimits(document);
+    if (rawLimitErr) {
+      return {
+        errors: [
+          {
+            message: rawLimitErr,
+            extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
           },
         ],
       };

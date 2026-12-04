@@ -49,6 +49,19 @@ function formatCountry(countryCode: string, market: ShopifyMarket) {
   };
 }
 
+function formatArticleAuthor(article: ShopifyArticle) {
+  const parts = article.author_name.trim().split(/\s+/).filter(Boolean);
+  const firstName = parts[0] ?? article.author_name;
+  const lastName = parts.slice(1).join(" ");
+  return {
+    name: article.author_name,
+    firstName,
+    lastName,
+    bio: null,
+    email: article.author_email,
+  };
+}
+
 function truncateText(text: string, truncateAt?: number | null): string {
   if (!truncateAt || truncateAt <= 0 || text.length <= truncateAt) return text;
   if (truncateAt <= 3) return text.slice(0, truncateAt);
@@ -207,6 +220,17 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       title: node.entity.seo_title,
       description: node.entity.seo_description,
     }),
+    authors: (node: { entity: ShopifyBlog }, _args, ctx) => {
+      const seen = new Set<string>();
+      const authors = [];
+      for (const article of getShopifyStore(ctx.store).articles.findBy("blog_id", node.entity.id)) {
+        const key = `${article.author_name}\0${article.author_email}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        authors.push(formatArticleAuthor(article));
+      }
+      return authors;
+    },
     articleByHandle: (node: { entity: ShopifyBlog }, args: { handle: string }, ctx) => {
       const article = getShopifyStore(ctx.store)
         .articles.findBy("blog_id", node.entity.id)
@@ -267,20 +291,8 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       if (!blog) throw new Error(`Blog ${node.entity.blog_id} not found for article ${node.entity.id}`);
       return tagBlog(blog);
     },
-    author: (node: { entity: ShopifyArticle }) => ({
-      name: node.entity.author_name,
-      firstName: node.entity.author_name.split(" ")[0] ?? node.entity.author_name,
-      lastName: node.entity.author_name.split(" ").slice(1).join(" ") || null,
-      bio: null,
-      email: null,
-    }),
-    authorV2: (node: { entity: ShopifyArticle }) => ({
-      name: node.entity.author_name,
-      firstName: node.entity.author_name.split(" ")[0] ?? node.entity.author_name,
-      lastName: node.entity.author_name.split(" ").slice(1).join(" ") || null,
-      bio: null,
-      email: null,
-    }),
+    author: (node: { entity: ShopifyArticle }) => formatArticleAuthor(node.entity),
+    authorV2: (node: { entity: ShopifyArticle }) => formatArticleAuthor(node.entity),
     image: (node: { entity: ShopifyArticle }, _args, ctx) => {
       if (!node.entity.image_media_id) return null;
       const m = getShopifyStore(ctx.store).media.get(node.entity.image_media_id);

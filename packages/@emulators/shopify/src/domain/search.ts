@@ -347,18 +347,24 @@ function matchesSingleFilter(
     return isProductAvailableForSale(store, product.id) === filter.available;
   }
   if (filter.price) {
-    const range = getProductPriceRange(store, product.id, locale);
+    const shop = getShop(store);
+    const variants = getProductVariants(store, product.id);
+    if (variants.length === 0) return false;
+    const { currency, prices } = resolveVariantPricingSet(variants, locale, shop.currency);
     const min =
       filter.price.min !== undefined && filter.price.min !== null
-        ? parseDecimalToMinorUnits(filter.price.min, range.currency)
+        ? parseDecimalToMinorUnits(filter.price.min, currency)
         : null;
     const max =
       filter.price.max !== undefined && filter.price.max !== null
-        ? parseDecimalToMinorUnits(filter.price.max, range.currency)
+        ? parseDecimalToMinorUnits(filter.price.max, currency)
         : null;
-    if (min !== null && range.maxMinor < min) return false;
-    if (max !== null && range.minMinor > max) return false;
-    return true;
+    return variants.some((v) => {
+      const priceMinor = prices.get(v.id)!.priceMinor;
+      if (min !== null && priceMinor < min) return false;
+      if (max !== null && priceMinor > max) return false;
+      return true;
+    });
   }
   if (filter.productVendor) {
     return product.vendor.toLowerCase() === filter.productVendor.toLowerCase();

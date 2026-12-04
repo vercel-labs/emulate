@@ -253,6 +253,7 @@ export interface ShopifyArticle extends Entity {
   excerpt: string | null;
   excerpt_html: string | null;
   author_name: string;
+  author_email: string;
   tags: string[];
   image_media_id: number | null;
   seo_title: string | null;
