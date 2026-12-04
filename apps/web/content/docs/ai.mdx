@@ -64,6 +64,7 @@ The format is read from the end of the path, so any prefix works (`/v1`, `/api/v
 - `POST .../decisions` — OpenAI, Gemini API, and Perplexity decision models, told apart by the body
 - `POST .../systemone` — TypeSafe Jev decisions
 - `POST /api/alpha/decisions` — OpenRouter decisions
+- `POST .../keys`, `GET .../keys`, `GET`, `PATCH` or `DELETE .../keys/:hash`, `GET .../key` — OpenRouter key management and current-key lookup
 - `POST .../language-model`, `.../image-model`, `.../speech-model`, `.../transcription-model`, `.../video-model`, `.../video-model/start`, `.../video-model/status`, `.../decision-model` — the AI Gateway protocol `@ai-sdk/gateway` speaks
 - `GET /` — inspector
 
@@ -216,6 +217,27 @@ ai:
 ```
 
 Questions a rule does not answer get the deterministic default.
+
+### OpenRouter API keys
+
+OpenRouter's key management API is served so provisioning flows run offline. `POST .../keys` creates a key and returns `{ "data": KeyRecord, "key": "sk-or-v1-..." }`; the secret is returned only in that response, and later reads address the record by `data.hash`. `GET .../keys` lists keys with `include_disabled`, `include_expired`, `offset`, `workspace_id`, and `creator_user_id`, `GET`, `PATCH`, and `DELETE .../keys/:hash` read, update, and remove one, and `GET .../key` reports the key that authenticated the request. Errors use `{ "error": { "code": 400, "message": "..." } }`, an unknown hash returns 404 `Resource not found`, and usage starts at zero so `limit_remaining` equals `limit`.
+
+By default the key routes are as permissive as inference: any token, or none, may manage keys. Seed `ai.managementKey` to require that management key on `.../keys` routes; a provisioned key then gets 403 and a missing header gets 401. `GET .../key` marks the management key with `is_management_key: true` and requires a Bearer token, returning any unknown key as a default record. Seeded keys give tests a stable secret to send:
+
+```yaml
+ai:
+  managementKey: ops-management-key
+  keys:
+    - name: tenant-a
+      key: tenant-a-key
+      limit: 10
+      limit_reset: monthly
+    - name: tenant-b
+      key: tenant-b-key
+      disabled: true
+```
+
+Set `key` to the token the test sends; when it is omitted the emulator derives a deterministic `sk-or-v1-...` secret that is never returned. Keys created at runtime are stored by hash and cleared by `POST /_ai/reset`; seeded keys are restored. The plaintext secret is never recorded in the call record.
 
 ## Rules
 
@@ -459,7 +481,7 @@ Responses are stored by default so multi-turn AI SDK sessions work. `previous_re
 - `DELETE /_ai/calls` — clear calls; returns `{ "deleted": n }`
 - `GET /_ai/rules` — active rules, each with `remaining` (`null` is unlimited), plus `strict`, `timing`, and `models`
 - `PUT /_ai/rules` — replace the runtime config
-- `POST /_ai/reset` — restore seeded rules and budgets, clear calls and stored responses; returns `{ "reset": true }`
+- `POST /_ai/reset` — restore seeded rules, budgets, and keys, clear calls and stored responses; returns `{ "reset": true }`
 
 ```bash
 curl http://localhost:4014/_ai/rules > rules.json

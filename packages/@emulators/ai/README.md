@@ -20,7 +20,7 @@ A single selected service otherwise uses the base port, normally 4000. In an all
 
 ## Base URL
 
-Point clients at `http://localhost:4014/v1`. Any path prefix works, such as `/v1` or `/api/v1`; the format is selected from the end of the request path. API keys are accepted but never required, stored, or logged. Every generation response carries a deterministic request id: `x-request-id` on the OpenAI routes and `request-id` on the Anthropic Messages route.
+Point clients at `http://localhost:4014/v1`. Any path prefix works, such as `/v1` or `/api/v1`; the format is selected from the end of the request path. API keys are accepted but never required or logged, and generation routes accept any key. OpenRouter key management routes keep hashed key metadata when a test provisions keys. Every generation response carries a deterministic request id: `x-request-id` on the OpenAI routes and `request-id` on the Anthropic Messages route.
 
 ```typescript
 import OpenAI from "openai";
@@ -73,6 +73,7 @@ openai.chat("gpt-x");
 - `POST .../publishers/google/models/{model}:predictLongRunning` and `:fetchPredictOperation` — Vertex AI Veo
 - `POST /v1/decisions` — OpenAI, Gemini API, and Perplexity decision models, told apart by the body
 - `POST /v1/systemone` and `POST /api/alpha/decisions` — TypeSafe Jev and OpenRouter decisions
+- `POST /v1/keys`, `GET /v1/keys`, `GET`, `PATCH` or `DELETE /v1/keys/{hash}`, `GET /v1/key` — OpenRouter key management and current-key lookup
 
 An unsupported data path returns the native 404 naming the supported paths.
 
