@@ -227,6 +227,35 @@ describe("Store", () => {
   });
 });
 
+describe("Store write counter", () => {
+  it("counts collection writes and ignores reads", () => {
+    const store = new Store();
+    const users = store.collection<User>("users", ["name"]);
+    const before = store.writes;
+    const inserted = users.insert({ name: "alice" });
+    expect(store.writes).toBe(before + 1);
+
+    users.get(inserted.id);
+    users.findBy("name", "alice");
+    users.findOneBy("name", "alice");
+    users.all();
+    users.query();
+    users.count();
+    expect(store.writes).toBe(before + 1);
+
+    users.update(inserted.id, { name: "bob" });
+    expect(store.writes).toBe(before + 2);
+    expect(users.update(999, { name: "missing" })).toBeUndefined();
+    expect(users.delete(999)).toBe(false);
+    expect(store.writes).toBe(before + 2);
+
+    users.delete(inserted.id);
+    expect(store.writes).toBe(before + 3);
+    users.clear();
+    expect(store.writes).toBe(before + 4);
+  });
+});
+
 describe("InsertInput", () => {
   it("allows insert without an id field", () => {
     const col = new Collection<User>();

@@ -76,11 +76,22 @@ interface FullSnapshot {
   seeded?: boolean;
   custom?: Record<string, EmulatorSnapshot>;
 }
+interface ServiceMarker {
+  writes: number;
+  data: string;
+  tokens: string;
+}
+interface CapturedState {
+  snapshot: string;
+  markers: Map<string, ServiceMarker>;
+}
 interface PreparedState {
   snapshot: FullSnapshot | null;
   seeds: Map<string, Record<string, unknown> | undefined>;
   generatedSecrets: readonly GeneratedSecret[];
 }
+/** Methods whose requests always get the full snapshot comparison, so a row a write request edits in place is still saved. It does not decide whether to save. */
+const ALWAYS_COMPARED_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const isNonEmptyString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
@@ -204,6 +215,7 @@ export function createAdapterRuntime(
   let preparationPromise: Promise<PreparedState> | null = null;
   let pendingSave: Promise<void> = Promise.resolve();
   let lastPersisted: string | null = null;
+  let markers = new Map<string, ServiceMarker>();
   let closed = false;
   let closing: Promise<void> | undefined;
   const active = new Set<Promise<Response>>();
@@ -293,27 +305,57 @@ export function createAdapterRuntime(
     pendingSave = pendingSave.catch(() => {}).then(task);
     return pendingSave;
   }
-  function serializeSnapshot(
+  function serviceMarker(service: ServiceApp): ServiceMarker {
+    return {
+      writes: service.store.writes,
+      data: JSON.stringify(service.store.dataSnapshot()),
+      tokens: JSON.stringify(serializeTokenMap(service.tokenMap)),
+    };
+  }
+  function captureState(
     targetApps: Map<string, ServiceApp>,
     generatedSecrets: readonly GeneratedSecret[],
     failClosed = false,
-  ): string | undefined {
+  ): CapturedState | undefined {
     try {
-      return JSON.stringify(takeSnapshot(targetApps, generatedSecrets));
+      const snapshot = JSON.stringify(takeSnapshot(targetApps, generatedSecrets));
+      const markers = new Map<string, ServiceMarker>();
+      for (const [name, service] of targetApps) {
+        if (!service.custom) markers.set(name, serviceMarker(service));
+      }
+      return { snapshot, markers };
     } catch (error) {
       if (failClosed) throw error;
       debug("persistence", "save failed: %o", error);
       return undefined;
     }
   }
-  async function writeSnapshot(data: string, failClosed: boolean): Promise<void> {
+  function rememberPersisted(captured: CapturedState): void {
+    lastPersisted = captured.snapshot;
+    markers = captured.markers;
+  }
+  async function writeCaptured(captured: CapturedState, failClosed: boolean): Promise<void> {
     if (!persistence) return;
     try {
-      await persistence.save(data);
-      lastPersisted = data;
+      await persistence.save(captured.snapshot);
+      rememberPersisted(captured);
     } catch (error) {
+      markers = new Map();
       if (failClosed) throw error;
       debug("persistence", "save failed: %o", error);
+    }
+  }
+  function needsFullComparison(targetApps: Map<string, ServiceApp>, serviceName: string, method: string): boolean {
+    if (ALWAYS_COMPARED_METHODS.has(method)) return true;
+    const service = targetApps.get(serviceName);
+    const stored = markers.get(serviceName);
+    if (!service || service.custom || !stored) return true;
+    try {
+      const current = serviceMarker(service);
+      return current.writes !== stored.writes || current.data !== stored.data || current.tokens !== stored.tokens;
+    } catch (error) {
+      debug("persistence", "save failed: %o", error);
+      return true;
     }
   }
   function enqueueSave(
@@ -323,18 +365,26 @@ export function createAdapterRuntime(
   ): Promise<void> {
     if (!persistence || !targetApps) return pendingSave;
     return queueSave(async () => {
-      const data = serializeSnapshot(targetApps, generatedSecrets, failClosed);
-      if (data !== undefined) await writeSnapshot(data, failClosed);
+      const captured = captureState(targetApps, generatedSecrets, failClosed);
+      if (captured) await writeCaptured(captured, failClosed);
     });
   }
   function saveIfChanged(
     targetApps: Map<string, ServiceApp>,
     generatedSecrets: readonly GeneratedSecret[],
+    serviceName: string,
+    method: string,
   ): Promise<void> {
     if (!persistence) return pendingSave;
     return queueSave(async () => {
-      const data = serializeSnapshot(targetApps, generatedSecrets);
-      if (data !== undefined && data !== lastPersisted) await writeSnapshot(data, false);
+      if (!needsFullComparison(targetApps, serviceName, method)) return;
+      const captured = captureState(targetApps, generatedSecrets);
+      if (!captured) return;
+      if (captured.snapshot === lastPersisted) {
+        rememberPersisted(captured);
+        return;
+      }
+      await writeCaptured(captured, false);
     });
   }
   async function initApps(origin: string, mountPath: string): Promise<Map<string, ServiceApp>> {
@@ -421,7 +471,8 @@ export function createAdapterRuntime(
         if (persistence)
           await enqueueSave(serviceApps, prepared.generatedSecrets, hasCustom || prepared.generatedSecrets.length > 0);
       } else if (persistence) {
-        lastPersisted = serializeSnapshot(serviceApps, prepared.generatedSecrets) ?? null;
+        const captured = captureState(serviceApps, prepared.generatedSecrets);
+        if (captured) rememberPersisted(captured);
       }
       return serviceApps;
     } catch (error) {
@@ -461,7 +512,8 @@ export function createAdapterRuntime(
     } as RequestInit & { duplex: string });
     const rawResponse = await service.app.fetch(strippedReq);
     const response = await rewriteResponse(rawResponse, servicePath(mountPath, serviceName), !service.custom);
-    if (persistence && !service.custom) saveIfChanged(serviceApps, (await getPreparation()).generatedSecrets);
+    if (persistence && !service.custom)
+      saveIfChanged(serviceApps, (await getPreparation()).generatedSecrets, serviceName, req.method);
     return response;
   }
   return {

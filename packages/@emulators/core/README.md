@@ -49,7 +49,7 @@ const kvAdapter = {
 }
 ```
 
-The persistence adapter is called on cold start (load) and after any request that changes state (save). Saves are serialized via an internal queue to prevent race conditions.
+The persistence adapter is called on cold start (load) and after any request that changes state (save). Saves are serialized via an internal queue to prevent race conditions. Plugin authors must change collection rows through the collection (`insert`, `update`, `delete`), because a row edited in place during a GET is only saved by the next request that writes.
 
 ## Links
 

@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createAdapterRuntime } from "../adapter-runtime.js";
 import type { AuthFallback } from "../middleware/auth.js";
 import type { PersistenceAdapter } from "../persistence.js";
 import type { ServicePlugin } from "../plugin.js";
+import { Collection, type Entity } from "../store.js";
 
 const plugin: ServicePlugin = {
   name: "who",
@@ -149,6 +150,134 @@ describe("adapter runtime persistence", () => {
       expect(snapshot.store.data["counter:count"]).toBe(1);
     } finally {
       await runtime.close();
+    }
+  });
+});
+
+interface Row extends Entity {
+  value: string;
+}
+
+const channelsPlugin: ServicePlugin = {
+  name: "channels",
+  register(app, store, _webhooks, _baseUrl, tokenMap) {
+    const rows = store.collection<Row>("rows");
+    app.get("/insert", (c) => {
+      rows.insert({ value: "added" });
+      return c.json({ ok: true });
+    });
+    app.get("/edit-set", (c) => {
+      store.getData<Set<string>>("values")!.add("x");
+      return c.json({ ok: true });
+    });
+    app.get("/add-token", (c) => {
+      tokenMap!.set("tok", { login: "agent", id: 1, scopes: [] });
+      return c.json({ ok: true });
+    });
+    app.post("/edit-row", (c) => {
+      rows.all()[0]!.value = "edited";
+      return c.json({ ok: true });
+    });
+    app.get("/state", (c) =>
+      c.json({
+        rows: rows.all().map((row) => row.value),
+        values: [...(store.getData<Set<string>>("values") ?? [])],
+        tokens: [...(tokenMap?.keys() ?? [])],
+      }),
+    );
+  },
+  seed(store) {
+    store.setData("values", new Set());
+    store.collection<Row>("rows").insert({ value: "before" });
+  },
+};
+
+function createChannelsRuntime(persistence: PersistenceAdapter) {
+  return createAdapterRuntime(
+    { services: { channels: { emulator: { plugin: channelsPlugin } } }, persistence },
+    (mount, service) => `${mount}/${service}`,
+  );
+}
+
+function channelsRequest(runtime: ReturnType<typeof createAdapterRuntime>, path: string, method = "GET") {
+  return runtime.handle(
+    new Request(`http://localhost:3000/emulate/channels/${path}`, { method }),
+    ["channels", path],
+    "/emulate",
+  );
+}
+
+describe("adapter runtime change markers", () => {
+  it.each([
+    ["a collection insert", "insert", { rows: ["before", "added"] }],
+    ["an in-place Set edit", "edit-set", { values: ["x"] }],
+    ["a token map set", "add-token", { tokens: ["tok"] }],
+  ])("saves a GET that changes state through %s", async (_channel, path, expected) => {
+    const persistence = memoryPersistence();
+    const first = createChannelsRuntime(persistence.adapter);
+    try {
+      await channelsRequest(first, path);
+    } finally {
+      await first.close();
+    }
+    const second = createChannelsRuntime(persistence.adapter);
+    try {
+      expect(await (await channelsRequest(second, "state")).json()).toMatchObject(expected);
+    } finally {
+      await second.close();
+    }
+  });
+
+  it("does not serialize collection rows for read-only requests", async () => {
+    const persistence = memoryPersistence();
+    const runtime = createChannelsRuntime(persistence.adapter);
+    const spy = vi.spyOn(Collection.prototype, "snapshot");
+    let snapshotCalls = 0;
+    try {
+      await runtime.handle(new Request("http://localhost:3000/emulate/missing"), ["missing"], "/emulate");
+      spy.mockClear();
+      for (let i = 0; i < 5; i += 1) await channelsRequest(runtime, "state");
+    } finally {
+      await runtime.close();
+      snapshotCalls = spy.mock.calls.length;
+      spy.mockRestore();
+    }
+    expect(snapshotCalls).toBe(0);
+  });
+
+  it("retries a failed save of an in-place row edit on the next read", async () => {
+    const persistence = memoryPersistence();
+    const first = createChannelsRuntime(persistence.adapter);
+    try {
+      await channelsRequest(first, "state");
+      persistence.failNextSave();
+      await channelsRequest(first, "edit-row", "POST");
+      await channelsRequest(first, "state");
+    } finally {
+      await first.close();
+    }
+    expect(persistence.failures).toBe(1);
+    const second = createChannelsRuntime(persistence.adapter);
+    try {
+      expect(await (await channelsRequest(second, "state")).json()).toMatchObject({ rows: ["edited"] });
+    } finally {
+      await second.close();
+    }
+  });
+
+  it("saves a POST whose handler edits a row in place", async () => {
+    const persistence = memoryPersistence();
+    const first = createChannelsRuntime(persistence.adapter);
+    try {
+      await channelsRequest(first, "edit-row", "POST");
+    } finally {
+      await first.close();
+    }
+    const second = createChannelsRuntime(persistence.adapter);
+    try {
+      expect(await (await channelsRequest(second, "state")).json()).toMatchObject({ rows: ["edited"] });
+    } finally {
+      await second.close();
     }
   });
 });

@@ -66,7 +66,10 @@ export class Collection<T extends Entity> {
   private autoId = 1;
   readonly fieldNames: string[];
 
-  constructor(private indexFields: (keyof T)[] = []) {
+  constructor(
+    private indexFields: (keyof T)[] = [],
+    private onWrite: () => void = () => {},
+  ) {
     this.fieldNames = indexFields.map(String).sort();
     for (const field of indexFields) {
       this.indexes.set(String(field), new Map());
@@ -111,6 +114,7 @@ export class Collection<T extends Entity> {
     } as unknown as T;
     this.items.set(id, item);
     this.addToIndex(item);
+    this.onWrite();
     return item;
   }
 
@@ -145,6 +149,7 @@ export class Collection<T extends Entity> {
     } as T;
     this.items.set(id, updated);
     this.addToIndex(updated);
+    this.onWrite();
     return updated;
   }
 
@@ -152,7 +157,9 @@ export class Collection<T extends Entity> {
     const existing = this.items.get(id);
     if (!existing) return false;
     this.removeFromIndex(existing);
-    return this.items.delete(id);
+    const deleted = this.items.delete(id);
+    if (deleted) this.onWrite();
+    return deleted;
   }
 
   all(): T[] {
@@ -198,6 +205,7 @@ export class Collection<T extends Entity> {
       indexMap.clear();
     }
     this.autoId = 1;
+    this.onWrite();
   }
 
   snapshot(): CollectionSnapshot<T> {
@@ -221,6 +229,12 @@ export class Collection<T extends Entity> {
 export class Store {
   private collections = new Map<string, Collection<any>>();
   private _data = new Map<string, unknown>();
+  private writeCount = 0;
+
+  /** Monotonic count of collection writes plus store-level resets and restores. */
+  get writes(): number {
+    return this.writeCount;
+  }
 
   collection<T extends Entity>(name: string, indexFields: (keyof T)[] = []): Collection<T> {
     const existing = this.collections.get(name);
@@ -235,7 +249,9 @@ export class Store {
       }
       return existing as Collection<T>;
     }
-    const col = new Collection<T>(indexFields);
+    const col = new Collection<T>(indexFields, () => {
+      this.writeCount++;
+    });
     this.collections.set(name, col);
     return col;
   }
@@ -253,6 +269,16 @@ export class Store {
       collection.clear();
     }
     this._data.clear();
+    this.writeCount++;
+  }
+
+  /** The serialized data section of the store, without collections. */
+  dataSnapshot(): Record<string, unknown> {
+    const data: Record<string, unknown> = {};
+    for (const [key, value] of this._data) {
+      data[key] = serializeValue(value);
+    }
+    return data;
   }
 
   snapshot(): StoreSnapshot {
@@ -260,11 +286,7 @@ export class Store {
     for (const [name, col] of this.collections) {
       collections[name] = col.snapshot();
     }
-    const data: Record<string, unknown> = {};
-    for (const [key, value] of this._data) {
-      data[key] = serializeValue(value);
-    }
-    return { collections, data };
+    return { collections, data: this.dataSnapshot() };
   }
 
   restore(snap: StoreSnapshot): void {
@@ -283,5 +305,6 @@ export class Store {
     for (const [key, value] of Object.entries(snap.data)) {
       this._data.set(key, deserializeValue(value));
     }
+    this.writeCount++;
   }
 }
