@@ -139,6 +139,89 @@ describe("Twilio available phone numbers", () => {
   it("matches Contains letters against keypad digits", async () => {
     const { body } = await search("US/Local.json?AreaCode=415&Contains=JJJ0101$");
     expect(phoneNumbers(body)).toEqual(["+14155550101"]);
+
+    const lowerCase = await search("US/Local.json?AreaCode=415&Contains=jjj0101$");
+    expect(phoneNumbers(lowerCase.body)).toEqual(["+14155550101"]);
+  });
+
+  it("matches Contains wildcards without a regex engine", async () => {
+    const repeatedRuns = await search(
+      `US/Local.json?AreaCode=415&Contains=${encodeURIComponent("%1%1%1%1%")}&PageSize=100`,
+    );
+    expect(phoneNumbers(repeatedRuns.body)).toEqual([
+      "+14155550101",
+      "+14155550110",
+      "+14155550111",
+      "+14155550112",
+      "+14155550113",
+      "+14155550114",
+      "+14155550115",
+      "+14155550116",
+      "+14155550117",
+      "+14155550118",
+      "+14155550119",
+      "+14155550121",
+      "+14155550131",
+      "+14155550141",
+      "+14155550151",
+      "+14155550161",
+      "+14155550171",
+      "+14155550181",
+      "+14155550191",
+    ]);
+
+    const oneDigitEach = await search(
+      `US/Local.json?AreaCode=415&Contains=${encodeURIComponent("+1415555010*$")}&PageSize=100`,
+    );
+    expect(phoneNumbers(oneDigitEach.body)).toEqual([
+      "+14155550100",
+      "+14155550101",
+      "+14155550102",
+      "+14155550103",
+      "+14155550104",
+      "+14155550105",
+      "+14155550106",
+      "+14155550107",
+      "+14155550108",
+      "+14155550109",
+    ]);
+
+    const anyRun = await search(`US/Local.json?AreaCode=415&Contains=${encodeURIComponent("%555%")}&PageSize=100`);
+    expect(phoneNumbers(anyRun.body)).toHaveLength(100);
+
+    const anchoredPrefix = await search(
+      `US/Local.json?AreaCode=415&Contains=${encodeURIComponent("+1416%")}&PageSize=100`,
+    );
+    expect(phoneNumbers(anchoredPrefix.body)).toEqual([]);
+  });
+
+  it("treats regex metacharacters in Contains literally", async () => {
+    for (const contains of ["[0-9]", ".*", "+1(415", "\\d"]) {
+      const { status, body } = await search(`US/Local.json?AreaCode=415&Contains=${encodeURIComponent(contains)}`);
+      expect(status).toBe(200);
+      expect(phoneNumbers(body)).toEqual([]);
+    }
+  });
+
+  it("matches pathological Contains patterns in linear time", async () => {
+    const pattern = `${"%".repeat(30)}#`;
+    const started = Date.now();
+    const { status, body } = await search(
+      `US/Local.json?AreaCode=415&Contains=${encodeURIComponent(pattern)}&PageSize=100`,
+    );
+    expect(status).toBe(200);
+    expect(phoneNumbers(body)).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it("caps the Contains pattern length", async () => {
+    const allowed = await search(`US/Local.json?AreaCode=415&Contains=${encodeURIComponent("*".repeat(64))}`);
+    expect(allowed.status).toBe(200);
+    expect(phoneNumbers(allowed.body)).toEqual([]);
+
+    const rejected = await search(`US/Local.json?AreaCode=415&Contains=${encodeURIComponent("*".repeat(65))}`);
+    expect(rejected.status).toBe(400);
+    expect(rejected.body).toMatchObject({ code: 20001, message: "Invalid Contains" });
   });
 
   it("generates no mobile or toll-free numbers without a seed", async () => {

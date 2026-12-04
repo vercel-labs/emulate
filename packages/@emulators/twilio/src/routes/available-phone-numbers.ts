@@ -46,6 +46,9 @@ export function availablePhoneNumberRoutes({ app, store }: RouteContext): void {
       if (areaCode !== undefined && !isValidAreaCode(areaCode, type)) {
         return twilioError(c, 400, "Invalid area code", 21451);
       }
+      if (filters.Contains !== undefined && filters.Contains.length > CONTAINS_PATTERN_MAX_LENGTH) {
+        return twilioError(c, 400, "Invalid Contains", 20001);
+      }
       const pattern = filters.Contains ? containsPattern(filters.Contains) : null;
 
       const countryCode = c.req.param("countryCode").toUpperCase();
@@ -123,16 +126,67 @@ function generatedNumbers(
 }
 
 // Twilio Contains: letters are keypad digits, * is one digit, % is any run of digits, and a leading + or trailing $ anchors the match.
-function containsPattern(contains: string): RegExp {
+const CONTAINS_PATTERN_MAX_LENGTH = 64;
+
+type ContainsToken =
+  | { readonly kind: "literal"; readonly value: string }
+  | { readonly kind: "digit" }
+  | { readonly kind: "run"; readonly digitsOnly: boolean };
+
+function containsPattern(contains: string): { test(number: string): boolean } {
   const anchoredStart = contains.startsWith("+");
   const anchoredEnd = contains.endsWith("$");
+  const tokens = containsTokens(contains, anchoredStart, anchoredEnd);
+  // Without a leading + the pattern may match anywhere, so an implicit run consumes the prefix.
+  if (!anchoredStart) tokens.unshift({ kind: "run", digitsOnly: false });
+  return { test: (number) => matchesContains(tokens, number, anchoredEnd) };
+}
+
+function containsTokens(contains: string, anchoredStart: boolean, anchoredEnd: boolean): ContainsToken[] {
   const body = contains.slice(anchoredStart ? 1 : 0, anchoredEnd ? -1 : undefined);
-  let source = "";
+  const tokens: ContainsToken[] = anchoredStart ? [{ kind: "literal", value: "+" }] : [];
   for (const char of body.toLowerCase()) {
-    if (char === "*") source += "\\d";
-    else if (char === "%") source += "\\d*";
-    else if (KEYPAD_DIGITS[char]) source += KEYPAD_DIGITS[char];
-    else source += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (char === "*") tokens.push({ kind: "digit" });
+    else if (char === "%") {
+      // Consecutive % runs are identical to a single one, so keep the token list short.
+      if (tokens[tokens.length - 1]?.kind !== "run") tokens.push({ kind: "run", digitsOnly: true });
+    } else {
+      tokens.push({ kind: "literal", value: KEYPAD_DIGITS[char] ?? char });
+    }
   }
-  return new RegExp(`${anchoredStart ? "^\\+" : ""}${source}${anchoredEnd ? "$" : ""}`);
+  return tokens;
+}
+
+// Iterative matcher: every token consumes one number character except "run", which consumes zero
+// or more digits. Each token advances a reachable-prefix table, so the work is bounded by tokens
+// times number length with no regex engine, no recursion, and no backtracking.
+function matchesContains(tokens: ContainsToken[], number: string, matchEnd: boolean): boolean {
+  let reachable: boolean[] = [true];
+  for (let index = 1; index <= number.length; index += 1) reachable.push(false);
+
+  for (const token of tokens) {
+    const next: boolean[] = new Array<boolean>(number.length + 1).fill(false);
+    if (token.kind === "run") {
+      // "open" stays true while a run started at any reachable position can keep stretching.
+      let open = false;
+      for (let index = 0; index <= number.length; index += 1) {
+        if (index > 0 && token.digitsOnly && !isDigit(number[index - 1])) open = false;
+        if (reachable[index]) open = true;
+        next[index] = open;
+      }
+    } else {
+      for (let index = 0; index < number.length; index += 1) {
+        if (!reachable[index]) continue;
+        if (token.kind === "digit" ? isDigit(number[index]) : token.value === number[index]) next[index + 1] = true;
+      }
+    }
+    reachable = next;
+  }
+
+  // Without an end anchor the pattern only has to match a prefix of the number.
+  return matchEnd ? reachable[number.length] : reachable.includes(true);
+}
+
+function isDigit(char: string): boolean {
+  return char >= "0" && char <= "9";
 }
