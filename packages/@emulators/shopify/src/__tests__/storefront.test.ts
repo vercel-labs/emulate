@@ -817,4 +817,48 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
       "shirt last stock",
     ]);
   });
+
+  it("caps predictiveSearch QUERY suggestions at the requested limit", async () => {
+    const { app } = setup({
+      products: [
+        { title: "Item One", handle: "item-one" },
+        { title: "Item Two", handle: "item-two" },
+        { title: "Item Three", handle: "item-three" },
+        { title: "Item Four", handle: "item-four" },
+        { title: "Item Five", handle: "item-five" },
+      ],
+    });
+
+    const predictive = async (args: string) => {
+      const r = await gql(
+        app,
+        `{ predictiveSearch(query: "item"${args}) { queries { text } products { handle } } }`,
+      );
+      expect(r.json.errors).toBeUndefined();
+      return {
+        queries: r.json.data.predictiveSearch.queries.map((q: any) => q.text),
+        products: r.json.data.predictiveSearch.products.map((p: any) => p.handle),
+      };
+    };
+
+    // Regression: QUERY-only searches with a small limit returned four suggestions.
+    const queryOnly = await predictive(", types: [QUERY], limit: 1");
+    expect(queryOnly.queries).toEqual(["item one"]);
+    expect(queryOnly.products).toEqual([]);
+
+    expect((await predictive(", types: [QUERY], limit: 2")).queries).toEqual(["item one", "item two"]);
+    expect((await predictive(", types: [QUERY], limit: 10")).queries).toEqual([
+      "item one",
+      "item two",
+      "item three",
+      "item four",
+    ]);
+
+    // The same limit applies when PRODUCT and QUERY are requested together.
+    expect(await predictive(", types: [PRODUCT, QUERY], limit: 1")).toEqual({
+      queries: ["item one"],
+      products: ["item-one"],
+    });
+    expect((await predictive(", types: [PRODUCT], limit: 2")).products).toEqual(["item-one", "item-two"]);
+  });
 });

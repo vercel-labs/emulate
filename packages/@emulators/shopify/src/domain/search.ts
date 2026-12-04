@@ -830,10 +830,11 @@ export function runPredictiveSearch(
     : [];
 
   // `unavailableProducts` controls product results only, so query suggestions keep using the full
-  // match set and are not reordered or dropped based on inventory.
+  // match set and are not reordered or dropped based on inventory. They are still capped by `limit`
+  // (and by the four-suggestion ceiling) so a small limit is honored for every predictive type.
   const queries =
     types.has("QUERY") && qLower
-      ? matchedProducts.slice(0, 4).map((p) => ({
+      ? matchedProducts.slice(0, Math.min(limit, 4)).map((p) => ({
           text: p.title.toLowerCase(),
           styledText: p.title.toLowerCase(),
         }))
