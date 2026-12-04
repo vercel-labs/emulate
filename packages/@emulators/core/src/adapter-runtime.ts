@@ -76,22 +76,12 @@ interface FullSnapshot {
   seeded?: boolean;
   custom?: Record<string, EmulatorSnapshot>;
 }
-interface ServiceMarker {
-  writes: number;
-  data: string;
-  tokens: string;
-}
-interface CapturedState {
-  snapshot: string;
-  markers: Map<string, ServiceMarker>;
-}
 interface PreparedState {
   snapshot: FullSnapshot | null;
   seeds: Map<string, Record<string, unknown> | undefined>;
   generatedSecrets: readonly GeneratedSecret[];
 }
-/** Methods whose requests always get the full snapshot comparison, so a row a write request edits in place is still saved. It does not decide whether to save. */
-const ALWAYS_COMPARED_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const isNonEmptyString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
@@ -214,8 +204,7 @@ export function createAdapterRuntime(
   let initPromise: Promise<void> | null = null;
   let preparationPromise: Promise<PreparedState> | null = null;
   let pendingSave: Promise<void> = Promise.resolve();
-  let lastPersisted: string | null = null;
-  let markers = new Map<string, ServiceMarker>();
+  const queuedWrites = new Map<string, number>();
   let closed = false;
   let closing: Promise<void> | undefined;
   const active = new Set<Promise<Response>>();
@@ -301,62 +290,9 @@ export function createAdapterRuntime(
     }
     return preparationPromise;
   }
-  function queueSave(task: () => Promise<void>): Promise<void> {
-    pendingSave = pendingSave.catch(() => {}).then(task);
-    return pendingSave;
-  }
-  function serviceMarker(service: ServiceApp): ServiceMarker {
-    return {
-      writes: service.store.writes,
-      data: JSON.stringify(service.store.dataSnapshot()),
-      tokens: JSON.stringify(serializeTokenMap(service.tokenMap)),
-    };
-  }
-  function captureState(
-    targetApps: Map<string, ServiceApp>,
-    generatedSecrets: readonly GeneratedSecret[],
-    failClosed = false,
-  ): CapturedState | undefined {
-    try {
-      const snapshot = JSON.stringify(takeSnapshot(targetApps, generatedSecrets));
-      const markers = new Map<string, ServiceMarker>();
-      for (const [name, service] of targetApps) {
-        if (!service.custom) markers.set(name, serviceMarker(service));
-      }
-      return { snapshot, markers };
-    } catch (error) {
-      if (failClosed) throw error;
-      debug("persistence", "save failed: %o", error);
-      return undefined;
-    }
-  }
-  function rememberPersisted(captured: CapturedState): void {
-    lastPersisted = captured.snapshot;
-    markers = captured.markers;
-  }
-  async function writeCaptured(captured: CapturedState, failClosed: boolean): Promise<void> {
-    if (!persistence) return;
-    try {
-      await persistence.save(captured.snapshot);
-      rememberPersisted(captured);
-    } catch (error) {
-      markers = new Map();
-      if (failClosed) throw error;
-      debug("persistence", "save failed: %o", error);
-    }
-  }
-  function needsFullComparison(targetApps: Map<string, ServiceApp>, serviceName: string, method: string): boolean {
-    if (ALWAYS_COMPARED_METHODS.has(method)) return true;
-    const service = targetApps.get(serviceName);
-    const stored = markers.get(serviceName);
-    if (!service || service.custom || !stored) return true;
-    try {
-      const current = serviceMarker(service);
-      return current.writes !== stored.writes || current.data !== stored.data || current.tokens !== stored.tokens;
-    } catch (error) {
-      debug("persistence", "save failed: %o", error);
-      return true;
-    }
+  /** Records each service's store write count as covered by a save that is queued or already stored. */
+  function markWritesQueued(targetApps: Map<string, ServiceApp>): void {
+    for (const [name, service] of targetApps) if (!service.custom) queuedWrites.set(name, service.store.writes);
   }
   function enqueueSave(
     targetApps: Map<string, ServiceApp> | null = apps,
@@ -364,28 +300,19 @@ export function createAdapterRuntime(
     failClosed = false,
   ): Promise<void> {
     if (!persistence || !targetApps) return pendingSave;
-    return queueSave(async () => {
-      const captured = captureState(targetApps, generatedSecrets, failClosed);
-      if (captured) await writeCaptured(captured, failClosed);
-    });
-  }
-  function saveIfChanged(
-    targetApps: Map<string, ServiceApp>,
-    generatedSecrets: readonly GeneratedSecret[],
-    serviceName: string,
-    method: string,
-  ): Promise<void> {
-    if (!persistence) return pendingSave;
-    return queueSave(async () => {
-      if (!needsFullComparison(targetApps, serviceName, method)) return;
-      const captured = captureState(targetApps, generatedSecrets);
-      if (!captured) return;
-      if (captured.snapshot === lastPersisted) {
-        rememberPersisted(captured);
-        return;
-      }
-      await writeCaptured(captured, false);
-    });
+    markWritesQueued(targetApps);
+    pendingSave = pendingSave
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await persistence.save(JSON.stringify(takeSnapshot(targetApps, generatedSecrets)));
+        } catch (error) {
+          queuedWrites.clear();
+          if (failClosed) throw error;
+          debug("persistence", "save failed: %o", error);
+        }
+      });
+    return pendingSave;
   }
   async function initApps(origin: string, mountPath: string): Promise<Map<string, ServiceApp>> {
     let prepared = await getPreparation();
@@ -450,6 +377,7 @@ export function createAdapterRuntime(
       if (restored && prepared.snapshot) {
         try {
           restoreFromSnapshot(serviceApps, prepared.snapshot);
+          markWritesQueued(serviceApps);
         } catch {
           if (hasCustom || needsDurableGeneratedIdentity || prepared.generatedSecrets.length > 0) {
             throw new Error("Cannot restore persisted emulator state without replacing generated identities");
@@ -470,9 +398,6 @@ export function createAdapterRuntime(
         }
         if (persistence)
           await enqueueSave(serviceApps, prepared.generatedSecrets, hasCustom || prepared.generatedSecrets.length > 0);
-      } else if (persistence) {
-        const captured = captureState(serviceApps, prepared.generatedSecrets);
-        if (captured) rememberPersisted(captured);
       }
       return serviceApps;
     } catch (error) {
@@ -512,8 +437,9 @@ export function createAdapterRuntime(
     } as RequestInit & { duplex: string });
     const rawResponse = await service.app.fetch(strippedReq);
     const response = await rewriteResponse(rawResponse, servicePath(mountPath, serviceName), !service.custom);
-    if (persistence && !service.custom)
-      saveIfChanged(serviceApps, (await getPreparation()).generatedSecrets, serviceName, req.method);
+    const written = service.store.writes !== queuedWrites.get(serviceName);
+    if (persistence && !service.custom && (MUTATING_METHODS.has(req.method) || written))
+      enqueueSave(serviceApps, (await getPreparation()).generatedSecrets);
     return response;
   }
   return {

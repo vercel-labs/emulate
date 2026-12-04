@@ -3,7 +3,7 @@ import { createAdapterRuntime } from "../adapter-runtime.js";
 import type { AuthFallback } from "../middleware/auth.js";
 import type { PersistenceAdapter } from "../persistence.js";
 import type { ServicePlugin } from "../plugin.js";
-import { Collection, type Entity } from "../store.js";
+import { Store, type Entity } from "../store.js";
 
 const plugin: ServicePlugin = {
   name: "who",
@@ -228,10 +228,10 @@ describe("adapter runtime change markers", () => {
     }
   });
 
-  it("does not serialize collection rows for read-only requests", async () => {
+  it("does not serialize the store for read-only requests", async () => {
     const persistence = memoryPersistence();
     const runtime = createChannelsRuntime(persistence.adapter);
-    const spy = vi.spyOn(Collection.prototype, "snapshot");
+    const spy = vi.spyOn(Store.prototype, "snapshot");
     let snapshotCalls = 0;
     try {
       await runtime.handle(new Request("http://localhost:3000/emulate/missing"), ["missing"], "/emulate");
@@ -243,6 +243,47 @@ describe("adapter runtime change markers", () => {
       spy.mockRestore();
     }
     expect(snapshotCalls).toBe(0);
+  });
+
+  it("queues no further save for reads that arrive while a save is in flight", async () => {
+    const persistence = memoryPersistence();
+    let saves = 0;
+    let release = () => {};
+    const slow: PersistenceAdapter = {
+      load: persistence.adapter.load,
+      async save(data) {
+        saves += 1;
+        if (saves === 2) await new Promise<void>((resolve) => (release = resolve));
+        await persistence.adapter.save(data);
+      },
+    };
+    const runtime = createChannelsRuntime(slow);
+    try {
+      await channelsRequest(runtime, "state");
+      await channelsRequest(runtime, "insert");
+      for (let i = 0; i < 3; i += 1) await channelsRequest(runtime, "state");
+      await vi.waitFor(() => expect(saves).toBe(2));
+      release();
+    } finally {
+      await runtime.close();
+    }
+    expect(saves).toBe(2);
+  });
+
+  it("saves a POST whose handler edits a row in place", async () => {
+    const persistence = memoryPersistence();
+    const first = createChannelsRuntime(persistence.adapter);
+    try {
+      await channelsRequest(first, "edit-row", "POST");
+    } finally {
+      await first.close();
+    }
+    const second = createChannelsRuntime(persistence.adapter);
+    try {
+      expect(await (await channelsRequest(second, "state")).json()).toMatchObject({ rows: ["edited"] });
+    } finally {
+      await second.close();
+    }
   });
 
   it("retries a failed save of an in-place row edit on the next read", async () => {
@@ -257,22 +298,6 @@ describe("adapter runtime change markers", () => {
       await first.close();
     }
     expect(persistence.failures).toBe(1);
-    const second = createChannelsRuntime(persistence.adapter);
-    try {
-      expect(await (await channelsRequest(second, "state")).json()).toMatchObject({ rows: ["edited"] });
-    } finally {
-      await second.close();
-    }
-  });
-
-  it("saves a POST whose handler edits a row in place", async () => {
-    const persistence = memoryPersistence();
-    const first = createChannelsRuntime(persistence.adapter);
-    try {
-      await channelsRequest(first, "edit-row", "POST");
-    } finally {
-      await first.close();
-    }
     const second = createChannelsRuntime(persistence.adapter);
     try {
       expect(await (await channelsRequest(second, "state")).json()).toMatchObject({ rows: ["edited"] });

@@ -230,8 +230,9 @@ export class Store {
   private collections = new Map<string, Collection<any>>();
   private _data = new Map<string, unknown>();
   private writeCount = 0;
+  private trackedContainers = new WeakSet<object>();
 
-  /** Monotonic count of collection writes plus store-level resets and restores. */
+  /** Counts every write: collection writes, `setData`, resets, restores, and changes to tracked Maps and Sets. */
   get writes(): number {
     return this.writeCount;
   }
@@ -261,7 +262,34 @@ export class Store {
   }
 
   setData<V>(key: string, value: V): void {
+    if (!this._data.has(key) || this._data.get(key) !== value) this.writeCount++;
     this._data.set(key, value);
+    this.track(value);
+  }
+
+  /** Counts changes to a Map or Set as store writes; other values are returned untouched. */
+  track<T>(container: T): T {
+    if (!(container instanceof Map || container instanceof Set) || this.trackedContainers.has(container)) {
+      return container;
+    }
+    this.trackedContainers.add(container);
+    const changes: Record<string, (...args: unknown[]) => boolean> = {
+      set: (key, value) => !container.has(key) || (container as Map<unknown, unknown>).get(key) !== value,
+      add: (value) => !container.has(value),
+      delete: (key) => container.has(key),
+      clear: () => container.size > 0,
+    };
+    const methods = container as unknown as Record<string, (...args: unknown[]) => unknown>;
+    for (const name of container instanceof Map ? ["set", "delete", "clear"] : ["add", "delete", "clear"]) {
+      const original = methods[name];
+      Object.defineProperty(container, name, {
+        value: (...args: unknown[]) => {
+          if (changes[name](...args)) this.writeCount++;
+          return original.apply(container, args);
+        },
+      });
+    }
+    return container;
   }
 
   reset(): void {
@@ -272,21 +300,16 @@ export class Store {
     this.writeCount++;
   }
 
-  /** The serialized data section of the store, without collections. */
-  dataSnapshot(): Record<string, unknown> {
-    const data: Record<string, unknown> = {};
-    for (const [key, value] of this._data) {
-      data[key] = serializeValue(value);
-    }
-    return data;
-  }
-
   snapshot(): StoreSnapshot {
     const collections: Record<string, CollectionSnapshot> = {};
     for (const [name, col] of this.collections) {
       collections[name] = col.snapshot();
     }
-    return { collections, data: this.dataSnapshot() };
+    const data: Record<string, unknown> = {};
+    for (const [key, value] of this._data) {
+      data[key] = serializeValue(value);
+    }
+    return { collections, data };
   }
 
   restore(snap: StoreSnapshot): void {
@@ -303,7 +326,9 @@ export class Store {
     }
     this._data.clear();
     for (const [key, value] of Object.entries(snap.data)) {
-      this._data.set(key, deserializeValue(value));
+      const restored = deserializeValue(value);
+      this._data.set(key, restored);
+      this.track(restored);
     }
     this.writeCount++;
   }

@@ -256,6 +256,52 @@ describe("Store write counter", () => {
   });
 });
 
+describe("tracked containers", () => {
+  it("counts Map and Set changes as store writes and keeps tracking after restore", () => {
+    const store = new Store();
+    const map = new Map<string, number>([["a", 1]]);
+    const set = new Set<string>(["a"]);
+    store.setData("map", map);
+    store.setData("set", set);
+    const base = store.writes;
+
+    map.set("b", 2);
+    map.set("b", 2);
+    map.set("b", 3);
+    map.delete("missing");
+    map.delete("b");
+    set.add("b");
+    set.add("b");
+    set.delete("missing");
+    set.delete("b");
+    set.clear();
+    set.clear();
+    map.clear();
+    map.clear();
+    store.setData("map", map);
+    store.setData("set", set);
+    expect(store.writes).toBe(base + 7);
+
+    expect(store.getData("map")).toBe(map);
+    expect(store.getData("set")).toBe(set);
+    expect(map).toBeInstanceOf(Map);
+    expect(set).toBeInstanceOf(Set);
+    expect(map).toEqual(new Map());
+    expect(set).toEqual(new Set());
+
+    const restored = new Store();
+    restored.restore(store.snapshot());
+    const restoredMap = restored.getData<Map<string, number>>("map")!;
+    const restoredSet = restored.getData<Set<string>>("set")!;
+    const restoredBase = restored.writes;
+    restoredMap.set("c", 4);
+    restoredSet.add("c");
+    expect(restored.writes).toBe(restoredBase + 2);
+    expect(restoredMap).toEqual(new Map([["c", 4]]));
+    expect(restoredSet).toEqual(new Set(["c"]));
+  });
+});
+
 describe("InsertInput", () => {
   it("allows insert without an id field", () => {
     const col = new Collection<User>();

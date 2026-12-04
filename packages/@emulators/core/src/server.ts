@@ -37,6 +37,7 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
   const webhooks = new WebhookDispatcher();
 
   const tokenMap: TokenMap = new Map();
+  store.track(tokenMap);
   if (options.tokens) {
     for (const [token, user] of Object.entries(options.tokens)) {
       tokenMap.set(token, {
