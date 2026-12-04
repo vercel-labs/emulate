@@ -545,6 +545,9 @@ export function conversationsRoutes(ctx: RouteContext): void {
     return slackOk(c, {
       messages: page.map((message) => formatSlackMessageForAuth(message, authUser)),
       has_more: hasMore,
+      pin_count: ss().pins.findBy("channel_id", channel).length,
+      channel_actions_ts: null,
+      channel_actions_count: 0,
       response_metadata: { next_cursor: nextCursor },
     });
   });
@@ -906,9 +909,20 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const authUserId = getAuthUserId(authUser);
     if (!canReadConversation(ch, authSlackUser, authUserId)) return slackError(c, "not_in_channel");
 
+    const limit = Math.min(Math.max(Math.trunc(Number(body.limit)) || 100, 1), 1000);
+    if (body.cursor !== undefined && body.cursor !== null && typeof body.cursor !== "string")
+      return slackError(c, "invalid_cursor");
+    const cursor = typeof body.cursor === "string" ? body.cursor : "";
+    let start = 0;
+    if (cursor) {
+      const index = ch.members.indexOf(cursor);
+      if (index < 0) return slackError(c, "invalid_cursor");
+      start = index;
+    }
+
     return slackOk(c, {
-      members: ch.members,
-      response_metadata: { next_cursor: "" },
+      members: ch.members.slice(start, start + limit),
+      response_metadata: { next_cursor: ch.members[start + limit] ?? "" },
     });
   });
 }
