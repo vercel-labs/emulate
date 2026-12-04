@@ -129,6 +129,7 @@ export async function startMcpServer(): Promise<void> {
   const session = new McpSession();
   const children = new Set<Run>();
   let active: Run | undefined;
+  let pendingStop: Promise<void> | undefined;
   let calls = 0;
   let lastStop = 0;
   let exclusiveBusy = false;
@@ -273,14 +274,23 @@ export async function startMcpServer(): Promise<void> {
     return run;
   }
 
+  // Stop stays outside the exclusive queue so it can always interrupt a pending start, but the
+  // teardown it begins has to finish before the next start may check for an active run.
   async function stop() {
     const run = active;
-    try {
-      const stopped = await run?.close();
-      return stopped?.isError ? stopped : result("Stopped the owned emulator run.");
-    } finally {
-      if (active === run) active = undefined;
-    }
+    const teardown = (async () => {
+      try {
+        return await run?.close();
+      } finally {
+        if (active === run) active = undefined;
+      }
+    })();
+    pendingStop = teardown.then(
+      () => {},
+      () => {},
+    );
+    const stopped = await teardown;
+    return stopped?.isError ? stopped : result("Stopped the owned emulator run.");
   }
 
   async function call(
@@ -313,6 +323,9 @@ export async function startMcpServer(): Promise<void> {
         return await stop();
       }
       const execute = async () => {
+        // A stop dispatched just ahead of this start tears the previous run down outside the
+        // exclusive queue, so wait for that teardown before deciding a run is still active.
+        if (name === "start" && pendingStop) await pendingStop;
         if (name === "start" && order < lastStop) throw new Error("Emulator startup stopped");
         if (name === "start" && active)
           throw new Error("An emulator run is already active. Call stop before starting again.");

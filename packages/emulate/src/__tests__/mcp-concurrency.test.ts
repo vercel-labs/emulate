@@ -198,6 +198,34 @@ it("cancels a queued call without spawning it and frees its in-flight slot", asy
   }
 });
 
+it("starts a run dispatched right after stop once teardown completes", async () => {
+  const app = await connect();
+  try {
+    const first = app.client.request("tools/call", { name: "start", arguments: {} });
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(1));
+    children[0]!.emit("message", { type: "emulate:ready", text: "http://localhost:4000/" });
+    expect(toolResult(await first).structuredContent).toMatchObject({ exitCode: null });
+
+    children[0]!.kill.mockImplementation(() => true);
+    const stopping = app.client.request("tools/call", { name: "stop", arguments: {} });
+    const starting = app.client.request("tools/call", { name: "start", arguments: {} });
+    let early: ToolResult | undefined;
+    void starting.then((message) => (early = toolResult(message)));
+    await settle();
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+    children[0]!.emit("close", 0, null);
+    expect(early?.structuredContent?.stderr ?? "").not.toContain("already active");
+    expect(toolResult(await stopping).structuredContent).toMatchObject({ exitCode: 0 });
+    await vi.waitFor(() => expect(mocks.spawn).toHaveBeenCalledTimes(2));
+    children[1]!.emit("message", { type: "emulate:ready", text: "http://localhost:4000/" });
+    const restarted = toolResult(await starting);
+    expect(restarted.isError).toBe(false);
+    expect(restarted.structuredContent).toMatchObject({ exitCode: null });
+  } finally {
+    await app.finish();
+  }
+});
+
 it("rejects a start queued before stop and keeps the run slot free", async () => {
   const app = await connect();
   try {
