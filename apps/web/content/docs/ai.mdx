@@ -45,7 +45,7 @@ The format is read from the end of the path, so any prefix works (`/v1`, `/api/v
 - `POST .../chat/completions` — OpenAI Chat Completions, unary and streamed
 - `POST .../messages` — Anthropic Messages, unary and streamed
 - `POST .../messages/count_tokens` — Anthropic token count, using the same input estimate as `usage.input_tokens`
-- `POST .../messages/batches`, `GET .../messages/batches/:id`, `GET .../messages/batches/:id/results` — Anthropic Message Batches, ended immediately and answered with the same rules as Messages
+- `POST .../messages/batches`, `GET .../messages/batches/:id`, `GET .../messages/batches/:id/results` — Anthropic Message Batches, ended immediately and answered with the same rules as Messages. An instance keeps its newest batches, up to 1,000 batches and 64 MiB of results in total, and a create whose results would exceed 64 MiB fails with `413 request_too_large`
 - `POST .../models/:model:generateContent` and `:streamGenerateContent` — Gemini, with text, image, and speech output
 - `GET .../responses/:id` — retrieve a stored response
 - `DELETE .../responses/:id` — delete a stored response

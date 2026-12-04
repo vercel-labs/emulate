@@ -24,6 +24,7 @@ export interface AiState {
   responses: Map<string, StoredResponse>;
   jobs: Map<string, VideoJob>;
   batches: Map<string, StoredMessageBatch>;
+  batchBytesInFlight: number;
   keys: Map<string, ProvisionedKey>;
   seenModels: Set<string>;
   nextId: number;
@@ -66,6 +67,7 @@ class StoreBackedAiState implements AiState {
   private liveController = new AbortController();
   private liveGeneration = 0;
   private liveCallsGeneration = 0;
+  private liveBatchBytesInFlight = 0;
 
   constructor(private readonly store: Store) {}
 
@@ -163,6 +165,14 @@ class StoreBackedAiState implements AiState {
 
   set batches(value: Map<string, StoredMessageBatch>) {
     this.store.setData(BATCHES_KEY, value);
+  }
+
+  get batchBytesInFlight(): number {
+    return this.liveBatchBytesInFlight;
+  }
+
+  set batchBytesInFlight(value: number) {
+    this.liveBatchBytesInFlight = value;
   }
 
   get keys(): Map<string, ProvisionedKey> {
