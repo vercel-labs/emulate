@@ -473,6 +473,113 @@ describe("anthropic batch processing bounds", () => {
   });
 });
 
+describe("anthropic batch result bytes", () => {
+  const origin = "http://localhost:4000";
+
+  async function setRules(app: ReturnType<typeof createServer>["app"], text: string): Promise<void> {
+    const response = await app.request(`${origin}/_ai/rules`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rules: [{ id: "big", match: {}, reply: [{ type: "text", text }] }] }),
+    });
+    expect(response.status).toBe(200);
+  }
+
+  function items(count: number) {
+    return Array.from({ length: count }, (_, index) => ({
+      custom_id: `item_${index}`,
+      params: { model: "m", max_tokens: 10_000_000, messages: [{ role: "user", content: "hi" }] },
+    }));
+  }
+
+  function create(app: ReturnType<typeof createServer>["app"], count: number): Promise<Response> {
+    return app.request(`${origin}/v1/messages/batches`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ requests: items(count) }),
+    });
+  }
+
+  function storedResultBytes(store: ReturnType<typeof createServer>["store"]): number {
+    let bytes = 0;
+    for (const batch of getAiState(store).batches.values()) {
+      for (const line of batch.lines) bytes += Buffer.byteLength(line, "utf8");
+    }
+    return bytes;
+  }
+
+  it("drops the oldest stored batches to keep result bytes within the limit", async () => {
+    const { app, store } = createServer(aiPlugin, { baseUrl: origin });
+    await setRules(app, "x".repeat(600 * 1024));
+
+    const ids: string[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      const response = await create(app, 40);
+      expect(response.status).toBe(200);
+      ids.push(((await response.json()) as { id: string }).id);
+    }
+
+    expect(storedResultBytes(store)).toBeLessThanOrEqual(64 * 1024 * 1024);
+    const oldest = await app.request(`${origin}/v1/messages/batches/${ids[0]}`);
+    expect(oldest.status).toBe(404);
+    const newest = await app.request(`${origin}/v1/messages/batches/${ids[2]}/results`);
+    expect(newest.status).toBe(200);
+    expect((await newest.text()).trim().split("\n")).toHaveLength(40);
+  });
+
+  it("fails a create whose results exceed the limit with 413, stores nothing, and frees its budget", async () => {
+    const { app, store } = createServer(aiPlugin, { baseUrl: origin });
+    await setRules(app, "x".repeat(1024 * 1024));
+
+    const oversized = await create(app, 70);
+    expect(oversized.status).toBe(413);
+    expect(await oversized.json()).toMatchObject({
+      type: "error",
+      error: {
+        type: "request_too_large",
+        message: expect.stringContaining("Send a smaller batch, or wait for running batches to finish"),
+      },
+    });
+    expect(getAiState(store).batches.size).toBe(0);
+    expect(getAiState(store).calls.at(-1)).toMatchObject({ path: "/v1/messages/batches", status: 413 });
+
+    const normal = await create(app, 1);
+    expect(normal.status).toBe(200);
+  });
+
+  it("shares the in-flight result byte budget across concurrent creates", async () => {
+    const { app } = createServer(aiPlugin, { baseUrl: origin });
+    await setRules(app, "x".repeat(2 * 1024 * 1024));
+
+    let second: Promise<Response> | undefined;
+    const real = globalThis.setImmediate;
+    let fired = false;
+    const spy = vi.spyOn(globalThis, "setImmediate").mockImplementation(((
+      callback: (...args: unknown[]) => void,
+      ...args: unknown[]
+    ) => {
+      if (fired) return real(callback, ...args);
+      return real(() => {
+        fired = true;
+        second = create(app, 30);
+        const resume = () => callback(...args);
+        void second.then(resume, resume);
+      });
+    }) as typeof setImmediate);
+
+    let first: Response;
+    try {
+      first = await create(app, 30);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(fired).toBe(true);
+    expect(first.status).toBe(200);
+    expect((await second)?.status).toBe(413);
+  });
+});
+
 describe("anthropic batch writes across a state reset", () => {
   const origin = "http://localhost:4000";
 
