@@ -151,6 +151,12 @@ export class InFlightRegistry {
     return count;
   }
 
+  get generalSize(): number {
+    let count = 0;
+    for (const entry of this.#entries.values()) if (!entry.exempt) count += 1;
+    return count;
+  }
+
   reserve(id: RequestId, method: string): InFlight | undefined {
     const key = idKey(id);
     if (this.#entries.has(key)) return undefined;
@@ -281,7 +287,7 @@ export function serveStdio(options: ServeStdioOptions): Promise<void> {
         return;
       }
       request.exempt = true;
-    } else if (registry.size > MAX_IN_FLIGHT) {
+    } else if (registry.generalSize > MAX_IN_FLIGHT) {
       registry.release(request);
       fail(
         request.id,

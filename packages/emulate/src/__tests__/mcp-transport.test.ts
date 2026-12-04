@@ -418,6 +418,38 @@ describe("serveStdio dispatch", () => {
     await app.finish();
   });
 
+  it.each([1, MAX_EXEMPT_IN_FLIGHT])(
+    "keeps all general slots available while %i exempt stop calls are pending",
+    async (stops) => {
+      const pending: Array<() => void> = [];
+      const app = harness({
+        callTool: () => new Promise((resolve) => pending.push(() => resolve({ ok: true }))),
+      });
+      for (let id = 1; id <= stops; id += 1)
+        app.write({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "stop" } });
+      await flush();
+      expect(app.lines).toEqual([]);
+      for (let id = 100; id < 100 + MAX_IN_FLIGHT; id += 1)
+        app.write({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "list" } });
+      await flush();
+      expect(app.lines).toEqual([]);
+      app.write({ jsonrpc: "2.0", id: 200, method: "tools/call", params: { name: "list" } });
+      await flush();
+      expect(app.lines).toEqual([
+        {
+          jsonrpc: "2.0",
+          id: 200,
+          error: { code: -32000, message: "Too many requests in flight", data: { limit: MAX_IN_FLIGHT } },
+        },
+      ]);
+      expect(pending).toHaveLength(stops + MAX_IN_FLIGHT);
+      for (const resolve of pending) resolve();
+      await flush();
+      expect(app.lines.filter((line) => line.result)).toHaveLength(stops + MAX_IN_FLIGHT);
+      await app.finish();
+    },
+  );
+
   it("stops progress immediately when a call is cancelled", async () => {
     const app = harness({ callTool: () => new Promise(() => {}) });
     app.write({
