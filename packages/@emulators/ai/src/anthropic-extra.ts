@@ -20,6 +20,9 @@ import type { AIRequest, CallRecord, HttpFailure, Json, Reply } from "./types.js
 /** How many message batches one instance keeps. The oldest are dropped first. */
 const BATCH_LIMIT = 1000;
 
+/** The most result bytes one instance keeps across stored batches, and the most its in-flight batches may hold. */
+const BATCH_RESULT_BYTES_LIMIT = 64 * 1024 * 1024;
+
 /** Anthropic's create limit. A larger body is rejected before any request is answered. */
 const MAX_BATCH_REQUESTS = 100_000;
 
@@ -55,6 +58,7 @@ export interface StoredMessageBatch {
   };
   resultsUrl: string;
   lines: string[];
+  resultBytes?: number;
 }
 
 export type AnthropicExtra =
@@ -162,9 +166,31 @@ async function createBatch(
     return recordedFailure(state, path, body, error, stamp);
   }
 
+  const results = openBatchResultLines(state);
+  try {
+    return await answerBatch(store, state, path, origin, stamp, signal, prepared, results);
+  } catch (error) {
+    if (error instanceof AiRequestError && error.status === 413 && error.code === "request_too_large") {
+      return recordedFailure(state, path, body, error, stamp);
+    }
+    throw error;
+  } finally {
+    results.release();
+  }
+}
+
+async function answerBatch(
+  store: Store,
+  state: AiState,
+  path: string,
+  origin: string,
+  stamp: CallStamp,
+  signal: AbortSignal,
+  prepared: PreparedRequest[],
+  results: BatchResultLines,
+): Promise<Response> {
   const ctx = context(store, state, path, origin);
   const id = ctx.makeId("msgbatch");
-  const lines: string[] = [];
   let succeeded = 0;
   let errored = 0;
   const deadline = performance.now() + BATCH_BUDGET_MS;
@@ -182,7 +208,7 @@ async function createBatch(
         const item = prepared[index] as PreparedRequest;
         errored += 1;
         const result = failedBatchItem(state, path, item, failure, stamp);
-        lines.push(JSON.stringify({ custom_id: item.customId, result }));
+        results.push(JSON.stringify({ custom_id: item.customId, result }));
       }
       if (index < prepared.length) await yieldToEventLoop();
       continue;
@@ -192,7 +218,7 @@ async function createBatch(
     const outcome = await answerBatchItem(store, state, path, item, ctx, stamp);
     if (outcome.kind === "succeeded") succeeded += 1;
     else errored += 1;
-    lines.push(JSON.stringify({ custom_id: item.customId, result: outcome.result }));
+    results.push(JSON.stringify({ custom_id: item.customId, result: outcome.result }));
     index += 1;
     const slow = performance.now() - startedAt >= BATCH_SLOW_ITEM_MS;
     if (index < prepared.length && (slow || index % BATCH_CHUNK_SIZE === 0)) {
@@ -213,14 +239,11 @@ async function createBatch(
     endedAt: createdAt,
     counts: { processing: 0, succeeded, errored, canceled: 0, expired: 0 },
     resultsUrl: `${origin}${path}/${id}/results`,
-    lines,
+    lines: results.lines,
+    resultBytes: results.bytes,
   };
   state.batches.set(id, batch);
-  while (state.batches.size > BATCH_LIMIT) {
-    const oldest = state.batches.keys().next().value;
-    if (oldest === undefined) break;
-    state.batches.delete(oldest);
-  }
+  trimStoredBatches(state.batches);
   return jsonResponse(wireBatch(batch), 200, takeCallSeq(state));
 }
 
@@ -326,6 +349,72 @@ function failedBatchItem(
   call.status = failure.status;
   recordCall(state, call, stamp);
   return { type: "errored", error: messagesCodec.errorBody(failure, `req_${call.seq}`) };
+}
+
+/** One batch's result lines, charged to the instance's in-flight result byte budget as they are kept. */
+interface BatchResultLines {
+  readonly lines: string[];
+  readonly bytes: number;
+  push(line: string): void;
+  release(): void;
+}
+
+/**
+ * Collects result lines for one batch, reserving each line's UTF-8 bytes before keeping it.
+ * release returns whatever the batch reserved, so every exit path must call it once.
+ */
+function openBatchResultLines(state: AiState): BatchResultLines {
+  const lines: string[] = [];
+  let bytes = 0;
+  let released = false;
+  return {
+    lines,
+    get bytes() {
+      return bytes;
+    },
+    push(line: string): void {
+      const lineBytes = Buffer.byteLength(line, "utf8");
+      if (state.batchBytesInFlight + lineBytes > BATCH_RESULT_BYTES_LIMIT) throw batchTooLargeError();
+      state.batchBytesInFlight += lineBytes;
+      bytes += lineBytes;
+      lines.push(line);
+    },
+    release(): void {
+      if (released) return;
+      released = true;
+      state.batchBytesInFlight -= bytes;
+    },
+  };
+}
+
+function batchTooLargeError(): AiRequestError {
+  return new AiRequestError(
+    `Batch results being answered exceed the ${BATCH_RESULT_BYTES_LIMIT / (1024 * 1024)} MiB limit. Send a smaller batch, or wait for running batches to finish.`,
+    undefined,
+    "request_too_large",
+    413,
+  );
+}
+
+/** A stored batch's result bytes, recomputed only for records from snapshots taken before the field existed. */
+function storedBatchResultBytes(batch: StoredMessageBatch): number {
+  if (typeof batch.resultBytes === "number" && Number.isFinite(batch.resultBytes)) return batch.resultBytes;
+  let bytes = 0;
+  for (const line of batch.lines) bytes += Buffer.byteLength(line, "utf8");
+  return bytes;
+}
+
+/** Drops the oldest stored batches until both the count limit and the result byte limit hold. */
+function trimStoredBatches(batches: Map<string, StoredMessageBatch>): void {
+  let bytes = 0;
+  for (const batch of batches.values()) bytes += storedBatchResultBytes(batch);
+  while (batches.size > BATCH_LIMIT || bytes > BATCH_RESULT_BYTES_LIMIT) {
+    const oldest = batches.keys().next().value;
+    if (oldest === undefined) break;
+    const batch = batches.get(oldest);
+    batches.delete(oldest);
+    if (batch !== undefined) bytes -= storedBatchResultBytes(batch);
+  }
 }
 
 /** Lets the event loop run timers, aborts, and other requests between bounded chunks of batch items. */
