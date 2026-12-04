@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { createServer } from "@emulators/core";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StoredMessageBatch } from "../anthropic-extra.js";
 import { resetAiToSeed } from "../dispatch.js";
 import { aiPlugin } from "../index.js";
@@ -476,6 +476,14 @@ describe("anthropic batch processing bounds", () => {
 describe("anthropic batch result bytes", () => {
   const origin = "http://localhost:4000";
 
+  beforeEach(() => {
+    vi.spyOn(performance, "now").mockReturnValue(0);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   async function setRules(app: ReturnType<typeof createServer>["app"], text: string): Promise<void> {
     const response = await app.request(`${origin}/_ai/rules`, {
       method: "PUT",
@@ -548,10 +556,11 @@ describe("anthropic batch result bytes", () => {
   });
 
   it("shares the in-flight result byte budget across concurrent creates", async () => {
-    const { app } = createServer(aiPlugin, { baseUrl: origin });
+    const { app, store } = createServer(aiPlugin, { baseUrl: origin });
     await setRules(app, "x".repeat(2 * 1024 * 1024));
 
     let second: Promise<Response> | undefined;
+    let bytesInFlight = 0;
     const real = globalThis.setImmediate;
     let fired = false;
     const spy = vi.spyOn(globalThis, "setImmediate").mockImplementation(((
@@ -561,6 +570,7 @@ describe("anthropic batch result bytes", () => {
       if (fired) return real(callback, ...args);
       return real(() => {
         fired = true;
+        bytesInFlight = getAiState(store).batchBytesInFlight;
         second = create(app, 30);
         const resume = () => callback(...args);
         void second.then(resume, resume);
@@ -575,6 +585,7 @@ describe("anthropic batch result bytes", () => {
     }
 
     expect(fired).toBe(true);
+    expect(bytesInFlight).toBeGreaterThanOrEqual(25 * 2 * 1024 * 1024);
     expect(first.status).toBe(200);
     expect((await second)?.status).toBe(413);
   });
