@@ -345,11 +345,6 @@ describe("OpenRouter API keys", () => {
     );
     expect(fetched.data.expires_at).toBe(new Date("2030-01-02T03:04:05Z").toISOString());
 
-    const patched = await json<{ data: KeyRecord }>(
-      await send(app, "PATCH", `/api/v1/keys/${body.data.hash}`, { expires_at: " 2031-06-07T08:09:10Z " }, "test"),
-    );
-    expect(patched.data.expires_at).toBe("2031-06-07T08:09:10.000Z");
-
     for (const expires_at of ["", "   ", "not-a-date", "2020-13-45T99:99:99Z", "9".repeat(65)]) {
       const response = await send(app, "POST", "/api/v1/keys", { name: "bad-expiry", expires_at });
       expect(response.status).toBe(400);
@@ -386,7 +381,7 @@ describe("OpenRouter API keys", () => {
 
     for (const patch of [
       { name: "renamed-key", limit: -1 },
-      { name: "renamed-key", expires_at: "not-a-date" },
+      { name: "renamed-key", limit_reset: "yearly" },
       { disabled: true, include_byok_in_limit: "yes" },
       { workspace_id: "w".repeat(256), name: "renamed-key" },
     ]) {
@@ -407,5 +402,27 @@ describe("OpenRouter API keys", () => {
       expires_at: "2030-01-01T00:00:00.000Z",
       updated_at: null,
     });
+  });
+
+  it("leaves an existing key's expires_at unchanged because PATCH cannot update it", async () => {
+    const app = createApp();
+    const created = await json<{ data: KeyRecord }>(
+      await send(app, "POST", "/api/v1/keys", { name: "fixed-expiry", expires_at: "2030-01-01T00:00:00Z" }),
+    );
+    const path = `/api/v1/keys/${created.data.hash}`;
+
+    const alone = await send(app, "PATCH", path, { expires_at: "2031-06-07T08:09:10Z" }, "test");
+    expect(alone.status).toBe(400);
+    expect(await json<KeyError>(alone)).toEqual({
+      error: { code: 400, message: "No update fields provided" },
+    });
+
+    const alongside = await send(app, "PATCH", path, { name: "renamed-key", expires_at: null }, "test");
+    expect(alongside.status).toBe(200);
+    const patched = await json<{ data: KeyRecord }>(alongside);
+    expect(patched.data).toMatchObject({ name: "renamed-key", expires_at: "2030-01-01T00:00:00.000Z" });
+
+    const fetched = await json<{ data: KeyRecord }>(await send(app, "GET", path, undefined, "test"));
+    expect(fetched.data).toMatchObject({ name: "renamed-key", expires_at: "2030-01-01T00:00:00.000Z" });
   });
 });

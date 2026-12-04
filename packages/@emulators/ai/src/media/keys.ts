@@ -217,8 +217,9 @@ function lookup(ctx: CodecContext, hash: string): ProvisionedKey {
 }
 
 /**
- * Validates every supplied update field, including `expires_at`, so a caller can apply the patch only once all of it
- * passed and a rejected field leaves the stored record untouched.
+ * Validates every supplied update field, so a caller can apply the patch only once all of it passed and a rejected
+ * field leaves the stored record untouched. `expires_at` is not one of OpenRouter's update fields, so a body that
+ * carries it is ignored like any other unknown field and the stored expiration stays as created.
  */
 function validateKeyPatch(value: Record<string, unknown>): Partial<ProvisionedKey> {
   const patch: Partial<ProvisionedKey> = {};
@@ -232,7 +233,6 @@ function validateKeyPatch(value: Record<string, unknown>): Partial<ProvisionedKe
   if (value.workspace_id !== undefined) {
     patch.workspace_id = text(value.workspace_id, "workspace_id", KEY_TEXT_LIMITS.workspace_id);
   }
-  if (value.expires_at !== undefined) patch.expires_at = timestampField(value.expires_at);
   if (Object.keys(patch).length === 0) fail("No update fields provided", "body", "invalid_request");
   return patch;
 }
