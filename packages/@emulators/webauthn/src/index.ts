@@ -48,20 +48,20 @@ export const webauthnPlugin: ServicePlugin = {
     const rp = relyingParty(store, baseUrl, options?.baseUrlDerived === true);
 
     app.get("/", (c) => {
+      rp.assertAllowedOrigin(c.req.header("origin"));
+      c.header("Content-Security-Policy", "frame-ancestors 'none'");
+      c.header("X-Frame-Options", "DENY");
       const tab: WebAuthnInspectorTab = c.req.query("tab") === "try" ? "try" : "credentials";
+      let rpId = "";
+      let configError: string | undefined;
       try {
-        return c.html(renderWebAuthnInspector({ tab, credentials: rp.credentials(), rpId: rp.rpId() }));
+        rpId = rp.rpId();
       } catch (error) {
         const reason = error instanceof Error ? error.message : "The relying party ID is not available.";
-        return c.html(
-          renderWebAuthnInspector({
-            tab,
-            credentials: rp.credentials(),
-            rpId: "",
-            error: `${reason} Set webauthn.rp_id in the seed config to use the inspector.`,
-          }),
-        );
+        configError = `${reason} Set webauthn.rp_id in the seed config to use the inspector.`;
       }
+      const credentials = tab === "credentials" && configError === undefined ? rp.credentials() : [];
+      return c.html(renderWebAuthnInspector({ tab, credentials, rpId, error: configError }));
     });
 
     app.post("/register/options", async (c) => {

@@ -147,12 +147,24 @@ if (root) {
   const showStatus = (message) => {
     if (status) status.textContent = message;
   };
-  const disableButtons = () => {
-    for (const button of buttons) button.disabled = true;
+  const setButtonsDisabled = (disabled) => {
+    for (const button of buttons) button.disabled = disabled;
+  };
+  let busy = false;
+  const run = async (task) => {
+    if (busy) return;
+    busy = true;
+    setButtonsDisabled(true);
+    try {
+      await task();
+    } finally {
+      busy = false;
+      setButtonsDisabled(false);
+    }
   };
   const fail = (message) => {
     showWarning(message);
-    disableButtons();
+    setButtonsDisabled(true);
   };
   const describe = async (response) => {
     try {
@@ -173,7 +185,7 @@ if (root) {
     if (!response.ok) throw new Error(await describe(response));
     return response.json();
   };
-  const username = () => (usernameInput ? usernameInput.value.trim() : "");
+  const username = () => (usernameInput ? usernameInput.value : "");
   if (serverError) {
     fail(serverError);
   } else {
@@ -199,41 +211,48 @@ if (root) {
     } else {
       const register = async () => {
         const name = username();
-        if (name.length === 0) {
+        if (name.trim().length === 0) {
           showStatus("Enter a username to register a passkey.");
           return;
         }
-        showStatus("Waiting for the authenticator...");
-        try {
-          const options = await postJson("register/options", { username: name });
-          const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(options);
-          const credential = await navigator.credentials.create({ publicKey: publicKey });
-          if (!credential) {
-            showStatus("Registration was cancelled.");
-            return;
+        await run(async () => {
+          showStatus("Waiting for the authenticator...");
+          try {
+            const options = await postJson("register/options", { username: name });
+            const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(options);
+            const credential = await navigator.credentials.create({ publicKey: publicKey });
+            if (!credential) {
+              showStatus("Registration was cancelled.");
+              return;
+            }
+            const passkey = await postJson("register/verify", credential.toJSON());
+            showStatus("Registered a passkey for " + passkey.username + ".");
+          } catch (error) {
+            showStatus(error instanceof Error ? error.message : "Registration failed.");
           }
-          const passkey = await postJson("register/verify", credential.toJSON());
-          showStatus("Registered a passkey for " + passkey.username + ".");
-        } catch (error) {
-          showStatus(error instanceof Error ? error.message : "Registration failed.");
-        }
+        });
       };
       const signIn = async () => {
         const name = username();
-        showStatus("Waiting for the authenticator...");
-        try {
-          const options = await postJson("authenticate/options", name.length > 0 ? { username: name } : {});
-          const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options);
-          const credential = await navigator.credentials.get({ publicKey: publicKey });
-          if (!credential) {
-            showStatus("Sign in was cancelled.");
-            return;
+        await run(async () => {
+          showStatus("Waiting for the authenticator...");
+          try {
+            const options = await postJson(
+              "authenticate/options",
+              name.trim().length > 0 ? { username: name } : {},
+            );
+            const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options);
+            const credential = await navigator.credentials.get({ publicKey: publicKey });
+            if (!credential) {
+              showStatus("Sign in was cancelled.");
+              return;
+            }
+            const passkey = await postJson("authenticate/verify", credential.toJSON());
+            showStatus("Signed in as " + passkey.username + ".");
+          } catch (error) {
+            showStatus(error instanceof Error ? error.message : "Sign in failed.");
           }
-          const passkey = await postJson("authenticate/verify", credential.toJSON());
-          showStatus("Signed in as " + passkey.username + ".");
-        } catch (error) {
-          showStatus(error instanceof Error ? error.message : "Sign in failed.");
-        }
+        });
       };
       for (const button of buttons) {
         button.addEventListener("click", () => {
