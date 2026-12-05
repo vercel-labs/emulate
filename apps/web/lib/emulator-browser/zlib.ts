@@ -1,4 +1,4 @@
-import { zlibSync } from "fflate";
+import { deflateSync as rawDeflate, inflateSync as rawInflate, zlibSync } from "fflate";
 
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
   let crc = index;
@@ -16,6 +16,16 @@ export function crc32(data: Uint8Array, value = 0): number {
 /** Compresses bytes into a zlib stream, the format node's zlib.deflateSync writes. */
 export function deflateSync(data: Uint8Array): Uint8Array {
   return zlibSync(data);
+}
+
+/** Raw DEFLATE, the format node's zlib.deflateRawSync writes (no zlib header). */
+export function deflateRawSync(data: Uint8Array): Uint8Array {
+  return rawDeflate(data);
+}
+
+/** Inflates raw DEFLATE, the format node's zlib.inflateRawSync reads. */
+export function inflateRawSync(data: Uint8Array): Uint8Array {
+  return rawInflate(data);
 }
 
 export function zstdDecompressSync(): never {
