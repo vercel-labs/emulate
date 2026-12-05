@@ -970,4 +970,77 @@ describe("webauthn relying party", () => {
     });
     expect(loopbackGet.status).toBe(200);
   });
+
+  it("never trusts a request-derived adapter host when publicUrl is omitted", async () => {
+    let savedSnapshot: string | null = null;
+    const persistence: PersistenceAdapter = {
+      load: async () => savedSnapshot,
+      save: async (data) => {
+        savedSnapshot = data;
+      },
+    };
+    const services = {
+      webauthn: { emulator: { plugin: webauthnPlugin, seedFromConfig }, seed: { rp_id: "localhost" } },
+    };
+    const servicePath = (mountPath: string, service: string) => `${mountPath}/${service}`;
+
+    const initial = createAdapterRuntime({ services, persistence }, servicePath);
+    try {
+      const optionsRes = await initial.handle(
+        new Request("http://localhost:3000/api/webauthn/register/options", {
+          method: "POST",
+          headers: { "content-type": "application/json", host: "localhost:3000" },
+          body: JSON.stringify({ username: "alice" }),
+        }),
+        ["webauthn", "register", "options"],
+        "/api",
+      );
+      expect(optionsRes.status).toBe(200);
+      const options = (await optionsRes.json()) as PublicKeyCredentialCreationOptionsJSON;
+      const authenticator = createVirtualAuthenticator("http://localhost:3000");
+      const verifyRes = await initial.handle(
+        new Request("http://localhost:3000/api/webauthn/register/verify", {
+          method: "POST",
+          headers: { "content-type": "application/json", host: "localhost:3000" },
+          body: JSON.stringify(await authenticator.create(options)),
+        }),
+        ["webauthn", "register", "verify"],
+        "/api",
+      );
+      expect(verifyRes.status).toBe(200);
+    } finally {
+      await initial.close();
+    }
+    expect(savedSnapshot).not.toBeNull();
+
+    const rebound = createAdapterRuntime(
+      { services: { webauthn: { emulator: { plugin: webauthnPlugin, seedFromConfig }, seed: {} } }, persistence },
+      servicePath,
+    );
+    try {
+      const attack = await rebound.handle(
+        new Request("http://rebind.evil.example:3000/api/webauthn/credentials", {
+          headers: { host: "rebind.evil.example:3000" },
+        }),
+        ["webauthn", "credentials"],
+        "/api",
+      );
+      expect(attack.status).toBe(400);
+      expect((await errorOf(attack)).code).toBe("origin_not_allowed");
+
+      const local = await rebound.handle(
+        new Request("http://localhost:3000/api/webauthn/credentials", {
+          headers: { host: "localhost:3000" },
+        }),
+        ["webauthn", "credentials"],
+        "/api",
+      );
+      expect(local.status).toBe(200);
+      const body = (await local.json()) as { credentials: Passkey[] };
+      expect(body.credentials).toHaveLength(1);
+      expect(body.credentials[0]?.username).toBe("alice");
+    } finally {
+      await rebound.close();
+    }
+  });
 });
