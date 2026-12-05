@@ -1,11 +1,23 @@
+import { cpSync, mkdirSync } from "node:fs";
+import { resolve } from "node:path";
 import { defineConfig } from "tsup";
 import { emitTypes } from "../../../scripts/emit-types.mjs";
+
+const copyFonts = async () => {
+  const src = resolve(__dirname, "../core/src/fonts");
+  const dest = resolve(__dirname, "dist/fonts");
+  mkdirSync(dest, { recursive: true });
+  cpSync(src, dest, { recursive: true });
+};
 
 export default defineConfig({
   entry: ["src/index.ts"],
   format: ["esm"],
   dts: false,
-  noExternal: [/^@emulators\/core/],
-  onSuccess: async () => emitTypes(__dirname),
   sourcemap: true,
+  noExternal: [/^@emulators\/core/],
+  onSuccess: async () => {
+    await copyFonts();
+    emitTypes(__dirname);
+  },
 });

@@ -137,6 +137,7 @@ WebAuthn coverage:
   Supports ES256 and RS256 credentials and enforces single-use challenges plus origin checks against rp_id.
   Signs in with POST /authenticate/options and POST /authenticate/verify, scoped by username or discoverable with {}.
   Lists stored passkeys at GET /credentials and removes one with DELETE /credentials/:id.
+  Inspect and try passkeys in a browser at / (?tab=credentials and ?tab=try).
   Set webauthn.rp_id to a domain such as localhost; IP literals and cross-origin payloads are rejected.
   Use http://localhost:<port>, not 127.0.0.1, because WebAuthn rejects IP relying party IDs.
   Test headless flows with createVirtualAuthenticator from @emulators/webauthn.

@@ -778,6 +778,7 @@ export function relyingParty(store: Store, baseUrl: string, baseUrlDerived = fal
     finishRegistration: (response: unknown): Promise<Passkey> => finish("registration", response),
     startAuthentication,
     finishAuthentication: (response: unknown): Promise<Passkey> => finish("authentication", response),
+    rpId: (): string => readRpId(store, baseUrl),
     credentials: (): Passkey[] => credentialCollection(store).all().map(project),
     remove: (credentialId: string): void => {
       const credentials = credentialCollection(store);
