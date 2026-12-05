@@ -933,4 +933,41 @@ describe("webauthn relying party", () => {
     expect(foreignAuthVerify.status).toBe(400);
     expect((await errorOf(foreignAuthVerify)).code).toBe("origin_not_allowed");
   });
+
+  it("rejects untrusted Host headers even without an Origin header to prevent DNS rebinding", async () => {
+    const { app } = createApp();
+    const authenticator = createVirtualAuthenticator(baseUrl);
+    const { passkey } = await register(app, authenticator, "alice");
+
+    const reboundHostGet = await app.request(`${baseUrl}/credentials`, {
+      headers: { host: "rebind.evil.example:4015" },
+    });
+    expect(reboundHostGet.status).toBe(400);
+    expect((await errorOf(reboundHostGet)).code).toBe("origin_not_allowed");
+
+    const reboundUrlGet = await app.request("http://rebind.evil.example:4015/credentials");
+    expect(reboundUrlGet.status).toBe(400);
+    expect((await errorOf(reboundUrlGet)).code).toBe("origin_not_allowed");
+
+    const reboundDelete = await app.request(`${baseUrl}/credentials/${passkey.id}`, {
+      method: "DELETE",
+      headers: { host: "rebind.evil.example:4015" },
+    });
+    expect(reboundDelete.status).toBe(400);
+    expect((await errorOf(reboundDelete)).code).toBe("origin_not_allowed");
+    expect(await credentialsOf(app)).toHaveLength(1);
+
+    const reboundPost = await app.request(`${baseUrl}/register/options`, {
+      method: "POST",
+      headers: { "content-type": "application/json", host: "rebind.evil.example:4015" },
+      body: JSON.stringify({ username: "mallory" }),
+    });
+    expect(reboundPost.status).toBe(400);
+    expect((await errorOf(reboundPost)).code).toBe("origin_not_allowed");
+
+    const loopbackGet = await app.request("http://127.0.0.1:4015/credentials", {
+      headers: { host: "127.0.0.1:4015" },
+    });
+    expect(loopbackGet.status).toBe(200);
+  });
 });

@@ -47,38 +47,38 @@ export const webauthnPlugin: ServicePlugin = {
     const rp = relyingParty(store, baseUrl);
 
     app.post("/register/options", async (c) => {
-      rp.assertAllowedOrigin(c.req.header("origin"));
+      rp.assertAllowedRequest(c.req.raw);
       const body = await readJsonBody(c);
       const options = await rp.startRegistration(body.username as string);
       return c.json(options, 200);
     });
 
     app.post("/register/verify", async (c) => {
-      rp.assertAllowedOrigin(c.req.header("origin"));
+      rp.assertAllowedRequest(c.req.raw);
       const body = await readJsonBody(c);
       return c.json(await rp.finishRegistration(body), 200);
     });
 
     app.post("/authenticate/options", async (c) => {
-      rp.assertAllowedOrigin(c.req.header("origin"));
+      rp.assertAllowedRequest(c.req.raw);
       const body = await readJsonBody(c);
       const username = body.username === undefined ? undefined : (body.username as string);
       return c.json(await rp.startAuthentication(username), 200);
     });
 
     app.post("/authenticate/verify", async (c) => {
-      rp.assertAllowedOrigin(c.req.header("origin"));
+      rp.assertAllowedRequest(c.req.raw);
       const body = await readJsonBody(c);
       return c.json(await rp.finishAuthentication(body), 200);
     });
 
     app.get("/credentials", (c) => {
-      rp.assertAllowedOrigin(c.req.header("origin"));
+      rp.assertAllowedRequest(c.req.raw);
       return c.json({ credentials: rp.credentials() }, 200);
     });
 
     app.delete("/credentials/:id", (c) => {
-      rp.assertAllowedOrigin(c.req.header("origin"));
+      rp.assertAllowedRequest(c.req.raw);
       rp.remove(c.req.param("id"));
       return c.body(null, 204);
     });
