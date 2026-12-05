@@ -1,0 +1,920 @@
+import type { Store } from "@emulators/core";
+import { getShopifyStore, recordCoverageHit } from "../store/collections.js";
+import type { ShopifyArticle, ShopifyCollection, ShopifyPage, ShopifyProduct } from "../store/entities.js";
+import {
+  getCollectionsForProduct,
+  getProductMatrix,
+  getProductVariants,
+  getVisibleStorefrontCollections,
+  getVisibleStorefrontProducts,
+  isProductAvailableForSale,
+} from "./catalog.js";
+import { currencyMinorDigits, parseDecimalToMinorUnits } from "./money.js";
+import { getShop, resolveVariantPricingSet, type LocaleContext, type ResolvedVariantPrice } from "./shop.js";
+
+export interface ProductFilterInput {
+  available?: boolean | null;
+  price?: { min?: number | null; max?: number | null } | null;
+  productType?: string | null;
+  productVendor?: string | null;
+  tag?: string | null;
+  variantOption?: { name: string; value: string } | null;
+  category?: { id: string } | null;
+  productMetafield?: { namespace: string; key: string; value: string } | null;
+  variantMetafield?: { namespace: string; key: string; value: string } | null;
+  taxonomyMetafield?: { namespace: string; key: string; value: string } | null;
+}
+
+export interface ComputedFilterValue {
+  id: string;
+  label: string;
+  count: number;
+  input: string;
+  swatchColor?: string | null;
+  swatchImageMediaId?: number | null;
+}
+
+export interface ComputedFilter {
+  id: string;
+  label: string;
+  type: "BOOLEAN" | "LIST" | "PRICE_RANGE";
+  presentation: "TEXT" | "SWATCH" | "IMAGE";
+  values: ComputedFilterValue[];
+}
+
+type QueryAst =
+  | { kind: "term"; field: string | null; op: ":" | "<" | "<=" | ">" | ">="; value: string; prefix: boolean }
+  | { kind: "not"; child: QueryAst }
+  | { kind: "and"; left: QueryAst; right: QueryAst }
+  | { kind: "or"; left: QueryAst; right: QueryAst };
+
+interface Token {
+  type: "WORD" | "AND" | "OR" | "NOT" | "LPAREN" | "RPAREN";
+  raw: string;
+}
+
+function tokenize(input: string): Token[] {
+  const tokens: Token[] = [];
+  let i = 0;
+  while (i < input.length) {
+    if (/\s/.test(input[i]!)) {
+      i++;
+      continue;
+    }
+    if (input[i] === "(") {
+      tokens.push({ type: "LPAREN", raw: "(" });
+      i++;
+      continue;
+    }
+    if (input[i] === ")") {
+      tokens.push({ type: "RPAREN", raw: ")" });
+      i++;
+      continue;
+    }
+    let buf = "";
+    let inQuotes = false;
+    while (i < input.length) {
+      const ch = input[i]!;
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        buf += ch;
+        i++;
+        continue;
+      }
+      if (!inQuotes && (/\s/.test(ch) || ch === "(" || ch === ")")) {
+        break;
+      }
+      buf += ch;
+      i++;
+    }
+    if (buf === "AND") tokens.push({ type: "AND", raw: buf });
+    else if (buf === "OR") tokens.push({ type: "OR", raw: buf });
+    else if (buf === "NOT") tokens.push({ type: "NOT", raw: buf });
+    else if (buf.length > 0) tokens.push({ type: "WORD", raw: buf });
+  }
+  return tokens;
+}
+
+function stripQuotes(value: string): string {
+  if (value.length >= 2) {
+    const quote = value[0]!;
+    if ((quote === '"' || quote === "'") && value.endsWith(quote)) {
+      return value.slice(1, -1);
+    }
+  }
+  return value;
+}
+
+function parseWordTerm(raw: string, allowedFields: Set<string>): QueryAst {
+  if (raw.startsWith("-") && raw.length > 1) {
+    return { kind: "not", child: parseWordTerm(raw.slice(1), allowedFields) };
+  }
+
+  const fieldMatch = raw.match(/^([a-zA-Z0-9_.]+)(?::(<=|>=|<|>)|(:|<=|>=|<|>))(.+)$/);
+  if (fieldMatch) {
+    const [, rawField, colonCompOp, directOp, rawVal] = fieldMatch;
+    const field = rawField!.toLowerCase();
+    if (allowedFields.has(field)) {
+      let cleaned = stripQuotes(rawVal!);
+      let op = (colonCompOp ?? directOp) as ":" | "<" | "<=" | ">" | ">=";
+      if (op === ":") {
+        const quotedComp = cleaned.match(/^(<=|>=|<|>)(.+)$/);
+        if (quotedComp) {
+          op = quotedComp[1] as "<" | "<=" | ">" | ">=";
+          cleaned = quotedComp[2]!;
+        }
+      }
+      let prefix = false;
+      if (cleaned.endsWith("*") && cleaned.length > 1) {
+        prefix = true;
+        cleaned = cleaned.slice(0, -1);
+      }
+      return {
+        kind: "term",
+        field,
+        op,
+        value: cleaned,
+        prefix,
+      };
+    }
+  }
+
+  let cleaned = stripQuotes(raw);
+  let prefix = false;
+  if (cleaned.endsWith("*") && cleaned.length > 1) {
+    prefix = true;
+    cleaned = cleaned.slice(0, -1);
+  }
+  return { kind: "term", field: null, op: ":", value: cleaned, prefix };
+}
+
+export function parseShopifyQuery(query: string, allowedFields: Set<string>): QueryAst | null {
+  const tokens = tokenize(query.trim());
+  if (tokens.length === 0) return null;
+
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const consume = () => tokens[pos++];
+
+  function parseOr(): QueryAst | null {
+    let left = parseAnd();
+    while (peek()?.type === "OR") {
+      consume();
+      const right = parseAnd();
+      if (!left) left = right;
+      else if (right) left = { kind: "or", left, right };
+    }
+    return left;
+  }
+
+  function parseAnd(): QueryAst | null {
+    let left = parseUnary();
+    while (peek() && peek()!.type !== "OR" && peek()!.type !== "RPAREN") {
+      if (peek()!.type === "AND") consume();
+      const right = parseUnary();
+      if (!left) left = right;
+      else if (right) left = { kind: "and", left, right };
+    }
+    return left;
+  }
+
+  function parseUnary(): QueryAst | null {
+    const tok = peek();
+    if (!tok) return null;
+    if (tok.type === "NOT") {
+      consume();
+      const child = parseUnary();
+      return child ? { kind: "not", child } : null;
+    }
+    if (tok.type === "LPAREN") {
+      consume();
+      const inner = parseOr();
+      if (peek()?.type === "RPAREN") consume();
+      return inner;
+    }
+    if (tok.type === "WORD") {
+      consume();
+      return parseWordTerm(tok.raw, allowedFields);
+    }
+    consume();
+    return null;
+  }
+
+  return parseOr();
+}
+
+const PRODUCT_QUERY_FIELDS = new Set([
+  "title",
+  "handle",
+  "vendor",
+  "product_type",
+  "tag",
+  "tag_not",
+  "sku",
+  "available_for_sale",
+  "variants.price",
+  "created_at",
+  "updated_at",
+]);
+
+const SEARCH_QUERY_FIELDS = new Set(["title", "vendor", "product_type", "tag", "sku"]);
+
+function matchText(haystack: string, needle: string, prefix: boolean): boolean {
+  const h = haystack.toLowerCase();
+  const n = needle.toLowerCase();
+  if (!n) return true;
+  if (prefix) {
+    return h.split(/\s+/).some((word) => word.startsWith(n)) || h.includes(n);
+  }
+  return h.includes(n);
+}
+
+function compareNumeric(actual: number, op: ":" | "<" | "<=" | ">" | ">=", target: number): boolean {
+  switch (op) {
+    case "<":
+      return actual < target;
+    case "<=":
+      return actual <= target;
+    case ">":
+      return actual > target;
+    case ">=":
+      return actual >= target;
+    default:
+      return actual === target;
+  }
+}
+
+/**
+ * Normalizes a timestamp to the UTC calendar day it falls on. Date-only filters compare against
+ * this day, so `2024-05-31` matches both `2024-05-31T00:00:00Z` and
+ * `2024-06-01T00:15:00+02:00`, which are the same instant.
+ */
+function utcDay(iso: string): string {
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? iso.slice(0, 10) : new Date(parsed).toISOString().slice(0, 10);
+}
+
+/**
+ * Compares a timestamp against a Shopify query date value. A date-only value uses day granularity
+ * for exact matches and for comparisons, matching how Shopify filters `created_at` and `updated_at`;
+ * a full timestamp is compared as an instant.
+ */
+function compareQueryDate(
+  actualIso: string,
+  op: ":" | "<" | "<=" | ">" | ">=",
+  value: string,
+  prefix: boolean,
+): boolean {
+  const needle = value.trim();
+  if (!needle) return true;
+
+  if (op === ":") {
+    if (prefix || /^\d{4}(-\d{2}(-\d{2})?)?$/.test(needle)) {
+      return utcDay(actualIso).startsWith(needle.toLowerCase());
+    }
+    const target = Date.parse(needle);
+    const actual = Date.parse(actualIso);
+    return !Number.isNaN(target) && !Number.isNaN(actual) && actual === target;
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(needle)) {
+    const actualDay = utcDay(actualIso);
+    switch (op) {
+      case "<":
+        return actualDay < needle;
+      case "<=":
+        return actualDay <= needle;
+      case ">":
+        return actualDay > needle;
+      case ">=":
+        return actualDay >= needle;
+    }
+  }
+
+  const target = Date.parse(needle);
+  const actual = Date.parse(actualIso);
+  if (Number.isNaN(target) || Number.isNaN(actual)) return false;
+  return compareNumeric(actual, op, target);
+}
+
+function evalProductAst(
+  store: Store,
+  product: ShopifyProduct,
+  ast: QueryAst,
+  locale: LocaleContext,
+  prefixLastWord: boolean,
+): boolean {
+  switch (ast.kind) {
+    case "not":
+      return !evalProductAst(store, product, ast.child, locale, prefixLastWord);
+    case "and":
+      return (
+        evalProductAst(store, product, ast.left, locale, prefixLastWord) &&
+        evalProductAst(store, product, ast.right, locale, prefixLastWord)
+      );
+    case "or":
+      return (
+        evalProductAst(store, product, ast.left, locale, prefixLastWord) ||
+        evalProductAst(store, product, ast.right, locale, prefixLastWord)
+      );
+    case "term": {
+      const prefix = ast.prefix || prefixLastWord;
+      if (ast.field === null) {
+        const blob = `${product.title} ${product.description} ${product.vendor} ${product.product_type} ${product.tags.join(" ")} ${product.handle}`;
+        return matchText(blob, ast.value, prefix);
+      }
+      switch (ast.field) {
+        case "title":
+          return matchText(product.title, ast.value, prefix);
+        case "handle":
+          return product.handle.toLowerCase() === ast.value.toLowerCase();
+        case "vendor":
+          return matchText(product.vendor, ast.value, prefix);
+        case "product_type":
+          return matchText(product.product_type, ast.value, prefix);
+        case "tag":
+          return product.tags.some((t) =>
+            prefix ? t.toLowerCase().startsWith(ast.value.toLowerCase()) : t.toLowerCase() === ast.value.toLowerCase(),
+          );
+        case "tag_not":
+          return !product.tags.some((t) =>
+            prefix ? t.toLowerCase().startsWith(ast.value.toLowerCase()) : t.toLowerCase() === ast.value.toLowerCase(),
+          );
+        case "created_at":
+          return compareQueryDate(product.created_at_override, ast.op, ast.value, prefix);
+        case "updated_at":
+          return compareQueryDate(product.updated_at_override, ast.op, ast.value, prefix);
+        case "sku":
+          return getProductVariants(store, product.id).some((v) =>
+            v.sku ? matchText(v.sku, ast.value, prefix) : false,
+          );
+        case "available_for_sale": {
+          const wanted = ast.value.toLowerCase() === "true";
+          return isProductAvailableForSale(store, product.id) === wanted;
+        }
+        case "variants.price": {
+          const shop = getShop(store);
+          const variants = getProductVariants(store, product.id);
+          if (variants.length === 0) return false;
+          const { currency, prices } = resolveVariantPricingSet(variants, locale, shop.currency);
+          let targetMinor: number;
+          try {
+            targetMinor = parseDecimalToMinorUnits(ast.value, currency);
+          } catch {
+            return false;
+          }
+          return variants.some((v) => compareNumeric(prices.get(v.id)!.priceMinor, ast.op, targetMinor));
+        }
+        default:
+          return true;
+      }
+    }
+  }
+}
+
+export function filterProductsByQuery(
+  store: Store,
+  products: readonly ShopifyProduct[],
+  query: string | null | undefined,
+  locale: LocaleContext,
+  options: { mode?: "products" | "search"; prefixLastWord?: boolean } = {},
+): ShopifyProduct[] {
+  if (!query || !query.trim()) return [...products];
+  const allowed = options.mode === "search" ? SEARCH_QUERY_FIELDS : PRODUCT_QUERY_FIELDS;
+  const ast = parseShopifyQuery(query, allowed);
+  if (!ast) return [...products];
+  return products.filter((p) => evalProductAst(store, p, ast, locale, Boolean(options.prefixLastWord)));
+}
+
+/**
+ * Returns every filter group a single ProductFilter contributes to. A filter may set several
+ * fields at once, and each field belongs to its own group so the fields are ANDed together.
+ */
+function filterGroupKeys(filter: ProductFilterInput): string[] {
+  const keys: string[] = [];
+  if (filter.available !== undefined && filter.available !== null) keys.push("available");
+  if (filter.price) keys.push("price");
+  if (filter.productVendor) keys.push("productVendor");
+  if (filter.productType) keys.push("productType");
+  if (filter.tag) keys.push("tag");
+  if (filter.variantOption) keys.push(`variantOption:${filter.variantOption.name.toLowerCase()}`);
+  if (filter.category) keys.push("category");
+  if (filter.productMetafield) {
+    keys.push(`productMetafield:${filter.productMetafield.namespace}.${filter.productMetafield.key}`);
+  }
+  if (filter.variantMetafield) {
+    keys.push(`variantMetafield:${filter.variantMetafield.namespace}.${filter.variantMetafield.key}`);
+  }
+  if (filter.taxonomyMetafield) {
+    keys.push(`taxonomyMetafield:${filter.taxonomyMetafield.namespace}.${filter.taxonomyMetafield.key}`);
+  }
+  return keys;
+}
+
+function resolveProductsPricingSet(
+  store: Store,
+  products: readonly ShopifyProduct[],
+  locale: LocaleContext,
+): { currency: string; prices: Map<number, ResolvedVariantPrice> } {
+  const shop = getShop(store);
+  const allVariants = products.flatMap((p) => getProductVariants(store, p.id));
+  return resolveVariantPricingSet(allVariants, locale, shop.currency);
+}
+
+function matchesFilterGroup(
+  store: Store,
+  product: ShopifyProduct,
+  filter: ProductFilterInput,
+  groupKey: string,
+  pricingSet: { currency: string; prices: Map<number, ResolvedVariantPrice> },
+): boolean {
+  switch (groupKey) {
+    case "available":
+      return isProductAvailableForSale(store, product.id) === filter.available;
+    case "price": {
+      const variants = getProductVariants(store, product.id);
+      if (variants.length === 0) return false;
+      const min =
+        filter.price!.min !== undefined && filter.price!.min !== null
+          ? parseDecimalToMinorUnits(filter.price!.min, pricingSet.currency)
+          : null;
+      const max =
+        filter.price!.max !== undefined && filter.price!.max !== null
+          ? parseDecimalToMinorUnits(filter.price!.max, pricingSet.currency)
+          : null;
+      return variants.some((v) => {
+        const resolved = pricingSet.prices.get(v.id);
+        if (!resolved) return false;
+        const priceMinor = resolved.priceMinor;
+        if (min !== null && priceMinor < min) return false;
+        if (max !== null && priceMinor > max) return false;
+        return true;
+      });
+    }
+    case "productVendor":
+      return product.vendor.toLowerCase() === filter.productVendor!.toLowerCase();
+    case "productType":
+      return product.product_type.toLowerCase() === filter.productType!.toLowerCase();
+    case "tag":
+      return product.tags.some((t) => t.toLowerCase() === filter.tag!.toLowerCase());
+    case "category":
+      if (!product.category) return false;
+      return (
+        product.category.id === filter.category!.id ||
+        product.category.ancestors.some((a) => a.id === filter.category!.id)
+      );
+    default:
+      break;
+  }
+
+  if (groupKey.startsWith("variantOption:")) {
+    const matrix = getProductMatrix(store, product.id);
+    const wantName = filter.variantOption!.name.toLowerCase();
+    const wantVal = filter.variantOption!.value.toLowerCase();
+    return getProductVariants(store, product.id).some((v) =>
+      matrix
+        .selectedOptionsForVariant(v)
+        .some((so) => so.name.toLowerCase() === wantName && so.value.toLowerCase() === wantVal),
+    );
+  }
+  if (groupKey.startsWith("productMetafield:")) {
+    recordCoverageHit(store, "ProductFilter.productMetafield", "unknown_filter");
+    return true;
+  }
+  if (groupKey.startsWith("variantMetafield:")) {
+    recordCoverageHit(store, "ProductFilter.variantMetafield", "unknown_filter");
+    return true;
+  }
+  if (groupKey.startsWith("taxonomyMetafield:")) {
+    recordCoverageHit(store, "ProductFilter.taxonomyMetafield", "unknown_filter");
+    return true;
+  }
+  return true;
+}
+
+/**
+ * Applies Shopify ProductFilter semantics: every field set on a filter constrains the results
+ * (AND), separate filters of the same type are combined with OR, and different filter types are
+ * combined with AND.
+ */
+export function applyProductFilters(
+  store: Store,
+  products: readonly ShopifyProduct[],
+  filters: readonly ProductFilterInput[] | null | undefined,
+  locale: LocaleContext,
+): ShopifyProduct[] {
+  if (!filters || filters.length === 0) return [...products];
+
+  const groups = new Map<string, ProductFilterInput[]>();
+  for (const filter of filters) {
+    for (const key of filterGroupKeys(filter)) {
+      let list = groups.get(key);
+      if (!list) {
+        list = [];
+        groups.set(key, list);
+      }
+      list.push(filter);
+    }
+  }
+
+  const pricingSet = resolveProductsPricingSet(store, products, locale);
+
+  return products.filter((product) => {
+    for (const [key, group] of groups) {
+      if (!group.some((f) => matchesFilterGroup(store, product, f, key, pricingSet))) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+export function computeProductFacets(
+  store: Store,
+  products: readonly ShopifyProduct[],
+  locale: LocaleContext,
+): ComputedFilter[] {
+  const filters: ComputedFilter[] = [];
+
+  const inStockCount = products.filter((p) => isProductAvailableForSale(store, p.id)).length;
+  const outOfStockCount = products.length - inStockCount;
+  filters.push({
+    id: "filter.v.availability",
+    label: "Availability",
+    type: "LIST",
+    presentation: "TEXT",
+    values: [
+      {
+        id: "filter.v.availability.1",
+        label: "In stock",
+        count: inStockCount,
+        input: JSON.stringify({ available: true }),
+      },
+      {
+        id: "filter.v.availability.0",
+        label: "Out of stock",
+        count: outOfStockCount,
+        input: JSON.stringify({ available: false }),
+      },
+    ],
+  });
+
+  if (products.length > 0) {
+    const { currency, prices } = resolveProductsPricingSet(store, products, locale);
+    const minorValues = Array.from(prices.values()).map((p) => p.priceMinor);
+    if (minorValues.length > 0) {
+      const scale = 10 ** currencyMinorDigits(currency);
+      const minPrice = Math.min(...minorValues) / scale;
+      const maxPrice = Math.max(...minorValues) / scale;
+      filters.push({
+        id: "filter.v.price",
+        label: "Price",
+        type: "PRICE_RANGE",
+        presentation: "TEXT",
+        values: [
+          {
+            id: "filter.v.price",
+            label: "Price",
+            count: products.length,
+            input: JSON.stringify({ price: { min: minPrice, max: maxPrice } }),
+          },
+        ],
+      });
+    }
+  }
+
+  const vendorCounts = new Map<string, number>();
+  const typeCounts = new Map<string, number>();
+  const optionBuckets = new Map<
+    string,
+    Map<string, { count: number; color: string | null; imageMediaId: number | null }>
+  >();
+
+  for (const product of products) {
+    if (product.vendor) {
+      vendorCounts.set(product.vendor, (vendorCounts.get(product.vendor) ?? 0) + 1);
+    }
+    if (product.product_type) {
+      typeCounts.set(product.product_type, (typeCounts.get(product.product_type) ?? 0) + 1);
+    }
+    const matrix = getProductMatrix(store, product.id);
+    // Facet values come only from option values one of the product's own variants uses. A declared
+    // value no variant uses cannot be filtered back to this product, so counting it would offer a
+    // facet choice that always returns nothing.
+    const usedValueIds = new Set<number>();
+    for (const variant of getProductVariants(store, product.id)) {
+      for (const id of variant.option_value_ids) usedValueIds.add(id);
+    }
+    for (const opt of matrix.options) {
+      if (opt.name === "Title") continue;
+      let valMap = optionBuckets.get(opt.name);
+      if (!valMap) {
+        valMap = new Map();
+        optionBuckets.set(opt.name, valMap);
+      }
+      const seenForProduct = new Set<string>();
+      for (const val of matrix.optionValuesByOptionId.get(opt.id) ?? []) {
+        if (!usedValueIds.has(val.id)) continue;
+        if (seenForProduct.has(val.name)) continue;
+        seenForProduct.add(val.name);
+        const prev = valMap.get(val.name);
+        valMap.set(val.name, {
+          count: (prev?.count ?? 0) + 1,
+          color: prev?.color ?? val.swatch?.color ?? null,
+          imageMediaId: prev?.imageMediaId ?? val.swatch?.image_media_id ?? null,
+        });
+      }
+    }
+  }
+
+  if (vendorCounts.size > 0) {
+    filters.push({
+      id: "filter.p.vendor",
+      label: "Vendor",
+      type: "LIST",
+      presentation: "TEXT",
+      values: Array.from(vendorCounts.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([vendor, count]) => ({
+          id: `filter.p.vendor.${vendor.toLowerCase().replace(/\s+/g, "-")}`,
+          label: vendor,
+          count,
+          input: JSON.stringify({ productVendor: vendor }),
+        })),
+    });
+  }
+
+  if (typeCounts.size > 0) {
+    filters.push({
+      id: "filter.p.product_type",
+      label: "Product type",
+      type: "LIST",
+      presentation: "TEXT",
+      values: Array.from(typeCounts.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([type, count]) => ({
+          id: `filter.p.product_type.${type.toLowerCase().replace(/\s+/g, "-")}`,
+          label: type,
+          count,
+          input: JSON.stringify({ productType: type }),
+        })),
+    });
+  }
+
+  for (const [optName, valMap] of optionBuckets.entries()) {
+    if (valMap.size === 0) continue;
+    const slug = optName.toLowerCase().replace(/\s+/g, "-");
+    const hasSwatch = Array.from(valMap.values()).some((v) => v.color || v.imageMediaId);
+    filters.push({
+      id: `filter.v.option.${slug}`,
+      label: optName,
+      type: "LIST",
+      presentation: hasSwatch ? "SWATCH" : "TEXT",
+      values: Array.from(valMap.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([valName, info]) => ({
+          id: `filter.v.option.${slug}.${valName.toLowerCase().replace(/\s+/g, "-")}`,
+          label: valName,
+          count: info.count,
+          input: JSON.stringify({ variantOption: { name: optName, value: valName } }),
+          swatchColor: info.color,
+          swatchImageMediaId: info.imageMediaId,
+        })),
+    });
+  }
+
+  return filters;
+}
+
+export function sortProducts(
+  store: Store,
+  products: readonly ShopifyProduct[],
+  sortKey: string | null | undefined,
+  reverse: boolean | null | undefined,
+  locale: LocaleContext,
+): ShopifyProduct[] {
+  const list = [...products];
+  const key = sortKey ?? "ID";
+
+  const priceSet = key === "PRICE" ? resolveProductsPricingSet(store, list, locale) : null;
+  const minPriceOf = (p: ShopifyProduct) => {
+    if (!priceSet) return 0;
+    const variants = getProductVariants(store, p.id);
+    if (variants.length === 0) return 0;
+    return Math.min(...variants.map((v) => priceSet.prices.get(v.id)?.priceMinor ?? 0));
+  };
+
+  if (key !== "MANUAL" && key !== "COLLECTION_DEFAULT" && key !== "RELEVANCE") {
+    list.sort((a, b) => {
+      let cmp = 0;
+      switch (key) {
+        case "TITLE":
+          cmp = a.title.localeCompare(b.title);
+          break;
+        case "VENDOR":
+          cmp = a.vendor.localeCompare(b.vendor);
+          break;
+        case "PRODUCT_TYPE":
+          cmp = a.product_type.localeCompare(b.product_type);
+          break;
+        case "PRICE":
+          cmp = minPriceOf(a) - minPriceOf(b);
+          break;
+        case "CREATED":
+        case "CREATED_AT":
+          cmp = a.created_at_override.localeCompare(b.created_at_override);
+          break;
+        case "UPDATED_AT":
+          cmp = a.updated_at_override.localeCompare(b.updated_at_override);
+          break;
+        case "BEST_SELLING":
+          cmp = a.id - b.id;
+          break;
+        case "ID":
+        default:
+          cmp = a.id - b.id;
+          break;
+      }
+      return cmp !== 0 ? cmp : a.id - b.id;
+    });
+  }
+
+  if (reverse) list.reverse();
+  return list;
+}
+
+export function getProductRecommendations(
+  store: Store,
+  target: ShopifyProduct,
+  intent: string | null | undefined,
+): ShopifyProduct[] {
+  const all = getVisibleStorefrontProducts(store).filter((p) => p.id !== target.id);
+  const targetColIds = new Set(getCollectionsForProduct(store, target).map((c) => c.id));
+  const targetTags = new Set(target.tags.map((t) => t.toLowerCase()));
+
+  const scored = all.map((candidate) => {
+    let score = 0;
+    const candCols = getCollectionsForProduct(store, candidate);
+    for (const col of candCols) {
+      if (targetColIds.has(col.id)) score += 3;
+    }
+    if (candidate.product_type && candidate.product_type === target.product_type) {
+      score += intent === "COMPLEMENTARY" ? -1 : 2;
+    }
+    if (candidate.vendor && candidate.vendor === target.vendor) score += 1;
+    for (const tag of candidate.tags) {
+      if (targetTags.has(tag.toLowerCase())) score += 1;
+    }
+    return { candidate, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score || a.candidate.id - b.candidate.id);
+  return scored.slice(0, 10).map((s) => s.candidate);
+}
+
+export type SearchItem =
+  | { kind: "Product"; entity: ShopifyProduct }
+  | { kind: "Page"; entity: ShopifyPage }
+  | { kind: "Article"; entity: ShopifyArticle };
+
+export function runSearch(
+  store: Store,
+  args: {
+    query: string;
+    types?: readonly string[] | null;
+    productFilters?: readonly ProductFilterInput[] | null;
+    sortKey?: string | null;
+    reverse?: boolean | null;
+    prefix?: string | null;
+    unavailableProducts?: string | null;
+  },
+  locale: LocaleContext,
+): { items: SearchItem[]; productFilters: ComputedFilter[] } {
+  const ss = getShopifyStore(store);
+  const wantedTypes = new Set(args.types !== undefined && args.types !== null ? args.types : ["PRODUCT"]);
+  const prefixLastWord = args.prefix === "LAST";
+  const items: SearchItem[] = [];
+  let facets: ComputedFilter[] = [];
+
+  if (wantedTypes.has("PRODUCT")) {
+    let matched = filterProductsByQuery(store, getVisibleStorefrontProducts(store), args.query, locale, {
+      mode: "search",
+      prefixLastWord,
+    });
+    if (args.unavailableProducts === "HIDE") {
+      matched = matched.filter((p) => isProductAvailableForSale(store, p.id));
+    }
+    facets = computeProductFacets(store, matched, locale);
+    const filtered = applyProductFilters(store, matched, args.productFilters, locale);
+    const sorted = sortProducts(store, filtered, args.sortKey ?? "RELEVANCE", args.reverse, locale);
+    if (args.unavailableProducts === "LAST") {
+      sorted.sort((a, b) => {
+        const av = isProductAvailableForSale(store, a.id) ? 0 : 1;
+        const bv = isProductAvailableForSale(store, b.id) ? 0 : 1;
+        return av - bv;
+      });
+    }
+    for (const p of sorted) {
+      items.push({ kind: "Product", entity: p });
+    }
+  }
+
+  const qLower = args.query.trim().toLowerCase();
+  if (wantedTypes.has("PAGE")) {
+    const pages = ss.pages
+      .all()
+      .filter((p) => !qLower || `${p.title} ${p.body}`.toLowerCase().includes(qLower))
+      .sort((a, b) => a.id - b.id);
+    for (const p of pages) items.push({ kind: "Page", entity: p });
+  }
+
+  if (wantedTypes.has("ARTICLE")) {
+    const articles = ss.articles
+      .all()
+      .filter((a) => !qLower || `${a.title} ${a.content} ${a.tags.join(" ")}`.toLowerCase().includes(qLower))
+      .sort((a, b) => a.id - b.id);
+    for (const a of articles) items.push({ kind: "Article", entity: a });
+  }
+
+  return { items, productFilters: facets };
+}
+
+export function runPredictiveSearch(
+  store: Store,
+  args: {
+    query: string;
+    limit?: number | null;
+    types?: readonly string[] | null;
+    unavailableProducts?: string | null;
+  },
+  locale: LocaleContext,
+): {
+  products: ShopifyProduct[];
+  collections: ShopifyCollection[];
+  pages: ShopifyPage[];
+  articles: ShopifyArticle[];
+  queries: Array<{ text: string; styledText: string }>;
+} {
+  const ss = getShopifyStore(store);
+  const limit = Math.min(Math.max(args.limit ?? 10, 1), 10);
+  const types = new Set(
+    args.types !== undefined && args.types !== null
+      ? args.types
+      : ["PRODUCT", "COLLECTION", "PAGE", "ARTICLE", "QUERY"],
+  );
+  const qLower = args.query.trim().toLowerCase();
+
+  const needProducts = types.has("PRODUCT") || (types.has("QUERY") && Boolean(qLower));
+  const matchedProducts = needProducts
+    ? filterProductsByQuery(store, getVisibleStorefrontProducts(store), args.query, locale, {
+        mode: "search",
+        prefixLastWord: true,
+      })
+    : [];
+
+  // Match search() semantics: HIDE drops unavailable products and LAST keeps relevance order while
+  // demoting unavailable products. Both are applied before the limit so the result set stays full.
+  let productResults = matchedProducts;
+  if (args.unavailableProducts === "HIDE") {
+    productResults = matchedProducts.filter((p) => isProductAvailableForSale(store, p.id));
+  } else if (args.unavailableProducts === "LAST") {
+    productResults = [...matchedProducts].sort(
+      (a, b) => Number(!isProductAvailableForSale(store, a.id)) - Number(!isProductAvailableForSale(store, b.id)),
+    );
+  }
+
+  const products = types.has("PRODUCT") ? productResults.slice(0, limit) : [];
+
+  const collections = types.has("COLLECTION")
+    ? getVisibleStorefrontCollections(store)
+        .filter((c) => !qLower || `${c.title} ${c.description}`.toLowerCase().includes(qLower))
+        .slice(0, limit)
+    : [];
+
+  const pages = types.has("PAGE")
+    ? ss.pages
+        .all()
+        .filter((p) => !qLower || `${p.title} ${p.body}`.toLowerCase().includes(qLower))
+        .slice(0, limit)
+    : [];
+
+  const articles = types.has("ARTICLE")
+    ? ss.articles
+        .all()
+        .filter((a) => !qLower || `${a.title} ${a.content}`.toLowerCase().includes(qLower))
+        .slice(0, limit)
+    : [];
+
+  // `unavailableProducts` controls product results only, so query suggestions keep using the full
+  // match set and are not reordered or dropped based on inventory. They are still capped by `limit`
+  // (and by the four-suggestion ceiling) so a small limit is honored for every predictive type.
+  const queries =
+    types.has("QUERY") && qLower
+      ? matchedProducts.slice(0, Math.min(limit, 4)).map((p) => ({
+          text: p.title.toLowerCase(),
+          styledText: p.title.toLowerCase(),
+        }))
+      : [];
+
+  return { products, collections, pages, articles, queries };
+}

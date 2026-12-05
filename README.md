@@ -34,6 +34,7 @@ All services listen on IPv4 loopback (`127.0.0.1`) by default. No config file ne
 - **Linear** on `http://localhost:4012`
 - **Twilio** on `http://localhost:4013`
 - **AI** on `http://localhost:4014`
+- **Shopify** on `http://localhost:4015`
 
 Stripe webhooks configured with a secret include a `Stripe-Signature` header signed over the timestamp and raw request body.
 
@@ -1536,6 +1537,38 @@ On the Messages route, tools carry `input_schema`, except Anthropic-defined clie
 Paths with no route return the native 404 naming the supported paths: Gemini, embeddings, image generation, file uploads, input item listing, token counting, and response cancellation.
 
 Accepted and ignored, with no effect on replies: OpenRouter `reasoning` fields and unknown optional fields. Reply text is sent as written with no templating.
+
+## Shopify Storefront API
+
+Stateful Shopify Storefront GraphQL API emulation built against Shopify's official `2026-10` Storefront schema. Supports catalog reads, variant matrices (`encodedVariantExistence` and `encodedVariantAvailability`), `@inContext` localization and per-market price overrides, collections with faceted `ProductFilter` filtering, search and predictive search, cart mutations and discount codes, content (menus, pages, blogs, articles, shop policies, sitemap, metafields, metaobjects), deterministic PNG placeholders at `/cdn/shop/files/*`, a local checkout UI, and a tabbed inspector with a coverage ledger.
+
+### Start
+
+```bash
+# Shopify only (defaults to http://localhost:4000)
+npx emulate --service shopify
+
+# Serve over HTTPS at https://shopify.emulate.localhost (recommended for Shopify SDKs)
+npx emulate --service shopify --portless
+```
+
+When all services are started together, Shopify listens on `http://localhost:4015`.
+
+### HTTPS and SDKs
+
+Official clients built on `@shopify/graphql-client` (`@shopify/storefront-api-client`), `vercel/commerce`, and `vercel/shop` prefix or rewrite `storeDomain` to `https://`. Run `npx emulate --service shopify --portless` and set your store domain to `shopify.emulate.localhost`, or pass a `customFetchApi` in tests. `@shopify/hydrogen`'s `createStorefrontClient` also accepts an explicit `http://localhost:<port>` domain.
+
+### Endpoints
+
+- `POST /api/:version/graphql.json` - Storefront GraphQL endpoint (accepts any valid `YYYY-MM` version or `unstable`, with `X-Shopify-API-Version` fall-forward header)
+- `POST /api/graphql.json` - Unversioned Storefront GraphQL alias
+- `GET /cart/c/:token` - Local checkout UI rendered for `cart.checkoutUrl` (completing checkout decrements tracked inventory and invalidates the cart)
+- `GET /cdn/shop/files/:name` - Deterministic placeholder PNGs (honors `width` and `height` query params)
+- `GET /` - Tabbed inspector for overview snippets, products, collections, carts, markets, tokens, and the unimplemented-field coverage ledger
+
+### Auth
+
+Supports tokenless requests, public tokens (`X-Shopify-Storefront-Access-Token`), and private delegate tokens (`Shopify-Storefront-Private-Token` plus optional `Shopify-Storefront-Buyer-IP`). Default mode accepts tokenless requests and any non-empty token while rejecting known seeded tokens sent in the wrong header (for example, a private token in the public header). Set `shopify.strict_tokens: true`, `shopify.strict_scopes: true`, or `shopify.strict_coverage: true` in seed config for strict validation. Default seeded tokens are `shptka_emulate_public` and `shptka_emulate_private`.
 
 ## Apple Sign In
 
