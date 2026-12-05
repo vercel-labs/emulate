@@ -28,22 +28,19 @@ interface Decision {
 /** `Bearer`, one or more spaces or tabs, then the credential, with nothing after it. */
 const BEARER = /^Bearer[ \t]+(\S+)$/i;
 
+const UNAUTHORIZED_MESSAGE =
+  "An access token is required to send push notifications for this project. Send it as Authorization: Bearer <token>.";
+
 /**
  * With an `accessToken` in the seed, requests must present it as `Authorization: Bearer <token>`, the way Expo's
  * enhanced push security does. The scheme and the credential are matched as sent: a bare token without the scheme, or
  * a credential with anything after it, is refused.
  */
-function denyWithoutAccessToken(c: Context, store: Store): Response | null {
+function isAuthorized(c: Context, store: Store): boolean {
   const required = getConfig(store).accessToken;
-  if (required === null) return null;
+  if (required === null) return true;
   const credential = BEARER.exec(c.req.header("authorization") ?? "");
-  if (credential !== null && credential[1] === required) return null;
-  return requestError(
-    c,
-    401,
-    "UNAUTHORIZED",
-    "An access token is required to send push notifications for this project. Send it as Authorization: Bearer <token>.",
-  );
+  return credential !== null && credential[1] === required;
 }
 
 /** Splits each message into one recipient per token, keeping request order. */
@@ -80,8 +77,7 @@ export function pushRoutes(ctx: RouteContext): void {
   }
 
   app.post("/--/api/v2/push/send", async (c) => {
-    const denied = denyWithoutAccessToken(c, store);
-    if (denied) return denied;
+    if (!isAuthorized(c, store)) return reject(c, 401, "UNAUTHORIZED", UNAUTHORIZED_MESSAGE);
 
     const body = await readJsonBody(c);
     if (!body.ok) return reject(c, body.status, body.code, body.message);
@@ -183,8 +179,7 @@ export function pushRoutes(ctx: RouteContext): void {
   });
 
   app.post("/--/api/v2/push/getReceipts", async (c) => {
-    const denied = denyWithoutAccessToken(c, store);
-    if (denied) return denied;
+    if (!isAuthorized(c, store)) return reject(c, 401, "UNAUTHORIZED", UNAUTHORIZED_MESSAGE);
 
     const body = await readJsonBody(c);
     if (!body.ok) return reject(c, body.status, body.code, body.message);

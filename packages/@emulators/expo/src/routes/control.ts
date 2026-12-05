@@ -49,7 +49,7 @@ export function controlRoutes(ctx: RouteContext): void {
     return c.json({ data: getConfig(store).rules });
   });
 
-  /** Registers or updates a device; `registered: false` makes later receipts report DeviceNotRegistered. */
+  /** Registers or updates a device; omitted fields keep their stored value and `registered: false` makes later receipts report DeviceNotRegistered. */
   app.post("/_expo/devices", async (c) => {
     const body = await readJsonBody(c);
     if (!body.ok) return requestError(c, body.status, body.code, body.message);
@@ -57,8 +57,14 @@ export function controlRoutes(ctx: RouteContext): void {
       const parsed = parseConfig({ devices: [body.value] });
       const device = parsed.devices[0];
       const existing = es().devices.findOneBy("token", device.token);
-      const saved = existing ? es().devices.update(existing.id, device) : es().devices.insert(device);
-      return c.json({ data: saved }, existing ? 200 : 201);
+      if (!existing) return c.json({ data: es().devices.insert(device) }, 201);
+      const raw = body.value as Record<string, unknown>;
+      const saved = es().devices.update(existing.id, {
+        project: Object.hasOwn(raw, "project") ? device.project : existing.project,
+        platform: Object.hasOwn(raw, "platform") ? device.platform : existing.platform,
+        registered: Object.hasOwn(raw, "registered") ? device.registered : existing.registered,
+      });
+      return c.json({ data: saved }, 200);
     } catch (error) {
       if (error instanceof ExpoConfigError) return requestError(c, 400, "VALIDATION_ERROR", error.message);
       throw error;

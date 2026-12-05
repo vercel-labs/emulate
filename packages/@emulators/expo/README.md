@@ -110,9 +110,9 @@ Each record has `token`, `message` (as sent, with `to` narrowed to that token), 
 Over HTTP, for tests that run the emulator as a process:
 
 - `GET /_expo/messages` with optional `token`, `title`, `body` (substring), and `status` (`ok` or `error`) query filters
-- `GET /_expo/requests` lists every call, including rejected ones, with status and error code
+- `GET /_expo/requests` lists every call that reaches `/--/api/v2/push/send` and `/--/api/v2/push/getReceipts`, including rejected and unauthorized ones, with status and error code; `403` answers from the Host and Origin guards, `/_expo/*` control calls, and `/inbox` reads are not recorded
 - `GET /_expo/rules` and `PUT /_expo/rules` with `{ "failures": [...] }` read and replace the rules and zero their hit counts
-- `POST /_expo/devices` with `{ "token", "registered", "project", "platform" }` adds or updates a device
+- `POST /_expo/devices` with `{ "token", "registered", "project", "platform" }` adds a device or updates the stored one, keeping any field the body omits
 - `POST /_expo/reset` restores the seeded devices and rules and clears the record
 
 Browser origin checks cover every route, preflight included. A page served from another site gets `403` and no `Access-Control-Allow-Origin` header. Every request is judged first by the address it was sent to: a request addressed to a host name that is neither loopback, an IP literal, nor the configured base URL is refused with `403`, with or without an `Origin` header, because a browser omits `Origin` on a same-origin read and a rebound page would otherwise read the response. Callers without an `Origin` header (your app, a test process, `curl`) are answered without CORS headers, and a page on this machine is answered with its own origin rather than a wildcard. `/_expo/*` control routes answer only the address the emulator was reached on, so a page on another local port cannot reset or reprogram it, while `/inbox` and the push routes also answer such a page. A base URL the emulator derived from an incoming request is not a trusted host, so pass `--base-url` when clients reach the service under another name.

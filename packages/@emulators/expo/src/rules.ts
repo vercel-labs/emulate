@@ -140,8 +140,9 @@ export function parseConfig(raw: unknown): ExpoConfig {
       if (typeof device.token !== "string" || !device.token) {
         return fail(`${path}.token`, "must be a non-empty string");
       }
-      if (device.project !== undefined && typeof device.project !== "string") {
-        return fail(`${path}.project`, "must be a string");
+      if (device.project !== undefined) {
+        if (typeof device.project !== "string") return fail(`${path}.project`, "must be a string");
+        if (device.project.trim() === "") return fail(`${path}.project`, "must be a non-empty string");
       }
       if (device.platform !== undefined && device.platform !== "ios" && device.platform !== "android") {
         return fail(`${path}.platform`, 'must be "ios" or "android"');

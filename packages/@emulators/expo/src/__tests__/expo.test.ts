@@ -221,6 +221,46 @@ describe("Expo push send", () => {
     expect((await receipts(server, [])).status).toBe(401);
   });
 
+  it("records an unauthorized send and receipt call without the bearer token", async () => {
+    const server = setup({ accessToken: "secret-token" });
+    expect((await send(server, { to: ALICE })).status).toBe(401);
+    expect((await receipts(server, [])).status).toBe(401);
+    const response = await server.app.request(`${base}/_expo/requests`);
+    const raw = await response.text();
+    expect(raw).not.toContain("secret-token");
+    const log = JSON.parse(raw) as {
+      data: Array<{ path: string; status: number; error_code: string | null; recipients: number }>;
+    };
+    expect(log.data.map((record) => [record.path, record.status, record.error_code, record.recipients])).toEqual([
+      ["/--/api/v2/push/send", 401, "UNAUTHORIZED", 0],
+      ["/--/api/v2/push/getReceipts", 401, "UNAUTHORIZED", 0],
+    ]);
+  });
+
+  it("records a wrong bearer credential without leaking either token", async () => {
+    const server = setup({ accessToken: "secret-token" });
+    const wrong = "wrong-secret-token";
+    const denied = await send(server, { to: ALICE }, { Authorization: `Bearer ${wrong}` });
+    expect(denied.status).toBe(401);
+    const deniedReceipts = await server.app.request(`${base}/--/api/v2/push/getReceipts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${wrong}` },
+      body: JSON.stringify({ ids: [] }),
+    });
+    expect(deniedReceipts.status).toBe(401);
+
+    const raw = await (await server.app.request(`${base}/_expo/requests`)).text();
+    expect(raw).not.toContain("secret-token");
+    expect(raw).not.toContain(wrong);
+    const log = JSON.parse(raw) as {
+      data: Array<{ path: string; status: number; error_code: string | null; recipients: number }>;
+    };
+    expect(log.data.map((record) => [record.path, record.status, record.error_code, record.recipients])).toEqual([
+      ["/--/api/v2/push/send", 401, "UNAUTHORIZED", 0],
+      ["/--/api/v2/push/getReceipts", 401, "UNAUTHORIZED", 0],
+    ]);
+  });
+
   it("refuses a bare or padded access token and accepts the exact Bearer credential", async () => {
     const server = setup({ accessToken: "secret-token" });
     const bare = await send(server, { to: ALICE }, { Authorization: "secret-token" });
@@ -565,6 +605,69 @@ describe("Expo push assertions and control routes", () => {
     expect((await post({ token: ALICE, registered: false })).status).toBe(201);
     expect((await post({ token: ALICE, registered: true })).status).toBe(200);
     expect((await post({ registered: true })).status).toBe(400);
+  });
+
+  it("keeps the stored project and platform of a device updated without them", async () => {
+    const server = setup({
+      devices: [
+        { token: ALICE, project: "@acme/blink", platform: "ios" },
+        { token: BOB, project: "@acme/crowdia" },
+      ],
+    });
+    const response = await server.app.request(`${base}/_expo/devices`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: ALICE, registered: false }),
+    });
+    expect(response.status).toBe(200);
+    const saved = (await response.json()) as { data: { project: string; platform: string; registered: boolean } };
+    expect(saved.data).toMatchObject({ project: "@acme/blink", platform: "ios", registered: false });
+
+    const again = await server.app.request(`${base}/_expo/devices`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: ALICE }),
+    });
+    const kept = (await again.json()) as { data: { project: string; platform: string; registered: boolean } };
+    expect(kept.data).toMatchObject({ project: "@acme/blink", platform: "ios", registered: false });
+
+    const rejected = await send(server, [{ to: ALICE }, { to: BOB }]);
+    expect(rejected.status).toBe(400);
+    const body = (await rejected.json()) as { errors: Array<{ code: string }> };
+    expect(body.errors[0].code).toBe("PUSH_TOO_MANY_EXPERIENCE_IDS");
+  });
+
+  it("rejects an empty project without touching the stored device", async () => {
+    const server = setup({
+      devices: [
+        { token: ALICE, project: "@acme/blink" },
+        { token: BOB, project: "@acme/crowdia" },
+      ],
+    });
+    const post = (body: unknown) =>
+      server.app.request(`${base}/_expo/devices`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    for (const project of ["", "   ", null]) {
+      const response = await post({ token: ALICE, project });
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { errors: Array<{ code: string; message: string }> };
+      expect(body.errors[0].code).toBe("VALIDATION_ERROR");
+      expect(body.errors[0].message).toContain("devices[0].project");
+    }
+
+    const keptResponse = await post({ token: ALICE });
+    expect(keptResponse.status).toBe(200);
+    const kept = (await keptResponse.json()) as { data: { project: string } };
+    expect(kept.data.project).toBe("@acme/blink");
+
+    const rejected = await send(server, [{ to: ALICE }, { to: BOB }]);
+    expect(rejected.status).toBe(400);
+    const body = (await rejected.json()) as { errors: Array<{ code: string }> };
+    expect(body.errors[0].code).toBe("PUSH_TOO_MANY_EXPERIENCE_IDS");
   });
 
   it("resets the call record and rules to the seed", async () => {
