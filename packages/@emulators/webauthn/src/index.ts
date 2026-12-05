@@ -48,7 +48,7 @@ export const webauthnPlugin: ServicePlugin = {
     const rp = relyingParty(store, baseUrl, options?.baseUrlDerived === true);
 
     app.get("/", (c) => {
-      rp.assertAllowedOrigin(c.req.header("origin"));
+      rp.assertAllowedRequest(c.req.raw);
       c.header("Content-Security-Policy", "frame-ancestors 'none'");
       c.header("X-Frame-Options", "DENY");
       const tab: WebAuthnInspectorTab = c.req.query("tab") === "try" ? "try" : "credentials";
