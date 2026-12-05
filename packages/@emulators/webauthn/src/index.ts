@@ -1,5 +1,5 @@
 import type { AppEnv, ContentfulStatusCode, Context, ServicePlugin, Store } from "@emulators/core";
-import { ensureWebAuthnConfig, relyingParty, setWebAuthnConfig, WebAuthnError } from "./relying-party.js";
+import { relyingParty, setWebAuthnConfig, WebAuthnError } from "./relying-party.js";
 
 export { createVirtualAuthenticator } from "./authenticator.js";
 export type { AuthenticatorKind, VirtualAuthenticator } from "./authenticator.js";
@@ -43,12 +43,8 @@ export const webauthnPlugin: ServicePlugin = {
   name: "webauthn",
   rateLimit: false,
   formatError,
-  seed(store, baseUrl) {
-    setWebAuthnConfig(store, baseUrl);
-  },
   register(app, store, _webhooks, baseUrl) {
-    ensureWebAuthnConfig(store, baseUrl);
-    const rp = relyingParty(store);
+    const rp = relyingParty(store, baseUrl);
 
     app.post("/register/options", async (c) => {
       const body = await readJsonBody(c);
@@ -72,9 +68,13 @@ export const webauthnPlugin: ServicePlugin = {
       return c.json(await rp.finishAuthentication(body), 200);
     });
 
-    app.get("/credentials", (c) => c.json({ credentials: rp.credentials() }, 200));
+    app.get("/credentials", (c) => {
+      rp.assertAllowedOrigin(c.req.header("origin"));
+      return c.json({ credentials: rp.credentials() }, 200);
+    });
 
     app.delete("/credentials/:id", (c) => {
+      rp.assertAllowedOrigin(c.req.header("origin"));
       rp.remove(c.req.param("id"));
       return c.body(null, 204);
     });

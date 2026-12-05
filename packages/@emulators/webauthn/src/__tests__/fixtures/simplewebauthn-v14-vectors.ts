@@ -123,13 +123,17 @@ export function readRegistrationAuthData(response: RegistrationResponseJSON): {
   };
 }
 
-/** Flips one byte of an assertion signature to build a tampered response. */
-export function tamperSignature(response: AuthenticationResponseJSON): AuthenticationResponseJSON {
-  const bytes = Buffer.from(response.response.signature, "base64url");
-  bytes[0] ^= 0xff;
+/** Re-signs an assertion's exact signed bytes with a different P-256 key, producing a well-formed DER signature. */
+export function wrongKeySignature(response: AuthenticationResponseJSON): AuthenticationResponseJSON {
+  const authData = Buffer.from(response.response.authenticatorData, "base64url");
+  const clientDataHash = createHash("sha256")
+    .update(Buffer.from(response.response.clientDataJSON, "base64url"))
+    .digest();
+  const wrongKey = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey;
+  const signature = sign("sha256", Buffer.concat([authData, clientDataHash]), wrongKey);
   return {
     ...response,
-    response: { ...response.response, signature: bytes.toString("base64url") },
+    response: { ...response.response, signature: signature.toString("base64url") },
   };
 }
 
