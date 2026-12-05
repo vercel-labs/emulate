@@ -7,14 +7,10 @@
     "react",
     "typescript"
   ],
-  "jsPlugins": [
-    "../../scripts/oxlint-playground-plugin.mjs"
-  ],
   "categories": {
     "correctness": "off"
   },
   "rules": {
-    "emulate/service-in-playground": "error",
     "import/no-anonymous-default-export": "warn",
     "jsx_a11y/alt-text": [
       "warn",
