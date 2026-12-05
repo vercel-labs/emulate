@@ -26,6 +26,22 @@ function includesSpecifier(source, specifier) {
   return source.includes(`"${specifier}"`) || source.includes(`'${specifier}'`);
 }
 
+function declarationBody(source, name, open, close) {
+  const start = source.indexOf(`const ${name}`);
+  if (start === -1) return "";
+  const eq = source.indexOf("=", start);
+  if (eq === -1) return "";
+  const openIndex = source.indexOf(open, eq);
+  if (openIndex === -1) return "";
+  const closeIndex = source.indexOf(close, openIndex + 1);
+  return closeIndex === -1 ? "" : source.slice(openIndex + 1, closeIndex);
+}
+
+function includesName(block, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`).test(block);
+}
+
 /** Flags any service in `SERVICE_NAME_LIST` that does not have matching playground wiring in `apps/web`. */
 const serviceInPlayground = {
   meta: {
@@ -53,7 +69,9 @@ const serviceInPlayground = {
       dependencies = {};
     }
     const workerSource = readText(repoRoot, "apps/web/lib/playground/sw/worker.ts");
+    const emulatorsBody = declarationBody(workerSource, "emulators", "{", "}");
     const indexSource = readText(repoRoot, "apps/web/lib/playground/services/index.ts");
+    const consoleServicesBody = declarationBody(indexSource, "consoleServices", "[", "]");
 
     return {
       VariableDeclarator(node) {
@@ -74,10 +92,10 @@ const serviceInPlayground = {
           if (!Object.hasOwn(dependencies, `@emulators/${name}`)) {
             missing.push(`apps/web/package.json (@emulators/${name})`);
           }
-          if (!includesSpecifier(workerSource, `@emulators/${name}`)) {
+          if (!includesSpecifier(workerSource, `@emulators/${name}`) || !includesName(emulatorsBody, name)) {
             missing.push(`apps/web/lib/playground/sw/worker.ts`);
           }
-          if (!includesSpecifier(indexSource, `./${name}`)) {
+          if (!includesSpecifier(indexSource, `./${name}`) || !includesName(consoleServicesBody, name)) {
             missing.push(`apps/web/lib/playground/services/index.ts`);
           }
           if (missing.length > 0) {
