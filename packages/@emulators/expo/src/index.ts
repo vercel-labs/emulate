@@ -1,6 +1,7 @@
 import type { AppEnv, Context, ServicePlugin, Store } from "@emulators/core";
 import type { ExpoMessageRecord, ExpoRule } from "./entities.js";
 import { requestError } from "./helpers.js";
+import { originGuard } from "./origin.js";
 import { controlRoutes } from "./routes/control.js";
 import { inboxRoutes } from "./routes/inbox.js";
 import { pushRoutes } from "./routes/push.js";
@@ -73,9 +74,12 @@ function formatError(error: unknown, c: Context<AppEnv>, status: number): Respon
 export const expoPlugin: ServicePlugin = {
   name: "expo",
   rateLimit: false,
+  // Every route answers CORS itself, so a browser page on another site never sees an allowed origin.
+  cors: false,
   formatError,
-  register(app, store, webhooks, baseUrl, tokenMap) {
+  register(app, store, webhooks, baseUrl, tokenMap, options) {
     const ctx = { app, store, webhooks, baseUrl, tokenMap };
+    originGuard(ctx, options?.baseUrlDerived === true);
     controlRoutes(ctx);
     pushRoutes(ctx);
     inboxRoutes(ctx);

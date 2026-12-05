@@ -1,46 +1,11 @@
-import type { Context, RouteContext } from "@emulators/core";
+import type { RouteContext } from "@emulators/core";
 import { isPlainObject, readJsonBody, requestError } from "../helpers.js";
 import { ExpoConfigError, parseConfig } from "../rules.js";
 import { applyConfig, getConfig, getExpoStore, getSeedConfig, setConfig } from "../store.js";
 
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
-
-function addressOf(origin: string): { hostname: string; port: string } | null {
-  try {
-    const url = new URL(origin);
-    return { hostname: url.hostname.toLowerCase(), port: url.port };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Browsers send `Origin` on cross-site requests, so a page on another site must
- * not reset or reprogram a developer's emulator. Loopback names count as one site.
- */
-function crossSite(c: Context): boolean {
-  const origin = c.req.header("origin");
-  if (!origin) return false;
-  const caller = addressOf(origin);
-  const target = new URL(c.req.url);
-  const host = c.req.header("host") ?? target.host;
-  const addressed = addressOf(`${target.protocol}//${host}`);
-  if (!caller || !addressed) return true;
-  if (caller.port !== addressed.port) return true;
-  if (caller.hostname === addressed.hostname) return false;
-  return !(LOOPBACK_HOSTS.has(caller.hostname) && LOOPBACK_HOSTS.has(addressed.hostname));
-}
-
 export function controlRoutes(ctx: RouteContext): void {
   const { app, store } = ctx;
   const es = () => getExpoStore(store);
-
-  app.use("/_expo/*", async (c, next) => {
-    if (crossSite(c)) {
-      return requestError(c, 403, "FORBIDDEN", "Cross-origin requests are not allowed on control routes.");
-    }
-    await next();
-  });
 
   /** Messages the service accepted or refused, oldest first. Filters: token, title, body (substring), status. */
   app.get("/_expo/messages", (c) => {

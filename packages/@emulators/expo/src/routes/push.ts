@@ -25,17 +25,24 @@ interface Decision {
   receipt: ExpoPushReceipt | null;
 }
 
-/** With an `accessToken` in the seed, requests must present it the way Expo's enhanced push security does. */
+/** `Bearer`, one or more spaces or tabs, then the credential, with nothing after it. */
+const BEARER = /^Bearer[ \t]+(\S+)$/i;
+
+/**
+ * With an `accessToken` in the seed, requests must present it as `Authorization: Bearer <token>`, the way Expo's
+ * enhanced push security does. The scheme and the credential are matched as sent: a bare token without the scheme, or
+ * a credential with anything after it, is refused.
+ */
 function denyWithoutAccessToken(c: Context, store: Store): Response | null {
   const required = getConfig(store).accessToken;
   if (required === null) return null;
-  const given = (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
-  if (given === required) return null;
+  const credential = BEARER.exec(c.req.header("authorization") ?? "");
+  if (credential !== null && credential[1] === required) return null;
   return requestError(
     c,
     401,
     "UNAUTHORIZED",
-    "An access token is required to send push notifications for this project.",
+    "An access token is required to send push notifications for this project. Send it as Authorization: Bearer <token>.",
   );
 }
 

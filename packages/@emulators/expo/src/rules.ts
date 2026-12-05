@@ -178,6 +178,19 @@ export interface ExpoRecipient {
   message: Record<string, unknown>;
 }
 
+/** Deep equality for JSON values, so object key order never decides whether a rule matches. */
+function deepEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((entry, index) => deepEqual(entry, right[index]));
+  }
+  if (!isPlainObject(left) || !isPlainObject(right)) return false;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  return keys.every((key) => Object.hasOwn(right, key) && deepEqual(left[key], right[key]));
+}
+
 function matches(match: ExpoMatch, recipient: ExpoRecipient): boolean {
   const { token, message } = recipient;
   if (match.token !== undefined && match.token !== token) return false;
@@ -191,7 +204,7 @@ function matches(match: ExpoMatch, recipient: ExpoRecipient): boolean {
   if (match.data !== undefined) {
     const data = isPlainObject(message.data) ? message.data : {};
     for (const [key, value] of Object.entries(match.data)) {
-      if (JSON.stringify(data[key]) !== JSON.stringify(value)) return false;
+      if (!deepEqual(data[key], value)) return false;
     }
   }
   return true;

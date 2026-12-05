@@ -66,7 +66,10 @@ export class Collection<T extends Entity> {
   private autoId = 1;
   readonly fieldNames: string[];
 
-  constructor(private indexFields: (keyof T)[] = []) {
+  constructor(
+    private indexFields: (keyof T)[] = [],
+    private onWrite: () => void = () => {},
+  ) {
     this.fieldNames = indexFields.map(String).sort();
     for (const field of indexFields) {
       this.indexes.set(String(field), new Map());
@@ -114,6 +117,7 @@ export class Collection<T extends Entity> {
     } as unknown as T;
     this.items.set(id, item);
     this.addToIndex(item);
+    this.onWrite();
     return item;
   }
 
@@ -148,6 +152,7 @@ export class Collection<T extends Entity> {
     } as T;
     this.items.set(id, updated);
     this.addToIndex(updated);
+    this.onWrite();
     return updated;
   }
 
@@ -155,7 +160,9 @@ export class Collection<T extends Entity> {
     const existing = this.items.get(id);
     if (!existing) return false;
     this.removeFromIndex(existing);
-    return this.items.delete(id);
+    const deleted = this.items.delete(id);
+    if (deleted) this.onWrite();
+    return deleted;
   }
 
   all(): T[] {
@@ -201,6 +208,7 @@ export class Collection<T extends Entity> {
       indexMap.clear();
     }
     this.autoId = 1;
+    this.onWrite();
   }
 
   /**
@@ -220,6 +228,7 @@ export class Collection<T extends Entity> {
       this.items.delete(id);
       removed += 1;
     }
+    if (removed > 0) this.onWrite();
     return removed;
   }
 
@@ -244,6 +253,13 @@ export class Collection<T extends Entity> {
 export class Store {
   private collections = new Map<string, Collection<any>>();
   private _data = new Map<string, unknown>();
+  private writeCount = 0;
+  private trackedContainers = new WeakSet<object>();
+
+  /** Counts every write: collection writes, `setData`, resets, restores, and changes to tracked Maps and Sets. */
+  get writes(): number {
+    return this.writeCount;
+  }
 
   collection<T extends Entity>(name: string, indexFields: (keyof T)[] = []): Collection<T> {
     const existing = this.collections.get(name);
@@ -258,7 +274,9 @@ export class Store {
       }
       return existing as Collection<T>;
     }
-    const col = new Collection<T>(indexFields);
+    const col = new Collection<T>(indexFields, () => {
+      this.writeCount++;
+    });
     this.collections.set(name, col);
     return col;
   }
@@ -268,7 +286,34 @@ export class Store {
   }
 
   setData<V>(key: string, value: V): void {
+    if (!this._data.has(key) || this._data.get(key) !== value) this.writeCount++;
     this._data.set(key, value);
+    this.track(value);
+  }
+
+  /** Counts changes to a Map or Set as store writes; other values are returned untouched. */
+  track<T>(container: T): T {
+    if (!(container instanceof Map || container instanceof Set) || this.trackedContainers.has(container)) {
+      return container;
+    }
+    this.trackedContainers.add(container);
+    const changes: Record<string, (...args: unknown[]) => boolean> = {
+      set: (key, value) => !container.has(key) || (container as Map<unknown, unknown>).get(key) !== value,
+      add: (value) => !container.has(value),
+      delete: (key) => container.has(key),
+      clear: () => container.size > 0,
+    };
+    const methods = container as unknown as Record<string, (...args: unknown[]) => unknown>;
+    for (const name of container instanceof Map ? ["set", "delete", "clear"] : ["add", "delete", "clear"]) {
+      const original = methods[name];
+      Object.defineProperty(container, name, {
+        value: (...args: unknown[]) => {
+          if (changes[name](...args)) this.writeCount++;
+          return original.apply(container, args);
+        },
+      });
+    }
+    return container;
   }
 
   reset(): void {
@@ -276,6 +321,7 @@ export class Store {
       collection.clear();
     }
     this._data.clear();
+    this.writeCount++;
   }
 
   snapshot(): StoreSnapshot {
@@ -304,7 +350,10 @@ export class Store {
     }
     this._data.clear();
     for (const [key, value] of Object.entries(snap.data)) {
-      this._data.set(key, deserializeValue(value));
+      const restored = deserializeValue(value);
+      this._data.set(key, restored);
+      this.track(restored);
     }
+    this.writeCount++;
   }
 }

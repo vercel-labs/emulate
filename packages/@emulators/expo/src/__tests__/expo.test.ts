@@ -221,6 +221,41 @@ describe("Expo push send", () => {
     expect((await receipts(server, [])).status).toBe(401);
   });
 
+  it("refuses a bare or padded access token and accepts the exact Bearer credential", async () => {
+    const server = setup({ accessToken: "secret-token" });
+    const bare = await send(server, { to: ALICE }, { Authorization: "secret-token" });
+    expect(bare.status).toBe(401);
+    expect(((await bare.json()) as { errors: Array<{ code: string }> }).errors[0].code).toBe("UNAUTHORIZED");
+
+    const bareReceipts = await server.app.request(`${base}/--/api/v2/push/getReceipts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "secret-token" },
+      body: JSON.stringify({ ids: [] }),
+    });
+    expect(bareReceipts.status).toBe(401);
+    expect(sentMessages(server.store)).toHaveLength(0);
+
+    const padded = await send(server, { to: ALICE }, { Authorization: `Bearer secret-token\u00a0` });
+    expect(padded.status).toBe(401);
+    expect(((await padded.json()) as { errors: Array<{ code: string }> }).errors[0].code).toBe("UNAUTHORIZED");
+
+    const paddedReceipts = await server.app.request(`${base}/--/api/v2/push/getReceipts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer secret-token\u00a0` },
+      body: JSON.stringify({ ids: [] }),
+    });
+    expect(paddedReceipts.status).toBe(401);
+    expect(((await paddedReceipts.json()) as { errors: Array<{ code: string }> }).errors[0].code).toBe("UNAUTHORIZED");
+
+    const extra = await send(server, { to: ALICE }, { Authorization: "Bearer secret-token stale" });
+    expect(extra.status).toBe(401);
+    expect(sentMessages(server.store)).toHaveLength(0);
+
+    const bearer = await send(server, { to: ALICE }, { Authorization: "Bearer secret-token" });
+    expect(bearer.status).toBe(200);
+    expect(sentMessages(server.store)).toHaveLength(1);
+  });
+
   it("answers an Expo shaped body for an unknown route", async () => {
     const server = setup();
     const response = await server.app.request(`${base}/--/api/v2/push/nope`, { method: "POST" });
@@ -308,6 +343,43 @@ describe("Expo push failure rules", () => {
     const data = await receiptsOf(await receipts(server, [hit.id as string, miss.id as string]));
     expect(data[hit.id as string]).toMatchObject({ status: "error", message: "sender mismatch" });
     expect(data[miss.id as string]).toEqual({ status: "ok" });
+  });
+
+  it("matches data by value, not by JSON key order", async () => {
+    const server = setup({
+      failures: [{ match: { data: { meta: { a: 1, b: 2 } } }, fail: { at: "ticket", error: "MessageRateExceeded" } }],
+    });
+    const [reordered, different] = await ticketsOf(
+      await send(server, [
+        { to: ALICE, data: { meta: { b: 2, a: 1 } } },
+        { to: ALICE, data: { meta: { b: 2, a: 3 } } },
+      ]),
+    );
+
+    expect(reordered).toMatchObject({ status: "error", details: { error: "MessageRateExceeded" } });
+    expect(different).toMatchObject({ status: "ok" });
+  });
+
+  it("matches nested data across key order and keeps arrays order sensitive", async () => {
+    const server = setup({
+      failures: [
+        {
+          match: { data: { meta: { list: [{ x: 1, y: 2 }], flag: true } } },
+          fail: { at: "ticket", error: "MessageRateExceeded" },
+        },
+      ],
+    });
+    const [reordered, shorterList, differentFlag] = await ticketsOf(
+      await send(server, [
+        { to: ALICE, data: { meta: { flag: true, list: [{ y: 2, x: 1 }] } } },
+        { to: ALICE, data: { meta: { flag: true, list: [{ x: 1 }, { y: 2 }] } } },
+        { to: ALICE, data: { meta: { flag: false, list: [{ y: 2, x: 1 }] } } },
+      ]),
+    );
+
+    expect(reordered).toMatchObject({ status: "error", details: { error: "MessageRateExceeded" } });
+    expect(shorterList).toMatchObject({ status: "ok" });
+    expect(differentFlag).toMatchObject({ status: "ok" });
   });
 
   it("fails the whole request with a request-level error and records no messages", async () => {
@@ -538,6 +610,192 @@ describe("Expo push assertions and control routes", () => {
     const html = await (await server.app.request(`${base}/inbox`)).text();
     expect(html).toContain("Haircut &lt;b&gt;today&lt;/b&gt;");
     expect(html).toContain("1 notification sent");
+  });
+});
+
+describe("Expo origin checks", () => {
+  const EVIL = "https://evil.example";
+
+  interface Route {
+    method: string;
+    path: string;
+    body?: unknown;
+    /** Status for a caller the service answers. */
+    ok: number;
+  }
+
+  const routes: Route[] = [
+    { method: "GET", path: "/inbox", ok: 200 },
+    { method: "GET", path: "/_expo/messages", ok: 200 },
+    { method: "GET", path: "/_expo/requests", ok: 200 },
+    { method: "GET", path: "/_expo/rules", ok: 200 },
+    { method: "PUT", path: "/_expo/rules", body: { failures: [] }, ok: 200 },
+    { method: "POST", path: "/_expo/devices", body: { token: ALICE }, ok: 201 },
+    { method: "POST", path: "/_expo/reset", ok: 200 },
+    { method: "OPTIONS", path: "/_expo/messages", ok: 204 },
+    { method: "POST", path: "/--/api/v2/push/send", body: { to: ALICE }, ok: 200 },
+    { method: "POST", path: "/--/api/v2/push/getReceipts", body: { ids: [] }, ok: 200 },
+  ];
+
+  function call(server: Server, route: Route, origin?: string, host?: string): Promise<Response> {
+    return server.app.request(`${base}${route.path}`, {
+      method: route.method,
+      headers: {
+        ...(route.body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(origin === undefined ? {} : { Origin: origin }),
+        ...(host === undefined ? {} : { Host: host }),
+      },
+      body: route.body === undefined ? undefined : JSON.stringify(route.body),
+    });
+  }
+
+  it.each(routes)("refuses $method $path from another site, preflight included", async (route) => {
+    const server = setup();
+    await send(server, { to: ALICE, title: "kept" });
+    const response = await call(server, route, EVIL);
+
+    expect(response.status).toBe(403);
+    expect(response.headers.get("access-control-allow-origin")).toBeNull();
+    expect(await response.text()).not.toContain("kept");
+    expect(sentMessages(server.store)).toHaveLength(1);
+  });
+
+  it.each(routes)("answers $method $path for a caller that is not a browser page", async (route) => {
+    const server = setup();
+    const response = await call(server, route);
+
+    expect(response.status).toBe(route.ok);
+    expect(response.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  it.each([`${base}`, "http://127.0.0.1:4000", "http://[::1]:4000"])(
+    "answers every route for the emulator's own page at %s",
+    async (origin) => {
+      for (const route of routes) {
+        const server = setup();
+        const response = await call(server, route, origin);
+
+        expect(response.status).toBe(route.ok);
+        expect(response.headers.get("access-control-allow-origin")).toBe(origin);
+        expect(response.headers.get("vary")).toContain("Origin");
+      }
+    },
+  );
+
+  it.each(routes)("answers $method $path for a page on another local port", async (route) => {
+    const server = setup();
+    const origin = "http://localhost:8081";
+    const response = await call(server, route, origin);
+    const control = route.path.startsWith("/_expo");
+
+    expect(response.status).toBe(control ? 403 : route.ok);
+    expect(response.headers.get("access-control-allow-origin")).toBe(control ? null : origin);
+  });
+
+  it.each(routes)("never answers $method $path with a wildcard allowed origin", async (route) => {
+    for (const origin of [EVIL, "http://localhost:8081", base, undefined]) {
+      const server = setup();
+      const response = await call(server, route, origin);
+      expect(response.headers.get("access-control-allow-origin")).not.toBe("*");
+    }
+  });
+
+  it("refuses a preflight from another site and allows one from its own page", async () => {
+    const server = setup();
+    const preflight = (origin: string) =>
+      server.app.request(`${base}/_expo/messages`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: origin,
+          "Access-Control-Request-Method": "GET",
+          "Access-Control-Request-Headers": "content-type",
+        },
+      });
+
+    const foreign = await preflight(EVIL);
+    expect(foreign.status).toBe(403);
+    expect(foreign.headers.get("access-control-allow-origin")).toBeNull();
+
+    const own = await preflight(base);
+    expect(own.status).toBe(204);
+    expect(own.headers.get("access-control-allow-origin")).toBe(base);
+    expect(own.headers.get("access-control-allow-methods")).toContain("GET");
+    expect(own.headers.get("access-control-allow-headers")).toBe("content-type");
+  });
+
+  it("refuses a page that reaches the emulator under another host name", async () => {
+    const server = setup();
+    const response = await call(
+      server,
+      { method: "GET", path: "/_expo/messages", ok: 200 },
+      "http://evil.example:4000",
+      "evil.example:4000",
+    );
+
+    expect(response.status).toBe(403);
+    expect(response.headers.get("access-control-allow-origin")).toBeNull();
+  });
+
+  it("judges the host of a caller that is not a browser page", async () => {
+    const server = setup();
+    for (const host of ["localhost:4000", "127.0.0.1:4000", "[::1]:4000", "192.168.1.20:4000"]) {
+      const response = await server.app.request(`${base}/_expo/messages`, { headers: { Host: host } });
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("access-control-allow-origin")).toBeNull();
+    }
+  });
+
+  it("refuses a caller without an Origin header that reaches the emulator under another host name", async () => {
+    const server = setup();
+    await send(server, { to: ALICE, title: "kept" });
+    const response = await server.app.request(`${base}/inbox`, { headers: { Host: "evil.example:4015" } });
+
+    expect(response.status).toBe(403);
+    expect(response.headers.get("access-control-allow-origin")).toBeNull();
+    expect(await response.text()).not.toContain("kept");
+  });
+
+  it("answers a page served from the configured base URL", async () => {
+    const configured = "https://expo.test.example";
+    const server = createServer(expoPlugin, { baseUrl: configured });
+    const response = await server.app.request(`${base}/_expo/messages`, { headers: { Origin: configured } });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("access-control-allow-origin")).toBe(configured);
+  });
+
+  it("does not trust a base URL the runtime derived from a request", async () => {
+    const derived = createServer(expoPlugin, { baseUrl: "http://evil.example:4015", baseUrlDerived: true });
+    for (const origin of [undefined, "http://evil.example:4015"]) {
+      const response = await derived.app.request(`${base}/inbox`, {
+        headers: { Host: "evil.example:4015", ...(origin === undefined ? {} : { Origin: origin }) },
+      });
+
+      expect(response.status).toBe(403);
+      expect(response.headers.get("access-control-allow-origin")).toBeNull();
+    }
+  });
+
+  it("trusts an explicitly configured base URL", async () => {
+    const explicit = createServer(expoPlugin, { baseUrl: "http://evil.example:4015", baseUrlDerived: false });
+
+    const direct = await explicit.app.request(`${base}/inbox`, { headers: { Host: "evil.example:4015" } });
+    expect(direct.status).toBe(200);
+
+    const own = await explicit.app.request(`${base}/inbox`, {
+      headers: { Host: "evil.example:4015", Origin: "http://evil.example:4015" },
+    });
+    expect(own.status).toBe(200);
+    expect(own.headers.get("access-control-allow-origin")).toBe("http://evil.example:4015");
+  });
+
+  it("refuses an opaque origin", async () => {
+    const server = setup();
+    const response = await call(server, { method: "GET", path: "/inbox", ok: 200 }, "null");
+
+    expect(response.status).toBe(403);
+    expect(response.headers.get("access-control-allow-origin")).toBeNull();
   });
 });
 
