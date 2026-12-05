@@ -236,9 +236,19 @@ describe("SSH signing keys", () => {
     expect((await strict.request(`/user/ssh_signing_keys/${id}`, "GET", undefined, "read-token")).status).toBe(200);
     // write:ssh_signing_key includes read access.
     expect((await strict.request("/user/ssh_signing_keys", "GET", undefined, "write-token")).status).toBe(200);
-    expect((await strict.request(`/user/ssh_signing_keys/${id}`, "DELETE", undefined, "read-token")).status).toBe(403);
+    expect((await strict.request(`/user/ssh_signing_keys/${id}`, "GET", undefined, "write-token")).status).toBe(200);
 
-    // admin:ssh_signing_key covers reads and writes.
+    // Deletion requires admin:ssh_signing_key; read and write scopes are not enough.
+    expect((await strict.request(`/user/ssh_signing_keys/${id}`, "DELETE", undefined, "read-token")).status).toBe(403);
+    const writeDelete = await strict.request(`/user/ssh_signing_keys/${id}`, "DELETE", undefined, "write-token");
+    expect(writeDelete.status).toBe(403);
+    const writeDeleteMessage = ((await writeDelete.json()) as { message: string }).message;
+    expect(writeDeleteMessage).toContain("'admin:ssh_signing_key'");
+    expect(writeDeleteMessage).not.toContain("'write:ssh_signing_key'");
+    // The rejected deletes left the key in place.
+    expect((await strict.request(`/user/ssh_signing_keys/${id}`, "GET", undefined, "read-token")).status).toBe(200);
+
+    // admin:ssh_signing_key covers reads, writes and deletion.
     expect((await strict.request(`/user/ssh_signing_keys/${id}`, "GET", undefined, "admin-token")).status).toBe(200);
     expect((await strict.request(`/user/ssh_signing_keys/${id}`, "DELETE", undefined, "admin-token")).status).toBe(204);
 

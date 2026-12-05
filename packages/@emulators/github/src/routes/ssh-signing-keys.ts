@@ -10,6 +10,16 @@ const MAX_BODY_BYTES = 32 * 1024;
 
 const READ_SCOPES = ["admin:ssh_signing_key", "write:ssh_signing_key", "read:ssh_signing_key"];
 const WRITE_SCOPES = ["admin:ssh_signing_key", "write:ssh_signing_key"];
+/** Deletion is admin-only: GitHub's REST spec does not accept `write:ssh_signing_key` there. */
+const DELETE_SCOPES = ["admin:ssh_signing_key"];
+
+type SshSigningKeyAccess = "read" | "write" | "delete";
+
+const ACCESS_SCOPES: Record<SshSigningKeyAccess, readonly string[]> = {
+  read: READ_SCOPES,
+  write: WRITE_SCOPES,
+  delete: DELETE_SCOPES,
+};
 
 function authenticatedUser(gh: GitHubStore, authUser: AuthUser | undefined) {
   if (authUser?.installation) {
@@ -74,10 +84,11 @@ export function sshSigningKeysRoutes({ app, store }: RouteContext): void {
   const gh = getGitHubStore(store);
 
   // SSH signing key scopes follow GitHub's classic OAuth scopes: `write:ssh_signing_key` includes read access and
-  // `admin:ssh_signing_key` includes both. Permissive mode keeps accepting tokens without these scopes.
-  function requireSshSigningKeyScope(c: Context<AppEnv>, access: "read" | "write"): void {
+  // `admin:ssh_signing_key` includes both. Deletion is admin-only, matching the REST spec. Permissive mode keeps
+  // accepting tokens without these scopes.
+  function requireSshSigningKeyScope(c: Context<AppEnv>, access: SshSigningKeyAccess): void {
     if (store.getData<boolean>("github.strict_scopes") !== true) return;
-    const allowed = access === "read" ? READ_SCOPES : WRITE_SCOPES;
+    const allowed = ACCESS_SCOPES[access];
     const granted = c.get("authScopes") ?? [];
     if (allowed.some((scope) => granted.includes(scope))) return;
     throw new ApiError(
@@ -155,7 +166,7 @@ export function sshSigningKeysRoutes({ app, store }: RouteContext): void {
 
   app.delete("/user/ssh_signing_keys/:ssh_signing_key_id", (c) => {
     const user = authenticatedUser(gh, c.get("authUser"));
-    requireSshSigningKeyScope(c, "write");
+    requireSshSigningKeyScope(c, "delete");
     const key = gh.sshSigningKeys.get(Number(c.req.param("ssh_signing_key_id")));
     if (!key || key.user_id !== user.id) {
       throw notFoundResponse();

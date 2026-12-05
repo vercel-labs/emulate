@@ -260,15 +260,17 @@ curl -X POST http://localhost:4001/user/ssh_signing_keys \
   -H "Content-Type: application/json" \
   -d '{"key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@example.com", "title": "Laptop"}'
 
-# Get or delete an owned SSH signing key
+# Get an owned SSH signing key
 curl http://localhost:4001/user/ssh_signing_keys/1 -H "Authorization: Bearer $TOKEN"
+
+# Delete an owned SSH signing key (requires admin:ssh_signing_key when github.strict_scopes is true)
 curl -X DELETE http://localhost:4001/user/ssh_signing_keys/1 -H "Authorization: Bearer $TOKEN"
 
 # List a user's public SSH signing keys
 curl http://localhost:4001/users/octocat/ssh_signing_keys
 ```
 
-SSH signing keys accept Ed25519, RSA and NIST ECDSA public keys, with pagination, duplicate detection and ownership checks. Uploads are limited to 32 KiB. SSH authentication keys, certificates and hardware security-key formats are not simulated. With `github.strict_scopes: true`, reads require `read:ssh_signing_key` and writes require `write:ssh_signing_key` or `admin:ssh_signing_key`; `write:ssh_signing_key` also grants read access.
+SSH signing keys accept Ed25519, RSA and NIST ECDSA public keys, with pagination, duplicate detection and ownership checks. Uploads are limited to 32 KiB. SSH authentication keys, certificates and hardware security-key formats are not simulated. With `github.strict_scopes: true`, reads require `read:ssh_signing_key`, uploads require `write:ssh_signing_key` or `admin:ssh_signing_key`, and deletion requires `admin:ssh_signing_key`; `write:ssh_signing_key` also grants read access.
 
 ### Repositories
 
