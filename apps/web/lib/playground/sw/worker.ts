@@ -77,6 +77,7 @@ const DATABASE = "emulate-playground";
 const STORE = "state";
 const BUILD = process.env.NEXT_PUBLIC_PLAYGROUND_BUILD ?? "";
 const runtimes = new Map<string, Runtime>();
+const resets = new Map<string, Promise<void>>();
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -140,12 +141,30 @@ function runtimeFor(name: string): Runtime {
   return runtime;
 }
 
+/**
+ * Waits until any reset in flight for one emulator finishes, so a request never builds a runtime from state that is
+ * being deleted.
+ */
+async function waitForReset(name: string): Promise<void> {
+  while (resets.has(name)) await resets.get(name);
+}
+
 /** Drops one emulator and its saved state, so its next request starts from fresh seed data. */
 async function reset(name: string): Promise<Response> {
-  const runtime = runtimes.get(name);
-  runtimes.delete(name);
-  await runtime?.close();
-  await withStore("readwrite", (store) => store.delete(name));
+  const previous = resets.get(name);
+  const pending = (async () => {
+    await previous;
+    const runtime = runtimes.get(name);
+    runtimes.delete(name);
+    await runtime?.close();
+    await withStore("readwrite", (store) => store.delete(name));
+  })();
+  resets.set(name, pending);
+  try {
+    await pending;
+  } finally {
+    if (resets.get(name) === pending) resets.delete(name);
+  }
   return new Response(null, { status: 204 });
 }
 
@@ -204,6 +223,7 @@ async function answer(request: Request, url: URL): Promise<Response> {
     headers,
     body: hasBody ? await request.arrayBuffer() : undefined,
   });
+  await waitForReset(name);
   const response = await runtimeFor(name).handle(plain, segments, EMULATOR_MOUNT);
   return raw ? describeRedirect(response) : response;
 }
