@@ -61,9 +61,14 @@ function expectFramingHeaders(response: Response): void {
   expect(response.headers.get("x-frame-options")).toBe("DENY");
 }
 
-function resolveMountedEndpoint(pathname: string, part: string): string {
-  const base = new URL(pathname.endsWith("/") ? pathname : `${pathname}/`, mountedOrigin);
-  return new URL(part, base).toString();
+function resolveMountedEndpoint(href: string, part: string): string {
+  const base = new URL(href);
+  base.search = "";
+  base.hash = "";
+  if (!base.pathname.endsWith("/")) base.pathname += "/";
+  const target = new URL(part, base);
+  if (target.origin !== base.origin) throw new Error("Refused off-origin request.");
+  return target.toString();
 }
 
 describe("webauthn inspector", () => {
@@ -148,6 +153,9 @@ describe("webauthn inspector", () => {
     expect(start).toBeGreaterThanOrEqual(0);
     const end = html.indexOf("</script>", start);
     const script = html.slice(start, end === -1 ? undefined : end);
+    expect(script).toContain("new URL(location.href)");
+    expect(script).toContain("target.origin !== location.origin");
+    expect(script).not.toContain("location.pathname");
     expect(script).toContain("register/options");
     expect(script).toContain("authenticate/options");
     expect(script).not.toMatch(/["'`]\/register\/options/);
@@ -195,9 +203,15 @@ describe("webauthn inspector", () => {
         expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0);
       }
 
-      for (const pathname of ["/api/webauthn", "/api/webauthn/"]) {
-        expect(resolveMountedEndpoint(pathname, "register/options")).toBe(`${mountedUrl}/register/options`);
+      for (const href of [`${mountedOrigin}/api/webauthn`, `${mountedOrigin}/api/webauthn/`]) {
+        expect(resolveMountedEndpoint(href, "register/options")).toBe(`${mountedUrl}/register/options`);
       }
+      expect(resolveMountedEndpoint(`${baseUrl}//attacker.example?tab=try`, "authenticate/verify")).toBe(
+        `${baseUrl}//attacker.example/authenticate/verify`,
+      );
+      expect(() => resolveMountedEndpoint(`${baseUrl}/?tab=try`, "https://attacker.example/verify")).toThrow(
+        "Refused off-origin request.",
+      );
 
       const json = { "content-type": "application/json" };
       const optionsResponse = await mountedFetch("/register/options", "", {

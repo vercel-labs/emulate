@@ -179,7 +179,13 @@ await page.goto("http://localhost:4015/?tab=try");
 
 `transport: "internal"` presents a platform authenticator, so registering and signing in on the page complete with no prompt while automatic presence simulation stays on. Remove the authenticator with `WebAuthn.removeVirtualAuthenticator` when the test ends.
 
-This exercises Chromium's own WebAuthn implementation and CDP layer. It does not exercise native macOS, iOS, Windows, or Android biometric prompts, so keep one manual run with a real authenticator when the page changes.
+Other browser automation tools use the same virtual authenticator protocols:
+
+- **agent-browser:** launch or connect with `--cdp <port>` (for example `agent-browser --args "--remote-debugging-port=9222" open http://localhost:4015/?tab=try`), send `WebAuthn.enable` and `WebAuthn.addVirtualAuthenticator` to the page's CDP WebSocket from `http://127.0.0.1:9222/json`, then drive the page with `agent-browser fill` and `agent-browser click`.
+- **Puppeteer:** call `await page.createCDPSession()` and send the same `WebAuthn.enable` and `WebAuthn.addVirtualAuthenticator` commands.
+- **Selenium and WebDriver:** use the W3C WebAuthn WebDriver extension (`driver.addVirtualAuthenticator(options)` and `driver.removeVirtualAuthenticator()`), which works across Chromium, Firefox, and Safari WebDriver without CDP.
+
+This exercises the browser's WebAuthn implementation and virtual authenticator layer. It does not exercise native macOS, iOS, Windows, or Android biometric prompts, so keep one manual run with a real authenticator when the page changes.
 
 ## Errors
 
