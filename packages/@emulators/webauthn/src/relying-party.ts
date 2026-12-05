@@ -421,18 +421,63 @@ function counterAdvances(stored: number, next: number): boolean {
   return (stored === 0 && next === 0) || next > stored;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+}
+
+function parseHostHeader(hostHeader: string): string | null {
+  if (hostHeader.length === 0 || /[\s/?#@\\]/.test(hostHeader)) {
+    return null;
+  }
+  try {
+    return new URL(`http://${hostHeader}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 /** Returns the relying party operations backed by the given store. */
 export function relyingParty(store: Store, baseUrl: string) {
-  const assertAllowedOrigin = (originHeader: string | undefined): void => {
-    if (originHeader === undefined) {
-      return;
+  const baseHost = parseHttpUrl(baseUrl, "base URL").hostname.toLowerCase();
+
+  const isTrustedHost = (hostname: string): boolean => {
+    if (isLoopbackHost(hostname) || hostname === baseHost) {
+      return true;
     }
-    const rpId = readRpId(store, baseUrl);
-    if (!isAllowedOrigin(originHeader, rpId)) {
-      throw new WebAuthnError(
-        "origin_not_allowed",
-        `Origin "${originHeader}" is not allowed for relying party "${rpId}".`,
-      );
+    try {
+      const rpId = readRpId(store, baseUrl);
+      return hostname === rpId || hostname.endsWith(`.${rpId}`);
+    } catch {
+      return false;
+    }
+  };
+
+  const assertAllowedRequest = (request: Request): void => {
+    let urlHost: string;
+    try {
+      urlHost = new URL(request.url).hostname.toLowerCase();
+    } catch {
+      throw new WebAuthnError("origin_not_allowed", "Request URL host is not allowed for this relying party.");
+    }
+    if (!isTrustedHost(urlHost)) {
+      throw new WebAuthnError("origin_not_allowed", `Host "${urlHost}" is not allowed for this relying party.`);
+    }
+    const hostHeader = request.headers.get("host");
+    if (hostHeader !== null) {
+      const headerHost = parseHostHeader(hostHeader);
+      if (headerHost === null || !isTrustedHost(headerHost)) {
+        throw new WebAuthnError("origin_not_allowed", `Host "${hostHeader}" is not allowed for this relying party.`);
+      }
+    }
+    const originHeader = request.headers.get("origin");
+    if (originHeader !== null) {
+      const rpId = readRpId(store, baseUrl);
+      if (!isAllowedOrigin(originHeader, rpId)) {
+        throw new WebAuthnError(
+          "origin_not_allowed",
+          `Origin "${originHeader}" is not allowed for relying party "${rpId}".`,
+        );
+      }
     }
   };
 
@@ -732,6 +777,6 @@ export function relyingParty(store: Store, baseUrl: string) {
       }
       credentials.delete(record.id);
     },
-    assertAllowedOrigin,
+    assertAllowedRequest,
   };
 }
