@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { createServer, Store, type Entity, type StoreSnapshot } from "@emulators/core";
+import {
+  createAdapterRuntime,
+  createServer,
+  Store,
+  type Entity,
+  type PersistenceAdapter,
+  type StoreSnapshot,
+} from "@emulators/core";
 import type {
   AuthenticationResponseJSON,
   PublicKeyCredentialCreationOptionsJSON,
