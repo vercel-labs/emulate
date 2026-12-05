@@ -79,7 +79,7 @@ expo:
 
 `devices` is optional. A device row matters only for `registered: false` and for `project`.
 
-When `accessToken` is set, the push and receipt routes require the explicit `Authorization: Bearer <token>` header. The `/_expo/*` control routes and `/inbox` are local control and UI routes and do not ask for it.
+When `accessToken` is set, the push and receipt routes require the `Authorization: Bearer <token>` header, matched exactly: a bare token without the scheme, or a credential with anything after it, is refused with `401 UNAUTHORIZED`. The `/_expo/*` control routes and `/inbox` are local control and UI routes and do not ask for it.
 
 ### Failure rules
 
@@ -115,7 +115,7 @@ Over HTTP, for tests that run the emulator as a process:
 - `POST /_expo/devices` with `{ "token", "registered", "project", "platform" }` adds or updates a device
 - `POST /_expo/reset` restores the seeded devices and rules and clears the record
 
-Control routes refuse requests that carry another site's `Origin`.
+Control routes refuse requests that carry another site's `Origin`. Every request is judged first by the address it was sent to: a request addressed to a host name that is neither loopback, an IP literal, nor the configured base URL is refused with `403`, with or without an `Origin` header, because a browser omits `Origin` on a same-origin read. A base URL the emulator derived from an incoming request is not a trusted host, so pass `--base-url` when clients reach the service under another name.
 
 Programmatic helpers: `setDeviceRegistered(store, token, registered)`, `addFailure(store, rule)`, `resetExpo(store)`.
 

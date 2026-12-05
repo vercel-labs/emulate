@@ -127,7 +127,7 @@ Over HTTP, for tests that run the emulator as a process:
 - `POST /_expo/devices` with `{ "token", "registered", "project", "platform" }` adds or updates a device
 - `POST /_expo/reset` restores the seeded devices and rules and clears the record
 
-Control routes refuse requests that carry another site's `Origin`.
+Browser origin checks cover every route, preflight included. A page served from another site gets `403` and no `Access-Control-Allow-Origin` header. Every request is judged first by the address it was sent to: a request addressed to a host name that is neither loopback, an IP literal, nor the configured base URL is refused with `403`, with or without an `Origin` header, because a browser omits `Origin` on a same-origin read and a rebound page would otherwise read the response. Callers without an `Origin` header (your app, a test process, `curl`) are answered without CORS headers, and a page on this machine is answered with its own origin rather than a wildcard. `/_expo/*` control routes answer only the address the emulator was reached on, so a page on another local port cannot reset or reprogram it, while `/inbox` and the push routes also answer such a page. A base URL the emulator derived from an incoming request is not a trusted host, so pass `--base-url` when clients reach the service under another name.
 
 Programmatic helpers: `setDeviceRegistered(store, token, registered)`, `addFailure(store, rule)`, `resetExpo(store)`.
 
