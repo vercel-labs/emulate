@@ -415,3 +415,6 @@ expo:
       fail:
         at: receipt
         error: DeviceNotRegistered
+
+webauthn:
+  rp_id: localhost

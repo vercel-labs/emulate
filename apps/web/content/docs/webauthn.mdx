@@ -1,0 +1,168 @@
+---
+title: "WebAuthn"
+---
+
+A standalone reference relying party for WebAuthn. It issues registration and authentication options, verifies attestation and assertion responses, and stores passkeys in memory. Credential payloads use the W3C WebAuthn JSON shapes, with real signature verification and single-use challenges.
+
+It is a relying party, not an identity provider: it issues no tokens, cookies, or sessions, and it does not manage user accounts. An application keeps its own session and calls the emulator to check that a passkey belongs to the user.
+
+```bash
+npx emulate start --service webauthn --port 4015
+```
+
+Examples on this page use port 4015, the port WebAuthn gets when all services start. A sole WebAuthn service without `--port` starts on 4000. Use `http://localhost:<port>` and never `127.0.0.1`: W3C WebAuthn requires a domain relying party ID, and the emulator rejects IP literals for `rp_id`.
+
+## Routes
+
+| Method   | Path                     | Body                                          | Response                                   |
+| -------- | ------------------------ | --------------------------------------------- | ------------------------------------------ |
+| `POST`   | `/register/options`      | `{ "username": "ada" }`                       | `PublicKeyCredentialCreationOptionsJSON`   |
+| `POST`   | `/register/verify`       | `RegistrationResponseJSON`                    | `Passkey`                                  |
+| `POST`   | `/authenticate/options`  | `{ "username": "ada" }` or `{}`               | `PublicKeyCredentialRequestOptionsJSON`    |
+| `POST`   | `/authenticate/verify`   | `AuthenticationResponseJSON`                  | `Passkey`                                  |
+| `GET`    | `/credentials`           | none                                          | `{ "credentials": Passkey[] }`             |
+| `DELETE` | `/credentials/:id`       | none                                          | `204`                                      |
+
+Verify routes take the credential JSON that a browser or virtual authenticator produced, and passkey routes return the passkey itself. A username scopes authentication to that user's passkeys; `{}` requests a discoverable credential for usernameless sign-in.
+
+```bash
+curl -s -X POST http://localhost:4015/register/options \
+  -H 'content-type: application/json' \
+  -d '{"username":"ada"}'
+```
+
+## Register a passkey
+
+Registration is two calls: options, then verify. The client produces the response, and the emulator verifies it before storing the passkey.
+
+```typescript
+import { createVirtualAuthenticator } from "@emulators/webauthn";
+
+const emulator = "http://localhost:4015";
+const authenticator = createVirtualAuthenticator("http://localhost:3000");
+
+const post = (path: string, body: unknown) =>
+  fetch(`${emulator}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  }).then((response) => response.json());
+
+const options = await post("/register/options", { username: "ada" });
+const registration = await authenticator.create(options);
+const passkey = await post("/register/verify", registration);
+```
+
+The origin passed to the authenticator is the application's origin, not the emulator's. The emulator validates it against `rp_id`, so an app on `http://localhost:3000` verifies against the emulator on `http://localhost:4015`.
+
+## Sign in
+
+Authentication mirrors registration: options, then verify.
+
+```typescript
+const options = await post("/authenticate/options", { username: "ada" });
+const assertion = await authenticator.get(options);
+const passkey = await post("/authenticate/verify", assertion);
+```
+
+Without a username, the authenticator picks the first credential it holds for the relying party. Pass a credential ID as the second argument to `get` to choose a specific one.
+
+## Map the passkey into app state
+
+Both verify routes return the same `Passkey` shape:
+
+| Field          | Description                                                                      |
+| -------------- | -------------------------------------------------------------------------------- |
+| `id`           | Base64url credential ID.                                                          |
+| `username`     | User the passkey was registered for.                                              |
+| `transports`   | Transports reported at registration, such as `internal` or `usb`.                 |
+| `device_type`  | Credential device type reported by the authenticator: `singleDevice` or `multiDevice`. |
+| `backed_up`    | Whether the credential is backed up, as with a synced passkey.                    |
+| `sign_count`   | Signature counter after the last verification.                                    |
+| `created_at`   | ISO timestamp of registration.                                                    |
+| `last_used_at` | ISO timestamp of the last successful sign-in, or `null` before the first one.     |
+
+An application stores the passkey next to its own user record, then uses that record on later sign-ins:
+
+```typescript
+import type { Passkey } from "@emulators/webauthn";
+
+function toAccountState(passkey: Passkey) {
+  return {
+    username: passkey.username,
+    credentialId: passkey.id,
+    transports: passkey.transports,
+    label: passkey.backed_up ? "Synced passkey" : "Device-bound passkey",
+    deviceType: passkey.device_type,
+    signCount: passkey.sign_count,
+    createdAt: passkey.created_at,
+    lastUsedAt: passkey.last_used_at,
+  };
+}
+
+const session = toAccountState(passkey);
+```
+
+In a browser, the frontend makes the same calls: it fetches options, converts them with the browser's WebAuthn API through a helper such as `@simplewebauthn/browser`, then posts the JSON response to the verify route. A test suite swaps the browser for `createVirtualAuthenticator`.
+
+## Seed config
+
+```yaml
+webauthn:
+  rp_id: localhost
+```
+
+`rp_id` sets the relying party ID. It defaults to the hostname of the advertised `baseUrl`, usually `localhost`, and rejects IP literals such as `127.0.0.1`. The block also accepts the usual `port` and `baseUrl` overrides, and any other key fails startup with its path. Set `rp_id` to the application's domain when the app and the emulator share one.
+
+In a project config with a `services:` map, the seed goes under `services.<name>.seed`. See [Configuration](/docs/configuration) for the file format.
+
+## Origins and relying party IDs
+
+An origin is accepted when it uses `https:`, or `http://localhost` with any `*.localhost` subdomain, and its hostname equals `rp_id` or is a subdomain of it. The check is structural, so ports do not matter: an app on `http://localhost:3000` works against the emulator on `http://localhost:4015` with no configuration. Cross-origin responses are rejected.
+
+A page served from `127.0.0.1` cannot register a passkey for `localhost`, or the reverse, because W3C WebAuthn keys credentials to a domain relying party ID.
+
+## Virtual authenticator
+
+`createVirtualAuthenticator(origin, kind = "passkey")` is exported from `@emulators/webauthn` and produces real registration and assertion responses with no browser or hardware key:
+
+| Kind                  | Attachment       | Transports | Signature counter             |
+| --------------------- | ---------------- | ---------- | ----------------------------- |
+| `"passkey"` (default) | `platform`       | `internal` | Always `0`                    |
+| `"security-key"`      | `cross-platform` | `usb`      | Increments on every assertion |
+
+Use `"passkey"` for Touch ID, Face ID, Android biometrics, and synced passkeys. Use `"security-key"` for a USB hardware key and to exercise signature counter checks.
+
+- `create(options)` registers a credential from `PublicKeyCredentialCreationOptionsJSON` and returns a `RegistrationResponseJSON`.
+- `get(options, credentialId?)` asserts a held credential from `PublicKeyCredentialRequestOptionsJSON` and returns an `AuthenticationResponseJSON`.
+
+Private keys stay inside the authenticator instance; only public keys and signatures reach the emulator. `create` throws `InvalidStateError` for an excluded credential that is already registered, and `NotSupportedError` when the request does not offer ES256 (`-7`). `get` throws `NotAllowedError` when no held credential matches the relying party and `allowCredentials` filter.
+
+```bash
+npm install @emulators/webauthn
+```
+
+## Errors
+
+Every error uses one envelope:
+
+```json
+{ "error": { "code": "<code_name>", "message": "<message>" } }
+```
+
+| Code                   | When                                                                                          |
+| ---------------------- | --------------------------------------------------------------------------------------------- |
+| `invalid_request`      | The body is missing a field or is not a valid WebAuthn JSON payload.                           |
+| `challenge_not_found`  | Verification arrives without a pending challenge, or the challenge expired or was already used. |
+| `origin_not_allowed`   | The origin is not `https:` or a `localhost` origin, does not belong to `rp_id`, or the response is cross-origin. |
+| `rp_id_mismatch`       | The authenticator data was signed for a different relying party ID.                            |
+| `credential_not_found` | No stored passkey matches the user or the request.                                             |
+| `verification_failed`  | The signature, challenge, user handle, or signature counter does not verify.                   |
+
+Challenges expire after five minutes and are single use. After a failed verification, request fresh options before retrying.
+
+## Limits
+
+- One relying party per instance, set by `rp_id`.
+- Credentials live in memory. Reset restores the seed, which contains no passkeys.
+- The virtual authenticator signs with ES256. The emulator verifies ES256 and RS256 credentials.
