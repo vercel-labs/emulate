@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { Collection, Store, type Entity } from "../store.js";
+import { Collection, Store, type Entity, type StoreSnapshot } from "../store.js";
 
 interface User extends Entity {
   name: string;
@@ -224,6 +224,35 @@ describe("Store", () => {
 
     store.reset();
     expect(store.getData("session")).toBeUndefined();
+  });
+});
+
+describe("Store generation", () => {
+  it("starts at zero, increments on reset and restore, and stays out of snapshots", () => {
+    const store = new Store();
+    expect(store.generation).toBe(0);
+
+    store.reset();
+    expect(store.generation).toBe(1);
+
+    const snapshot = store.snapshot();
+    store.restore(snapshot);
+    expect(store.generation).toBe(2);
+
+    expect(Object.keys(snapshot)).not.toContain("generation");
+    expect("generation" in store.snapshot()).toBe(false);
+  });
+
+  it("increments even when restore throws after it starts mutating", () => {
+    const store = new Store();
+    store.collection<User>("users");
+    const malformed = {
+      collections: { users: { items: undefined, autoId: 1, indexFields: [] } },
+      data: {},
+    } as unknown as StoreSnapshot;
+
+    expect(() => store.restore(malformed)).toThrow();
+    expect(store.generation).toBe(1);
   });
 });
 
