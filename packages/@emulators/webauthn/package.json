@@ -39,7 +39,6 @@
     "prepack": "node ../../../scripts/prepare-package.mjs"
   },
   "dependencies": {
-    "@emulators/core": "workspace:*",
     "@simplewebauthn/server": "14.1.0"
   },
   "devDependencies": {

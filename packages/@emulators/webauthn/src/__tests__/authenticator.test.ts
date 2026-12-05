@@ -1,3 +1,4 @@
+import { createHash, createPublicKey, verify } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   generateAuthenticationOptions,
@@ -6,6 +7,7 @@ import {
   verifyRegistrationResponse,
   type WebAuthnCredential,
 } from "@simplewebauthn/server";
+import { decodeAttestationObject } from "@simplewebauthn/server/helpers";
 import { createVirtualAuthenticator, type VirtualAuthenticator } from "../index.js";
 
 const origin = "https://example.com";
@@ -124,9 +126,52 @@ describe("createVirtualAuthenticator", () => {
     expect(second.response.userHandle).toBe(Buffer.from("bob@example.com").toString("base64url"));
 
     await expect(authenticator.get(options, "unknown")).rejects.toMatchObject({ name: "NotAllowedError" });
+    await expect(authenticator.get(options, "")).rejects.toMatchObject({ name: "NotAllowedError" });
   });
 
-  it("reports registration errors for excluded or unsupported credentials", async () => {
+  it("replaces an existing discoverable credential for the same rpId and userHandle", async () => {
+    const authenticator = createVirtualAuthenticator(origin);
+    const first = await register(authenticator, "ada@example.com");
+    const second = await register(authenticator, "ada@example.com");
+
+    expect(second.response.id).not.toBe(first.response.id);
+
+    const options = await generateAuthenticationOptions({ rpID });
+    const assertion = await authenticator.get(options);
+    expect(assertion.id).toBe(second.response.id);
+    await expect(authenticator.get(options, first.response.id)).rejects.toMatchObject({ name: "NotAllowedError" });
+  });
+
+  it("emits matching registration authenticatorData and SPKI publicKey bytes", async () => {
+    const authenticator = createVirtualAuthenticator(origin);
+    const { response, registrationInfo } = await register(authenticator);
+    const decoded = decodeAttestationObject(Buffer.from(response.response.attestationObject, "base64url"));
+
+    expect(response.response.publicKeyAlgorithm).toBe(-7);
+    expect(response.response.authenticatorData).toBe(Buffer.from(decoded.get("authData")).toString("base64url"));
+
+    const assertion = await authenticator.get(await authenticationOptions(registrationInfo.credential));
+    const authData = Buffer.from(assertion.response.authenticatorData, "base64url");
+    const clientDataHash = createHash("sha256")
+      .update(Buffer.from(assertion.response.clientDataJSON, "base64url"))
+      .digest();
+    const spkiKey = createPublicKey({
+      key: Buffer.from(response.response.publicKey!, "base64url"),
+      format: "der",
+      type: "spki",
+    });
+
+    expect(
+      verify(
+        "sha256",
+        Buffer.concat([authData, clientDataHash]),
+        spkiKey,
+        Buffer.from(assertion.response.signature, "base64url"),
+      ),
+    ).toBe(true);
+  });
+
+  it("reports registration errors for excluded, unsupported, mismatched, or invalid inputs", async () => {
     const authenticator = createVirtualAuthenticator(origin);
     const { options, response } = await register(authenticator);
 
@@ -138,9 +183,46 @@ describe("createVirtualAuthenticator", () => {
       authenticator.create({ ...options, pubKeyCredParams: [{ alg: -8, type: "public-key" }] }),
     ).rejects.toMatchObject({ name: "NotSupportedError" });
 
-    await expect(authenticator.create({ ...options, pubKeyCredParams: [] })).rejects.toMatchObject({
-      name: "NotSupportedError",
+    await expect(
+      authenticator.create({
+        ...options,
+        pubKeyCredParams: [{ alg: -7, type: "other" as unknown as "public-key" }],
+      }),
+    ).rejects.toMatchObject({ name: "NotSupportedError" });
+
+    await expect(authenticator.create({ ...options, pubKeyCredParams: undefined as unknown as [] })).rejects.toThrow(
+      TypeError,
+    );
+
+    const defaultAlgoRegistration = await authenticator.create({ ...options, pubKeyCredParams: [] });
+    const verifiedDefault = await verifyRegistrationResponse({
+      response: defaultAlgoRegistration,
+      expectedChallenge: options.challenge,
+      expectedOrigin: origin,
+      expectedRPID: rpID,
     });
+    expect(verifiedDefault.verified).toBe(true);
+
+    await expect(
+      authenticator.create({
+        ...options,
+        authenticatorSelection: { authenticatorAttachment: "cross-platform" },
+      }),
+    ).rejects.toMatchObject({ name: "NotAllowedError" });
+
+    await expect(
+      authenticator.create({
+        ...options,
+        user: { ...options.user, id: Buffer.alloc(65, 1).toString("base64url") },
+      }),
+    ).rejects.toThrow(TypeError);
+
+    await expect(
+      authenticator.create({
+        ...options,
+        user: { ...options.user, id: "" },
+      }),
+    ).rejects.toThrow(TypeError);
   });
 
   it("reports NotAllowedError when no credential matches the request", async () => {
