@@ -857,4 +857,80 @@ describe("webauthn relying party", () => {
     expect(allowedDelete.status).toBe(204);
     expect(await credentialsOf(app)).toHaveLength(0);
   });
+
+  it("enforces the relying party origin policy on registration and authentication POST routes", async () => {
+    const { app } = createApp();
+    const foreignHeaders = { "content-type": "application/json", origin: "https://evil.example" };
+    const allowedHeaders = { "content-type": "application/json", origin: "http://localhost:3000" };
+
+    const foreignRegOptions = await app.request(`${baseUrl}/register/options`, {
+      method: "POST",
+      headers: foreignHeaders,
+      body: JSON.stringify({ username: "alice" }),
+    });
+    expect(foreignRegOptions.status).toBe(400);
+    expect((await errorOf(foreignRegOptions)).code).toBe("origin_not_allowed");
+
+    const options = await registrationOptions(app, "alice");
+    const forgedRegistration = buildRegistrationVector({
+      challenge: options.challenge,
+      rpId,
+      origin: baseUrl,
+      username: "alice",
+    });
+    const foreignRegVerify = await app.request(`${baseUrl}/register/verify`, {
+      method: "POST",
+      headers: foreignHeaders,
+      body: JSON.stringify(forgedRegistration.response),
+    });
+    expect(foreignRegVerify.status).toBe(400);
+    expect((await errorOf(foreignRegVerify)).code).toBe("origin_not_allowed");
+    expect(await credentialsOf(app)).toHaveLength(0);
+
+    const allowedRegOptions = await app.request(`${baseUrl}/register/options`, {
+      method: "POST",
+      headers: allowedHeaders,
+      body: JSON.stringify({ username: "alice" }),
+    });
+    expect(allowedRegOptions.status).toBe(200);
+    const allowedOptions = (await allowedRegOptions.json()) as { challenge: string };
+    const validRegistration = buildRegistrationVector({
+      challenge: allowedOptions.challenge,
+      rpId,
+      origin: "http://localhost:3000",
+      username: "alice",
+    });
+    const allowedRegVerify = await app.request(`${baseUrl}/register/verify`, {
+      method: "POST",
+      headers: allowedHeaders,
+      body: JSON.stringify(validRegistration.response),
+    });
+    expect(allowedRegVerify.status).toBe(200);
+    expect(await credentialsOf(app)).toHaveLength(1);
+
+    const foreignAuthOptions = await app.request(`${baseUrl}/authenticate/options`, {
+      method: "POST",
+      headers: foreignHeaders,
+      body: JSON.stringify({ username: "alice" }),
+    });
+    expect(foreignAuthOptions.status).toBe(400);
+    expect((await errorOf(foreignAuthOptions)).code).toBe("origin_not_allowed");
+
+    const authOptions = await authenticationOptions(app, "alice");
+    const assertion = buildAssertionVector({
+      challenge: authOptions.challenge,
+      rpId,
+      origin: baseUrl,
+      username: "alice",
+      keyPair: validRegistration.keyPair,
+      credentialId: validRegistration.credentialId,
+    });
+    const foreignAuthVerify = await app.request(`${baseUrl}/authenticate/verify`, {
+      method: "POST",
+      headers: foreignHeaders,
+      body: JSON.stringify(assertion),
+    });
+    expect(foreignAuthVerify.status).toBe(400);
+    expect((await errorOf(foreignAuthVerify)).code).toBe("origin_not_allowed");
+  });
 });
