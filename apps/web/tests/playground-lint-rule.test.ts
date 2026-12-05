@@ -90,8 +90,14 @@ function buildFixture({ wired }: { wired: boolean }) {
   });
 }
 
+interface OxlintDiagnostic {
+  code?: string;
+  filename?: string;
+  message?: string;
+}
+
 function runOxlint(root: string, files: string[] = LINTED_FILES) {
-  const result = spawnSync(OXLINT_BIN, ["--config", path.join(root, ".oxlintrc.json"), ...files], {
+  const result = spawnSync(OXLINT_BIN, ["--format", "json", "--config", path.join(root, ".oxlintrc.json"), ...files], {
     cwd: root,
     encoding: "utf8",
   });
@@ -99,10 +105,12 @@ function runOxlint(root: string, files: string[] = LINTED_FILES) {
 }
 
 function ruleDiagnostics(output: string) {
-  return output
-    .split("\n")
-    .filter((line) => line.includes("emulate(service-in-playground)"))
-    .map((line) => line.replace(/^\s+/, ""));
+  const start = output.indexOf("{");
+  if (start === -1) return [];
+  const parsed = JSON.parse(output.slice(start)) as { diagnostics?: OxlintDiagnostic[] };
+  return (parsed.diagnostics ?? [])
+    .filter((diagnostic) => diagnostic.code === "emulate(service-in-playground)")
+    .map((diagnostic) => `${diagnostic.filename ?? ""}: ${diagnostic.message ?? ""}`);
 }
 
 function diagnosticsFor(output: string, file: string) {
