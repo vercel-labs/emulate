@@ -1,9 +1,22 @@
+import { checkStorefrontFieldAccess } from "../../auth/storefront.js";
 import { formatGid } from "../../domain/ids.js";
-import type { ComputedFilter } from "../../domain/search.js";
+import type { ComputedFilter, MetafieldFilterAccess } from "../../domain/search.js";
 import { getRuntimeSettings, getShopifyStore } from "../../store/collections.js";
 import type { ShopifyMedia, ShopifyMetafield } from "../../store/entities.js";
 import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import { tagMedia, type StorefrontContext } from "../context.js";
+
+/**
+ * Metafield filters read the same metafields the Product and ProductVariant fields expose, so they
+ * reuse that field-level access decision instead of letting search/collection results bypass a
+ * tokenless `strict_tokens` restriction.
+ */
+export function metafieldFilterAccess(ctx: StorefrontContext): MetafieldFilterAccess {
+  return {
+    product: checkStorefrontFieldAccess(ctx.auth, ctx.store, "Product.metafields") === null,
+    variant: checkStorefrontFieldAccess(ctx.auth, ctx.store, "ProductVariant.metafields") === null,
+  };
+}
 
 export function resolveStoreUrl(baseUrl: string, pathOrUrl: string): string {
   if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;

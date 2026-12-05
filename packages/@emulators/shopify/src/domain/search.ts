@@ -1,5 +1,5 @@
 import type { Store } from "@emulators/core";
-import { getShopifyStore, recordCoverageHit } from "../store/collections.js";
+import { getShopifyStore } from "../store/collections.js";
 import type { ShopifyArticle, ShopifyCollection, ShopifyPage, ShopifyProduct } from "../store/entities.js";
 import {
   getCollectionsForProduct,
@@ -9,6 +9,8 @@ import {
   getVisibleStorefrontProducts,
   isProductAvailableForSale,
 } from "./catalog.js";
+import { getStorefrontMetafield } from "./content.js";
+import { formatGid } from "./ids.js";
 import { currencyMinorDigits, parseDecimalToMinorUnits } from "./money.js";
 import { getShop, resolveVariantPricingSet, type LocaleContext, type ResolvedVariantPrice } from "./shop.js";
 
@@ -421,12 +423,41 @@ function resolveProductsPricingSet(
   return resolveVariantPricingSet(allVariants, locale, shop.currency);
 }
 
+/**
+ * Which metafields the current request may read. Storefront fields gate metafield reads through
+ * `checkStorefrontFieldAccess`, so filter predicates must use the same decision instead of letting
+ * search or collection results reveal values the request cannot read directly.
+ */
+export interface MetafieldFilterAccess {
+  product: boolean;
+  variant: boolean;
+}
+
+const ALLOW_ALL_METAFIELDS: MetafieldFilterAccess = { product: true, variant: true };
+
+/**
+ * Compares a metafield filter against the storefront-visible metafield stored on an owner.
+ * Only public metafields match, mirroring `metafield(namespace:, key:)`, and the comparison is
+ * case-insensitive and trimmed like the other string filters (vendor, type, tag).
+ */
+function metafieldMatches(
+  store: Store,
+  ownerGid: string,
+  ownerType: string,
+  filter: { namespace: string; key: string; value: string },
+): boolean {
+  const metafield = getStorefrontMetafield(store, ownerGid, ownerType, filter.namespace, filter.key);
+  if (!metafield) return false;
+  return metafield.value.trim().toLowerCase() === filter.value.trim().toLowerCase();
+}
+
 function matchesFilterGroup(
   store: Store,
   product: ShopifyProduct,
   filter: ProductFilterInput,
   groupKey: string,
   pricingSet: { currency: string; prices: Map<number, ResolvedVariantPrice> },
+  metafieldAccess: MetafieldFilterAccess,
 ): boolean {
   switch (groupKey) {
     case "available":
@@ -478,16 +509,23 @@ function matchesFilterGroup(
     );
   }
   if (groupKey.startsWith("productMetafield:")) {
-    recordCoverageHit(store, "ProductFilter.productMetafield", "unknown_filter");
-    return true;
+    if (!metafieldAccess.product) return false;
+    const want = filter.productMetafield!;
+    return metafieldMatches(store, formatGid("Product", product.id), "PRODUCT", want);
   }
   if (groupKey.startsWith("variantMetafield:")) {
-    recordCoverageHit(store, "ProductFilter.variantMetafield", "unknown_filter");
-    return true;
+    if (!metafieldAccess.variant) return false;
+    const want = filter.variantMetafield!;
+    return getProductVariants(store, product.id).some((v) =>
+      metafieldMatches(store, formatGid("ProductVariant", v.id), "PRODUCTVARIANT", want),
+    );
   }
   if (groupKey.startsWith("taxonomyMetafield:")) {
-    recordCoverageHit(store, "ProductFilter.taxonomyMetafield", "unknown_filter");
-    return true;
+    if (!metafieldAccess.product) return false;
+    // Taxonomy attributes (`shopify.color-pattern`, ...) are standard product metafields, so two
+    // products in the same taxonomy category can carry different values.
+    const want = filter.taxonomyMetafield!;
+    return metafieldMatches(store, formatGid("Product", product.id), "PRODUCT", want);
   }
   return true;
 }
@@ -502,6 +540,7 @@ export function applyProductFilters(
   products: readonly ShopifyProduct[],
   filters: readonly ProductFilterInput[] | null | undefined,
   locale: LocaleContext,
+  metafieldAccess: MetafieldFilterAccess = ALLOW_ALL_METAFIELDS,
 ): ShopifyProduct[] {
   if (!filters || filters.length === 0) return [...products];
 
@@ -521,7 +560,7 @@ export function applyProductFilters(
 
   return products.filter((product) => {
     for (const [key, group] of groups) {
-      if (!group.some((f) => matchesFilterGroup(store, product, f, key, pricingSet))) {
+      if (!group.some((f) => matchesFilterGroup(store, product, f, key, pricingSet, metafieldAccess))) {
         return false;
       }
     }
@@ -777,6 +816,33 @@ export type SearchItem =
   | { kind: "Page"; entity: ShopifyPage }
   | { kind: "Article"; entity: ShopifyArticle };
 
+/**
+ * Applies the `unavailableProducts` modes. Shopify defaults the argument to `LAST`, so omitting it
+ * still demotes sold-out products below available ones. Order is preserved inside each bucket.
+ */
+function applyUnavailableProductsMode(
+  store: Store,
+  products: readonly ShopifyProduct[],
+  mode: string | null | undefined,
+): ShopifyProduct[] {
+  switch (mode ?? "LAST") {
+    case "HIDE":
+      return products.filter((p) => isProductAvailableForSale(store, p.id));
+    case "LAST": {
+      const available: ShopifyProduct[] = [];
+      const unavailable: ShopifyProduct[] = [];
+      for (const product of products) {
+        (isProductAvailableForSale(store, product.id) ? available : unavailable).push(product);
+      }
+      return [...available, ...unavailable];
+    }
+    case "SHOW":
+    default:
+      // SHOW and any unknown value keep the incoming order.
+      return [...products];
+  }
+}
+
 export function runSearch(
   store: Store,
   args: {
@@ -789,11 +855,15 @@ export function runSearch(
     unavailableProducts?: string | null;
   },
   locale: LocaleContext,
+  metafieldAccess: MetafieldFilterAccess = ALLOW_ALL_METAFIELDS,
 ): { items: SearchItem[]; productFilters: ComputedFilter[] } {
   const ss = getShopifyStore(store);
   const wantedTypes = new Set(args.types !== undefined && args.types !== null ? args.types : ["PRODUCT"]);
   const prefixLastWord = args.prefix === "LAST";
   const items: SearchItem[] = [];
+  // Shopify's LAST default places unavailable products after every other matching result, so those
+  // are held back and appended after pages and articles.
+  const demotedProducts: SearchItem[] = [];
   let facets: ComputedFilter[] = [];
 
   if (wantedTypes.has("PRODUCT")) {
@@ -801,21 +871,19 @@ export function runSearch(
       mode: "search",
       prefixLastWord,
     });
-    if (args.unavailableProducts === "HIDE") {
+    const unavailableMode = args.unavailableProducts ?? "LAST";
+    if (unavailableMode === "HIDE") {
       matched = matched.filter((p) => isProductAvailableForSale(store, p.id));
     }
     facets = computeProductFacets(store, matched, locale);
-    const filtered = applyProductFilters(store, matched, args.productFilters, locale);
+    const filtered = applyProductFilters(store, matched, args.productFilters, locale, metafieldAccess);
     const sorted = sortProducts(store, filtered, args.sortKey ?? "RELEVANCE", args.reverse, locale);
-    if (args.unavailableProducts === "LAST") {
-      sorted.sort((a, b) => {
-        const av = isProductAvailableForSale(store, a.id) ? 0 : 1;
-        const bv = isProductAvailableForSale(store, b.id) ? 0 : 1;
-        return av - bv;
-      });
-    }
-    for (const p of sorted) {
-      items.push({ kind: "Product", entity: p });
+    for (const p of applyUnavailableProductsMode(store, sorted, unavailableMode)) {
+      if (unavailableMode === "LAST" && !isProductAvailableForSale(store, p.id)) {
+        demotedProducts.push({ kind: "Product", entity: p });
+      } else {
+        items.push({ kind: "Product", entity: p });
+      }
     }
   }
 
@@ -835,6 +903,8 @@ export function runSearch(
       .sort((a, b) => a.id - b.id);
     for (const a of articles) items.push({ kind: "Article", entity: a });
   }
+
+  items.push(...demotedProducts);
 
   return { items, productFilters: facets };
 }
@@ -872,16 +942,9 @@ export function runPredictiveSearch(
       })
     : [];
 
-  // Match search() semantics: HIDE drops unavailable products and LAST keeps relevance order while
-  // demoting unavailable products. Both are applied before the limit so the result set stays full.
-  let productResults = matchedProducts;
-  if (args.unavailableProducts === "HIDE") {
-    productResults = matchedProducts.filter((p) => isProductAvailableForSale(store, p.id));
-  } else if (args.unavailableProducts === "LAST") {
-    productResults = [...matchedProducts].sort(
-      (a, b) => Number(!isProductAvailableForSale(store, a.id)) - Number(!isProductAvailableForSale(store, b.id)),
-    );
-  }
+  // Match search() semantics, including the LAST default: omitting unavailableProducts demotes
+  // sold-out products while HIDE drops them. Both run before the limit so the result set stays full.
+  const productResults = applyUnavailableProductsMode(store, matchedProducts, args.unavailableProducts);
 
   const products = types.has("PRODUCT") ? productResults.slice(0, limit) : [];
 

@@ -339,13 +339,27 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       const page = getSitemapPage(ctx.store, src.type, args.page);
       return {
         hasNextPage: page.hasNextPage,
-        items: page.items.map((item) => ({
-          __kind: "SitemapResource" as const,
-          handle: item.handle,
-          title: item.title,
-          updatedAt: item.updatedAt,
-          image: null,
-        })),
+        // METAOBJECT entries must satisfy the SitemapResourceMetaobject inline fragment, so they
+        // resolve with their own typename and expose the metaobject type and online store handle.
+        items: page.items.map((item) =>
+          item.type
+            ? {
+                __kind: "SitemapResourceMetaobject" as const,
+                handle: item.handle,
+                title: item.title,
+                updatedAt: item.updatedAt,
+                type: item.type,
+                onlineStoreUrlHandle: item.onlineStoreUrlHandle ?? null,
+                image: null,
+              }
+            : {
+                __kind: "SitemapResource" as const,
+                handle: item.handle,
+                title: item.title,
+                updatedAt: item.updatedAt,
+                image: null,
+              },
+        ),
       };
     },
   },

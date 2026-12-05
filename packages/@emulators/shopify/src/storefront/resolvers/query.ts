@@ -37,7 +37,7 @@ import {
   tagVariant,
   type StorefrontContext,
 } from "../context.js";
-import { formatFilter } from "./shared.js";
+import { formatFilter, metafieldFilterAccess } from "./shared.js";
 
 function lookupNodeByGid(ctx: StorefrontContext, gid: string): unknown {
   const parsed = parseGid(gid);
@@ -502,7 +502,12 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
           extensions: { code: "ACCESS_DENIED" },
         });
       }
-      const { items, productFilters } = runSearch(ctx.store, { ...args, types: allowedTypes }, ctx.locale);
+      const { items, productFilters } = runSearch(
+        ctx.store,
+        { ...args, types: allowedTypes },
+        ctx.locale,
+        metafieldFilterAccess(ctx),
+      );
       const tagged = items.map((item) => {
         if (item.kind === "Product") return tagProduct(item.entity);
         if (item.kind === "Page") return tagPage(item.entity);

@@ -1,7 +1,10 @@
 import { createServer } from "@emulators/core";
 import { describe, expect, it } from "vitest";
+import { setMetafield } from "../domain/content.js";
+import { formatGid } from "../domain/ids.js";
 import { convertShopMinorUnits } from "../domain/shop.js";
 import { seedFromConfig, shopifyPlugin } from "../index.js";
+import { getShopifyStore } from "../store/collections.js";
 
 function setup(seed?: Parameters<typeof seedFromConfig>[2]) {
   const server = createServer(shopifyPlugin, { baseUrl: "http://localhost:4015" });
@@ -853,5 +856,359 @@ describe("review thread regressions", () => {
     const color = options.find((o) => o.name === "Color")!;
     expect(color.optionValues.find((v) => v.name === "Red")!.firstSelectableVariant.sku).toBe("RED-S");
     expect(color.optionValues.find((v) => v.name === "Blue")!.firstSelectableVariant.sku).toBe("BLUE-S");
+  });
+
+  it("warns when a buyer identity country switch makes an applied fixed discount inapplicable", async () => {
+    const { app } = setup({
+      shop: { name: "Berlin Store", currency: "USD" },
+      markets: [
+        { handle: "us", name: "United States", countries: ["US"], currency: "USD", languages: ["EN"], primary: true },
+        { handle: "de", name: "Germany", countries: ["DE"], currency: "EUR", languages: ["EN"] },
+      ],
+      products: [
+        {
+          title: "Euro Tee",
+          handle: "euro-tee",
+          price: "30.00",
+          variants: [{ price: "30.00", price_overrides: { de: { price: "28.50" } } }],
+        },
+      ],
+      discounts: [{ code: "F5", kind: "FIXED_AMOUNT" as const, value: "5.00" }],
+    });
+    const teeId = await firstVariant(app, "euro-tee");
+
+    const created = await gql(
+      app,
+      `mutation ($id: ID!) @inContext(country: US) {
+        cartCreate(input: { lines: [{ merchandiseId: $id, quantity: 1 }], discountCodes: ["F5"], buyerIdentity: { countryCode: US } }) {
+          cart {
+            id
+            cost { subtotalAmount { amount currencyCode } totalAmount { amount currencyCode } }
+            discountCodes { code applicable }
+          }
+          userErrors { code message }
+          warnings { code message }
+        }
+      }`,
+      { variables: { id: teeId } },
+    );
+    expect(created.json.errors).toBeUndefined();
+    const createdPayload = created.json.data.cartCreate;
+    expect(createdPayload.userErrors).toEqual([]);
+    expect(createdPayload.cart.cost.subtotalAmount).toEqual({ amount: "30.0", currencyCode: "USD" });
+    expect(createdPayload.cart.discountCodes).toEqual([{ code: "F5", applicable: true }]);
+    expect(createdPayload.warnings).toEqual([]);
+
+    const switched = await gql(
+      app,
+      `mutation ($cartId: ID!) {
+        cartBuyerIdentityUpdate(cartId: $cartId, buyerIdentity: { countryCode: DE }) {
+          cart {
+            cost { totalAmount { amount currencyCode } }
+            discountCodes { code applicable }
+            discountAllocations { ... on CartCodeDiscountAllocation { code } }
+          }
+          userErrors { code message }
+          warnings { code message }
+        }
+      }`,
+      { variables: { cartId: createdPayload.cart.id } },
+    );
+    expect(switched.json.errors).toBeUndefined();
+    const payload = switched.json.data.cartBuyerIdentityUpdate;
+    expect(payload.userErrors).toEqual([]);
+    expect(payload.cart.cost.totalAmount).toEqual({ amount: "28.5", currencyCode: "EUR" });
+    expect(payload.cart.discountCodes).toEqual([{ code: "F5", applicable: false }]);
+    expect(payload.cart.discountAllocations).toEqual([]);
+    // The shop has no USD -> EUR rate, so the fixed 5.00 cart-level discount cannot be converted.
+    expect(payload.warnings).toEqual([
+      { code: "DISCOUNT_CODE_NOT_HONOURED", message: "Discount code 'F5' is not applicable to this cart." },
+    ]);
+  });
+
+  it("demotes sold-out products by default in search and predictiveSearch", async () => {
+    const { app } = setup({
+      products: [
+        // Lower id, so catalog order ranks the sold-out product first.
+        { title: "Shirt Sold Out", handle: "shirt-sold-out", price: "10.00", inventory_quantity: 0 },
+        { title: "Shirt In Stock", handle: "shirt-in-stock", price: "10.00" },
+      ],
+      pages: [{ title: "Shirt Page", handle: "shirt-page", body: "Shirt care" }],
+      blogs: [
+        {
+          title: "Shirt Blog",
+          handle: "shirt-blog",
+          articles: [{ title: "Shirt Article", handle: "shirt-article", content: "Shirt guide" }],
+        },
+      ],
+    });
+
+    const searchHandles = async (args: string) => {
+      const r = await gql(
+        app,
+        `{ search(query: "shirt", first: 10, types: [PRODUCT]${args}) {
+          nodes { ... on Product { handle } }
+        } }`,
+      );
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.search.nodes.map((n: any) => n.handle);
+    };
+    expect(await searchHandles("")).toEqual(["shirt-in-stock", "shirt-sold-out"]);
+    expect(await searchHandles(", unavailableProducts: LAST")).toEqual(["shirt-in-stock", "shirt-sold-out"]);
+    expect(await searchHandles(", unavailableProducts: SHOW")).toEqual(["shirt-sold-out", "shirt-in-stock"]);
+    expect(await searchHandles(", unavailableProducts: HIDE")).toEqual(["shirt-in-stock"]);
+
+    const predictiveHandles = async (args: string) => {
+      const r = await gql(app, `{ predictiveSearch(query: "shirt", types: [PRODUCT]${args}) { products { handle } } }`);
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.predictiveSearch.products.map((p: any) => p.handle);
+    };
+    expect(await predictiveHandles("")).toEqual(["shirt-in-stock", "shirt-sold-out"]);
+    expect(await predictiveHandles(", unavailableProducts: LAST")).toEqual(["shirt-in-stock", "shirt-sold-out"]);
+    expect(await predictiveHandles(", unavailableProducts: SHOW")).toEqual(["shirt-sold-out", "shirt-in-stock"]);
+    expect(await predictiveHandles(", unavailableProducts: HIDE")).toEqual(["shirt-in-stock"]);
+
+    // LAST holds sold-out products until after every other matching result, including pages and
+    // articles, while SHOW keeps the per-kind catalog order.
+    const mixed = async (args: string) => {
+      const r = await gql(
+        app,
+        `{ search(query: "shirt", first: 20, types: [PRODUCT, PAGE, ARTICLE]${args}) {
+          nodes {
+            __typename
+            ... on Product { handle }
+            ... on Page { handle }
+            ... on Article { handle }
+          }
+        } }`,
+      );
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.search.nodes.map((n: any) => `${n.__typename}:${n.handle}`);
+    };
+    expect(await mixed("")).toEqual([
+      "Product:shirt-in-stock",
+      "Page:shirt-page",
+      "Article:shirt-article",
+      "Product:shirt-sold-out",
+    ]);
+    expect(await mixed(", unavailableProducts: SHOW")).toEqual([
+      "Product:shirt-sold-out",
+      "Product:shirt-in-stock",
+      "Page:shirt-page",
+      "Article:shirt-article",
+    ]);
+    expect(await mixed(", unavailableProducts: HIDE")).toEqual([
+      "Product:shirt-in-stock",
+      "Page:shirt-page",
+      "Article:shirt-article",
+    ]);
+  });
+
+  it("matches product, variant, and taxonomy metafield filters by namespace, key, and value", async () => {
+    // Both products share one taxonomy category, so a taxonomy filter can only tell them apart
+    // through the standard taxonomy attributes stored on each product.
+    const category = {
+      id: "gid://shopify/TaxonomyCategory/aa-1-13-13",
+      name: "T-Shirts",
+      ancestors: [{ id: "gid://shopify/TaxonomyCategory/aa", name: "Apparel & Accessories" }],
+    };
+    const server = setup({
+      products: [
+        {
+          title: "Red Tee",
+          handle: "red-tee",
+          price: "20.00",
+          category,
+          metafields: [
+            { namespace: "custom", key: "color", value: "red" },
+            { namespace: "shopify", key: "color-pattern", value: "red" },
+          ],
+        },
+        {
+          title: "Blue Tee",
+          handle: "blue-tee",
+          price: "20.00",
+          category,
+          metafields: [
+            { namespace: "custom", key: "color", value: "blue" },
+            { namespace: "shopify", key: "color-pattern", value: "blue" },
+          ],
+        },
+      ],
+    });
+    const ss = getShopifyStore(server.store);
+    for (const handle of ["red-tee", "blue-tee"]) {
+      const product = ss.products.findOneBy("handle", handle)!;
+      const value = handle === "red-tee" ? "red" : "blue";
+      for (const variant of ss.variants.findBy("product_id", product.id)) {
+        setMetafield(server.store, {
+          owner_gid: formatGid("ProductVariant", variant.id),
+          owner_type: "PRODUCTVARIANT",
+          namespace: "custom",
+          key: "color",
+          type: "single_line_text_field",
+          value,
+        });
+      }
+    }
+
+    const filterHandles = async (filter: Record<string, unknown>) => {
+      const r = await gql(
+        server.app,
+        `query ($filters: [ProductFilter!]) {
+          search(query: "", first: 10, types: [PRODUCT], productFilters: $filters) {
+            nodes { ... on Product { handle } }
+          }
+        }`,
+        { variables: { filters: [filter] } },
+      );
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.search.nodes.map((n: any) => n.handle);
+    };
+
+    const blue = { namespace: "custom", key: "color", value: "blue" };
+    expect(await filterHandles({ productMetafield: blue })).toEqual(["blue-tee"]);
+    expect(await filterHandles({ variantMetafield: blue })).toEqual(["blue-tee"]);
+    const taxonomyBlue = { namespace: "shopify", key: "color-pattern", value: "blue" };
+    expect(await filterHandles({ taxonomyMetafield: taxonomyBlue })).toEqual(["blue-tee"]);
+    // Same category, different taxonomy attribute value.
+    expect(await filterHandles({ taxonomyMetafield: { ...taxonomyBlue, value: "red" } })).toEqual(["red-tee"]);
+    // A value no owner carries matches nothing instead of falling through to true.
+    expect(await filterHandles({ productMetafield: { ...blue, value: "green" } })).toEqual([]);
+    expect(await filterHandles({ variantMetafield: { ...blue, value: "green" } })).toEqual([]);
+    expect(await filterHandles({ taxonomyMetafield: { ...taxonomyBlue, value: "green" } })).toEqual([]);
+  });
+
+  it("resolves sitemap metaobject entries as SitemapResourceMetaobject", async () => {
+    const { app } = setup({
+      products: [{ title: "Sitemap Tee", handle: "sitemap-tee", price: "20.00" }],
+      metaobject_definitions: [
+        // Renderable defaults on, so seeds that predate the capability keep publishing entries.
+        { type: "faq", name: "FAQ", field_keys: ["question"], online_store_url_handle: "faqs" },
+        // Definitions can still opt out of the sitemap explicitly.
+        { type: "internal", name: "Internal", field_keys: ["note"], renderable: false },
+      ],
+      metaobjects: [
+        { type: "faq", handle: "shipping-faq", fields: { question: "How fast do you ship?" } },
+        { type: "faq", handle: "returns-faq", fields: { question: "How do returns work?" } },
+        { type: "internal", handle: "internal-note", fields: { note: "private" } },
+        // No definition is seeded for this type, so it relies on the implicit definition.
+        { type: "press", handle: "press-release", fields: { title: "Launch" } },
+      ],
+    });
+
+    const r = await gql(
+      app,
+      `{ sitemap(type: METAOBJECT) {
+        pagesCount { count }
+        resources(page: 1) {
+          items {
+            __typename
+            handle
+            updatedAt
+            ... on SitemapResourceMetaobject { type onlineStoreUrlHandle }
+          }
+        }
+      } }`,
+    );
+    expect(r.json.errors).toBeUndefined();
+    const items = r.json.data.sitemap.resources.items as Array<Record<string, unknown>>;
+    expect(items.map((item) => item.handle)).toEqual(["shipping-faq", "returns-faq", "press-release"]);
+
+    const faqItems = items.filter((item) => item.type === "faq");
+    expect(faqItems).toHaveLength(2);
+    for (const item of faqItems) {
+      expect(item).toMatchObject({
+        __typename: "SitemapResourceMetaobject",
+        // The definition's Online Store urlHandle, not the entry's own handle.
+        onlineStoreUrlHandle: "faqs",
+      });
+      expect(item.onlineStoreUrlHandle).not.toBe(item.handle);
+    }
+
+    // A metaobject seeded without an explicit definition still resolves with a null url handle.
+    const autoDefined = items.find((item) => item.handle === "press-release")!;
+    expect(autoDefined).toMatchObject({
+      __typename: "SitemapResourceMetaobject",
+      type: "press",
+      onlineStoreUrlHandle: null,
+    });
+
+    // Explicitly non-renderable definitions stay out of the sitemap.
+    expect(items.some((item) => item.handle === "internal-note")).toBe(false);
+
+    const products = await gql(
+      app,
+      `{ sitemap(type: PRODUCT) {
+        resources(page: 1) {
+          items { __typename handle ... on SitemapResourceMetaobject { type } }
+        }
+      } }`,
+    );
+    expect(products.json.errors).toBeUndefined();
+    const productItems = products.json.data.sitemap.resources.items as Array<Record<string, unknown>>;
+    expect(productItems).toHaveLength(1);
+    expect(productItems[0]).toMatchObject({ __typename: "SitemapResource", handle: "sitemap-tee" });
+    expect(productItems[0]!.type).toBeUndefined();
+  });
+
+  it("applies the metafield field-level access check to metafield filters", async () => {
+    const { app } = setup({
+      strict_tokens: true,
+      products: [
+        {
+          title: "Gated Tee",
+          handle: "gated-tee",
+          price: "20.00",
+          metafields: [{ namespace: "custom", key: "color", value: "blue" }],
+        },
+      ],
+      collections: [{ title: "Gated", handle: "gated", product_handles: ["gated-tee"] }],
+      storefront_tokens: [{ token: "tok_public", kind: "sf_public" }],
+    });
+    const withToken = { headers: { "X-Shopify-Storefront-Access-Token": "tok_public" } };
+    const filters = [{ productMetafield: { namespace: "custom", key: "color", value: "blue" } }];
+    const searchQuery = `query ($filters: [ProductFilter!]) {
+      search(query: "", first: 10, types: [PRODUCT], productFilters: $filters) {
+        nodes { ... on Product { handle } }
+      }
+    }`;
+
+    // Tokenless requests cannot read Product.metafields, so a metafield filter must not reveal
+    // whether the value exists by returning the product.
+    const tokenless = await gql(app, searchQuery, { variables: { filters } });
+    expect(tokenless.json.errors).toBeUndefined();
+    expect(tokenless.json.data.search.nodes).toEqual([]);
+
+    const allowed = await gql(app, searchQuery, { variables: { filters }, ...withToken });
+    expect(allowed.json.errors).toBeUndefined();
+    expect(allowed.json.data.search.nodes.map((n: any) => n.handle)).toEqual(["gated-tee"]);
+
+    // The direct read is denied for the same tokenless request, matching the filter decision.
+    const direct = await gql(
+      app,
+      `{ product(handle: "gated-tee") { metafield(namespace: "custom", key: "color") { value } } }`,
+    );
+    expect(direct.json.data.product.metafield).toBeNull();
+    expect(direct.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+
+    // Tokenless search still works without metafield filters.
+    const plain = await gql(
+      app,
+      `{ search(query: "", first: 10, types: [PRODUCT]) { nodes { ... on Product { handle } } } }`,
+    );
+    expect(plain.json.errors).toBeUndefined();
+    expect(plain.json.data.search.nodes.map((n: any) => n.handle)).toEqual(["gated-tee"]);
+
+    // Collection product filters follow the same access decision.
+    const collectionQuery = `query ($filters: [ProductFilter!]) {
+      collection(handle: "gated") { products(first: 10, filters: $filters) { nodes { handle } } }
+    }`;
+    const collectionTokenless = await gql(app, collectionQuery, { variables: { filters } });
+    expect(collectionTokenless.json.errors).toBeUndefined();
+    expect(collectionTokenless.json.data.collection.products.nodes).toEqual([]);
+    const collectionAllowed = await gql(app, collectionQuery, { variables: { filters }, ...withToken });
+    expect(collectionAllowed.json.errors).toBeUndefined();
+    expect(collectionAllowed.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(["gated-tee"]);
   });
 });

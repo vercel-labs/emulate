@@ -292,7 +292,14 @@ export function getStorefrontMetafield(
 
 export function upsertMetaobjectDefinition(
   store: Store,
-  input: { type: string; name?: string; field_keys: string[]; storefront_access?: StorefrontAccess },
+  input: {
+    type: string;
+    name?: string;
+    field_keys: string[];
+    storefront_access?: StorefrontAccess;
+    renderable?: boolean;
+    online_store_url_handle?: string | null;
+  },
 ): void {
   const ss = getShopifyStore(store);
   const existing = ss.metaobjectDefinitions.findOneBy("type", input.type);
@@ -301,6 +308,9 @@ export function upsertMetaobjectDefinition(
       name: input.name ?? existing.name,
       field_keys: input.field_keys,
       storefront_access: input.storefront_access ?? existing.storefront_access,
+      renderable: input.renderable ?? existing.renderable,
+      online_store_url_handle:
+        input.online_store_url_handle !== undefined ? input.online_store_url_handle : existing.online_store_url_handle,
     });
     return;
   }
@@ -309,6 +319,10 @@ export function upsertMetaobjectDefinition(
     name: input.name ?? input.type,
     field_keys: input.field_keys,
     storefront_access: input.storefront_access ?? "PUBLIC_READ",
+    // Renderable defaults on so seeds written before the capability existed keep publishing their
+    // metaobjects to the sitemap; definitions opt out with an explicit `renderable: false`.
+    renderable: input.renderable ?? true,
+    online_store_url_handle: input.online_store_url_handle ?? null,
   });
 }
 
@@ -381,6 +395,9 @@ export interface SitemapItem {
   handle: string;
   title: string;
   updatedAt: string;
+  /** Set only for METAOBJECT entries, which resolve as SitemapResourceMetaobject. */
+  type?: string;
+  onlineStoreUrlHandle?: string | null;
 }
 
 const SITEMAP_PAGE_SIZE = 250;
@@ -418,18 +435,24 @@ export function getSitemapItems(store: Store, type: string): SitemapItem[] {
         title: a.title,
         updatedAt: a.published_at,
       }));
-    case "METAOBJECT":
-      return ss.metaobjects
-        .all()
-        .filter((m) => {
-          const def = ss.metaobjectDefinitions.findOneBy("type", m.type);
-          return !def || def.storefront_access === "PUBLIC_READ";
-        })
-        .map((m) => ({
+    case "METAOBJECT": {
+      // Only metaobjects whose definition has the `renderable` capability are published to the
+      // sitemap, and `onlineStoreUrlHandle` is the definition's Online Store urlHandle rather
+      // than the entry's own handle. Entries without a stored definition stay publishable.
+      const items: SitemapItem[] = [];
+      for (const m of ss.metaobjects.all()) {
+        const def = ss.metaobjectDefinitions.findOneBy("type", m.type);
+        if (def && (def.storefront_access !== "PUBLIC_READ" || !def.renderable)) continue;
+        items.push({
           handle: m.handle,
           title: m.handle,
           updatedAt: m.updated_at_override,
-        }));
+          type: m.type,
+          onlineStoreUrlHandle: def?.online_store_url_handle ?? null,
+        });
+      }
+      return items;
+    }
     default:
       return [];
   }

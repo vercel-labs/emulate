@@ -794,7 +794,11 @@ export function cartBuyerIdentityUpdate(
     updated_at_override: nowIso(store),
   })!;
 
-  return { cart: updated, userErrors: [], warnings: [] };
+  // Changing the country switches the cart currency, so an applied fixed discount can stop being
+  // applicable (for example when the shop has no exchange rate into the new currency).
+  const warnings: CartWarningResult[] = [];
+  evaluateDiscountWarnings(store, updated, warnings);
+  return { cart: updated, userErrors: [], warnings };
 }
 
 export function cartNoteUpdate(store: Store, cartGid: string, note: string): CartMutationResult {

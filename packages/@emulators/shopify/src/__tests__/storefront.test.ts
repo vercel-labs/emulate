@@ -779,8 +779,9 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
       return r.json.data.predictiveSearch.products.map((p: any) => p.handle);
     };
 
-    // SHOW (and the default) keep catalog order, including the out-of-stock product.
-    expect(await handles("")).toEqual(["shirt-in-stock", "shirt-sold-out", "shirt-last-stock"]);
+    // Omitting unavailableProducts defaults to LAST, so out-of-stock products are demoted.
+    expect(await handles("")).toEqual(["shirt-in-stock", "shirt-last-stock", "shirt-sold-out"]);
+    // SHOW keeps catalog order, including the out-of-stock product.
     expect(await handles(", unavailableProducts: SHOW")).toEqual([
       "shirt-in-stock",
       "shirt-sold-out",

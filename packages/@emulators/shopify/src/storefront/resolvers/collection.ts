@@ -12,7 +12,7 @@ import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import { getShopifyStore } from "../../store/collections.js";
 import type { ShopifyCollection } from "../../store/entities.js";
 import { tagMetafield, tagProduct, type StorefrontContext } from "../context.js";
-import { formatFilter, mediaToImageRecord, resolveStoreUrl } from "./shared.js";
+import { formatFilter, mediaToImageRecord, metafieldFilterAccess, resolveStoreUrl } from "./shared.js";
 
 function truncateText(text: string, truncateAt?: number | null): string {
   if (!truncateAt || truncateAt <= 0 || text.length <= truncateAt) return text;
@@ -63,7 +63,13 @@ export const collectionResolvers: FieldResolverMap<StorefrontContext> = {
     ) => {
       const baseProducts = getCollectionProducts(ctx.store, node.entity);
       const facets = computeProductFacets(ctx.store, baseProducts, ctx.locale);
-      const filtered = applyProductFilters(ctx.store, baseProducts, args.filters, ctx.locale);
+      const filtered = applyProductFilters(
+        ctx.store,
+        baseProducts,
+        args.filters,
+        ctx.locale,
+        metafieldFilterAccess(ctx),
+      );
       const sorted = sortProducts(
         ctx.store,
         filtered,

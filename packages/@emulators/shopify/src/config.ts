@@ -86,6 +86,8 @@ export interface ShopifyMetaobjectDefinitionSeedConfig {
   name?: string;
   field_keys: string[];
   storefront_access?: StorefrontAccess;
+  renderable?: boolean;
+  online_store_url_handle?: string | null;
 }
 
 export interface ShopifyMetaobjectSeedConfig {

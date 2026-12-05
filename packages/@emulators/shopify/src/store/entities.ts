@@ -222,6 +222,10 @@ export interface ShopifyMetaobjectDefinition extends Entity {
   name: string;
   field_keys: string[];
   storefront_access: StorefrontAccess;
+  /** `renderable` capability: entries are published in the sitemap and expose SEO fields. */
+  renderable: boolean;
+  /** `onlineStore` capability urlHandle: the page path segment for entries of this type. */
+  online_store_url_handle: string | null;
 }
 
 export interface ShopifyMetaobject extends Entity {
