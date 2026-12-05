@@ -52,6 +52,20 @@ function expectSharedShell(html: string): void {
   expect((html.match(/<!DOCTYPE html>/gi) ?? []).length).toBe(1);
 }
 
+interface ErrorEnvelope {
+  error: { code: string };
+}
+
+function expectFramingHeaders(response: Response): void {
+  expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+  expect(response.headers.get("x-frame-options")).toBe("DENY");
+}
+
+function resolveMountedEndpoint(pathname: string, part: string): string {
+  const base = new URL(pathname.endsWith("/") ? pathname : `${pathname}/`, mountedOrigin);
+  return new URL(part, base).toString();
+}
+
 describe("webauthn inspector", () => {
   it("renders the empty credentials view from the shared shell", async () => {
     const app = createApp();
@@ -64,6 +78,47 @@ describe("webauthn inspector", () => {
       expect(html).toMatch(/\bclass="(?:[^"]*\s)?empty(?:\s[^"]*)?"/);
       expect(html).toContain('data-rp-id="localhost"');
       expectSharedShell(html);
+    }
+  });
+
+  it("rejects inspector requests from origins outside the relying party", async () => {
+    const app = createApp();
+
+    for (const path of ["/", "/?tab=credentials"]) {
+      const response = await app.request(`${baseUrl}${path}`, {
+        headers: { Origin: "https://evil.example" },
+      });
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as ErrorEnvelope;
+      expect(body.error.code).toBe("origin_not_allowed");
+    }
+  });
+
+  it("allows local inspector origins and blocks framing", async () => {
+    const app = createApp();
+
+    for (const path of ["/", "/?tab=try"]) {
+      const response = await app.request(`${baseUrl}${path}`, {
+        headers: { Origin: "http://localhost:3000" },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type") ?? "").toContain("text/html");
+      expectFramingHeaders(response);
+    }
+  });
+
+  it("renders a warning when an unseeded IP base URL cannot derive a relying party", async () => {
+    const ipBaseUrl = "http://127.0.0.1:4015";
+    const server = createServer(webauthnPlugin, { baseUrl: ipBaseUrl });
+
+    for (const path of ["/", "/?tab=try"]) {
+      const response = await server.app.request(`${ipBaseUrl}${path}`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type") ?? "").toContain("text/html");
+      expect(response.headers.get("content-security-policy") ?? "").toContain("frame-ancestors 'none'");
+      const html = await response.text();
+      expect(html).toContain('data-rp-id=""');
+      expect(html).toContain("data-webauthn-error=");
     }
   });
 
@@ -116,11 +171,32 @@ describe("webauthn inspector", () => {
     };
 
     try {
-      for (const search of ["", "?tab=try"]) {
-        const response = await mountedFetch("", search);
+      const fontPaths = new Set<string>();
+      for (const pathname of ["", "/"]) {
+        for (const search of ["", "?tab=try"]) {
+          const response = await mountedFetch(pathname, search);
+          expect(response.status).toBe(200);
+          expect(response.headers.get("content-type") ?? "").toContain("text/html");
+          const html = await response.text();
+          expect(html).toContain('data-rp-id="localhost"');
+          for (const match of html.matchAll(/url\('([^']*_emulate\/fonts\/[^']+)'\)/g)) {
+            fontPaths.add(match[1]);
+          }
+        }
+      }
+
+      expect(fontPaths.size).toBeGreaterThan(0);
+      for (const fontPath of fontPaths) {
+        expect(fontPath.startsWith("/api/webauthn/_emulate/fonts/")).toBe(true);
+        const segments = fontPath.split("/").filter(Boolean).slice(1);
+        const response = await runtime.handle(new Request(new URL(fontPath, mountedOrigin)), segments, "/api");
         expect(response.status).toBe(200);
-        expect(response.headers.get("content-type") ?? "").toContain("text/html");
-        expect(await response.text()).toContain('data-rp-id="localhost"');
+        expect(response.headers.get("content-type") ?? "").toContain("font/woff2");
+        expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0);
+      }
+
+      for (const pathname of ["/api/webauthn", "/api/webauthn/"]) {
+        expect(resolveMountedEndpoint(pathname, "register/options")).toBe(`${mountedUrl}/register/options`);
       }
 
       const json = { "content-type": "application/json" };
