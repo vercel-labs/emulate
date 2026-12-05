@@ -399,3 +399,6 @@ ai:
       reply:
         - type: text
           text: Hello from the emulate AI service.
+
+webauthn:
+  rp_id: localhost

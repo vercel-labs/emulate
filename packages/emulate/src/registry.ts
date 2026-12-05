@@ -41,6 +41,7 @@ const SERVICE_NAME_LIST = [
   "linear",
   "twilio",
   "ai",
+  "webauthn",
 ] as const;
 export type ServiceName = (typeof SERVICE_NAME_LIST)[number];
 export const SERVICE_NAMES: readonly ServiceName[] = SERVICE_NAME_LIST;
@@ -661,6 +662,23 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
             reply: [{ type: "text", text: "Hello from the emulate AI service." }],
           },
         ],
+      },
+    },
+  },
+
+  webauthn: {
+    label: "WebAuthn passkey emulator",
+    endpoints: "passkey registration, scoped and discoverable authentication, credential management",
+    async load() {
+      const mod = await import("@emulators/webauthn");
+      return { plugin: mod.webauthnPlugin, seedFromConfig: mod.seedFromConfig };
+    },
+    defaultFallback() {
+      return { login: "webauthn_test", id: 1, scopes: [] };
+    },
+    initConfig: {
+      webauthn: {
+        rp_id: "localhost",
       },
     },
   },

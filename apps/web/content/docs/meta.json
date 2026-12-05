@@ -23,6 +23,7 @@
     "resend",
     "stripe",
     "ai",
+    "webauthn",
     "---Reference---",
     "authentication",
     "architecture"
