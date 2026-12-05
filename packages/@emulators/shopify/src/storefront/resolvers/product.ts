@@ -34,6 +34,7 @@ import {
   tagProduct,
   tagVariant,
   type StorefrontContext,
+  type VariantPricingOverride,
 } from "../context.js";
 import { mediaToImageRecord, resolveStoreUrl } from "./shared.js";
 
@@ -41,6 +42,24 @@ function truncateText(text: string, truncateAt?: number | null): string {
   if (!truncateAt || truncateAt <= 0 || text.length <= truncateAt) return text;
   if (truncateAt <= 3) return text.slice(0, truncateAt);
   return `${text.slice(0, truncateAt - 3)}...`;
+}
+
+interface TaggedVariant {
+  entity: ShopifyVariant;
+  pricingOverride?: VariantPricingOverride | null;
+}
+
+/**
+ * Resolves a tagged variant's price. Cart lines carry the pricing already resolved for the cart, so
+ * merchandise prices match the line costs; everywhere else the variant's product siblings are
+ * resolved as one coherent pricing set.
+ */
+function resolveTaggedVariantPrice(node: TaggedVariant, ctx: StorefrontContext): VariantPricingOverride {
+  if (node.pricingOverride) return node.pricingOverride;
+  const shop = getShop(ctx.store);
+  const siblings = getProductVariants(ctx.store, node.entity.product_id);
+  const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
+  return prices.get(node.entity.id)!;
 }
 
 export const productResolvers: FieldResolverMap<StorefrontContext> = {
@@ -135,7 +154,11 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
         variants.sort((a, b) => a.id - b.id);
       }
       if (args.reverse) variants.reverse();
-      return paginateKeyset(variants.map(tagVariant), args, (v) => String(v.entity.id));
+      return paginateKeyset(
+        variants.map((v) => tagVariant(v)),
+        args,
+        (v) => String(v.entity.id),
+      );
     },
     selectedOrFirstAvailableVariant: (
       node: { entity: ShopifyProduct },
@@ -184,12 +207,16 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
           ignoreUnknownOptions: args.ignoreUnknownOptions,
           caseInsensitiveMatch: args.caseInsensitiveMatch,
         })
-        .map(tagVariant);
+        .map((v) => tagVariant(v));
     },
     collections: (node: { entity: ShopifyProduct }, args: ConnectionArgs & { reverse?: boolean | null }, ctx) => {
       const cols = getCollectionsForProduct(ctx.store, node.entity);
+      const totalCount = cols.length;
       if (args.reverse) cols.reverse();
-      return paginateKeyset(cols.map(tagCollection), args, (c) => String(c.entity.id));
+      return {
+        ...paginateKeyset(cols.map(tagCollection), args, (c) => String(c.entity.id)),
+        totalCount,
+      };
     },
     sellingPlanGroups: () => ({
       edges: [],
@@ -272,32 +299,20 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
     weight: (node: { entity: ShopifyVariant }) => node.entity.weight,
     weightUnit: (node: { entity: ShopifyVariant }) => node.entity.weight_unit,
     requiresComponents: () => false,
-    price: (node: { entity: ShopifyVariant }, _args, ctx) => {
-      const shop = getShop(ctx.store);
-      const siblings = getProductVariants(ctx.store, node.entity.product_id);
-      const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
-      const resolved = prices.get(node.entity.id)!;
+    price: (node: TaggedVariant, _args, ctx) => {
+      const resolved = resolveTaggedVariantPrice(node, ctx);
       return moneyV2(resolved.priceMinor, resolved.currency);
     },
-    priceV2: (node: { entity: ShopifyVariant }, _args, ctx) => {
-      const shop = getShop(ctx.store);
-      const siblings = getProductVariants(ctx.store, node.entity.product_id);
-      const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
-      const resolved = prices.get(node.entity.id)!;
+    priceV2: (node: TaggedVariant, _args, ctx) => {
+      const resolved = resolveTaggedVariantPrice(node, ctx);
       return moneyV2(resolved.priceMinor, resolved.currency);
     },
-    compareAtPrice: (node: { entity: ShopifyVariant }, _args, ctx) => {
-      const shop = getShop(ctx.store);
-      const siblings = getProductVariants(ctx.store, node.entity.product_id);
-      const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
-      const resolved = prices.get(node.entity.id)!;
+    compareAtPrice: (node: TaggedVariant, _args, ctx) => {
+      const resolved = resolveTaggedVariantPrice(node, ctx);
       return resolved.compareAtMinor !== null ? moneyV2(resolved.compareAtMinor, resolved.currency) : null;
     },
-    compareAtPriceV2: (node: { entity: ShopifyVariant }, _args, ctx) => {
-      const shop = getShop(ctx.store);
-      const siblings = getProductVariants(ctx.store, node.entity.product_id);
-      const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
-      const resolved = prices.get(node.entity.id)!;
+    compareAtPriceV2: (node: TaggedVariant, _args, ctx) => {
+      const resolved = resolveTaggedVariantPrice(node, ctx);
       return resolved.compareAtMinor !== null ? moneyV2(resolved.compareAtMinor, resolved.currency) : null;
     },
     selectedOptions: (node: { entity: ShopifyVariant }, _args, ctx) =>

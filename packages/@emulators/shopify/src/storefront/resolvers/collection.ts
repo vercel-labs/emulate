@@ -20,6 +20,17 @@ function truncateText(text: string, truncateAt?: number | null): string {
   return `${text.slice(0, truncateAt - 3)}...`;
 }
 
+/**
+ * COLLECTION_DEFAULT (or an omitted sortKey) follows the collection's stored sort_order. A stored
+ * MANUAL order keeps the join order in which products were attached to the collection.
+ */
+function resolveCollectionSortKey(entity: ShopifyCollection, requested?: string | null): string {
+  const explicit = requested?.trim().toUpperCase() || null;
+  if (explicit && explicit !== "COLLECTION_DEFAULT") return explicit;
+  const stored = entity.sort_order?.trim().toUpperCase();
+  return stored && stored !== "COLLECTION_DEFAULT" ? stored : "MANUAL";
+}
+
 export const collectionResolvers: FieldResolverMap<StorefrontContext> = {
   Collection: {
     id: (node: { entity: ShopifyCollection }) => formatGid("Collection", node.entity.id),
@@ -53,7 +64,13 @@ export const collectionResolvers: FieldResolverMap<StorefrontContext> = {
       const baseProducts = getCollectionProducts(ctx.store, node.entity);
       const facets = computeProductFacets(ctx.store, baseProducts, ctx.locale);
       const filtered = applyProductFilters(ctx.store, baseProducts, args.filters, ctx.locale);
-      const sorted = sortProducts(ctx.store, filtered, args.sortKey ?? "COLLECTION_DEFAULT", args.reverse, ctx.locale);
+      const sorted = sortProducts(
+        ctx.store,
+        filtered,
+        resolveCollectionSortKey(node.entity, args.sortKey),
+        args.reverse,
+        ctx.locale,
+      );
       const connection = paginateKeyset(sorted.map(tagProduct), args, (p) => String(p.entity.id));
       return {
         ...connection,

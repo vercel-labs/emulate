@@ -315,7 +315,10 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
         return a.id - b.id;
       });
       if (args.reverse) cols.reverse();
-      return paginateKeyset(cols.map(tagCollection), args, (c) => String(c.entity.id));
+      return {
+        ...paginateKeyset(cols.map(tagCollection), args, (c) => String(c.entity.id)),
+        totalCount: cols.length,
+      };
     },
 
     cart: (_src, args: { id: string }, ctx) => {

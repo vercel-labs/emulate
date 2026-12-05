@@ -33,6 +33,7 @@ All services listen on IPv4 loopback (`127.0.0.1`) by default:
 | Linear    | 4012        |
 | Twilio    | 4013        |
 | AI        | 4014        |
+| Shopify   | 4015        |
 
 ## CLI
 

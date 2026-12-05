@@ -46,16 +46,14 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
       })),
     discountAllocations: (node: { entity: ShopifyCart }, _args, ctx) => {
       const pricing = computeCartPricing(ctx.store, node.entity);
-      if (pricing.discountMinor <= 0) return [];
-      const firstApplied = pricing.discountCodes.find((d) => d.applicable);
-      return [
-        {
+      return pricing.discountCodes
+        .filter((d) => d.applicable && d.amountMinor > 0)
+        .map((d) => ({
           __kind: "CartCodeDiscountAllocation" as const,
-          code: firstApplied?.code ?? "DISCOUNT",
-          discountedAmount: moneyV2(pricing.discountMinor, pricing.currency),
+          code: d.code,
+          discountedAmount: moneyV2(d.amountMinor, pricing.currency),
           targetType: "LINE_ITEM",
-        },
-      ];
+        }));
     },
     discountApplications: () => [],
     appliedGiftCards: () => [],
@@ -73,7 +71,8 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
         subtotalAmountEstimated: false,
         totalAmount: moneyV2(pricing.totalMinor, pricing.currency),
         totalAmountEstimated: false,
-        checkoutChargeAmount: moneyV2(pricing.totalMinor, pricing.currency),
+        // CartCost.checkoutChargeAmount equals the subtotal when no deferred payments apply.
+        checkoutChargeAmount: moneyV2(pricing.subtotalMinor, pricing.currency),
         totalTaxAmount: zero,
         totalTaxAmountEstimated: true,
         totalDutyAmount: null,
@@ -124,7 +123,12 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
     attributes: (node: TaggedCartLine) => node.priced.line.attributes,
     attribute: (node: TaggedCartLine, args: { key: string }) =>
       node.priced.line.attributes.find((a) => a.key === args.key) ?? null,
-    merchandise: (node: TaggedCartLine) => tagVariant(node.priced.variant),
+    merchandise: (node: TaggedCartLine) =>
+      tagVariant(node.priced.variant, {
+        priceMinor: node.priced.unitPriceMinor,
+        compareAtMinor: node.priced.compareAtUnitMinor,
+        currency: node.priced.currency,
+      }),
     sellingPlanAllocation: () => null,
     parentRelationship: () => null,
     viewKey: () => null,
@@ -143,18 +147,14 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
       subtotalAmount: moneyV2(node.priced.subtotalMinor, node.priced.currency),
       totalAmount: moneyV2(node.priced.totalMinor, node.priced.currency),
     }),
-    discountAllocations: (node: TaggedCartLine, _args, ctx) => {
-      if (node.priced.discountMinor <= 0) return [];
-      const pricing = computeCartPricing(ctx.store, node.cart);
-      const firstApplied = pricing.discountCodes.find((d) => d.applicable);
-      return [
-        {
+    discountAllocations: (node: TaggedCartLine) =>
+      node.priced.discountAllocations
+        .filter((a) => a.amountMinor > 0)
+        .map((a) => ({
           __kind: "CartCodeDiscountAllocation" as const,
-          code: firstApplied?.code ?? "DISCOUNT",
-          discountedAmount: moneyV2(node.priced.discountMinor, node.priced.currency),
+          code: a.code,
+          discountedAmount: moneyV2(a.amountMinor, node.priced.currency),
           targetType: "LINE_ITEM",
-        },
-      ];
-    },
+        })),
   },
 };
