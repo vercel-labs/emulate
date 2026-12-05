@@ -351,4 +351,5 @@ export const seeds: Record<string, Record<string, unknown> | undefined> = {
     teams: [{ slug: "playground-team", name: "Playground Team" }],
     projects: [{ name: "playground-app", framework: "nextjs" }],
   },
+  webauthn: undefined,
 };

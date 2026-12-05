@@ -3,10 +3,14 @@
   "plugins": [
     "typescript"
   ],
+  "jsPlugins": [
+    "./scripts/oxlint-playground-plugin.mjs"
+  ],
   "categories": {
     "correctness": "off"
   },
   "rules": {
+    "emulate/service-in-playground": "error",
     "no-array-constructor": "error",
     "no-unused-expressions": [
       "error",

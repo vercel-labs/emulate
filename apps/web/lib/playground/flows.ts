@@ -37,4 +37,11 @@ export const flows: PlaygroundFlow[] = [
     description: "Upload files to Vercel Blob, list them, preview them, and delete them.",
     services: ["vercel"],
   },
+  {
+    slug: "passkeys",
+    label: "Passkey sign-in",
+    description:
+      "Register a passkey with Touch ID, Face ID, or a security key, sign in without a password, and manage stored credentials.",
+    services: ["webauthn"],
+  },
 ];
