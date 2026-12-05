@@ -1,5 +1,16 @@
 import "@/lib/emulator-browser/buffer";
 import { createAdapterRuntime, type AdapterEmulatorModule, type PersistenceAdapter } from "@emulators/core";
+
+/** Sentinel constructor so CBOR prototype checks succeed in browsers where SharedArrayBuffer is unavailable. */
+class UnavailableSharedArrayBuffer {
+  constructor() {
+    throw new TypeError("SharedArrayBuffer is not available in this context");
+  }
+}
+
+if (typeof globalThis.SharedArrayBuffer === "undefined") {
+  Object.assign(globalThis, { SharedArrayBuffer: UnavailableSharedArrayBuffer });
+}
 import * as ai from "@emulators/ai";
 import * as apple from "@emulators/apple";
 import * as aws from "@emulators/aws";
@@ -15,6 +26,7 @@ import * as slack from "@emulators/slack";
 import * as stripe from "@emulators/stripe";
 import * as twilio from "@emulators/twilio";
 import * as vercel from "@emulators/vercel";
+import * as webauthn from "@emulators/webauthn";
 import {
   BUILD_HEADER,
   CLAIM_MESSAGE,
@@ -59,6 +71,7 @@ const emulators: Record<string, AdapterEmulatorModule> = {
   stripe,
   twilio,
   vercel,
+  webauthn,
 };
 const DATABASE = "emulate-playground";
 const STORE = "state";

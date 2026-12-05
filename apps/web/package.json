@@ -13,7 +13,7 @@
     "lint": "oxlint",
     "type-check": "fumadocs-mdx && next typegen && tsc-ts --noEmit",
     "type-check:tsc": "fumadocs-mdx && next typegen && tsc --noEmit",
-    "test": "node --test tests/emulator-browser.test.ts",
+    "test": "node --test tests/*.test.ts",
     "test:routes": "node scripts/test-routes.mjs"
   },
   "dependencies": {
@@ -34,6 +34,7 @@
     "@emulators/stripe": "workspace:*",
     "@emulators/twilio": "workspace:*",
     "@emulators/vercel": "workspace:*",
+    "@emulators/webauthn": "workspace:*",
     "@noble/hashes": "^2.4.0",
     "@upstash/ratelimit": "^2.0.8",
     "@upstash/redis": "^1.37.0",

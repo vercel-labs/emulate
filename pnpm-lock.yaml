@@ -83,6 +83,9 @@ importers:
       '@emulators/vercel':
         specifier: workspace:*
         version: link:../../packages/@emulators/vercel
+      '@emulators/webauthn':
+        specifier: workspace:*
+        version: link:../../packages/@emulators/webauthn
       '@noble/hashes':
         specifier: ^2.4.0
         version: 2.4.0
