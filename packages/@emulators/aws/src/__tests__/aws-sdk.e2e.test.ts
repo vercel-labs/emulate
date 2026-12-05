@@ -146,28 +146,33 @@ describe("AWS plugin - real @aws-sdk/client-s3 E2E", () => {
     ).rejects.toMatchObject({ name: "NoSuchKey" });
   });
 
-  it("ListObjectsV2 paginates with MaxKeys and ContinuationToken", async () => {
-    await s3.send(new CreateBucketCommand({ Bucket: "sdk-e2e-pages" }));
+  async function seedPageObjects(Bucket: string): Promise<void> {
+    await s3.send(new CreateBucketCommand({ Bucket }));
     await Promise.all(
       Array.from({ length: 5 }, (_, i) =>
         s3.send(
           new PutObjectCommand({
-            Bucket: "sdk-e2e-pages",
+            Bucket,
             Key: `page-${String(i).padStart(2, "0")}.txt`,
             Body: String(i),
           }),
         ),
       ),
     );
+  }
 
-    const page1 = await s3.send(new ListObjectsV2Command({ Bucket: "sdk-e2e-pages", MaxKeys: 2 }));
+  it("ListObjectsV2 paginates with MaxKeys and ContinuationToken", async () => {
+    const Bucket = "sdk-e2e-pages";
+    await seedPageObjects(Bucket);
+
+    const page1 = await s3.send(new ListObjectsV2Command({ Bucket, MaxKeys: 2 }));
     expect(page1.IsTruncated).toBe(true);
     expect(page1.Contents).toHaveLength(2);
     expect(page1.NextContinuationToken).toBeTruthy();
 
     const page2 = await s3.send(
       new ListObjectsV2Command({
-        Bucket: "sdk-e2e-pages",
+        Bucket,
         MaxKeys: 2,
         ContinuationToken: page1.NextContinuationToken,
       }),
@@ -176,7 +181,7 @@ describe("AWS plugin - real @aws-sdk/client-s3 E2E", () => {
 
     const page3 = await s3.send(
       new ListObjectsV2Command({
-        Bucket: "sdk-e2e-pages",
+        Bucket,
         MaxKeys: 2,
         ContinuationToken: page2.NextContinuationToken,
       }),
@@ -186,9 +191,12 @@ describe("AWS plugin - real @aws-sdk/client-s3 E2E", () => {
   });
 
   it("ListObjectsV2 honors StartAfter", async () => {
+    const Bucket = "sdk-e2e-start-after";
+    await seedPageObjects(Bucket);
+
     const res = await s3.send(
       new ListObjectsV2Command({
-        Bucket: "sdk-e2e-pages",
+        Bucket,
         Prefix: "page-",
         StartAfter: "page-02.txt",
       }),

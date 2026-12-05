@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { watch as watchDirectory } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -17,6 +18,34 @@ type ToolResult = {
 
 function toolResult(response: JsonRpcMessage) {
   return response.result as ToolResult;
+}
+
+const stalledSave = 'save: () => { mark("bound"); return new Promise(() => {}); }';
+const markMilestone = `
+import { renameSync, writeFileSync } from "node:fs";
+function mark(name) {
+  writeFileSync(name + ".tmp", "ready");
+  renameSync(name + ".tmp", name);
+}
+`;
+
+function observeMilestone(directory: string, name: string, pending: () => Promise<unknown>) {
+  const watcher = watchDirectory(directory, { persistent: false });
+  const reached = new Promise<string>((resolve, reject) => {
+    watcher.on("change", (_event, file) => {
+      if (file !== name && file !== null) return;
+      void readFile(join(directory, name), "utf8").then(resolve, (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") reject(error);
+      });
+    });
+    watcher.once("error", reject);
+  });
+  return Promise.race([
+    reached,
+    pending().then(() => {
+      throw new Error(`Startup completed before reaching ${name}`);
+    }),
+  ]).finally(() => watcher.close());
 }
 
 it.each([
@@ -48,13 +77,13 @@ it.each([
       : "";
     const source = `
 import { defineEmulator } from "emulate";
-import { writeFileSync } from "node:fs";
+${markMilestone}
 export default { services: { ${preparedService} stalled: {
   port: ${port},
   emulator: defineEmulator({ name: "stalled", state: () => ({}), setup({ app }) { app.get("/", c => c.text("ready")); } }),
   persistence: {
-    load: async () => { ${preparing ? 'writeFileSync("preparing", "ready"); await new Promise(() => {});' : ""} return null; },
-    save: () => new Promise(() => {})
+    load: async () => { ${preparing ? 'mark("preparing"); await new Promise(() => {});' : ""} return null; },
+    ${stalledSave}
   }
 } } };
 `;
@@ -79,25 +108,16 @@ export default { services: { ${preparedService} stalled: {
         clientInfo: { name: "shutdown-test", version: "1.0.0" },
       });
       client.notification("notifications/initialized");
-      const starting = client
-        .request("tools/call", { name: "start", arguments: { config, watch } })
-        .catch(() => undefined);
-      if (preparing) {
-        await expect.poll(() => readFile(join(directory, "preparing"), "utf8").catch(() => "")).toBe("ready");
-      } else {
-        await expect
-          .poll(
-            async () => {
-              try {
-                return (await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) })).status;
-              } catch {
-                return undefined;
-              }
-            },
-            { timeout: 5000 },
-          )
-          .toBe(503);
-      }
+      let starting!: Promise<JsonRpcMessage | undefined>;
+      await expect(
+        observeMilestone(directory, preparing ? "preparing" : "bound", () => {
+          starting = client
+            .request("tools/call", { name: "start", arguments: { config, watch } })
+            .catch(() => undefined);
+          return starting;
+        }),
+      ).resolves.toBe("ready");
+      if (!preparing) expect((await fetch(`http://127.0.0.1:${port}/`)).status).toBe(503);
       const returnedEarly = await Promise.race([
         starting.then(() => true),
         new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 50)),
@@ -129,7 +149,7 @@ export default { services: { ${preparedService} stalled: {
           source
             .replace(preparedService, "")
             .replace("await new Promise(() => {});", "")
-            .replace("save: () => new Promise(() => {})", "save: async () => {}"),
+            .replace(stalledSave, "save: async () => {}"),
         );
         const restarted = toolResult(
           await client.request("tools/call", { name: "start", arguments: { config, watch } }),
@@ -169,10 +189,11 @@ it("cancels a stalled startup without replying or leaving listeners behind", asy
     config,
     `
 import { defineEmulator } from "emulate";
+${markMilestone}
 export default { services: { stalled: {
   port: ${port},
   emulator: defineEmulator({ name: "stalled", state: () => ({}), setup({ app }) { app.get("/", c => c.text("ready")); } }),
-  persistence: { load: async () => null, save: () => new Promise(() => {}) }
+  persistence: { load: async () => null, ${stalledSave} }
 } } };
 `,
   );
@@ -205,18 +226,24 @@ export default { services: { stalled: {
     });
     client.notification("notifications/initialized");
     let settled = false;
-    const starting = client
-      .requestMessage({
-        jsonrpc: "2.0",
-        id: 42,
-        method: "tools/call",
-        params: { name: "start", arguments: { config } },
-      })
-      .then(
-        () => (settled = true),
-        () => (settled = true),
-      );
-    await expect.poll(reachable, { timeout: 5000 }).toBe(true);
+    let starting!: Promise<boolean>;
+    await expect(
+      observeMilestone(directory, "bound", () => {
+        starting = client
+          .requestMessage({
+            jsonrpc: "2.0",
+            id: 42,
+            method: "tools/call",
+            params: { name: "start", arguments: { config } },
+          })
+          .then(
+            () => (settled = true),
+            () => (settled = true),
+          );
+        return starting;
+      }),
+    ).resolves.toBe("ready");
+    expect(await reachable()).toBe(true);
     client.notification("notifications/cancelled", { requestId: 42, reason: "test" });
     await expect.poll(reachable, { timeout: 15000 }).toBe(false);
     await new Promise((resolve) => setTimeout(resolve, 100));

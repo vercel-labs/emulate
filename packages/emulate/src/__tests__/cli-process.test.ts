@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
@@ -71,12 +71,25 @@ it.each(["ipc", "disconnect", ...(process.platform === "win32" ? [] : (["termina
   15000,
 );
 
-it("rejects removed JSON flags, reports errors on stderr, and exits cleanly for help and version", () => {
-  const run = (args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd: tmpdir(), encoding: "utf8" });
-  expect(run(["list", "--json"]).status).toBe(1);
-  const text = run(["start", "--port", "bad"]);
-  expect(text.status).toBe(1);
-  expect(text.stdout).toBe("");
-  expect(text.stderr).toContain("Invalid port: bad");
-  for (const args of [["--help"], ["--version"]]) expect(run(args).status).toBe(0);
-});
+it("rejects removed JSON flags, reports errors on stderr, and exits cleanly for help and version", async () => {
+  const run = (args: string[]) =>
+    new Promise<{ status: number; stdout: string; stderr: string }>((resolve, reject) => {
+      execFile(process.execPath, [cli, ...args], { cwd: tmpdir(), timeout: 10000 }, (error, stdout, stderr) => {
+        const status = error ? error.code : 0;
+        if (typeof status === "number") resolve({ status, stdout, stderr });
+        else reject(error);
+      });
+    });
+  const [removed, invalid, help, version] = await Promise.all([
+    run(["list", "--json"]),
+    run(["start", "--port", "bad"]),
+    run(["--help"]),
+    run(["--version"]),
+  ]);
+  expect(removed.status).toBe(1);
+  expect(invalid.status).toBe(1);
+  expect(invalid.stdout).toBe("");
+  expect(invalid.stderr).toContain("Invalid port: bad");
+  expect(help.status).toBe(0);
+  expect(version.status).toBe(0);
+}, 15000);
