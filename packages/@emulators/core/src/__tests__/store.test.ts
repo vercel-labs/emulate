@@ -186,6 +186,36 @@ describe("Collection", () => {
       expect(col.insert({ name: "z" }).id).toBe(1);
     });
   });
+
+  describe("trim", () => {
+    it("deletes the oldest items beyond the cap and keeps the newest", () => {
+      const col = new Collection<User>(["name"]);
+      for (let index = 0; index < 6; index += 1) col.insert({ name: `user-${index}` });
+
+      expect(col.trim(4)).toBe(2);
+      expect(col.all().map((user) => user.name)).toEqual(["user-2", "user-3", "user-4", "user-5"]);
+      expect(col.findBy("name", "user-0")).toHaveLength(0);
+      expect(col.findBy("name", "user-5")).toHaveLength(1);
+      expect(col.trim(10)).toBe(0);
+    });
+
+    it("rejects a negative cap", () => {
+      const col = new Collection<User>();
+      expect(() => col.trim(-1)).toThrow(RangeError);
+    });
+
+    it("counts trims that delete items as writes", () => {
+      const store = new Store();
+      const col = store.collection<User>("users", ["name"]);
+      for (let index = 0; index < 5; index += 1) col.insert({ name: `user-${index}` });
+      const before = store.writes;
+
+      expect(col.trim(10)).toBe(0);
+      expect(store.writes).toBe(before);
+      expect(col.trim(3)).toBe(2);
+      expect(store.writes).toBe(before + 1);
+    });
+  });
 });
 
 describe("Store", () => {
@@ -224,6 +254,81 @@ describe("Store", () => {
 
     store.reset();
     expect(store.getData("session")).toBeUndefined();
+  });
+});
+
+describe("Store write counter", () => {
+  it("counts collection writes and ignores reads", () => {
+    const store = new Store();
+    const users = store.collection<User>("users", ["name"]);
+    const before = store.writes;
+    const inserted = users.insert({ name: "alice" });
+    expect(store.writes).toBe(before + 1);
+
+    users.get(inserted.id);
+    users.findBy("name", "alice");
+    users.findOneBy("name", "alice");
+    users.all();
+    users.query();
+    users.count();
+    expect(store.writes).toBe(before + 1);
+
+    users.update(inserted.id, { name: "bob" });
+    expect(store.writes).toBe(before + 2);
+    expect(users.update(999, { name: "missing" })).toBeUndefined();
+    expect(users.delete(999)).toBe(false);
+    expect(store.writes).toBe(before + 2);
+
+    users.delete(inserted.id);
+    expect(store.writes).toBe(before + 3);
+    users.clear();
+    expect(store.writes).toBe(before + 4);
+  });
+});
+
+describe("tracked containers", () => {
+  it("counts Map and Set changes as store writes and keeps tracking after restore", () => {
+    const store = new Store();
+    const map = new Map<string, number>([["a", 1]]);
+    const set = new Set<string>(["a"]);
+    store.setData("map", map);
+    store.setData("set", set);
+    const base = store.writes;
+
+    map.set("b", 2);
+    map.set("b", 2);
+    map.set("b", 3);
+    map.delete("missing");
+    map.delete("b");
+    set.add("b");
+    set.add("b");
+    set.delete("missing");
+    set.delete("b");
+    set.clear();
+    set.clear();
+    map.clear();
+    map.clear();
+    store.setData("map", map);
+    store.setData("set", set);
+    expect(store.writes).toBe(base + 7);
+
+    expect(store.getData("map")).toBe(map);
+    expect(store.getData("set")).toBe(set);
+    expect(map).toBeInstanceOf(Map);
+    expect(set).toBeInstanceOf(Set);
+    expect(map).toEqual(new Map());
+    expect(set).toEqual(new Set());
+
+    const restored = new Store();
+    restored.restore(store.snapshot());
+    const restoredMap = restored.getData<Map<string, number>>("map")!;
+    const restoredSet = restored.getData<Set<string>>("set")!;
+    const restoredBase = restored.writes;
+    restoredMap.set("c", 4);
+    restoredSet.add("c");
+    expect(restored.writes).toBe(restoredBase + 2);
+    expect(restoredMap).toEqual(new Map([["c", 4]]));
+    expect(restoredSet).toEqual(new Set(["c"]));
   });
 });
 

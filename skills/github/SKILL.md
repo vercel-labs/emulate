@@ -248,6 +248,32 @@ curl http://localhost:4001/users/octocat/hovercard
 curl http://localhost:4001/user/emails -H "Authorization: Bearer $TOKEN"
 ```
 
+### SSH signing keys
+
+```bash
+# List your SSH signing keys
+curl http://localhost:4001/user/ssh_signing_keys -H "Authorization: Bearer $TOKEN"
+
+# Upload a real public key, here an existing Ed25519 key. Create a throwaway pair with
+# ssh-keygen -t ed25519 -f ~/.ssh/emulate_signing -N "" if you have none.
+KEY=$(cat ~/.ssh/id_ed25519.pub)
+KEY_ID=$(curl -s -X POST http://localhost:4001/user/ssh_signing_keys \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"key\": \"$KEY\", \"title\": \"Laptop\"}" | jq -r .id)
+
+# Get an owned SSH signing key
+curl http://localhost:4001/user/ssh_signing_keys/$KEY_ID -H "Authorization: Bearer $TOKEN"
+
+# Delete an owned SSH signing key (requires admin:ssh_signing_key when github.strict_scopes is true)
+curl -X DELETE http://localhost:4001/user/ssh_signing_keys/$KEY_ID -H "Authorization: Bearer $TOKEN"
+
+# List a user's public SSH signing keys
+curl http://localhost:4001/users/octocat/ssh_signing_keys
+```
+
+SSH signing keys accept Ed25519, RSA and NIST ECDSA public keys, with pagination, duplicate detection and ownership checks. Uploads are limited to 32 KiB. SSH authentication keys, certificates and hardware security-key formats are not simulated. With `github.strict_scopes: true`, reads require `read:ssh_signing_key`, uploads require `write:ssh_signing_key` or `admin:ssh_signing_key`, and deletion requires `admin:ssh_signing_key`; `write:ssh_signing_key` also grants read access.
+
 ### Repositories
 
 ```bash

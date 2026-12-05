@@ -14,6 +14,8 @@ export interface MicrosoftSeedConfig {
     given_name?: string;
     family_name?: string;
     tenant_id?: string;
+    /** Adds the `xms_edov` optional claim to the user's ID tokens when set to a boolean */
+    xms_edov?: boolean;
   }>;
   oauth_clients?: Array<{
     client_id: string;
@@ -44,6 +46,10 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
 
   if (config.users) {
     for (const u of config.users) {
+      if (u.xms_edov !== undefined && typeof u.xms_edov !== "boolean") {
+        throw new Error(`Microsoft user "${u.email}" xms_edov must be a boolean`);
+      }
+
       const existing = ms.users.findOneBy("email", u.email);
       if (existing) continue;
 
@@ -57,6 +63,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         email_verified: true,
         tenant_id: u.tenant_id ?? DEFAULT_TENANT_ID,
         preferred_username: u.email,
+        ...(u.xms_edov !== undefined ? { xms_edov: u.xms_edov } : {}),
       });
     }
   }

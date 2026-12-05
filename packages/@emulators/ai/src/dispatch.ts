@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import { zstdDecompressSync } from "node:zlib";
 import type { AppEnv, Context, Hono, Store } from "@emulators/core";
 import type { Codec, CodecContext, Decoded } from "./codec.js";
+import { anthropicExtraRoute, handleAnthropicExtra } from "./anthropic-extra.js";
 import { messagesCodec } from "./codecs/anthropic-messages.js";
 import { gatewayCodec } from "./codecs/gateway.js";
 import { geminiCodec } from "./codecs/gemini.js";
@@ -16,6 +17,7 @@ import { decisionRoutes } from "./media/decisions.js";
 import { chatImageRoutes } from "./media/chat-images.js";
 import { gatewayMediaRoutes, gatewayStateRoutes } from "./media/gateway.js";
 import { geminiMediaRoutes } from "./media/gemini.js";
+import { apiKeyStateRoutes } from "./media/keys.js";
 import { videoCreateRoutes, videoStateRoutes } from "./media/videos.js";
 import { AiConfigError, AiRequestError, defaultErrorType } from "./errors.js";
 import { parseConfig, rulesView, type RuleView } from "./rules.js";
@@ -42,7 +44,7 @@ import type { AIRequest, AiConfig, AiFormat, CallRecord, Delivery, HttpFailure, 
 
 /** The data paths the service answers; the native 404 and startup output name them. */
 export const SUPPORTED_DATA_PATHS =
-  "POST .../chat/completions, POST .../responses, POST .../messages, GET .../models, GET or DELETE .../responses/{id}, POST .../images/generations, POST .../images/edits, POST .../audio/speech, POST .../audio/transcriptions, POST .../audio/translations, POST /v1/text-to-speech/{voice_id}, POST /v1/speech-to-text, POST .../videos, GET .../videos, GET or DELETE .../videos/{id}, GET .../videos/{id}/content, POST .../videos/{id}/remix, POST .../videos/edits, POST .../videos/extensions, POST .../videos/generations, POST .../models/{model}:predictLongRunning, GET .../operations/{id}, GET .../files/{id}:download, POST .../models/{model}:fetchPredictOperation, POST .../decisions, POST .../systemone, POST .../alpha/decisions, POST .../models/{model}:generateContent, POST .../models/{model}:streamGenerateContent, POST .../language-model, POST .../image-model, POST .../speech-model, POST .../transcription-model, POST .../video-model, POST .../video-model/start, POST .../video-model/status, POST .../decision-model";
+  "POST .../chat/completions, POST .../responses, POST .../messages, POST .../messages/count_tokens, POST .../messages/batches, GET .../messages/batches/{id}, GET .../messages/batches/{id}/results, GET .../models, GET or DELETE .../responses/{id}, POST .../images/generations, POST .../images/edits, POST .../audio/speech, POST .../audio/transcriptions, POST .../audio/translations, POST /v1/text-to-speech/{voice_id}, POST /v1/speech-to-text, POST .../videos, GET .../videos, GET or DELETE .../videos/{id}, GET .../videos/{id}/content, POST .../videos/{id}/remix, POST .../videos/edits, POST .../videos/extensions, POST .../videos/generations, POST .../models/{model}:predictLongRunning, GET .../operations/{id}, GET .../files/{id}:download, POST .../models/{model}:fetchPredictOperation, POST .../decisions, POST .../systemone, POST .../alpha/decisions, POST .../models/{model}:generateContent, POST .../models/{model}:streamGenerateContent, POST .../language-model, POST .../image-model, POST .../speech-model, POST .../transcription-model, POST .../video-model, POST .../video-model/start, POST .../video-model/status, POST .../decision-model, POST .../keys, GET .../key, GET .../keys, GET, PATCH or DELETE .../keys/{hash}";
 
 const MEDIA_ROUTES: readonly MediaRoute[] = [
   ...imageRoutes,
@@ -55,7 +57,7 @@ const MEDIA_ROUTES: readonly MediaRoute[] = [
   ...chatImageRoutes,
 ];
 
-const STATE_ROUTES: readonly StateRoute[] = [...videoStateRoutes, ...gatewayStateRoutes];
+const STATE_ROUTES: readonly StateRoute[] = [...videoStateRoutes, ...gatewayStateRoutes, ...apiKeyStateRoutes];
 
 /** The OpenAI error envelope both V1 formats share. */
 export function aiErrorBody(
@@ -234,8 +236,11 @@ async function handleRequest(c: Context<AppEnv>, store: Store, configured: URL |
   const stateRoute = STATE_ROUTES.find((route) => route.matches(method, path));
   if (stateRoute) {
     const seq = takeCallSeq(state);
+    const generation = state.generation;
     try {
       const body = await readMediaBody(c);
+      // Reading the body yields, so a reset can replace the job map this handler is about to read and write.
+      if (!isCurrentGeneration(state, { generation })) throw staleStateError();
       const result = stateRoute.handle(
         { method, path, body, query: url.searchParams },
         context(store, state, path, origin, c.req.raw.headers),
@@ -259,6 +264,9 @@ async function handleRequest(c: Context<AppEnv>, store: Store, configured: URL |
     }
     if (method === "GET" && hasSuffix(path, "/models")) return listModels(c, state);
   }
+
+  const extra = anthropicExtraRoute(method, path);
+  if (extra) return handleAnthropicExtra(c, store, state, extra, path, origin);
 
   throw unsupportedPath(path);
 }
@@ -310,15 +318,24 @@ async function replaceRules(c: Context<AppEnv>, state: AiState): Promise<Respons
   }
   let config: AiConfig;
   try {
-    config = parseConfig(stripBudgets(body));
+    config = parseConfig(stripRuleBody(body));
   } catch (error) {
     if (error instanceof AiConfigError) {
       throw new AiRequestError(error.message, error.path, "invalid_config");
     }
     throw error;
   }
-  setAiConfig(state, config);
+  setAiConfig(state, keepSecrets(state.config, config));
   return c.json(configView(state));
+}
+
+function keepSecrets(current: AiConfig, replacement: AiConfig): AiConfig {
+  const { managementKey, keys } = current;
+  return {
+    ...replacement,
+    ...(managementKey === undefined ? {} : { managementKey }),
+    ...(keys === undefined ? {} : { keys }),
+  };
 }
 
 function configView(state: AiState) {
@@ -843,10 +860,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function stripBudgets(body: unknown): unknown {
-  if (Array.isArray(body)) return body.map(stripRemaining);
-  if (!isRecord(body) || !Array.isArray(body.rules)) return body;
-  return { ...body, rules: body.rules.map(stripRemaining) };
+function stripRuleBody(body: unknown): unknown {
+  const stripped = stripSecrets(body);
+  if (Array.isArray(stripped)) return stripped.map(stripRemaining);
+  if (!isRecord(stripped) || !Array.isArray(stripped.rules)) return stripped;
+  return { ...stripped, rules: stripped.rules.map(stripRemaining) };
+}
+
+function stripSecrets(body: unknown): unknown {
+  if (!isRecord(body)) return body;
+  const { managementKey: _managementKey, keys: _keys, ...rest } = body;
+  return rest;
 }
 
 function stripRemaining(rule: unknown): unknown {

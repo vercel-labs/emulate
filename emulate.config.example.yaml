@@ -400,6 +400,22 @@ ai:
         - type: text
           text: Hello from the emulate AI service.
 
+expo:
+  seed: 1
+  devices:
+    - token: ExponentPushToken[test-device]
+      project: "@acme/app"
+      platform: ios
+    - token: ExponentPushToken[old-device]
+      registered: false
+  failures:
+    - id: gone
+      match:
+        token: ExponentPushToken[gone]
+      fail:
+        at: receipt
+        error: DeviceNotRegistered
+
 shopify:
   shop:
     name: Emulate Demo Store

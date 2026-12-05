@@ -44,6 +44,8 @@ The format is read from the end of the path, so any prefix works (`/v1`, `/api/v
 - `POST .../responses` — OpenAI Responses, unary and streamed
 - `POST .../chat/completions` — OpenAI Chat Completions, unary and streamed
 - `POST .../messages` — Anthropic Messages, unary and streamed
+- `POST .../messages/count_tokens` — Anthropic token count, using the same input estimate as `usage.input_tokens`
+- `POST .../messages/batches`, `GET .../messages/batches/:id`, `GET .../messages/batches/:id/results` — Anthropic Message Batches, ended immediately and answered with the same rules as Messages. An instance keeps its newest batches, up to 1,000 batches and 64 MiB of results in total, and a create whose results would exceed 64 MiB fails with `413 request_too_large`
 - `POST .../models/:model:generateContent` and `:streamGenerateContent` — Gemini, with text, image, and speech output
 - `GET .../responses/:id` — retrieve a stored response
 - `DELETE .../responses/:id` — delete a stored response
@@ -62,6 +64,7 @@ The format is read from the end of the path, so any prefix works (`/v1`, `/api/v
 - `POST .../decisions` — OpenAI, Gemini API, and Perplexity decision models, told apart by the body
 - `POST .../systemone` — TypeSafe Jev decisions
 - `POST /api/alpha/decisions` — OpenRouter decisions
+- `POST .../keys`, `GET .../keys`, `GET`, `PATCH` or `DELETE .../keys/:hash`, `GET .../key` — OpenRouter key management and current-key lookup
 - `POST .../language-model`, `.../image-model`, `.../speech-model`, `.../transcription-model`, `.../video-model`, `.../video-model/start`, `.../video-model/status`, `.../decision-model` — the AI Gateway protocol `@ai-sdk/gateway` speaks
 - `GET /` — inspector
 
@@ -69,7 +72,7 @@ Other paths return the native OpenAI 404 naming the supported paths.
 
 ### Messages
 
-The Messages route speaks Anthropic's wire format, not OpenAI's: `system` is a top-level field, `max_tokens` is required, content is a list of blocks (`text`, `image`, `document`, `search_result`, `tool_use`, `tool_result`). An image or document `url` source must be an HTTP or HTTPS URL. Replies use `stop_reason` (`end_turn`, `tool_use`, `max_tokens`, `stop_sequence`, `refusal`; a `content_filter` finish also maps to `refusal`) and content blocks, and a stream sends `message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, and `message_stop`. Tool arguments stream as `input_json_delta` pieces of partial JSON. On the Messages route, tools carry `input_schema`, except Anthropic-defined client tools (bash, text editor, computer use, memory), which are accepted by name without one. Server-side tools (web search, web fetch, code execution, tool search, MCP toolset) return a 400. A base64 image source must be `image/jpeg`, `image/png`, `image/gif`, or `image/webp`, and a base64 document source must be `application/pdf`. Messages errors use Anthropic's envelope, and a validation error starts with the failing field, as in `max_tokens: Expected a number.` Unsupported paths under `/v1/messages`, such as `count_tokens`, and any request with an `anthropic-version` header get a `not_found_error` in the same envelope.
+The Messages route speaks Anthropic's wire format, not OpenAI's: `system` is a top-level field, `max_tokens` is required, content is a list of blocks (`text`, `image`, `document`, `search_result`, `tool_use`, `tool_result`). An image or document `url` source must be an HTTP or HTTPS URL. Replies use `stop_reason` (`end_turn`, `tool_use`, `max_tokens`, `stop_sequence`, `refusal`; a `content_filter` finish also maps to `refusal`) and content blocks, and a stream sends `message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, and `message_stop`. Tool arguments stream as `input_json_delta` pieces of partial JSON. On the Messages route, tools carry `input_schema`, except Anthropic-defined client tools (bash, text editor, computer use, memory), which are accepted by name without one. Server-side tools (web search, web fetch, code execution, tool search, MCP toolset) return a 400. A base64 image source must be `image/jpeg`, `image/png`, `image/gif`, or `image/webp`, and a base64 document source must be `application/pdf`. Messages errors use Anthropic's envelope, and a validation error starts with the failing field, as in `max_tokens: Expected a number.` Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, get a `not_found_error` in the same envelope. `POST /v1/messages/count_tokens` does not require `max_tokens`. It returns `{ "input_tokens": n }` from the same estimate as a later `messages.create`, records the call, and still fails when an error rule matches. Message Batches create, retrieve, and results use Anthropic's batch object and JSONL results. Each request is answered by the same rules as `POST /v1/messages`, and the batch ends before the create response returns.
 
 Structured output arrives in `output_config.format` and comes back as a text block holding JSON. Errors use Anthropic's envelope, `{"type":"error","error":{"type":"invalid_request_error","message":"..."},"request_id":"..."}`, and keep Anthropic's error types: `invalid_request_error`, `authentication_error`, `permission_error`, `not_found_error`, `request_too_large`, `rate_limit_error`, `api_error`, and `overloaded_error`. Anthropic's schema limits apply, so `oneOf`, numeric and string constraints, and external references return a 400.
 
@@ -214,6 +217,27 @@ ai:
 ```
 
 Questions a rule does not answer get the deterministic default.
+
+### OpenRouter API keys
+
+OpenRouter's key management API is served so provisioning flows run offline. `POST .../keys` creates a key and returns `{ "data": KeyRecord, "key": "sk-or-v1-..." }`; the secret is returned only in that response, and later reads address the record by `data.hash`. `GET .../keys` lists keys with `include_disabled`, `include_expired`, `offset`, `workspace_id`, and `creator_user_id`, `GET`, `PATCH`, and `DELETE .../keys/:hash` read, update, and remove one, and `GET .../key` reports the key that authenticated the request. Errors use `{ "error": { "code": 400, "message": "..." } }`, an unknown hash returns 404 `Resource not found`, and usage starts at zero so `limit_remaining` equals `limit`.
+
+By default the key routes are as permissive as inference: any token, or none, may manage keys. Seed `ai.managementKey` to require that management key on `.../keys` routes; a provisioned key then gets 403 and a missing header gets 401. `GET .../key` marks the management key with `is_management_key: true` and requires a Bearer token, returning any unknown key as a default record. Seeded keys give tests a stable secret to send:
+
+```yaml
+ai:
+  managementKey: ops-management-key
+  keys:
+    - name: tenant-a
+      key: tenant-a-key
+      limit: 10
+      limit_reset: monthly
+    - name: tenant-b
+      key: tenant-b-key
+      disabled: true
+```
+
+Set `key` to the token the test sends; when it is omitted the emulator derives a deterministic `sk-or-v1-...` secret that is never returned. Keys created at runtime are stored by hash and cleared by `POST /_ai/reset`; seeded keys are restored. The plaintext secret is never recorded in the call record.
 
 ## Rules
 
@@ -457,7 +481,7 @@ Responses are stored by default so multi-turn AI SDK sessions work. `previous_re
 - `DELETE /_ai/calls` — clear calls; returns `{ "deleted": n }`
 - `GET /_ai/rules` — active rules, each with `remaining` (`null` is unlimited), plus `strict`, `timing`, and `models`
 - `PUT /_ai/rules` — replace the runtime config
-- `POST /_ai/reset` — restore seeded rules and budgets, clear calls and stored responses; returns `{ "reset": true }`
+- `POST /_ai/reset` — restore seeded rules, budgets, and keys, clear calls and stored responses; returns `{ "reset": true }`
 
 ```bash
 curl http://localhost:4014/_ai/rules > rules.json
@@ -465,7 +489,7 @@ curl -X PUT http://localhost:4014/_ai/rules \
   -H 'content-type: application/json' --data @rules.json
 ```
 
-`PUT` takes the same fields as the seed block (`rules`, `strict`, `timing`, `random`, `models`) and replaces all of them, so omitted fields reset to defaults. It ignores `remaining`, `port`, and `baseUrl`. Every replacement restores each rule's full `times` budget. `GET /_ai/rules` returns `rules`, `strict`, `timing`, `models`, and `random`, in the shape `PUT` accepts. An invalid body returns 400 with the failing path and keeps the old rules. Runtime changes never touch the seed file.
+`PUT` takes the same fields as the seed block (`rules`, `strict`, `timing`, `random`, `models`) and replaces all of them, so omitted fields reset to defaults. `keys` and `managementKey` are not part of that set: they are ignored in the body and stay as seeded, so writing back a `GET /_ai/rules` body cannot drop the management key. It ignores `remaining`, `port`, and `baseUrl`. Every replacement restores each rule's full `times` budget. `GET /_ai/rules` returns `rules`, `strict`, `timing`, `models`, and `random`, in the shape `PUT` accepts. An invalid body returns 400 with the failing path and keeps the old rules. Runtime changes never touch the seed file.
 
 Control routes and the inspector refuse cross-origin browser requests. curl and tests, which send no `Origin`, work. Data routes accept SDK and server calls, which send no `Origin`, and browser pages served on this machine (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`); a page on any other website gets 403. Startup warns when the service listens beyond loopback. The AI service also checks the request's own host, so a website whose name is rebound to this machine cannot read it: it answers only on loopback names, IP addresses, and the host of its base URL, and any other name gets 403. To allow another name, such as a Docker service name, start with `--base-url http://<host>:<port>`. When embedded through `createEmulateHandler`, set `publicUrl` to the public origin.
 
