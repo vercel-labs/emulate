@@ -140,6 +140,7 @@ const IPV4_LITERAL = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 const buckets = new WeakMap<Store, CeremonyBucket>();
+const derivedStores = new WeakSet<Store>();
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -209,6 +210,9 @@ function readRpId(store: Store, baseUrl: string): string {
   const record = configCollection(store).findOneBy("key", DEFAULT_CONFIG_KEY);
   if (record) {
     return record.rp_id;
+  }
+  if (derivedStores.has(store)) {
+    return "localhost";
   }
   return normalizeRpId(defaultRpId(baseUrl));
 }
@@ -290,10 +294,13 @@ function parseSeedConfig(config: unknown): { rpId?: string } {
 /** Applies the relying party configuration, validating the optional seed block and deriving the host when it is omitted. */
 export function setWebAuthnConfig(store: Store, baseUrl: string, config?: unknown): void {
   const parsed = parseSeedConfig(config);
-  const rpId = normalizeRpId(parsed.rpId ?? defaultRpId(baseUrl));
   const bucket = getCeremonyBucket(store);
   bucket.ceremonies.clear();
   bucket.configVersion += 1;
+  if (parsed.rpId === undefined && derivedStores.has(store)) {
+    return;
+  }
+  const rpId = normalizeRpId(parsed.rpId ?? defaultRpId(baseUrl));
   const collection = configCollection(store);
   const existing = collection.findOneBy("key", DEFAULT_CONFIG_KEY);
   if (existing) {
@@ -437,11 +444,14 @@ function parseHostHeader(hostHeader: string): string | null {
 }
 
 /** Returns the relying party operations backed by the given store. */
-export function relyingParty(store: Store, baseUrl: string) {
-  const baseHost = parseHttpUrl(baseUrl, "base URL").hostname.toLowerCase();
+export function relyingParty(store: Store, baseUrl: string, baseUrlDerived = false) {
+  if (baseUrlDerived) {
+    derivedStores.add(store);
+  }
+  const trustedBaseHost = baseUrlDerived ? null : parseHttpUrl(baseUrl, "base URL").hostname.toLowerCase();
 
   const isTrustedHost = (hostname: string): boolean => {
-    if (isLoopbackHost(hostname) || hostname === baseHost) {
+    if (isLoopbackHost(hostname) || (trustedBaseHost !== null && hostname === trustedBaseHost)) {
       return true;
     }
     try {

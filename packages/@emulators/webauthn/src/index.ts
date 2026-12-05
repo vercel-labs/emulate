@@ -43,8 +43,8 @@ export const webauthnPlugin: ServicePlugin = {
   name: "webauthn",
   rateLimit: false,
   formatError,
-  register(app, store, _webhooks, baseUrl) {
-    const rp = relyingParty(store, baseUrl);
+  register(app, store, _webhooks, baseUrl, _tokenMap, options) {
+    const rp = relyingParty(store, baseUrl, options?.baseUrlDerived === true);
 
     app.post("/register/options", async (c) => {
       rp.assertAllowedRequest(c.req.raw);
