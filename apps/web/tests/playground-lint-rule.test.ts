@@ -10,11 +10,11 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const OXLINT_BIN = path.join(REPO_ROOT, "node_modules/.bin/oxlint");
 const PLUGIN_PATH = path.join(REPO_ROOT, "scripts/oxlint-playground-plugin.mjs");
 
-const LINTED_FILES = [
-  "packages/emulate/src/registry.ts",
-  "apps/web/lib/playground/services/index.ts",
-  "apps/web/lib/playground/sw/worker.ts",
-];
+const REGISTRY_FILE = "packages/emulate/src/registry.ts";
+const INDEX_FILE = "apps/web/lib/playground/services/index.ts";
+const WORKER_FILE = "apps/web/lib/playground/sw/worker.ts";
+
+const LINTED_FILES = [REGISTRY_FILE, INDEX_FILE, WORKER_FILE];
 
 function writeFixtureFile(root: string, relativePath: string, contents: string) {
   const target = path.join(root, relativePath);
@@ -22,58 +22,11 @@ function writeFixtureFile(root: string, relativePath: string, contents: string) 
   writeFileSync(target, contents);
 }
 
-function buildFixture({ wired }: { wired: boolean }) {
+function createFixture(files: Record<string, string>) {
   const root = mkdtempSync(path.join(os.tmpdir(), "emulate-playground-lint-"));
-
-  writeFixtureFile(
-    root,
-    "packages/emulate/src/registry.ts",
-    'export const SERVICE_NAME_LIST = ["vercel", "demo"] as const;\n',
-  );
-
-  const dependencies: Record<string, string> = { "@emulators/vercel": "workspace:*" };
-  if (wired) dependencies["@emulators/demo"] = "workspace:*";
-  writeFixtureFile(
-    root,
-    "apps/web/package.json",
-    `${JSON.stringify({ name: "fixture-web", dependencies }, null, 2)}\n`,
-  );
-
-  writeFixtureFile(root, "apps/web/lib/playground/services/vercel.ts", 'export const vercel = { name: "vercel" };\n');
-  writeFixtureFile(
-    root,
-    "apps/web/lib/playground/sw/worker.ts",
-    [
-      'import * as vercel from "@emulators/vercel";',
-      ...(wired ? ['import * as demo from "@emulators/demo";'] : []),
-      "",
-      "const emulators = {",
-      "  vercel,",
-      ...(wired ? ["  demo,"] : []),
-      "};",
-      "",
-      "export { emulators };",
-      "",
-    ].join("\n"),
-  );
-  writeFixtureFile(
-    root,
-    "apps/web/lib/playground/services/index.ts",
-    [
-      'import { vercel } from "./vercel";',
-      ...(wired ? ['import { demo } from "./demo";'] : []),
-      "",
-      "const consoleServices = [vercel" + (wired ? ", demo" : "") + "];",
-      "",
-      "export { consoleServices };",
-      "",
-    ].join("\n"),
-  );
-
-  if (wired) {
-    writeFixtureFile(root, "apps/web/lib/playground/services/demo.ts", 'export const demo = { name: "demo" };\n');
+  for (const [relativePath, contents] of Object.entries(files)) {
+    writeFixtureFile(root, relativePath, contents);
   }
-
   writeFixtureFile(
     root,
     ".oxlintrc.json",
@@ -87,12 +40,58 @@ function buildFixture({ wired }: { wired: boolean }) {
       2,
     )}\n`,
   );
-
   return root;
 }
 
-function runOxlint(root: string) {
-  const result = spawnSync(OXLINT_BIN, ["--config", path.join(root, ".oxlintrc.json"), ...LINTED_FILES], {
+function packageJson(services: string[]) {
+  const dependencies = Object.fromEntries(services.map((name) => [`@emulators/${name}`, "workspace:*"]));
+  return `${JSON.stringify({ name: "fixture-web", dependencies }, null, 2)}\n`;
+}
+
+function serviceFiles(services: string[]) {
+  return Object.fromEntries(
+    services.map((name) => [
+      `apps/web/lib/playground/services/${name}.ts`,
+      `export const ${name} = { name: "${name}" };\n`,
+    ]),
+  );
+}
+
+function buildFixture({ wired }: { wired: boolean }) {
+  const dependencies: Record<string, string> = { "@emulators/vercel": "workspace:*" };
+  if (wired) dependencies["@emulators/demo"] = "workspace:*";
+
+  return createFixture({
+    [REGISTRY_FILE]: 'export const SERVICE_NAME_LIST = ["vercel", "demo"] as const;\n',
+    "apps/web/package.json": `${JSON.stringify({ name: "fixture-web", dependencies }, null, 2)}\n`,
+    "apps/web/lib/playground/services/vercel.ts": 'export const vercel = { name: "vercel" };\n',
+    [WORKER_FILE]: [
+      'import * as vercel from "@emulators/vercel";',
+      ...(wired ? ['import * as demo from "@emulators/demo";'] : []),
+      "",
+      "const emulators = {",
+      "  vercel,",
+      ...(wired ? ["  demo,"] : []),
+      "};",
+      "",
+      "export { emulators };",
+      "",
+    ].join("\n"),
+    [INDEX_FILE]: [
+      'import { vercel } from "./vercel";',
+      ...(wired ? ['import { demo } from "./demo";'] : []),
+      "",
+      "const consoleServices = [vercel" + (wired ? ", demo" : "") + "];",
+      "",
+      "export { consoleServices };",
+      "",
+    ].join("\n"),
+    ...(wired ? { "apps/web/lib/playground/services/demo.ts": 'export const demo = { name: "demo" };\n' } : {}),
+  });
+}
+
+function runOxlint(root: string, files: string[] = LINTED_FILES) {
+  const result = spawnSync(OXLINT_BIN, ["--config", path.join(root, ".oxlintrc.json"), ...files], {
     cwd: root,
     encoding: "utf8",
   });
@@ -104,6 +103,10 @@ function ruleDiagnostics(output: string) {
     .split("\n")
     .filter((line) => line.includes("emulate(service-in-playground)"))
     .map((line) => line.replace(/^\s+/, ""));
+}
+
+function diagnosticsFor(output: string, file: string) {
+  return ruleDiagnostics(output).filter((line) => line.startsWith(`${file}:`));
 }
 
 test("a registry service with no playground wiring fails on each playground file", () => {
@@ -150,6 +153,211 @@ test("wiring the registry service into the playground passes with no rule errors
     const { status, output } = runOxlint(root);
     assert.equal(status, 0, `expected a clean lint run, got:\n${output}`);
     assert.deepEqual(ruleDiagnostics(output), [], `expected no emulate rule diagnostics, got:\n${output}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an aliased console service import passes the registry and index checks", () => {
+  const root = createFixture({
+    [REGISTRY_FILE]: 'export const SERVICE_NAME_LIST = ["demo"] as const;\n',
+    "apps/web/package.json": packageJson(["demo"]),
+    ...serviceFiles(["demo"]),
+    [INDEX_FILE]: [
+      'import { demo as demoService } from "./demo";',
+      "",
+      "const consoleServices = [demoService];",
+      "",
+      "export { consoleServices };",
+      "",
+    ].join("\n"),
+    [WORKER_FILE]: [
+      'import * as demo from "@emulators/demo";',
+      "",
+      "const emulators = { demo };",
+      "",
+      "export { emulators };",
+      "",
+    ].join("\n"),
+  });
+  try {
+    const { status, output } = runOxlint(root);
+    assert.equal(status, 0, `expected a clean lint run, got:\n${output}`);
+    assert.deepEqual(ruleDiagnostics(output), [], `expected no emulate rule diagnostics, got:\n${output}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("comments in SERVICE_NAME_LIST neither invent services nor hide ones after them", () => {
+  const root = createFixture({
+    [REGISTRY_FILE]: [
+      "export const SERVICE_NAME_LIST = [",
+      '  "demo",',
+      '  // "ghost-service",',
+      "  // names [stable]",
+      '  "vercel",',
+      "] as const;",
+      "",
+    ].join("\n"),
+    [INDEX_FILE]: ["const consoleServices = [];", "", "export { consoleServices };", ""].join("\n"),
+    [WORKER_FILE]: ["const emulators = {};", "", "export { emulators };", ""].join("\n"),
+  });
+  try {
+    const { status, output } = runOxlint(root);
+    assert.notEqual(status, 0, `expected a lint failure, got:\n${output}`);
+
+    const diagnostics = ruleDiagnostics(output);
+    assert.ok(
+      !diagnostics.some((line) => line.includes("ghost-service")),
+      `expected no ghost-service diagnostic, got:\n${output}`,
+    );
+
+    const indexDiagnostics = diagnosticsFor(output, INDEX_FILE);
+    assert.ok(
+      indexDiagnostics.some((line) => line.includes('"demo"')),
+      `expected demo to be checked, got:\n${output}`,
+    );
+    assert.ok(
+      indexDiagnostics.some((line) => line.includes('"vercel"')),
+      `expected vercel to be checked after the comment, got:\n${output}`,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("swapped emulator bindings fail the registry and worker checks", () => {
+  const root = createFixture({
+    [REGISTRY_FILE]: 'export const SERVICE_NAME_LIST = ["alpha", "beta"] as const;\n',
+    "apps/web/package.json": packageJson(["alpha", "beta"]),
+    ...serviceFiles(["alpha", "beta"]),
+    [INDEX_FILE]: [
+      'import { alpha } from "./alpha";',
+      'import { beta } from "./beta";',
+      "",
+      "const consoleServices = [alpha, beta];",
+      "",
+      "export { consoleServices };",
+      "",
+    ].join("\n"),
+    [WORKER_FILE]: [
+      'import * as alpha from "@emulators/alpha";',
+      'import * as beta from "@emulators/beta";',
+      "",
+      "const emulators = { alpha: beta, beta: alpha };",
+      "",
+      "export { emulators };",
+      "",
+    ].join("\n"),
+  });
+  try {
+    const { status, output } = runOxlint(root, [REGISTRY_FILE, WORKER_FILE]);
+    assert.notEqual(status, 0, `expected a lint failure, got:\n${output}`);
+
+    for (const file of [REGISTRY_FILE, WORKER_FILE]) {
+      const lines = diagnosticsFor(output, file);
+      for (const name of ["alpha", "beta"]) {
+        assert.ok(
+          lines.some((line) => line.includes(`"${name}"`)),
+          `expected ${file} to flag ${name}, got:\n${output}`,
+        );
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a type-only emulator import fails the registry and worker checks", () => {
+  const root = createFixture({
+    [REGISTRY_FILE]: 'export const SERVICE_NAME_LIST = ["demo"] as const;\n',
+    "apps/web/package.json": packageJson(["demo"]),
+    ...serviceFiles(["demo"]),
+    [INDEX_FILE]: [
+      'import { demo } from "./demo";',
+      "",
+      "const consoleServices = [demo];",
+      "",
+      "export { consoleServices };",
+      "",
+    ].join("\n"),
+    [WORKER_FILE]: [
+      'import type * as demo from "@emulators/demo";',
+      "",
+      "const emulators = { demo };",
+      "",
+      "export { emulators };",
+      "",
+    ].join("\n"),
+  });
+  try {
+    const { status, output } = runOxlint(root, [REGISTRY_FILE, WORKER_FILE]);
+    assert.notEqual(status, 0, `expected a lint failure, got:\n${output}`);
+
+    for (const file of [REGISTRY_FILE, WORKER_FILE]) {
+      assert.ok(
+        diagnosticsFor(output, file).some((line) => line.includes('"demo"') && line.includes("@emulators/demo")),
+        `expected ${file} to reject the type-only import, got:\n${output}`,
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a missing consoleServices declaration fails the console index", () => {
+  const root = createFixture({
+    [REGISTRY_FILE]: 'export const SERVICE_NAME_LIST = ["demo"] as const;\n',
+    "apps/web/package.json": packageJson(["demo"]),
+    ...serviceFiles(["demo"]),
+    [INDEX_FILE]: ["const consoleServices = buildServices();", "", "export { consoleServices };", ""].join("\n"),
+    [WORKER_FILE]: [
+      'import * as demo from "@emulators/demo";',
+      "",
+      "const emulators = { demo };",
+      "",
+      "export { emulators };",
+      "",
+    ].join("\n"),
+  });
+  try {
+    const { status, output } = runOxlint(root, [REGISTRY_FILE, INDEX_FILE]);
+    assert.notEqual(status, 0, `expected a lint failure, got:\n${output}`);
+    assert.ok(
+      diagnosticsFor(output, INDEX_FILE).some((line) => line.includes("must declare const consoleServices")),
+      `expected the index file to require consoleServices, got:\n${output}`,
+    );
+    assert.ok(
+      diagnosticsFor(output, REGISTRY_FILE).some((line) => line.includes("does not declare const consoleServices")),
+      `expected the registry check to report the missing declaration, got:\n${output}`,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("non-literal declarations are reported for each playground file", () => {
+  const root = createFixture({
+    [REGISTRY_FILE]: "export const SERVICE_NAME_LIST = buildRegistry();\n",
+    [INDEX_FILE]: ["const consoleServices = buildServices();", "", "export { consoleServices };", ""].join("\n"),
+    [WORKER_FILE]: ["const emulators = buildEmulators();", "", "export { emulators };", ""].join("\n"),
+  });
+  try {
+    const { status, output } = runOxlint(root);
+    assert.notEqual(status, 0, `expected a lint failure, got:\n${output}`);
+    assert.ok(
+      diagnosticsFor(output, REGISTRY_FILE).some((line) => line.includes("must declare const SERVICE_NAME_LIST")),
+      `expected the registry to require SERVICE_NAME_LIST, got:\n${output}`,
+    );
+    assert.ok(
+      diagnosticsFor(output, INDEX_FILE).some((line) => line.includes("must declare const consoleServices")),
+      `expected the index to require consoleServices, got:\n${output}`,
+    );
+    assert.ok(
+      diagnosticsFor(output, WORKER_FILE).some((line) => line.includes("must declare const emulators")),
+      `expected the worker to require emulators, got:\n${output}`,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
