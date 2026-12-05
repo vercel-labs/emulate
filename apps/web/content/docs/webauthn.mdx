@@ -67,6 +67,14 @@ const passkey = await post("/authenticate/verify", assertion);
 
 Without a username, the authenticator picks the first credential it holds for the relying party. Pass a credential ID as the second argument to `get` to choose a specific one.
 
+## Browser inspector and try it
+
+`GET /` serves a browser inspector. `?tab=credentials` lists the stored passkeys and deletes them. `?tab=try` registers and signs in through the browser's WebAuthn API, so Touch ID, Face ID, Windows Hello, an Android hybrid QR code, or a security key completes the ceremony.
+
+Open `http://localhost:<port>/?tab=try`. On `http://127.0.0.1:<port>` the page shows a hostname warning, because WebAuthn rejects IP relying party IDs.
+
+Mounted through [Next.js](/docs/nextjs) or [Nuxt](/docs/nuxt), each service sits under `<mount path>/<service>`, so the default mount puts the inspector at `http://localhost:3000/emulate/webauthn?tab=try`. The page shares the application's origin, and the adapter advertises that origin as the base URL, so `rp_id` defaults to the app hostname and real authenticators work without extra configuration.
+
 ## Map the passkey into app state
 
 Both verify routes return the same `Passkey` shape:
@@ -141,6 +149,37 @@ Private keys stay inside the authenticator instance; only public keys and signat
 ```bash
 npm install @emulators/webauthn
 ```
+
+## Playwright CDP virtual authenticator
+
+In Chromium, attach a virtual authenticator over CDP so the Try it tab runs a ceremony with no system prompt:
+
+```typescript
+import { chromium } from "playwright";
+
+const browser = await chromium.launch();
+const context = await browser.newContext();
+const page = await context.newPage();
+const client = await context.newCDPSession(page);
+
+await client.send("WebAuthn.enable");
+const { authenticatorId } = await client.send("WebAuthn.addVirtualAuthenticator", {
+  options: {
+    protocol: "ctap2",
+    transport: "internal",
+    hasResidentKey: true,
+    hasUserVerification: true,
+    isUserVerified: true,
+    automaticPresenceSimulation: true,
+  },
+});
+
+await page.goto("http://localhost:4015/?tab=try");
+```
+
+`transport: "internal"` presents a platform authenticator, so registering and signing in on the page complete with no prompt while automatic presence simulation stays on. Remove the authenticator with `WebAuthn.removeVirtualAuthenticator` when the test ends.
+
+This exercises Chromium's own WebAuthn implementation and CDP layer. It does not exercise native macOS, iOS, Windows, or Android biometric prompts, so keep one manual run with a real authenticator when the page changes.
 
 ## Errors
 

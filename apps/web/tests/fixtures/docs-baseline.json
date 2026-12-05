@@ -336,10 +336,12 @@
         "Routes",
         "Register a passkey",
         "Sign in",
+        "Browser inspector and try it",
         "Map the passkey into app state",
         "Seed config",
         "Origins and relying party IDs",
         "Virtual authenticator",
+        "Playwright CDP virtual authenticator",
         "Errors",
         "Limits"
       ]

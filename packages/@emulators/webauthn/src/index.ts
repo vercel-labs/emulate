@@ -1,4 +1,5 @@
 import type { AppEnv, ContentfulStatusCode, Context, ServicePlugin, Store } from "@emulators/core";
+import { renderWebAuthnInspector, type WebAuthnInspectorTab } from "./inspector.js";
 import { relyingParty, setWebAuthnConfig, WebAuthnError } from "./relying-party.js";
 
 export { createVirtualAuthenticator } from "./authenticator.js";
@@ -45,6 +46,23 @@ export const webauthnPlugin: ServicePlugin = {
   formatError,
   register(app, store, _webhooks, baseUrl, _tokenMap, options) {
     const rp = relyingParty(store, baseUrl, options?.baseUrlDerived === true);
+
+    app.get("/", (c) => {
+      const tab: WebAuthnInspectorTab = c.req.query("tab") === "try" ? "try" : "credentials";
+      try {
+        return c.html(renderWebAuthnInspector({ tab, credentials: rp.credentials(), rpId: rp.rpId() }));
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "The relying party ID is not available.";
+        return c.html(
+          renderWebAuthnInspector({
+            tab,
+            credentials: rp.credentials(),
+            rpId: "",
+            error: `${reason} Set webauthn.rp_id in the seed config to use the inspector.`,
+          }),
+        );
+      }
+    });
 
     app.post("/register/options", async (c) => {
       rp.assertAllowedRequest(c.req.raw);
