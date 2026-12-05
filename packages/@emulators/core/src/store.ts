@@ -95,7 +95,10 @@ export class Collection<T extends Entity> {
       if (value === undefined || value === null) continue;
       const indexMap = this.indexes.get(String(field))!;
       const key = String(value);
-      indexMap.get(key)?.delete(item.id);
+      const ids = indexMap.get(key);
+      if (!ids) continue;
+      ids.delete(item.id);
+      if (ids.size === 0) indexMap.delete(key);
     }
   }
 
@@ -206,6 +209,27 @@ export class Collection<T extends Entity> {
     }
     this.autoId = 1;
     this.onWrite();
+  }
+
+  /**
+   * Deletes the oldest items beyond `max`, where oldest means inserted first, and
+   * drops index buckets that end up empty. Returns how many items were deleted.
+   */
+  trim(max: number): number {
+    if (!Number.isFinite(max) || max < 0) throw new RangeError("trim: max must be a non-negative number");
+    const excess = this.items.size - Math.floor(max);
+    if (excess <= 0) return 0;
+    let removed = 0;
+    for (const id of this.items.keys()) {
+      if (removed >= excess) break;
+      const item = this.items.get(id);
+      if (!item) continue;
+      this.removeFromIndex(item);
+      this.items.delete(id);
+      removed += 1;
+    }
+    if (removed > 0) this.onWrite();
+    return removed;
   }
 
   snapshot(): CollectionSnapshot<T> {
