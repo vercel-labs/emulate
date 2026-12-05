@@ -101,7 +101,7 @@ With `{}`, drop the username and let the authenticator pick the first credential
 
 Open `http://localhost:<port>/?tab=try`. On `http://127.0.0.1:<port>` the page shows a hostname warning, because WebAuthn rejects IP relying party IDs.
 
-Mounted through `@emulators/adapter-next` or `@emulators/adapter-nuxt`, each service sits under `<mount path>/<service>`, so the default mount puts the inspector at `http://localhost:3000/emulate/webauthn?tab=try`. The page shares the app origin, and the adapter advertises that origin as the base URL, so `rp_id` defaults to the app hostname and real authenticators work without extra configuration.
+Mounted through `@emulators/adapter-next` or `@emulators/adapter-nuxt`, each service sits under `<mount path>/<service>`, so the default mount puts the inspector at `http://localhost:3000/emulate/webauthn?tab=try`. On `localhost`, `rp_id` defaults to `localhost` and real authenticators work without extra configuration. Without `publicUrl`, the adapter treats the request host as untrusted and refuses non-localhost hosts; set `publicUrl` on the adapter or `rp_id` in the WebAuthn seed config when serving on a custom hostname.
 
 ## Use it from an app
 
