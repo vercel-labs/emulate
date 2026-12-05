@@ -47,23 +47,27 @@ export const webauthnPlugin: ServicePlugin = {
     const rp = relyingParty(store, baseUrl);
 
     app.post("/register/options", async (c) => {
+      rp.assertAllowedOrigin(c.req.header("origin"));
       const body = await readJsonBody(c);
       const options = await rp.startRegistration(body.username as string);
       return c.json(options, 200);
     });
 
     app.post("/register/verify", async (c) => {
+      rp.assertAllowedOrigin(c.req.header("origin"));
       const body = await readJsonBody(c);
       return c.json(await rp.finishRegistration(body), 200);
     });
 
     app.post("/authenticate/options", async (c) => {
+      rp.assertAllowedOrigin(c.req.header("origin"));
       const body = await readJsonBody(c);
       const username = body.username === undefined ? undefined : (body.username as string);
       return c.json(await rp.startAuthentication(username), 200);
     });
 
     app.post("/authenticate/verify", async (c) => {
+      rp.assertAllowedOrigin(c.req.header("origin"));
       const body = await readJsonBody(c);
       return c.json(await rp.finishAuthentication(body), 200);
     });
