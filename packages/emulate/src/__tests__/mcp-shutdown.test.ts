@@ -155,3 +155,79 @@ export default { services: { ${preparedService} stalled: {
   },
   30000,
 );
+
+it("cancels a stalled startup without replying or leaving listeners behind", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "emulate-mcp-cancelled-"));
+  const socket = createServer();
+  await new Promise<void>((resolve) => socket.listen(0, "127.0.0.1", resolve));
+  const { port } = socket.address() as AddressInfo;
+  await new Promise<void>((resolve) => socket.close(() => resolve()));
+  await mkdir(join(directory, "node_modules"));
+  await symlink(root, join(directory, "node_modules/emulate"), "junction");
+  const config = join(directory, "config.mjs");
+  await writeFile(
+    config,
+    `
+import { defineEmulator } from "emulate";
+export default { services: { stalled: {
+  port: ${port},
+  emulator: defineEmulator({ name: "stalled", state: () => ({}), setup({ app }) { app.get("/", c => c.text("ready")); } }),
+  persistence: { load: async () => null, save: () => new Promise(() => {}) }
+} } };
+`,
+  );
+  const child = spawn(process.execPath, [join(root, "dist/index.js"), "mcp"], {
+    cwd: directory,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const exited = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("exit", resolve);
+  });
+  const client = createJsonRpcStream(child.stdout, child.stdin);
+  const reachable = async () => {
+    try {
+      await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "cancel-test", version: "1.0.0" },
+    });
+    client.notification("notifications/initialized");
+    let settled = false;
+    const starting = client
+      .requestMessage({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "tools/call",
+        params: { name: "start", arguments: { config } },
+      })
+      .then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+    await expect.poll(reachable, { timeout: 5000 }).toBe(true);
+    client.notification("notifications/cancelled", { requestId: 42, reason: "test" });
+    await expect.poll(reachable, { timeout: 15000 }).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(settled).toBe(false);
+    child.stdin.end();
+    await expect.poll(() => child.exitCode, { timeout: 5000, message: stderr }).toBe(0);
+    await starting;
+  } finally {
+    child.kill("SIGKILL");
+    await exited;
+    client.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30000);

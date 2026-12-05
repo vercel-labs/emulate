@@ -1,6 +1,6 @@
 ---
 name: ai
-description: Mock OpenAI Responses, Chat Completions, and Anthropic Messages for deterministic tests without API keys or external network access. Use for SDK integration, tool loops, structured output, retries, and stream failures.
+description: Mock OpenAI, Anthropic, Gemini, and AI SDK gateway APIs for deterministic tests without API keys or external network access. Use for SDK integration, tool loops, structured output, media jobs, retries, and stream failures.
 allowed-tools: Bash(npx emulate:*), Bash(curl:*)
 ---
 
@@ -34,26 +34,45 @@ await client.chat.completions.create({ model: "gpt-x", messages: [{ role: "user"
 await anthropic.messages.create({ model: "claude-x", max_tokens: 16, messages: [{ role: "user", content: "Hi" }] });
 ```
 
+- Any path prefix works, such as `/v1` or `/api/v1`. The format is selected from the end of the path: `.../chat/completions` uses Chat Completions, `.../responses` uses Responses, and `.../messages` uses Anthropic Messages.
 - The Anthropic SDK appends `/v1/messages`; omit `/v1` from `baseURL`.
 - In the AI SDK, `openai("gpt-x")` uses Responses and `openai.chat("gpt-x")` uses Chat Completions.
 - `@ai-sdk/openai-compatible` uses Chat Completions. For `generateObject`, set `supportsStructuredOutputs: true` to send a schema, or script an object reply instead of the schema-free `{}` default.
-- For Vercel AI Gateway, point your OpenAI-compatible client at `http://localhost:4014/v1` or set `OPENAI_BASE_URL`. The private `@ai-sdk/gateway` protocol is unsupported.
-- Use a placeholder API key if your SDK requires one, such as `OPENAI_API_KEY=test`. Replies echo any model id, including `provider/model` slugs.
+- For Vercel AI Gateway, point your OpenAI-compatible client at `http://localhost:4014/v1` or set `OPENAI_BASE_URL`. The AI SDK's `@ai-sdk/gateway` protocol is also served; see [AI SDK gateway](#ai-sdk-gateway).
+- API keys are never required or logged, and generation routes accept any key. Any model id is accepted and echoed back, including `provider/model` slugs.
+- Use a placeholder API key if your SDK requires one, such as `OPENAI_API_KEY=test`.
 
 ## Routes
 
-The emulator matches routes by path suffix, so any prefix works (such as `/v1` or `/api/v1`).
+The emulator matches routes by path suffix, so any prefix works (such as `/v1` or `/api/v1`). An unsupported data path such as `/v1/embeddings` returns a native 404 naming the supported data paths.
 
-| Method   | Path                   | Behavior                                        |
-| -------- | ---------------------- | ----------------------------------------------- |
-| `POST`   | `/v1/responses`        | OpenAI Responses                                |
-| `POST`   | `/v1/chat/completions` | OpenAI Chat Completions                         |
-| `POST`   | `/v1/messages`         | Anthropic Messages                              |
-| `GET`    | `/v1/responses/:id`    | Retrieve a stored response                      |
-| `DELETE` | `/v1/responses/:id`    | Delete a stored response                        |
-| `GET`    | `/v1/models`           | List configured and previously requested models |
+| Method   | Path                                                             | Behavior                                        |
+| -------- | ---------------------------------------------------------------- | ----------------------------------------------- |
+| `POST`   | `/v1/responses`                                                  | OpenAI Responses                                |
+| `POST`   | `/v1/chat/completions`                                           | OpenAI Chat Completions                         |
+| `POST`   | `/v1/messages`                                                   | Anthropic Messages                              |
+| `POST`   | `/v1/messages/count_tokens`                                      | Anthropic input token count                     |
+| `POST`   | `/v1/messages/batches`                                           | Anthropic Message Batches                       |
+| `GET`    | `/v1/messages/batches/:id`                                       | Retrieve a message batch                        |
+| `GET`    | `/v1/messages/batches/:id/results`                               | Batch results as JSONL                          |
+| `POST`   | `/v1beta/models/:model:generateContent`                          | Gemini (`:streamGenerateContent` streams)       |
+| `POST`   | `/v1/images/generations`, `/v1/images/edits`                     | OpenAI and xAI images                           |
+| `POST`   | `/v1/audio/speech`                                               | OpenAI speech                                   |
+| `POST`   | `/v1/audio/transcriptions`, `/v1/audio/translations`             | OpenAI transcripts                              |
+| `POST`   | `/v1/text-to-speech/:voice_id`, `/v1/speech-to-text`             | ElevenLabs speech and transcript                |
+| `POST`   | `/v1/videos`, `/v1/videos/generations`, `.../predictLongRunning` | Start a video job for OpenAI, xAI, or Veo       |
+| `GET`    | `/v1/videos/:id`, `.../operations/:id`                           | Poll a video job                                |
+| `POST`   | `.../models/:model:fetchPredictOperation`                        | Poll a Vertex AI Veo job                        |
+| `GET`    | `.../files/:id:download`                                         | Download a Gemini API Veo file                  |
+| `POST`   | `/v1/decisions`, `/v1/systemone`, `/api/alpha/decisions`         | Decision models                                 |
+| `POST`   | `/v1/keys`                                                       | Create an OpenRouter key                        |
+| `GET`    | `/v1/keys`, `/v1/keys/:hash`, `/v1/key`                          | Read OpenRouter keys                            |
+| `POST`   | `/v1/language-model` and the other `*-model` routes              | AI SDK gateway                                  |
+| `GET`    | `/v1/responses/:id`                                              | Retrieve a stored response                      |
+| `DELETE` | `/v1/responses/:id`                                              | Delete a stored response                        |
+| `GET`    | `/v1/models`                                                     | List configured and previously requested models |
 
-Generation routes support streaming and send a deterministic id: `x-request-id` for OpenAI and `request-id` for Anthropic.
+Generation routes support streaming and send a deterministic id: `x-request-id` on the OpenAI and Gemini routes, and `request-id` on the Anthropic Messages route.
 
 ### Anthropic Messages
 
@@ -62,7 +81,10 @@ Generation routes support streaming and send a deterministic id: `x-request-id` 
 - Client tools may omit `input_schema`, including bash, text editor, computer use, and memory.
 - Hosted tools return 400: `web_search_*`, `web_fetch_*`, `code_execution_*`, `tool_search_tool_*`, and `mcp_toolset`.
 - Streams use Anthropic message and content block events. Tool inputs use `input_json_delta`.
-- Unsupported Messages paths, or any unsupported data path with `anthropic-version`, return Anthropic's `not_found_error`.
+- Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, return Anthropic's `not_found_error`.
+- `POST /v1/messages/count_tokens` returns the same input estimate as `usage.input_tokens` and records the call. A matching error rule can still fail that count, but a reply rule is left for the following `messages.create`.
+- `POST /v1/messages/batches` ends immediately. Read it with `GET /v1/messages/batches/{id}` and its JSONL results with `GET /v1/messages/batches/{id}/results`. Each batch request is answered by the same rules as `POST /v1/messages`.
+- The store keeps the newest batches, up to 1,000 batches and 64 MiB of results in total. A create whose results would exceed 64 MiB fails with `413 request_too_large`.
 
 ## Defaults
 
@@ -113,27 +135,33 @@ If the project config uses a `services:` map, put this seed under `services.<nam
 
 ### Matchers
 
-| Key             | Matches                                                                    |
-| --------------- | -------------------------------------------------------------------------- |
-| `model`         | Model id with optional `*` wildcards                                       |
-| `format`        | `openai-chat`, `openai-responses`, or `anthropic-messages`                 |
-| `stream`        | Whether the request streams                                                |
-| `textContains`  | Case-sensitive text in the latest user instruction, excluding tool results |
-| `tool`          | Declared tool name with optional `*` wildcards                             |
-| `hasToolResult` | Whether the current turn carries a tool result                             |
-| `file`          | `true` for any attachment, including in tool results, or a media-type glob |
+| Key             | Matches                                                                                                                                                                                                                                                                                                 |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `task`          | `text` (default), `image`, `speech`, `transcription`, `video`, or `decision`; a rule answers only requests of its task                                                                                                                                                                                  |
+| `model`         | Model id with optional `*` wildcards                                                                                                                                                                                                                                                                    |
+| `format`        | `openai-chat`, `openai-responses`, `anthropic-messages`, `gemini`, `openai-images`, `openai-audio`, `elevenlabs`, `openai-videos`, `xai-videos`, `gemini-veo`, `vertex-veo`, `openai-decisions`, `gemini-decisions`, `typesafe-systemone`, `openrouter-decisions`, `perplexity-decisions`, or `gateway` |
+| `stream`        | Whether the request streams                                                                                                                                                                                                                                                                             |
+| `textContains`  | Case-sensitive text in the latest user instruction, excluding tool results                                                                                                                                                                                                                              |
+| `tool`          | Declared tool name with optional `*` wildcards                                                                                                                                                                                                                                                          |
+| `hasToolResult` | Whether the current turn carries a tool result                                                                                                                                                                                                                                                          |
+| `file`          | `true` for any attachment, including in tool results, or a media-type glob                                                                                                                                                                                                                              |
 
 ### Replies
 
 `reply` is an ordered list of events:
 
-| `type`      | Fields                             | Output                               |
-| ----------- | ---------------------------------- | ------------------------------------ |
-| `text`      | `text`                             | Assistant text                       |
-| `object`    | `value`                            | JSON text                            |
-| `tool_call` | `name`, `arguments`, optional `id` | Tool call; omit `id` to generate one |
-| `reasoning` | `text`                             | See [Reasoning](#reasoning)          |
-| `refusal`   | `text`                             | Native refusal shape                 |
+| `type`        | Fields                              | Output                                                                  |
+| ------------- | ----------------------------------- | ----------------------------------------------------------------------- |
+| `text`        | `text`                              | Assistant text                                                          |
+| `object`      | `value`                             | JSON text                                                               |
+| `tool_call`   | `name`, `arguments`, optional `id`  | Tool call; omit `id` to generate one                                    |
+| `reasoning`   | `text`                              | See [Reasoning](#reasoning)                                             |
+| `refusal`     | `text`                              | Native refusal shape                                                    |
+| `image`       | optional `data`, `revisedPrompt`    | `task: image`; `data` is base64 file bytes, otherwise a rendered image  |
+| `audio`       | optional `data`                     | `task: speech`; `data` is base64 file bytes, otherwise silence          |
+| `video`       | optional `data`, `polls`            | `task: video`; completes the job after `polls` status reads (default 1) |
+| `video_error` | `code`, `message`, optional `polls` | `task: video`; fails the job after `polls` status reads                 |
+| `decision`    | `answers`                           | `task: decision`; answers keyed by question id, `null` for a refusal    |
 
 Use a JSON object for `tool_call.arguments`, not a JSON string.
 
@@ -178,6 +206,187 @@ Use a JSON object for `tool_call.arguments`, not a JSON string.
 - `ai.random.seed` shuffles each rule's cycle. The same seed and match order give the same sequence, with each entry used once per cycle.
 - Each rule counts its own matches. Startup, reset, and `PUT /_ai/rules` restart the sequence.
 
+## Provider surfaces
+
+### Gemini
+
+- `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` serve `@google/genai` and `@ai-sdk/google`.
+- Text, streaming, function calls, structured output, and thoughts use the same rules as the OpenAI routes. Match `format: gemini` to target them.
+- `responseModalities: ["TEXT", "IMAGE"]` answers with PNG `inlineData` (image rules may include `text` events). `["AUDIO"]` answers with 24 kHz L16 speech.
+
+```typescript
+import { GoogleGenAI } from "@google/genai";
+
+const ai = new GoogleGenAI({ apiKey: "test", httpOptions: { baseUrl: "http://localhost:4014" } });
+const response = await ai.models.generateContent({ model: "gemini-3-flash", contents: "Hello" });
+```
+
+With the AI SDK, use `createGoogleGenerativeAI({ baseURL: "http://localhost:4014/v1beta", apiKey: "test" })`.
+
+### Images
+
+- `POST /v1/images/generations` and `POST /v1/images/edits` serve the OpenAI Images API and xAI's compatible image endpoints. `openai.images.generate`, `openai.images.edit`, and AI SDK `generateImage` with `@ai-sdk/openai` or `@ai-sdk/xai` work offline.
+- Images are real files in the requested `output_format` and `size`. Unmatched requests render a solid color derived from the prompt, inputs, and position.
+
+```typescript
+import OpenAI from "openai";
+
+const openai = new OpenAI({ baseURL: "http://localhost:4014/v1", apiKey: "test" });
+const result = await openai.images.generate({ model: "gpt-image-2", prompt: "a fox", size: "1536x1024", n: 2 });
+```
+
+Script exact bytes or failures with `task: image` rules:
+
+```yaml
+ai:
+  rules:
+    - id: logo
+      match: { task: image, textContains: logo }
+      reply:
+        - type: image
+          data: iVBORw0KGgo...
+    - id: image-quota
+      match: { task: image }
+      times: 1
+      error: { status: 429, message: Image quota exceeded. }
+```
+
+### Audio
+
+- OpenAI speech (`POST /v1/audio/speech`), transcription, and translation, ElevenLabs text to speech and speech to text, and Chat Completions audio output all work offline.
+- Speech returns real silence in the requested format, sized to the input.
+- Transcripts default to `This is a deterministic transcript of <file name>.`, with word timings spread across the audio.
+- `@ai-sdk/elevenlabs` has no base URL option, so route it through a custom `fetch`:
+
+```typescript
+import { generateSpeech } from "ai";
+import { createElevenLabs } from "@ai-sdk/elevenlabs";
+
+const elevenlabs = createElevenLabs({
+  apiKey: "test",
+  fetch: (url, init) => fetch(String(url).replace("https://api.elevenlabs.io", "http://localhost:4014"), init),
+});
+const { audio } = await generateSpeech({ model: elevenlabs.speech("eleven_multilingual_v2"), text: "Hello" });
+```
+
+Script exact audio and transcripts:
+
+```yaml
+ai:
+  rules:
+    - id: greeting
+      match: { task: speech, textContains: welcome }
+      reply: [{ type: audio, data: UklGRiQAAABXQVZF... }]
+    - id: call-notes
+      match: { task: transcription }
+      reply: [{ type: text, text: Customer asked about the refund. }]
+```
+
+### Video
+
+- OpenAI video jobs, xAI video generation, and Veo on the Gemini API and Vertex AI are served as jobs with an explicit state machine: `queued`, `in_progress`, then `completed` or `failed`.
+- xAI reports the same job as `pending`, `done`, or `failed`, and a pending Veo operation omits `done`.
+- Each status read advances a job one step. By default the first read reports `in_progress`, and the second completes it with a real H.264 MP4 at the requested size and duration.
+- The AI SDK refuses `localhost` downloads, so pass `download` to `experimental_generateVideo` for xAI and Gemini API Veo:
+
+```typescript
+import { experimental_generateVideo as generateVideo } from "ai";
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
+
+const google = createGoogleGenerativeAI({ baseURL: "http://localhost:4014/v1beta", apiKey: "test" });
+const { video } = await generateVideo({
+  model: google.video("veo-3.1-generate-preview"),
+  prompt: "waves at sunset",
+  poll: { intervalMs: 10 },
+  download: async ({ url }) => {
+    const response = await fetch(url);
+    return { data: new Uint8Array(await response.arrayBuffer()), mediaType: "video/mp4" };
+  },
+});
+```
+
+Script slow or failing jobs:
+
+```yaml
+ai:
+  rules:
+    - id: blocked
+      match: { task: video, textContains: violence }
+      reply: [{ type: video_error, code: moderation_blocked, message: Blocked., polls: 2 }]
+    - id: slow
+      match: { task: video }
+      reply: [{ type: video, polls: 5 }]
+```
+
+### Decisions
+
+- Decision models answer typed questions with probabilities.
+- Supported surfaces, all offline: `openai.decisions.create`, `@google/genai` `ai.decisions.create`, the TypeSafe SDK's `systemOne`, OpenRouter `alpha.decisions.create`, Perplexity's `/v1/decisions`, and AI SDK `experimental_decide` with `@ai-sdk/openai`, `@ai-sdk/google`, or `@ai-sdk/perplexity`.
+- Point the TypeSafe SDK at the emulator with `baseURL`.
+- Pass `serverURL` per call to the OpenRouter SDK's decisions method. It ignores the client-level `serverURL`.
+
+```typescript
+import { experimental_decide as decide } from "ai";
+import { createOpenAI } from "@ai-sdk/openai";
+
+const openai = createOpenAI({ baseURL: "http://localhost:4014/v1", apiKey: "test" });
+const { answers } = await decide({
+  model: openai.decisionModel("gpt-6-luna"),
+  state: "My order arrived broken.",
+  questions: { damaged: { type: "boolean", instructions: "Is the item damaged?" } },
+});
+```
+
+Script answers by question id:
+
+```yaml
+ai:
+  rules:
+    - id: triage
+      match: { task: decision }
+      reply:
+        - type: decision
+          answers: { damaged: 0.97, team: billing, urgency: 2 }
+```
+
+### OpenRouter API keys
+
+- Provision keys the way OpenRouter's management API does. `POST /v1/keys` returns the new secret once as `key` and its record as `data`.
+- `GET /v1/keys` lists records. `GET`, `PATCH`, and `DELETE /v1/keys/{hash}` address one by `data.hash`.
+- `GET /v1/key` reports the key that sent the request. A Bearer token is required.
+- Errors use `{ "error": { "code": 404, "message": "Resource not found" } }`.
+- Hashed key metadata is kept when a test provisions keys.
+
+Seed keys and a management key to keep secrets stable across runs:
+
+```yaml
+ai:
+  managementKey: ops-management-key
+  keys:
+    - name: tenant-a
+      key: tenant-a-key
+      limit: 10
+      limit_reset: monthly
+```
+
+- The key routes accept any token unless `managementKey` is set. Then only that token may create, list, read, update, or delete keys: a provisioned key gets 403 and a missing header gets 401. `GET /v1/key` still reports provisioned keys.
+- `POST /_ai/reset` clears runtime-created keys and restores seeded keys.
+
+### AI SDK gateway
+
+Code that passes plain model strings goes through `@ai-sdk/gateway`, whose protocol the emulator serves for text, images, speech, transcription, video, and decisions. Point the AI SDK's default provider at it:
+
+```typescript
+import { createGateway, generateText } from "ai";
+
+globalThis.AI_SDK_DEFAULT_PROVIDER = createGateway({ baseURL: "http://localhost:4014/v4/ai", apiKey: "test" });
+
+await generateText({ model: "anthropic/claude-sonnet-5", prompt: "Hi" });
+```
+
+- Gateway routes match `format: gateway`.
+- Errors come back in the gateway envelope that the client turns into typed errors such as `GatewayRateLimitError`.
+
 ## Control endpoints
 
 ### Access
@@ -207,7 +416,7 @@ curl -s http://localhost:4014/_ai/rules > rules.json
 
 - `GET` returns `rules`, `strict`, `timing`, `random`, and `models`. Each rule reports `remaining`; `null` means unlimited.
 - `PUT` replaces all five fields and returns the same shape as `GET`. Omitted fields reset to defaults, and all rules regain their full `times` budget.
-- `PUT` ignores `remaining`, `port`, and `baseUrl`. An invalid body returns 400 with the failing path and keeps the active config.
+- `PUT` ignores `remaining`, `port`, `baseUrl`, `keys`, and `managementKey`, so a `GET` body cannot drop the management key. An invalid body returns 400 with the failing path and keeps the active config.
 
 Edit `rules.json`, then send the whole document:
 
@@ -378,8 +587,8 @@ npx emulate start --service ai --port 4014 --seed strict.yaml
   - Chat Completions: PDF `file` parts accept inline data or a file id, not a URL. Images use `image_url`.
   - Messages: Images and documents accept `http` or `https` URLs. Base64 sources require `image/jpeg`, `image/png`, `image/gif`, or `image/webp` for images and `application/pdf` for documents.
   - Validation: Malformed inline data returns a native 400. `@ai-sdk/openai` rejects types other than images or PDFs before sending unless `passThroughUnsupportedFiles` is set.
-- Unsupported OpenAI features (400): Hosted tools, custom tools, allowed tool choice, background mode, Conversations API, multiple candidates (`n > 1`), audio input or output, and legacy `functions`.
-- Unimplemented routes (404): Gemini, embeddings, image generation, file uploads, input item listing, token counting, and response cancellation. The native error names the supported paths.
+- Unsupported OpenAI features: On the OpenAI routes, result-changing features outside this version return a native 400 naming the feature: hosted tools, custom tools, allowed tool choice, background mode, the Conversations API, multiple candidates, audio input and output on Responses, and legacy functions.
+- Unimplemented routes: Paths with no route return the native 404 naming the supported paths: the Gemini Interactions API, embeddings, image variations, file uploads, input item listing, OpenAI token counting, and response cancellation.
 - Ignored fields: Unknown optional request fields and OpenRouter `reasoning` fields have no effect. Replies do not support templating, and token usage is estimated.
 
 ## Verify

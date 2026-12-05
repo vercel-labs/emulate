@@ -3,6 +3,7 @@ import {
   restoreTokenMap,
   serializeTokenMap,
   type AppKeyResolver,
+  type AuthFallback,
   type TokenEntry,
   type TokenMap,
 } from "./middleware/auth.js";
@@ -48,6 +49,8 @@ export interface AdapterEmulatorEntry {
   seed?: Record<string, unknown>;
   inspector?: boolean | InspectorOptions;
   persistence?: PersistenceAdapter;
+  /** The user every unknown bearer token maps to, so clients work with any token. Without it an unknown token is rejected. */
+  fallbackUser?: AuthFallback;
 }
 export interface AdapterHandlerConfig {
   /** The public origin the emulator is served from, such as `https://app.example.com`. Services that restrict hosts, such as AI, answer only on this host and on loopback names and IP literals. */
@@ -201,6 +204,7 @@ export function createAdapterRuntime(
   let initPromise: Promise<void> | null = null;
   let preparationPromise: Promise<PreparedState> | null = null;
   let pendingSave: Promise<void> = Promise.resolve();
+  const queuedWrites = new Map<string, number>();
   let closed = false;
   let closing: Promise<void> | undefined;
   const active = new Set<Promise<Response>>();
@@ -286,18 +290,24 @@ export function createAdapterRuntime(
     }
     return preparationPromise;
   }
+  /** Records each service's store write count as covered by a save that is queued or already stored. */
+  function markWritesQueued(targetApps: Map<string, ServiceApp>): void {
+    for (const [name, service] of targetApps) if (!service.custom) queuedWrites.set(name, service.store.writes);
+  }
   function enqueueSave(
     targetApps: Map<string, ServiceApp> | null = apps,
     generatedSecrets: readonly GeneratedSecret[] = [],
     failClosed = false,
   ): Promise<void> {
     if (!persistence || !targetApps) return pendingSave;
+    markWritesQueued(targetApps);
     pendingSave = pendingSave
       .catch(() => {})
       .then(async () => {
         try {
           await persistence.save(JSON.stringify(takeSnapshot(targetApps, generatedSecrets)));
         } catch (error) {
+          queuedWrites.clear();
           if (failClosed) throw error;
           debug("persistence", "save failed: %o", error);
         }
@@ -358,6 +368,7 @@ export function createAdapterRuntime(
           baseUrl,
           baseUrlDerived: publicOrigin === undefined,
           appKeyResolver: entry.emulator.createAppKeyResolver ? (appId) => appKeyResolver!(appId) : undefined,
+          fallbackUser: entry.fallbackUser,
         });
         if (entry.emulator.createAppKeyResolver) appKeyResolver = entry.emulator.createAppKeyResolver(server.store);
         serviceApps.set(name, { ...server, plugin });
@@ -366,6 +377,7 @@ export function createAdapterRuntime(
       if (restored && prepared.snapshot) {
         try {
           restoreFromSnapshot(serviceApps, prepared.snapshot);
+          markWritesQueued(serviceApps);
         } catch {
           if (hasCustom || needsDurableGeneratedIdentity || prepared.generatedSecrets.length > 0) {
             throw new Error("Cannot restore persisted emulator state without replacing generated identities");
@@ -425,7 +437,8 @@ export function createAdapterRuntime(
     } as RequestInit & { duplex: string });
     const rawResponse = await service.app.fetch(strippedReq);
     const response = await rewriteResponse(rawResponse, servicePath(mountPath, serviceName), !service.custom);
-    if (persistence && !service.custom && MUTATING_METHODS.has(req.method))
+    const written = service.store.writes !== queuedWrites.get(serviceName);
+    if (persistence && !service.custom && (MUTATING_METHODS.has(req.method) || written))
       enqueueSave(serviceApps, (await getPreparation()).generatedSecrets);
     return response;
   }

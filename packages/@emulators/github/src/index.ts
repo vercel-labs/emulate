@@ -1,4 +1,4 @@
-import { createHmac, generateKeyPair } from "crypto";
+import { createHmac, generateKeyPair, randomUUID } from "crypto";
 import { constantTimeSecretEqual } from "@emulators/core";
 import type { Context, Hono } from "@emulators/core";
 import type {
@@ -14,7 +14,7 @@ import { getGitHubStore } from "./store.js";
 import type { GitHubStore } from "./store.js";
 import { isRevokedToken } from "./tokens.js";
 import type { GitHubAppInstallation } from "./entities.js";
-import { generateNodeId } from "./helpers.js";
+import { createWebhookDeliveryGuid, generateNodeId } from "./helpers.js";
 import { usersRoutes } from "./routes/users.js";
 import { reposRoutes } from "./routes/repos.js";
 import { issuesRoutes } from "./routes/issues.js";
@@ -620,7 +620,7 @@ async function deliverToAppWebhookUrls(
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       "X-GitHub-Event": event,
-      "X-GitHub-Delivery": String(Date.now()),
+      "X-GitHub-Delivery": randomUUID(),
     };
     if (ghApp.webhook_secret) {
       const hmac = createHmac("sha256", ghApp.webhook_secret).update(body).digest("hex");
@@ -644,6 +644,19 @@ export const githubPlugin: ServicePlugin = {
   name: "github",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
     const gh = getGitHubStore(store);
+
+    webhooks.setHeaderFactory(({ event, body, subscription, deliveryId }) => {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-GitHub-Event": event,
+        "X-GitHub-Delivery": createWebhookDeliveryGuid(webhooks, deliveryId),
+      };
+      if (subscription.secret) {
+        const hmac = createHmac("sha256", subscription.secret).update(body).digest("hex");
+        headers["X-Hub-Signature-256"] = `sha256=${hmac}`;
+      }
+      return headers;
+    });
 
     const originalDispatch = webhooks.dispatch.bind(webhooks);
     webhooks.dispatch = async (

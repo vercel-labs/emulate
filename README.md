@@ -9,6 +9,8 @@
 
 Local drop-in replacement services for CI and no-network sandboxes. Fully stateful, production-fidelity API emulation. Not mocks.
 
+Try every emulator in your browser at [emulate.dev/playground](https://emulate.dev/playground), with nothing to install.
+
 ## Quick Start
 
 ```bash
@@ -38,6 +40,15 @@ Stripe webhooks configured with a secret include a `Stripe-Signature` header sig
 Slack event callbacks use `X-Slack-Request-Timestamp` and `X-Slack-Signature` when `slack.signing_secret` is configured. The signature is an HMAC-SHA256 over `v0:<timestamp>:<raw-body>`; configure the receiver with the same secret and verify against the unparsed request body. Existing event subscriptions remain unsigned when the secret is absent or empty.
 
 Resend `POST /emails` and `POST /emails/batch` support 24-hour `Idempotency-Key` replay, returning the original email IDs without duplicate emails or webhooks. Optional `resend.allowlist` restrictions let tests reject recipients while `resend.send_attempts` records accepted and rejected sends.
+
+The AI service answers OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent requests with deterministic, rule-driven replies. Apps using the `openai` SDK, the Anthropic SDK, `@google/genai`, the Vercel AI SDK, or an OpenAI-compatible gateway can be tested offline without keys. It covers:
+
+- Text, streaming, structured output, tool loops, reasoning, refusals, stored responses, errors, disconnects, and stalls
+- Images: OpenAI and xAI generations and edits as real files, scripted by `task: image` rules
+- Audio: OpenAI speech, transcription, and Chat Completions audio, plus ElevenLabs speech and transcription, as real audio files and timed transcripts
+- Video: OpenAI, xAI, and Veo (Gemini API and Vertex AI) jobs, driven by an explicit poll-driven state machine that serves real H.264 MP4s
+- Decisions: OpenAI, Gemini, TypeSafe Jev, OpenRouter, and Perplexity models answering typed questions with deterministic probabilities
+- The Vercel AI Gateway provider for every modality, and Chat Completions image output (`message.images`) as AI Gateway and OpenRouter return it
 
 ## Custom emulators
 
@@ -132,7 +143,7 @@ The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
 
 For access from a container or another machine, use `npx emulate start --host 0.0.0.0`. Set `--base-url` to a URL reachable by those clients when using OAuth redirects or other advertised URLs.
 
-To control a local emulator from an MCP client, run `npx emulate mcp`. Results remove terminal escapes and redact URL credentials and sensitive query values while preserving clean URLs. See the [MCP server guide](https://emulate.dev/docs/mcp) for client setup and tool behavior.
+To control a local emulator from an MCP client, run `npx emulate mcp`. The server supports protocol `2026-07-28` and legacy versions, runs `list` calls alongside a pending start, queues other commands, and answers `notifications/cancelled`. Results remove terminal escapes and redact URL credentials and sensitive query values while preserving clean URLs. See the [MCP server guide](https://emulate.dev/docs/mcp) for client setup and tool behavior.
 
 ## HTTPS with portless
 
@@ -1340,7 +1351,7 @@ Current Twilio limits: no carrier delivery, A2P 10DLC, toll-free verification, r
 
 ## AI API
 
-Deterministic OpenAI Responses, Chat Completions, and Anthropic Messages emulation. Scripted rules and deterministic defaults control replies, so the same config and request sequence repeat across runs.
+Deterministic OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini emulation, plus image, audio, video, and decision APIs. Scripted rules and deterministic defaults control replies, so the same config and request sequence repeat across runs.
 
 ```bash
 npx emulate start --service ai --port 4014
@@ -1365,27 +1376,41 @@ const openai = createOpenAI({ baseURL: "http://localhost:4014/v1", apiKey: "test
 - The Anthropic SDK adds `/v1/messages` itself, so omit `/v1` from its base URL.
 - `openai("gpt-x")` uses `/v1/responses`, and `openai.chat("gpt-x")` uses `/v1/chat/completions`. `createOpenAICompatible` uses Chat mode; for `generateObject`, set `supportsStructuredOutputs: true` or script an `object` reply.
 - The official OpenAI SDK also reads `OPENAI_BASE_URL`.
+- Vercel AI Gateway's OpenAI-compatible `/v1` surface works through either provider. Any model slug is accepted and echoed back.
+- Plain model strings go through `@ai-sdk/gateway`, which the emulator serves for text, images, speech, transcription, video, and decisions:
+
+```typescript
+import { createGateway, generateText } from "ai";
+
+globalThis.AI_SDK_DEFAULT_PROVIDER = createGateway({ baseURL: "http://localhost:4014/v4/ai", apiKey: "test" });
+
+const result = await generateText({ model: "anthropic/claude-sonnet-5", prompt: "Hi" });
+```
 
 ### Routes
 
-| Method | Path                   | Purpose                                                                |
-| ------ | ---------------------- | ---------------------------------------------------------------------- |
-| POST   | `/v1/chat/completions` | Chat Completions, unary or streamed                                    |
-| POST   | `/v1/responses`        | Responses, unary or streamed                                           |
-| POST   | `/v1/messages`         | Anthropic Messages, unary or streamed                                  |
-| GET    | `/v1/responses/{id}`   | Retrieve a stored response                                             |
-| DELETE | `/v1/responses/{id}`   | Delete a stored response                                               |
-| GET    | `/v1/models`           | List configured and previously requested model ids                     |
-| GET    | `/_ai/calls`           | Recorded calls                                                         |
-| DELETE | `/_ai/calls`           | Clear the call record                                                  |
-| GET    | `/_ai/rules`           | Active rules with remaining budgets                                    |
-| PUT    | `/_ai/rules`           | Replace active rules without restarting                                |
-| POST   | `/_ai/reset`           | Restore seeded rules and budgets, and clear calls and stored responses |
-| GET    | `/`                    | Read-only inspector with Calls and Rules tabs                          |
+| Method | Path                                | Purpose                                                                |
+| ------ | ----------------------------------- | ---------------------------------------------------------------------- |
+| POST   | `/v1/chat/completions`              | Chat Completions, unary or streamed                                    |
+| POST   | `/v1/responses`                     | Responses, unary or streamed                                           |
+| POST   | `/v1/messages`                      | Anthropic Messages, unary or streamed                                  |
+| POST   | `/v1/messages/count_tokens`         | Anthropic token count, the same estimate as `usage.input_tokens`       |
+| POST   | `/v1/messages/batches`              | Create a Message Batch, ended immediately with the Messages rules      |
+| GET    | `/v1/messages/batches/{id}`         | Retrieve a Message Batch                                               |
+| GET    | `/v1/messages/batches/{id}/results` | Batch results as JSONL                                                 |
+| GET    | `/v1/responses/{id}`                | Retrieve a stored response                                             |
+| DELETE | `/v1/responses/{id}`                | Delete a stored response                                               |
+| GET    | `/v1/models`                        | List configured and previously requested model ids                     |
+| GET    | `/_ai/calls`                        | Recorded calls                                                         |
+| DELETE | `/_ai/calls`                        | Clear the call record                                                  |
+| GET    | `/_ai/rules`                        | Active rules with remaining budgets                                    |
+| PUT    | `/_ai/rules`                        | Replace active rules without restarting                                |
+| POST   | `/_ai/reset`                        | Restore seeded rules and budgets, and clear calls and stored responses |
+| GET    | `/`                                 | Read-only inspector with Calls and Rules tabs                          |
 
 - Any path prefix works, such as `/api/v1`. Unsupported data paths default to a native OpenAI 404 naming the supported paths.
 - Messages client tools accept an optional `input_schema`. Hosted tool types return a 400.
-- Errors on `/v1/messages` use Anthropic's envelope. Unsupported paths under `/v1/messages`, or unsupported data paths sent with an `anthropic-version` header, return `not_found_error` in that envelope.
+- Errors on `/v1/messages` use Anthropic's envelope. Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, return `not_found_error` in that envelope.
 
 ### Seed rules
 
@@ -1416,17 +1441,21 @@ ai:
           text: The temperature in Paris is 20 C.
 ```
 
-- Rules run in order, and the first match wins. Matchers are `model`, `format`, `stream`, `textContains`, `tool`, `hasToolResult`, and `file`.
-- Each rule sets one of `reply` (`text`, `object`, `tool_call`, `reasoning`, `refusal`), `variants` (shuffled by `ai.random.seed`, with retries taking the next entry), or `error`. `times` caps how often a rule fires, including errors and retries.
+- Rules run in order, and the first match wins. Matchers are `task` (`text` by default, or `image`, `speech`, `transcription`, `video`, or `decision`), `model`, `format`, `stream`, `textContains`, `tool`, `hasToolResult`, and `file`.
+- Each rule sets one of `reply` (`text`, `object`, `tool_call`, `reasoning`, `refusal`, or `image`, `audio`, `video`, `decision` on their tasks), `variants` (shuffled by `ai.random.seed`, with retries taking the next entry), or `error`. `times` caps how often a rule fires, including errors and retries.
 - `timing.ttftMs` and `timing.chunkDelayMs` default to `0`. `fault` disconnects or stalls a stream after a counted number of chunks and requires `match: { stream: true }`.
-- With no matching rule, defaults echo the latest user text, generate schema-valid objects, or build a forced tool call. Set `strict: true` to return a native 400 with the missing rule as YAML and JSON.
+- With no matching rule, defaults echo the latest user text, generate schema-valid objects, or build a forced tool call. Image requests get deterministic images, speech requests get silence, audio gets `This is a deterministic transcript of <file name>.`, video jobs complete on the second status read with a gray MP4, and decisions get deterministic probabilities. Set `strict: true` to return a native 400 with the missing rule as YAML and JSON.
 - Control routes and the inspector are same-origin only (requests without `Origin` are allowed). Data routes allow requests without `Origin`, same-origin requests, and loopback browser origins; other websites get 403.
 - Keys, auth headers, URL credentials, and file bytes are never recorded. Responses are stored by default; `store: false` skips storage.
 
 ### Limits
 
-- Hosted tools, custom tools, background mode, the Conversations API, multiple candidates, audio, and legacy functions return a native 400 naming the feature on OpenAI routes.
+- Hosted tools, custom tools, allowed tool choice, background mode, the Conversations API, multiple candidates, audio input and output on Responses, and legacy functions return a native 400 naming the feature on OpenAI routes.
 - `@ai-sdk/openai` cannot parse a native refusal part. Test native refusals with the `openai` SDK, and script the same text as `text` for AI SDK apps.
+
+- `POST /v1/messages/count_tokens` does not require `max_tokens`, returns `{ "input_tokens": n }` from the same estimate as a later `messages.create`, records the call, and still fails when an error rule matches.
+- Message Batches keep the newest batches, up to 1,000 batches and 64 MiB of results in total. A create whose results would exceed 64 MiB fails with `413 request_too_large`.
+- Paths with no route return the native 404 naming the supported paths: the Gemini Interactions API, embeddings, image variations, file uploads, input item listing, OpenAI token counting, and response cancellation.
 
 Reference: [AI Responses documentation](https://emulate.dev/docs/ai) and [agent skill](skills/ai/SKILL.md).
 
@@ -1626,6 +1655,17 @@ export const { GET, POST, PUT, PATCH, DELETE } = createEmulateHandler({
 
 GitHub App seeds may omit `private_key`. Retain the handler to call server-only `generatedSecrets()`; explicit keys are excluded. Persisted snapshots contain generated keys, so keep the backend private.
 
+### Accept any token
+
+An embedded emulator knows only the tokens in its seed, so a request with any other bearer token gets no user. Set `fallbackUser` on a service to treat every unknown token as that user, the way the CLI does:
+
+```typescript
+github: {
+  emulator: github,
+  fallbackUser: { login: 'octocat', id: 1, scopes: ['repo', 'user'] },
+},
+```
+
 ### Auth.js / NextAuth configuration
 
 Point your provider at the emulator paths on the same origin:
@@ -1695,7 +1735,7 @@ import { filePersistence } from '@emulators/core'
 persistence: filePersistence('.emulate/state.json'),
 ```
 
-The persistence adapter loads on cold start and saves after mutations. Generated identities also require atomic create-or-read `initialize`; see `@emulators/core`.
+The persistence adapter loads on cold start and saves after any request that changes state. Generated identities also require atomic create-or-read `initialize`; see `@emulators/core`.
 
 ## Nuxt Integration
 
@@ -1790,7 +1830,7 @@ export default defineEventHandler(createEmulateHandler({
 }))
 ```
 
-The persistence adapter loads on cold start and saves after mutations. Generated identities also require atomic create-or-read `initialize`; see `@emulators/core`.
+The persistence adapter loads on cold start and saves after any request that changes state. Generated identities also require atomic create-or-read `initialize`; see `@emulators/core`.
 
 ## Architecture
 
