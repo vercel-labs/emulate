@@ -254,17 +254,19 @@ curl http://localhost:4001/user/emails -H "Authorization: Bearer $TOKEN"
 # List your SSH signing keys
 curl http://localhost:4001/user/ssh_signing_keys -H "Authorization: Bearer $TOKEN"
 
-# Upload a public SSH signing key
-curl -X POST http://localhost:4001/user/ssh_signing_keys \
+# Upload a real public key, here an existing Ed25519 key. Create a throwaway pair with
+# ssh-keygen -t ed25519 -f ~/.ssh/emulate_signing -N "" if you have none.
+KEY=$(cat ~/.ssh/id_ed25519.pub)
+KEY_ID=$(curl -s -X POST http://localhost:4001/user/ssh_signing_keys \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... user@example.com", "title": "Laptop"}'
+  -d "{\"key\": \"$KEY\", \"title\": \"Laptop\"}" | jq -r .id)
 
 # Get an owned SSH signing key
-curl http://localhost:4001/user/ssh_signing_keys/1 -H "Authorization: Bearer $TOKEN"
+curl http://localhost:4001/user/ssh_signing_keys/$KEY_ID -H "Authorization: Bearer $TOKEN"
 
 # Delete an owned SSH signing key (requires admin:ssh_signing_key when github.strict_scopes is true)
-curl -X DELETE http://localhost:4001/user/ssh_signing_keys/1 -H "Authorization: Bearer $TOKEN"
+curl -X DELETE http://localhost:4001/user/ssh_signing_keys/$KEY_ID -H "Authorization: Bearer $TOKEN"
 
 # List a user's public SSH signing keys
 curl http://localhost:4001/users/octocat/ssh_signing_keys

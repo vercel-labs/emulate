@@ -50,9 +50,13 @@ function rsaComponents(): { exponent: Buffer; modulus: Buffer } {
   return { exponent: Buffer.from(jwk.e!, "base64url"), modulus: Buffer.from(jwk.n!, "base64url") };
 }
 
+function rsaKeyLine(exponent: Buffer, modulus: Buffer): string {
+  return publicKeyLine("ssh-rsa", Buffer.concat([sshMpint(exponent), sshMpint(modulus)]));
+}
+
 function rsaKey(): string {
   const { exponent, modulus } = rsaComponents();
-  return publicKeyLine("ssh-rsa", Buffer.concat([sshMpint(exponent), sshMpint(modulus)]));
+  return rsaKeyLine(exponent, modulus);
 }
 
 function ecdsaKey(name: "nistp256" | "nistp384" | "nistp521" = "nistp256"): string {
@@ -152,6 +156,15 @@ describe("SSH signing keys", () => {
     expect(await (await request("/users/octocat/ssh_signing_keys")).json()).toHaveLength(1);
   });
 
+  it("lists a user's public signing keys for a mixed-case login", async () => {
+    const key = ed25519Key();
+    expect((await request("/user/ssh_signing_keys", "POST", { key })).status).toBe(201);
+
+    const mixedCase = await request("/users/OctoCat/ssh_signing_keys");
+    expect(mixedCase.status).toBe(200);
+    expect(await mixedCase.json()).toMatchObject([{ key }]);
+  });
+
   it("supports Ed25519, RSA and NIST ECDSA public keys", async () => {
     for (const key of [ed25519Key(), rsaKey(), ecdsaKey("nistp256"), ecdsaKey("nistp384"), ecdsaKey("nistp521")]) {
       const response = await request("/user/ssh_signing_keys", "POST", { key });
@@ -180,7 +193,7 @@ describe("SSH signing keys", () => {
 
   it("rejects non-minimal RSA mpints so equivalent encodings cannot bypass duplicate detection", async () => {
     const { exponent, modulus } = rsaComponents();
-    const canonical = rsaKey();
+    const canonical = rsaKeyLine(exponent, modulus);
     expect((await request("/user/ssh_signing_keys", "POST", { key: canonical })).status).toBe(201);
 
     // Same RSA key with a redundant leading zero byte on the modulus.

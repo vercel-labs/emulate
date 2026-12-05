@@ -2,7 +2,7 @@ import type { AppEnv, AuthUser, Context, RouteContext } from "@emulators/core";
 import { ApiError, parsePagination, setLinkHeader } from "@emulators/core";
 import { assertAuthenticatedUser, notFoundResponse } from "../route-helpers.js";
 import { getGitHubStore, type GitHubStore } from "../store.js";
-import type { GitHubSshSigningKey } from "../entities.js";
+import type { GitHubSshSigningKey, GitHubUser } from "../entities.js";
 import { InvalidSshPublicKeyError, parseSshPublicKey, type ParsedSshPublicKey } from "../ssh-public-keys.js";
 
 /** Upper bound for the raw JSON request body of `POST /user/ssh_signing_keys`. */
@@ -31,6 +31,16 @@ function authenticatedUser(gh: GitHubStore, authUser: AuthUser | undefined) {
 function formatSshSigningKey(key: GitHubSshSigningKey) {
   const { id, key: publicKey, title, created_at } = key;
   return { id, key: publicKey, title, created_at };
+}
+
+/**
+ * Resolves a user by login the way GitHub's REST API does, so `octocat` and `OctoCat` name the same account.
+ */
+function findUserByLogin(gh: GitHubStore, login: string): GitHubUser | undefined {
+  const exact = gh.users.findOneBy("login", login);
+  if (exact) return exact;
+  const normalized = login.toLowerCase();
+  return gh.users.all().find((user) => user.login.toLowerCase() === normalized);
 }
 
 function keysForUser(gh: GitHubStore, userId: number): GitHubSshSigningKey[] {
@@ -107,7 +117,7 @@ export function sshSigningKeysRoutes({ app, store }: RouteContext): void {
   });
 
   app.get("/users/:username/ssh_signing_keys", (c) => {
-    const user = gh.users.findOneBy("login", c.req.param("username"));
+    const user = findUserByLogin(gh, c.req.param("username"));
     if (!user) {
       throw notFoundResponse();
     }
