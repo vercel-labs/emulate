@@ -327,11 +327,15 @@ export function computeCartPricing(store: Store, cart: ShopifyCart): ComputedCar
   });
 
   const active = getActiveCartLines(store, cart);
-  const { currency, prices } = resolveVariantPricingSet(
+  const resolved = resolveVariantPricingSet(
     active.map((a) => a.variant),
     locale,
     shop.currency,
   );
+  // With no active line there is no variant price to resolve a market currency from, so the cart
+  // keeps the currency it was stored with instead of dropping back to the shop currency.
+  const currency = active.length === 0 ? cart.currency || shop.currency : resolved.currency;
+  const prices = resolved.prices;
 
   let subtotalMinor = 0;
   let totalQuantity = 0;
@@ -576,6 +580,7 @@ export function cartLinesAdd(
     lines,
     updated_at_override: nowIso(store),
   })!;
+  evaluateDiscountWarnings(store, updated, warnings);
   return { cart: updated, userErrors: [], warnings };
 }
 
@@ -671,6 +676,7 @@ export function cartLinesUpdate(
     lines: clamped,
     updated_at_override: nowIso(store),
   })!;
+  evaluateDiscountWarnings(store, updated, warnings);
   return { cart: updated, userErrors: [], warnings };
 }
 
@@ -688,6 +694,7 @@ export function cartLinesRemove(store: Store, cartGid: string, lineIds: readonly
   const existingUuids = new Set(cart.lines.map((l) => l.line_uuid));
   const removeUuids = new Set<string>();
   const userErrors: CartUserErrorResult[] = [];
+  const warnings: CartWarningResult[] = [];
   lineIds.forEach((rawId, idx) => {
     const parsed = parseCartLineId(rawId);
     if (!parsed || (parsed.cartToken !== null && parsed.cartToken !== cart.token)) {
@@ -718,7 +725,8 @@ export function cartLinesRemove(store: Store, cartGid: string, lineIds: readonly
     lines: remaining,
     updated_at_override: nowIso(store),
   })!;
-  return { cart: updated, userErrors: [], warnings: [] };
+  evaluateDiscountWarnings(store, updated, warnings);
+  return { cart: updated, userErrors: [], warnings };
 }
 
 export function cartDiscountCodesUpdate(

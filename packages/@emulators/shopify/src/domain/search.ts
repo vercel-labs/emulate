@@ -598,6 +598,13 @@ export function computeProductFacets(
       typeCounts.set(product.product_type, (typeCounts.get(product.product_type) ?? 0) + 1);
     }
     const matrix = getProductMatrix(store, product.id);
+    // Facet values come only from option values one of the product's own variants uses. A declared
+    // value no variant uses cannot be filtered back to this product, so counting it would offer a
+    // facet choice that always returns nothing.
+    const usedValueIds = new Set<number>();
+    for (const variant of getProductVariants(store, product.id)) {
+      for (const id of variant.option_value_ids) usedValueIds.add(id);
+    }
     for (const opt of matrix.options) {
       if (opt.name === "Title") continue;
       let valMap = optionBuckets.get(opt.name);
@@ -607,6 +614,7 @@ export function computeProductFacets(
       }
       const seenForProduct = new Set<string>();
       for (const val of matrix.optionValuesByOptionId.get(opt.id) ?? []) {
+        if (!usedValueIds.has(val.id)) continue;
         if (seenForProduct.has(val.name)) continue;
         seenForProduct.add(val.name);
         const prev = valMap.get(val.name);
@@ -654,6 +662,7 @@ export function computeProductFacets(
   }
 
   for (const [optName, valMap] of optionBuckets.entries()) {
+    if (valMap.size === 0) continue;
     const slug = optName.toLowerCase().replace(/\s+/g, "-");
     const hasSwatch = Array.from(valMap.values()).some((v) => v.color || v.imageMediaId);
     filters.push({

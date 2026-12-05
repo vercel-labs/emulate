@@ -181,9 +181,8 @@ describe("Shopify domain invariants", () => {
       { name: "Color", value: "Obsidian" },
       { name: "Size", value: "S" },
     ]);
-    expect(adjacent.map((v) => v.sku)).toContain("ACME-HD-OBS-S");
-    expect(adjacent.map((v) => v.sku)).toContain("ACME-HD-OBS-M");
-    expect(adjacent.map((v) => v.sku)).toContain("ACME-HD-CHK-M");
+    // Adjacent means one option value away, excluding the selection itself, ordered by variant id.
+    expect(adjacent.map((v) => v.sku)).toEqual(["ACME-HD-OBS-M", "ACME-HD-OBS-L"]);
   });
 
   it("parses Shopify search queries and computes round-trippable facets", () => {

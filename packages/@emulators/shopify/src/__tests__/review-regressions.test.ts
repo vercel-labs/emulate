@@ -569,4 +569,289 @@ describe("review thread regressions", () => {
     expect(noContext.json.extensions.context).toBeUndefined();
     expect(noContext.json.extensions.emulate.unimplemented).toContain("QueryRoot.customer");
   });
+
+  it("exposes CartEstimatedCost.checkoutChargeAmount like Cart.cost", async () => {
+    const { app } = setup();
+    const hoodieId = await firstVariant(app, "acme-heavyweight-hoodie");
+    const r = await gql(
+      app,
+      `mutation ($id: ID!) {
+        cartCreate(input: { lines: [{ merchandiseId: $id, quantity: 2 }] }) {
+          cart {
+            cost { subtotalAmount { amount currencyCode } checkoutChargeAmount { amount currencyCode } }
+            estimatedCost { subtotalAmount { amount currencyCode } checkoutChargeAmount { amount currencyCode } }
+          }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { id: hoodieId } },
+    );
+    expect(r.json.errors).toBeUndefined();
+    expect(r.json.data.cartCreate.userErrors).toEqual([]);
+    const cart = r.json.data.cartCreate.cart;
+    expect(cart).not.toBeNull();
+    expect(cart.estimatedCost.checkoutChargeAmount).toEqual({ amount: "176.0", currencyCode: "USD" });
+    expect(cart.estimatedCost.checkoutChargeAmount).toEqual(cart.cost.checkoutChargeAmount);
+  });
+
+  it("warns about a discount code the cart no longer qualifies for after adding, updating, or removing lines", async () => {
+    const { app } = setup({
+      products: [{ title: "Min Tee", handle: "min-tee", price: "20.00" }],
+      discounts: [{ code: "MIN25", kind: "PERCENTAGE" as const, value: 10, min_subtotal: "25.00" }],
+    });
+    const teeId = await firstVariant(app, "min-tee");
+    const created = await gql(
+      app,
+      `mutation ($lines: [CartLineInput!]) {
+        cartCreate(input: { lines: $lines, discountCodes: ["MIN25"] }) {
+          cart { id }
+          warnings { code }
+        }
+      }`,
+      { variables: { lines: [] } },
+    );
+    expect(created.json.errors).toBeUndefined();
+    const cartId = created.json.data.cartCreate.cart.id;
+    expect(created.json.data.cartCreate.warnings.map((w: any) => w.code)).toEqual(["DISCOUNT_CODE_NOT_HONOURED"]);
+
+    const lineMutation = `mutation ($cartId: ID!, $lines: [CartLineInput!]!) {
+      cartLinesAdd(cartId: $cartId, lines: $lines) {
+        cart { discountCodes { code applicable } lines(first: 10) { nodes { id } } }
+        userErrors { code message }
+        warnings { code }
+      }
+    }`;
+    const belowMinimum = await gql(app, lineMutation, {
+      variables: { cartId, lines: [{ merchandiseId: teeId, quantity: 1 }] },
+    });
+    expect(belowMinimum.json.errors).toBeUndefined();
+    const belowAdd = belowMinimum.json.data.cartLinesAdd;
+    expect(belowAdd.userErrors).toEqual([]);
+    expect(belowAdd.cart.discountCodes).toEqual([{ code: "MIN25", applicable: false }]);
+    expect(belowAdd.warnings.map((w: any) => w.code)).toEqual(["DISCOUNT_CODE_NOT_HONOURED"]);
+    const lineId = belowAdd.cart.lines.nodes[0].id as string;
+
+    const aboveMinimum = await gql(app, lineMutation, {
+      variables: { cartId, lines: [{ merchandiseId: teeId, quantity: 1 }] },
+    });
+    expect(aboveMinimum.json.errors).toBeUndefined();
+    const aboveAdd = aboveMinimum.json.data.cartLinesAdd;
+    expect(aboveAdd.cart.discountCodes).toEqual([{ code: "MIN25", applicable: true }]);
+    expect(aboveAdd.warnings).toEqual([]);
+
+    const updated = await gql(
+      app,
+      `mutation ($cartId: ID!, $lineId: ID!) {
+        cartLinesUpdate(cartId: $cartId, lines: [{ id: $lineId, quantity: 1 }]) {
+          cart { discountCodes { code applicable } }
+          userErrors { code message }
+          warnings { code }
+        }
+      }`,
+      { variables: { cartId, lineId } },
+    );
+    expect(updated.json.errors).toBeUndefined();
+    const updatePayload = updated.json.data.cartLinesUpdate;
+    expect(updatePayload.userErrors).toEqual([]);
+    expect(updatePayload.cart.discountCodes).toEqual([{ code: "MIN25", applicable: false }]);
+    expect(updatePayload.warnings.map((w: any) => w.code)).toEqual(["DISCOUNT_CODE_NOT_HONOURED"]);
+
+    const removed = await gql(
+      app,
+      `mutation ($cartId: ID!, $lineIds: [ID!]!) {
+        cartLinesRemove(cartId: $cartId, lineIds: $lineIds) {
+          cart { discountCodes { code applicable } lines(first: 10) { nodes { id } } }
+          userErrors { code message }
+          warnings { code }
+        }
+      }`,
+      { variables: { cartId, lineIds: [lineId] } },
+    );
+    expect(removed.json.errors).toBeUndefined();
+    const removePayload = removed.json.data.cartLinesRemove;
+    expect(removePayload.userErrors).toEqual([]);
+    expect(removePayload.cart.lines.nodes).toEqual([]);
+    expect(removePayload.warnings.map((w: any) => w.code)).toEqual(["DISCOUNT_CODE_NOT_HONOURED"]);
+  });
+
+  it("keeps the cart's stored currency when the cart has no lines", async () => {
+    const { app } = setup({
+      markets: [
+        { handle: "us", name: "United States", countries: ["US"], currency: "USD", languages: ["EN"], primary: true },
+        { handle: "de", name: "Germany", countries: ["DE"], currency: "EUR", languages: ["EN"] },
+      ],
+    });
+    const r = await gql(
+      app,
+      `mutation @inContext(country: DE) {
+        cartCreate(input: { lines: [] }) {
+          cart {
+            cost {
+              subtotalAmount { amount currencyCode }
+              totalAmount { amount currencyCode }
+              checkoutChargeAmount { amount currencyCode }
+            }
+            estimatedCost { subtotalAmount { amount currencyCode } }
+          }
+          userErrors { code message }
+        }
+      }`,
+    );
+    expect(r.json.errors).toBeUndefined();
+    expect(r.json.data.cartCreate.userErrors).toEqual([]);
+    const cart = r.json.data.cartCreate.cart;
+    expect(cart.cost.subtotalAmount).toEqual({ amount: "0.0", currencyCode: "EUR" });
+    expect(cart.cost.totalAmount).toEqual({ amount: "0.0", currencyCode: "EUR" });
+    expect(cart.cost.checkoutChargeAmount).toEqual({ amount: "0.0", currencyCode: "EUR" });
+    expect(cart.estimatedCost.subtotalAmount).toEqual({ amount: "0.0", currencyCode: "EUR" });
+  });
+
+  it("derives option facets from the option values a variant actually uses", async () => {
+    const { app } = setup({
+      products: [
+        {
+          title: "Shade Tee",
+          handle: "shade-tee",
+          options: [{ name: "Color", values: ["Red", "Blue"] }],
+          variants: [{ option_values: ["Red"], price: "20.00" }],
+        },
+      ],
+      collections: [{ title: "Shades", handle: "shades", product_handles: ["shade-tee"] }],
+    });
+    const r = await gql(
+      app,
+      `{ collection(handle: "shades") { products(first: 20) { filters { id values { label count input } } } } }`,
+    );
+    expect(r.json.errors).toBeUndefined();
+    const filters = r.json.data.collection.products.filters as Array<{
+      id: string;
+      values: Array<{ label: string; count: number; input: string }>;
+    }>;
+    const colorFacet = filters.find((f) => f.id === "filter.v.option.color")!;
+    // Blue is declared on the product but no variant uses it, so it is not offered as a facet.
+    expect(colorFacet.values).toEqual([
+      { label: "Red", count: 1, input: JSON.stringify({ variantOption: { name: "Color", value: "Red" } }) },
+    ]);
+
+    const filtered = await gql(
+      app,
+      `query ($filters: [ProductFilter!]) {
+        collection(handle: "shades") { products(first: 20, filters: $filters) { nodes { handle } } }
+      }`,
+      { variables: { filters: [{ variantOption: { name: "Color", value: "Blue" } }] } },
+    );
+    expect(filtered.json.errors).toBeUndefined();
+    expect(filtered.json.data.collection.products.nodes).toEqual([]);
+  });
+
+  it("returns only one-option neighbors from adjacentVariants, ordered by variant id", async () => {
+    const { app } = setup();
+    const r = await gql(
+      app,
+      `query ($options: [SelectedOptionInput!]) {
+        product(handle: "acme-heavyweight-hoodie") {
+          adjacentVariants(selectedOptions: $options) {
+            id
+            sku
+            selectedOptions { name value }
+          }
+        }
+      }`,
+      {
+        variables: {
+          options: [
+            { name: "Color", value: "Obsidian" },
+            { name: "Size", value: "S" },
+          ],
+        },
+      },
+    );
+    expect(r.json.errors).toBeUndefined();
+    const adjacent = r.json.data.product.adjacentVariants as Array<{ id: string; sku: string }>;
+    // Obsidian/S is excluded, Obsidian/L differs by one size, and Chalk/M differs by two values.
+    expect(adjacent.map((v) => v.sku)).toEqual(["ACME-HD-OBS-M", "ACME-HD-OBS-L"]);
+    const ids = adjacent.map((v) => Number(v.id.split("/").pop()));
+    expect(ids).toEqual([...ids].sort((a, b) => a - b));
+  });
+
+  it("counts adjacentVariants differences only on the supplied options", async () => {
+    const { app } = setup({
+      products: [
+        {
+          title: "Three Axis Tee",
+          handle: "three-axis-tee",
+          options: [
+            { name: "Color", values: ["Red", "Blue"] },
+            { name: "Size", values: ["S", "M"] },
+            { name: "Finish", values: ["Matte", "Gloss"] },
+          ],
+          // The Blue variants come first so variant ID order differs from option value order, and
+          // Blue/M/Matte is absent so the matrix has a gap.
+          variants: [
+            { selected_options: { Color: "Blue", Size: "M", Finish: "Gloss" }, sku: "BLUE-M-GLOSS", price: "20.00" },
+            { selected_options: { Color: "Blue", Size: "S", Finish: "Matte" }, sku: "BLUE-S-MATTE", price: "20.00" },
+            { selected_options: { Color: "Blue", Size: "S", Finish: "Gloss" }, sku: "BLUE-S-GLOSS", price: "20.00" },
+            { selected_options: { Color: "Red", Size: "S", Finish: "Matte" }, sku: "RED-S-MATTE", price: "20.00" },
+            { selected_options: { Color: "Red", Size: "M", Finish: "Matte" }, sku: "RED-M-MATTE", price: "20.00" },
+          ],
+        },
+      ],
+    });
+    const r = await gql(
+      app,
+      `query ($options: [SelectedOptionInput!]) {
+        product(handle: "three-axis-tee") {
+          adjacentVariants(selectedOptions: $options) {
+            id
+            sku
+          }
+        }
+      }`,
+      { variables: { options: [{ name: "Color", value: "Red" }] } },
+    );
+    expect(r.json.errors).toBeUndefined();
+    const adjacent = r.json.data.product.adjacentVariants as Array<{ id: string; sku: string }>;
+    // Only Color is supplied, so every Blue variant is one supplied option away even where Size or
+    // Finish also change. The Red variants agree with the selection on Color, so neither the
+    // selection itself nor Red/M/Matte is adjacent, and the list follows variant ID order.
+    expect(adjacent.map((v) => v.sku)).toEqual(["BLUE-M-GLOSS", "BLUE-S-MATTE", "BLUE-S-GLOSS"]);
+    const ids = adjacent.map((v) => Number(v.id.split("/").pop()));
+    expect(ids).toEqual([...ids].sort((a, b) => a - b));
+  });
+
+  it("picks the lowest-position sibling for firstSelectableVariant instead of the first variant", async () => {
+    const { app } = setup({
+      products: [
+        {
+          title: "Position Tee",
+          handle: "position-tee",
+          options: [
+            { name: "Color", values: ["Red", "Blue"] },
+            { name: "Size", values: ["S", "M"] },
+          ],
+          // Red/M has the earlier variant position, but S has the lower Size position.
+          variants: [
+            { selected_options: { Color: "Red", Size: "M" }, sku: "RED-M", price: "20.00" },
+            { selected_options: { Color: "Red", Size: "S" }, sku: "RED-S", price: "20.00" },
+            { selected_options: { Color: "Blue", Size: "M" }, sku: "BLUE-M", price: "20.00" },
+            { selected_options: { Color: "Blue", Size: "S" }, sku: "BLUE-S", price: "20.00" },
+          ],
+        },
+      ],
+    });
+    const r = await gql(
+      app,
+      `{ product(handle: "position-tee") {
+        options { name optionValues { name firstSelectableVariant { sku selectedOptions { name value } } } }
+      } }`,
+    );
+    expect(r.json.errors).toBeUndefined();
+    const options = r.json.data.product.options as Array<{
+      name: string;
+      optionValues: Array<{ name: string; firstSelectableVariant: { sku: string } }>;
+    }>;
+    const color = options.find((o) => o.name === "Color")!;
+    expect(color.optionValues.find((v) => v.name === "Red")!.firstSelectableVariant.sku).toBe("RED-S");
+    expect(color.optionValues.find((v) => v.name === "Blue")!.firstSelectableVariant.sku).toBe("BLUE-S");
+  });
 });

@@ -87,6 +87,8 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
         totalAmount: moneyV2(pricing.totalMinor, pricing.currency),
         totalTaxAmount: zero,
         totalDutyAmount: null,
+        // CartEstimatedCost.checkoutChargeAmount equals the subtotal when no deferred payments apply.
+        checkoutChargeAmount: moneyV2(pricing.subtotalMinor, pricing.currency),
       };
     },
     lines: (node: { entity: ShopifyCart }, args: ConnectionArgs & { reverse?: boolean | null }, ctx) => {

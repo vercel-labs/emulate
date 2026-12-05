@@ -103,6 +103,15 @@ export interface VariantMatrix {
   ): ShopifyVariant[];
 }
 
+/** Orders option-value position tuples so the lowest-position values come first, option by option. */
+function comparePositionTuples(a: readonly number[], b: readonly number[]): number {
+  const length = Math.min(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    if (a[i] !== b[i]) return a[i]! - b[i]!;
+  }
+  return a.length - b.length;
+}
+
 export function buildVariantMatrix(
   rawOptions: readonly ShopifyProductOption[],
   rawOptionValues: readonly ShopifyProductOptionValue[],
@@ -165,10 +174,27 @@ export function buildVariantMatrix(
     return result;
   }
 
+  /**
+   * The variant that combines this option value with the lowest-position option values for the
+   * other options, per the Storefront ProductOptionValue.firstSelectableVariant contract. Option
+   * value positions decide the result, so it never depends on variant positions or availability.
+   */
   function firstSelectableVariantForValue(optionValueId: number): ShopifyVariant | null {
-    const matching = variants.filter((v) => v.option_value_ids.includes(optionValueId));
-    if (matching.length === 0) return null;
-    return matching.find(isVariantAvailable) ?? matching[0] ?? null;
+    let best: ShopifyVariant | null = null;
+    let bestTuple: number[] | null = null;
+    for (const variant of variants) {
+      if (!variant.option_value_ids.includes(optionValueId)) continue;
+      const tuple = tupleForVariant(variant);
+      if (!tuple) {
+        best ??= variant;
+        continue;
+      }
+      if (!bestTuple || comparePositionTuples(tuple, bestTuple) < 0) {
+        best = variant;
+        bestTuple = tuple;
+      }
+    }
+    return best;
   }
 
   function normalizeSelection(
@@ -250,43 +276,68 @@ export function buildVariantMatrix(
     return variants.find(isVariantAvailable) ?? variants[0] ?? null;
   }
 
+  /**
+   * Variants whose option values differ from the selection by exactly one value, ordered by variant
+   * ID, per the Storefront Product.adjacentVariants contract. Only the option names the caller
+   * selected take part in the comparison, so a variant that agrees with the selection on every
+   * supplied option is never adjacent, whatever it does with the unselected ones. When the caller
+   * supplies no usable selection, the full option tuple of the current variant is the reference. A
+   * selected value the product does not have is ignored, so the reference selection is the one the
+   * variant picker is showing. The selected variant itself is not adjacent to itself.
+   */
   function adjacentVariants(
     selectedOptions?: readonly SelectedOptionInput[] | null,
     opts: VariantMatchOptions = {},
   ): ShopifyVariant[] {
     const current = selectedOrFirstAvailableVariant(selectedOptions, opts);
     if (!current) return [];
-    const seen = new Set<number>();
-    const result: ShopifyVariant[] = [];
-    const push = (v: ShopifyVariant) => {
-      if (seen.has(v.id)) return;
-      seen.add(v.id);
-      result.push(v);
-    };
+    const currentTuple = tupleForVariant(current);
+    // A product without options has a single variant, so nothing is adjacent to it.
+    if (!currentTuple) return [];
 
-    push(current);
-
-    for (let optIdx = 0; optIdx < options.length; optIdx++) {
-      const opt = options[optIdx]!;
-      const vals = optionValuesByOptionId.get(opt.id) ?? [];
-      for (const val of vals) {
-        const desiredIds = [...current.option_value_ids];
-        desiredIds[optIdx] = val.id;
-        const neighbor = variants.find(
-          (v) =>
-            v.option_value_ids.length === desiredIds.length &&
-            v.option_value_ids.every((id, idx) => id === desiredIds[idx]),
+    const reference = [...currentTuple];
+    // Indices of the options the caller supplied with a value the product actually has. Only these
+    // take part in the comparison, so a variant that fills the unselected options differently is
+    // still adjacent when it flips exactly one supplied option.
+    const compared: number[] = [];
+    if (selectedOptions && selectedOptions.length > 0) {
+      const caseInsensitive = Boolean(opts.caseInsensitiveMatch);
+      const { map } = normalizeSelection(selectedOptions, {
+        ignoreUnknownOptions: true,
+        caseInsensitiveMatch: caseInsensitive,
+      });
+      for (let optIdx = 0; optIdx < options.length; optIdx++) {
+        const option = options[optIdx]!;
+        const wanted = map.get(option.id);
+        if (wanted === undefined) continue;
+        const value = (optionValuesByOptionId.get(option.id) ?? []).find(
+          (candidate) => (caseInsensitive ? candidate.name.toLowerCase() : candidate.name) === wanted,
         );
-        if (neighbor) {
-          push(neighbor);
-        } else {
-          const fallback = firstSelectableVariantForValue(val.id);
-          if (fallback) push(fallback);
-        }
+        const index = value ? valueIndexById.get(value.id) : undefined;
+        if (index === undefined) continue;
+        reference[optIdx] = index;
+        compared.push(optIdx);
       }
     }
+    // No usable selection falls back to the full tuple, so every option counts.
+    if (compared.length === 0) {
+      for (let optIdx = 0; optIdx < options.length; optIdx++) compared.push(optIdx);
+    }
 
-    return result;
+    const adjacent: ShopifyVariant[] = [];
+    for (const variant of variants) {
+      const tuple = tupleForVariant(variant);
+      if (!tuple) continue;
+      let differences = 0;
+      for (const optIdx of compared) {
+        if (tuple[optIdx] !== reference[optIdx]) {
+          differences += 1;
+          if (differences > 1) break;
+        }
+      }
+      if (differences === 1) adjacent.push(variant);
+    }
+    return adjacent.sort((a, b) => a.id - b.id);
   }
 
   return {
