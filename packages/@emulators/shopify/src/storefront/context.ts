@@ -62,12 +62,22 @@ export type TaggedNode =
     }
   | { __kind: "CartCodeDiscountAllocation"; code: string; discountedMinor: number; currency: string };
 
+export interface VariantPricingOverride {
+  priceMinor: number;
+  compareAtMinor: number | null;
+  currency: string;
+}
+
 export function tagProduct(entity: ShopifyProduct) {
   return { __kind: "Product" as const, entity };
 }
 
-export function tagVariant(entity: ShopifyVariant) {
-  return { __kind: "ProductVariant" as const, entity };
+/**
+ * Tags a variant for storefront resolution. Cart lines pass the pricing resolved for the cart so
+ * `merchandise.price` stays in the same currency as the line's own costs.
+ */
+export function tagVariant(entity: ShopifyVariant, pricingOverride?: VariantPricingOverride | null) {
+  return { __kind: "ProductVariant" as const, entity, pricingOverride: pricingOverride ?? null };
 }
 
 export function tagOption(entity: ShopifyProductOption) {

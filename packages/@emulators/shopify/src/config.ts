@@ -13,6 +13,8 @@ export interface ShopifyShopSeedConfig {
   myshopify_domain?: string;
   description?: string;
   currency?: string;
+  /** Units of each target currency per one unit of the shop currency, for discount conversion. */
+  exchange_rates?: Record<string, number>;
   money_format?: string;
   primary_locale?: string;
   ships_to_countries?: string[];

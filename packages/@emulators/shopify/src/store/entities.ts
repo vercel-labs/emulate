@@ -20,6 +20,11 @@ export interface ShopifyShop extends Entity {
   name: string;
   description: string | null;
   currency: string;
+  /**
+   * Units of the target currency per one unit of the shop currency, used to convert
+   * shop-currency discount amounts into a cart's presentment currency.
+   */
+  exchange_rates?: Record<string, number> | null;
   money_format: string;
   primary_locale: string;
   ships_to_countries: string[];

@@ -1,6 +1,7 @@
 import type { Store } from "@emulators/core";
 import { getShopifyStore, insertRow } from "../store/collections.js";
 import type { ShopifyMarket, ShopifyShop, ShopifyVariant } from "../store/entities.js";
+import { currencyMinorDigits } from "./money.js";
 
 export interface LocaleContext {
   country: string;
@@ -88,6 +89,7 @@ export function getShop(store: Store): ShopifyShop {
     name: "Emulate Shop",
     description: "Local Shopify Storefront emulator",
     currency: "USD",
+    exchange_rates: {},
     money_format: "${{amount}}",
     primary_locale: "EN",
     ships_to_countries: ["US"],
@@ -143,6 +145,59 @@ export interface ResolvedVariantPrice {
   priceMinor: number;
   compareAtMinor: number | null;
   currency: string;
+}
+
+const DECIMAL_PATTERN = /^(\d+)(?:\.(\d*))?(?:e([+-]?\d+))?$/;
+
+/**
+ * Parses a positive decimal number into an exact fraction of BigInts using the decimal digits the
+ * number is written with, so rate math never inherits binary floating point error.
+ */
+function decimalFraction(value: number): { numerator: bigint; denominator: bigint } | null {
+  const match = DECIMAL_PATTERN.exec(String(value).toLowerCase());
+  if (!match) return null;
+  const [, whole, fractionDigits = "", exponentText] = match;
+  const digits = `${whole}${fractionDigits}`;
+  const exponent = (exponentText ? Number(exponentText) : 0) - fractionDigits.length;
+  const numerator = BigInt(digits);
+  if (numerator === 0n) return null;
+  return exponent >= 0
+    ? { numerator: numerator * 10n ** BigInt(exponent), denominator: 1n }
+    : { numerator, denominator: 10n ** BigInt(-exponent) };
+}
+
+/**
+ * Converts an amount expressed in the shop's base currency (in minor units) into the target
+ * currency using the shop's configured exchange rates (units of target currency per one unit of
+ * the shop currency). Returns null when the target currency is unknown and has no configured rate,
+ * so callers can treat the amount as unusable instead of comparing mismatched minor units.
+ */
+export function convertShopMinorUnits(
+  amountMinor: number,
+  targetCurrency: string,
+  shopCurrency: string,
+  rates: Record<string, number> | null | undefined,
+): number | null {
+  const target = targetCurrency.toUpperCase();
+  const base = shopCurrency.toUpperCase();
+  if (target === base) return amountMinor;
+  const rate = rates?.[target];
+  if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) return null;
+  const fraction = decimalFraction(rate);
+  if (!fraction) return null;
+
+  // amountMinor / 10^baseDigits * numerator/denominator * 10^targetDigits, kept exact until the
+  // final half-up rounding step, so 29 USD cents at a 0.5 rate becomes exactly 15 EUR cents.
+  let numerator = BigInt(amountMinor) * fraction.numerator;
+  let denominator = fraction.denominator;
+  const digitDelta = currencyMinorDigits(target) - currencyMinorDigits(base);
+  if (digitDelta >= 0) numerator *= 10n ** BigInt(digitDelta);
+  else denominator *= 10n ** BigInt(-digitDelta);
+
+  const negative = numerator < 0n;
+  const magnitude = negative ? -numerator : numerator;
+  const rounded = (magnitude * 2n + denominator) / (denominator * 2n);
+  return Number(negative ? -rounded : rounded);
 }
 
 /**

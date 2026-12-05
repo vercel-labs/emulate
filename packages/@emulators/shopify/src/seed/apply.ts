@@ -25,6 +25,7 @@ export const ALL_STOREFRONT_SCOPES = [
   "unauthenticated_read_product_inventory",
   "unauthenticated_read_product_tags",
   "unauthenticated_read_collection_listings",
+  "unauthenticated_read_product_pickup_locations",
   "unauthenticated_read_content",
   "unauthenticated_read_metaobjects",
   "unauthenticated_read_checkouts",
@@ -33,6 +34,22 @@ export const ALL_STOREFRONT_SCOPES = [
   "unauthenticated_write_customers",
   "unauthenticated_read_selling_plans",
 ] as const;
+
+function normalizeExchangeRates(raw: Record<string, number> | undefined, shopCurrency: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw) return out;
+  for (const [rawCode, value] of Object.entries(raw)) {
+    const code = assertCurrencyCode(rawCode, `shopify.shop.exchange_rates.${rawCode}`);
+    if (code === shopCurrency) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+      throw new Error(
+        `Invalid exchange rate for '${code}' at shopify.shop.exchange_rates.${rawCode}; expected a positive number.`,
+      );
+    }
+    out[code] = value;
+  }
+  return out;
+}
 
 function buildPolicy(
   key: string,
@@ -94,6 +111,7 @@ export function applyShopifySeed(store: Store, _baseUrl: string, config: Shopify
     name: shopCfg.name ?? "Emulate Shop",
     description: shopCfg.description ?? "Local Shopify storefront powered by emulate",
     currency: shopCurrency,
+    exchange_rates: normalizeExchangeRates(shopCfg.exchange_rates, shopCurrency),
     money_format: shopCfg.money_format ?? "${{amount}}",
     primary_locale: primaryLocale,
     ships_to_countries: (shopCfg.ships_to_countries ?? ["US"]).map((c) => c.toUpperCase()),

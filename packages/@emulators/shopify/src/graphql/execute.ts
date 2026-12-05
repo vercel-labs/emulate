@@ -275,14 +275,22 @@ export interface GraphQLRequestPayload {
   operationName?: string | null;
 }
 
-export interface ExecuteGraphQLOptions<TContext extends ExecutionTrackerContext> {
+/**
+ * Context requirements for the transport layer, on top of resolver tracking: the locale that was
+ * actually applied to the request, which is what `extensions.context` has to report back.
+ */
+export interface GraphQLExecutionContext extends ExecutionTrackerContext {
+  locale: { country: string; language: string };
+}
+
+export interface ExecuteGraphQLOptions<TContext extends GraphQLExecutionContext> {
   schema: GraphQLSchema;
   payload: GraphQLRequestPayload;
   buildContext: (inContext: ExtractedInContext) => TContext;
   implementedFieldsByType?: Map<string, Set<string>>;
 }
 
-export async function executeShopifyGraphQL<TContext extends ExecutionTrackerContext>(
+export async function executeShopifyGraphQL<TContext extends GraphQLExecutionContext>(
   options: ExecuteGraphQLOptions<TContext>,
 ): Promise<FormattedExecutionResult> {
   const { schema, payload, buildContext, implementedFieldsByType } = options;
@@ -365,6 +373,13 @@ export async function executeShopifyGraphQL<TContext extends ExecutionTrackerCon
   const inContext = extractInContextDirective(operation, payload.variables);
   const contextValue = buildContext(inContext);
 
+  // Echo the locale the request actually resolved to. A default US/EN shop that never applied a
+  // requested DE/FR must report US/EN instead of repeating the request back.
+  const contextExtensions =
+    inContext.country !== null || inContext.language !== null
+      ? { context: { country: contextValue.locale.country, language: contextValue.locale.language } }
+      : {};
+
   // In strictCoverage mode, statically verify every selected field on resolved domain types
   // for the selected operation and its reachable fragments only.
   if (implementedFieldsByType && getRuntimeSettings(contextValue.store).strictCoverage) {
@@ -424,6 +439,7 @@ export async function executeShopifyGraphQL<TContext extends ExecutionTrackerCon
           extensions: { code: "NOT_IMPLEMENTED", field: coord },
         })),
         extensions: {
+          ...contextExtensions,
           emulate: { unimplemented: unique },
         },
       };
@@ -450,12 +466,14 @@ export async function executeShopifyGraphQL<TContext extends ExecutionTrackerCon
       ...(err.extensions && Object.keys(err.extensions).length > 0 ? { extensions: err.extensions } : {}),
     }));
   }
+  const extensions: Record<string, unknown> = { ...contextExtensions };
   if (contextValue.unimplemented.size > 0) {
-    formatted.extensions = {
-      emulate: {
-        unimplemented: Array.from(contextValue.unimplemented).sort(),
-      },
+    extensions.emulate = {
+      unimplemented: Array.from(contextValue.unimplemented).sort(),
     };
+  }
+  if (Object.keys(extensions).length > 0) {
+    formatted.extensions = extensions;
   }
 
   return formatted;

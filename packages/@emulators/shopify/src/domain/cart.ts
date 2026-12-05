@@ -18,7 +18,13 @@ import {
 import { nowIso } from "./clock.js";
 import { emitDomainEvent } from "./events.js";
 import { formatCartGid, formatCartLineGid, formatGid, parseCartId, parseCartLineId, parseGid } from "./ids.js";
-import { getShop, resolveLocaleContext, resolveVariantPricingSet, type LocaleContext } from "./shop.js";
+import {
+  convertShopMinorUnits,
+  getShop,
+  resolveLocaleContext,
+  resolveVariantPricingSet,
+  type LocaleContext,
+} from "./shop.js";
 
 export interface CartUserErrorResult {
   code: string;
@@ -196,6 +202,11 @@ export function getActiveCartLines(
   return out;
 }
 
+export interface ComputedCartLineDiscountAllocation {
+  code: string;
+  amountMinor: number;
+}
+
 export interface ComputedCartLinePricing {
   line: ShopifyCartLineRecord;
   variant: ShopifyVariant;
@@ -205,6 +216,15 @@ export interface ComputedCartLinePricing {
   discountMinor: number;
   totalMinor: number;
   currency: string;
+  discountAllocations: ComputedCartLineDiscountAllocation[];
+}
+
+export interface ComputedCartDiscountCode {
+  code: string;
+  applicable: boolean;
+  discount: ShopifyDiscount | null;
+  /** Amount attributed to this code alone, expressed in the cart currency. */
+  amountMinor: number;
 }
 
 export interface ComputedCartPricing {
@@ -214,16 +234,88 @@ export interface ComputedCartPricing {
   discountMinor: number;
   totalMinor: number;
   lines: ComputedCartLinePricing[];
-  discountCodes: Array<{ code: string; applicable: boolean; discount: ShopifyDiscount | null }>;
+  discountCodes: ComputedCartDiscountCode[];
 }
 
-function isDiscountApplicable(store: Store, discount: ShopifyDiscount, subtotalMinor: number): boolean {
+function isDiscountActive(store: Store, discount: ShopifyDiscount): boolean {
   if (!discount.active) return false;
   const now = nowIso(store);
   if (discount.starts_at && discount.starts_at > now) return false;
   if (discount.ends_at && discount.ends_at < now) return false;
-  if (discount.min_subtotal_minor !== null && subtotalMinor < discount.min_subtotal_minor) return false;
   return true;
+}
+
+interface LineDiscountPlan {
+  /** Discount per line in line order, summing to the cart's total discount. */
+  lineDiscounts: number[];
+  /** Per-code allocations per line in line order, each code summing to its cart-level amount. */
+  allocations: ComputedCartLineDiscountAllocation[][];
+}
+
+/**
+ * Distributes every applied code's cart-level amount across the cart lines.
+ *
+ * Each code is spread on its own, proportionally to line subtotals with largest-remainder
+ * rounding, so a code's allocations always sum to that code's cart-level amount. Line discounts
+ * are the row sums of the resulting matrix, which keeps every line's allocations equal to its
+ * discount and every line at or below its own subtotal.
+ */
+function allocateDiscountsAcrossLines(
+  lineSubtotals: readonly number[],
+  codes: readonly ComputedCartDiscountCode[],
+): LineDiscountPlan {
+  const allocations: ComputedCartLineDiscountAllocation[][] = lineSubtotals.map(() => []);
+  const lineDiscounts = lineSubtotals.map(() => 0);
+  const capacityLeft = lineSubtotals.map((subtotal) => Math.max(0, subtotal));
+
+  for (const code of codes) {
+    const pending = code.amountMinor;
+    if (pending <= 0) continue;
+    const eligible = lineSubtotals.map((_, index) => index).filter((index) => capacityLeft[index]! > 0);
+    if (eligible.length === 0) break;
+
+    const weightTotal = eligible.reduce((sum, index) => sum + lineSubtotals[index]!, 0);
+    const weightBig = BigInt(weightTotal);
+    const shares = eligible.map((index) => {
+      const weighted = BigInt(pending) * BigInt(lineSubtotals[index]!);
+      const floor = weightBig > 0n ? Number(weighted / weightBig) : 0;
+      return {
+        index,
+        remainder: weightBig > 0n ? weighted % weightBig : 0n,
+        capacity: capacityLeft[index]!,
+        amount: Math.min(floor, capacityLeft[index]!),
+      };
+    });
+
+    let unassigned = pending - shares.reduce((sum, share) => sum + share.amount, 0);
+    // Largest remainder first, then the line with the most room left, then line order. Rounding is
+    // deterministic and spreads a code across lines instead of stacking every remainder on one.
+    const byRemainder = [...shares].sort((a, b) => {
+      if (a.remainder !== b.remainder) return a.remainder > b.remainder ? -1 : 1;
+      if (a.capacity !== b.capacity) return b.capacity - a.capacity;
+      return a.index - b.index;
+    });
+    while (unassigned > 0) {
+      let progressed = false;
+      for (const share of byRemainder) {
+        if (unassigned === 0) break;
+        if (capacityLeft[share.index]! - share.amount <= 0) continue;
+        share.amount += 1;
+        unassigned -= 1;
+        progressed = true;
+      }
+      if (!progressed) break;
+    }
+
+    for (const share of shares) {
+      if (share.amount <= 0) continue;
+      allocations[share.index]!.push({ code: code.code, amountMinor: share.amount });
+      lineDiscounts[share.index]! += share.amount;
+      capacityLeft[share.index]! -= share.amount;
+    }
+  }
+
+  return { lineDiscounts, allocations };
 }
 
 export function computeCartPricing(store: Store, cart: ShopifyCart): ComputedCartPricing {
@@ -259,46 +351,58 @@ export function computeCartPricing(store: Store, cart: ShopifyCart): ComputedCar
     };
   });
 
-  const discountStatuses = cart.discount_codes.map((code) => {
+  // Discounts are configured in the shop currency, so fixed amounts and minimum subtotals are
+  // converted into the cart currency. Without a configured rate a fixed discount cannot be
+  // applied safely, because raw minor units across currencies are not comparable.
+  const shopRates = shop.exchange_rates ?? {};
+  const discountStatuses: ComputedCartDiscountCode[] = cart.discount_codes.map((code) => {
     const normalized = code.trim();
     const record = ss.discounts.all().find((d) => d.code.toLowerCase() === normalized.toLowerCase()) ?? null;
-    const applicable = record !== null && subtotalMinor > 0 && isDiscountApplicable(store, record, subtotalMinor);
-    return { code: normalized, applicable, discount: record };
+    const status: ComputedCartDiscountCode = { code: normalized, applicable: false, discount: record, amountMinor: 0 };
+    if (!record || !isDiscountActive(store, record) || subtotalMinor <= 0) return status;
+
+    if (record.min_subtotal_minor !== null) {
+      const minimumMinor = convertShopMinorUnits(record.min_subtotal_minor, currency, shop.currency, shopRates);
+      if (minimumMinor === null || subtotalMinor < minimumMinor) return status;
+    }
+
+    if (record.kind === "PERCENTAGE") {
+      status.amountMinor = Math.round((subtotalMinor * record.value) / 100);
+    } else {
+      const converted = convertShopMinorUnits(record.value, currency, shop.currency, shopRates);
+      if (converted === null) return status;
+      status.amountMinor = converted;
+    }
+    status.applicable = true;
+    return status;
   });
 
-  let totalDiscountMinor = 0;
-  for (const status of discountStatuses) {
-    if (!status.applicable || !status.discount) continue;
-    if (status.discount.kind === "PERCENTAGE") {
-      totalDiscountMinor += Math.round((subtotalMinor * status.discount.value) / 100);
-    } else {
-      totalDiscountMinor += status.discount.value;
-    }
+  const appliedCodes = discountStatuses.filter((s) => s.applicable && s.amountMinor > 0);
+  let totalDiscountMinor = appliedCodes.reduce((sum, s) => sum + s.amountMinor, 0);
+  if (totalDiscountMinor > subtotalMinor) {
+    // Scale each code down proportionally so per-code amounts still sum to the cart subtotal.
+    const scale = subtotalMinor / totalDiscountMinor;
+    let allocated = 0;
+    appliedCodes.forEach((status, idx) => {
+      status.amountMinor =
+        idx === appliedCodes.length - 1 ? subtotalMinor - allocated : Math.floor(status.amountMinor * scale);
+      allocated += status.amountMinor;
+    });
+    totalDiscountMinor = subtotalMinor;
   }
-  totalDiscountMinor = Math.min(totalDiscountMinor, subtotalMinor);
 
-  // Allocate proportionally, capped by each line's subtotal, then distribute any remainder
-  // across lines that still have remaining capacity so line totals reconcile with cart total.
-  const allocations = rawLines.map((rl) =>
-    totalDiscountMinor > 0 && subtotalMinor > 0
-      ? Math.min(rl.subtotalMinor, Math.floor((totalDiscountMinor * rl.subtotalMinor) / subtotalMinor))
-      : 0,
+  const { lineDiscounts, allocations } = allocateDiscountsAcrossLines(
+    rawLines.map((rl) => rl.subtotalMinor),
+    appliedCodes,
   );
-  let remainder = totalDiscountMinor - allocations.reduce((sum, a) => sum + a, 0);
-  for (let i = rawLines.length - 1; i >= 0 && remainder > 0; i--) {
-    const capacity = rawLines[i]!.subtotalMinor - allocations[i]!;
-    if (capacity <= 0) continue;
-    const add = Math.min(capacity, remainder);
-    allocations[i] = allocations[i]! + add;
-    remainder -= add;
-  }
 
   const lines: ComputedCartLinePricing[] = rawLines.map((rl, idx) => {
-    const lineDiscount = allocations[idx]!;
+    const lineDiscount = lineDiscounts[idx]!;
     return {
       ...rl,
       discountMinor: lineDiscount,
       totalMinor: rl.subtotalMinor - lineDiscount,
+      discountAllocations: allocations[idx]!,
     };
   });
 

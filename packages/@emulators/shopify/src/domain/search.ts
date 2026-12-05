@@ -96,8 +96,11 @@ function tokenize(input: string): Token[] {
 }
 
 function stripQuotes(value: string): string {
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    return value.slice(1, -1);
+  if (value.length >= 2) {
+    const quote = value[0]!;
+    if ((quote === '"' || quote === "'") && value.endsWith(quote)) {
+      return value.slice(1, -1);
+    }
   }
   return value;
 }
@@ -206,9 +209,12 @@ const PRODUCT_QUERY_FIELDS = new Set([
   "vendor",
   "product_type",
   "tag",
+  "tag_not",
   "sku",
   "available_for_sale",
   "variants.price",
+  "created_at",
+  "updated_at",
 ]);
 
 const SEARCH_QUERY_FIELDS = new Set(["title", "vendor", "product_type", "tag", "sku"]);
@@ -236,6 +242,59 @@ function compareNumeric(actual: number, op: ":" | "<" | "<=" | ">" | ">=", targe
     default:
       return actual === target;
   }
+}
+
+/**
+ * Normalizes a timestamp to the UTC calendar day it falls on. Date-only filters compare against
+ * this day, so `2024-05-31` matches both `2024-05-31T00:00:00Z` and
+ * `2024-06-01T00:15:00+02:00`, which are the same instant.
+ */
+function utcDay(iso: string): string {
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? iso.slice(0, 10) : new Date(parsed).toISOString().slice(0, 10);
+}
+
+/**
+ * Compares a timestamp against a Shopify query date value. A date-only value uses day granularity
+ * for exact matches and for comparisons, matching how Shopify filters `created_at` and `updated_at`;
+ * a full timestamp is compared as an instant.
+ */
+function compareQueryDate(
+  actualIso: string,
+  op: ":" | "<" | "<=" | ">" | ">=",
+  value: string,
+  prefix: boolean,
+): boolean {
+  const needle = value.trim();
+  if (!needle) return true;
+
+  if (op === ":") {
+    if (prefix || /^\d{4}(-\d{2}(-\d{2})?)?$/.test(needle)) {
+      return utcDay(actualIso).startsWith(needle.toLowerCase());
+    }
+    const target = Date.parse(needle);
+    const actual = Date.parse(actualIso);
+    return !Number.isNaN(target) && !Number.isNaN(actual) && actual === target;
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(needle)) {
+    const actualDay = utcDay(actualIso);
+    switch (op) {
+      case "<":
+        return actualDay < needle;
+      case "<=":
+        return actualDay <= needle;
+      case ">":
+        return actualDay > needle;
+      case ">=":
+        return actualDay >= needle;
+    }
+  }
+
+  const target = Date.parse(needle);
+  const actual = Date.parse(actualIso);
+  if (Number.isNaN(target) || Number.isNaN(actual)) return false;
+  return compareNumeric(actual, op, target);
 }
 
 function evalProductAst(
@@ -277,6 +336,14 @@ function evalProductAst(
           return product.tags.some((t) =>
             prefix ? t.toLowerCase().startsWith(ast.value.toLowerCase()) : t.toLowerCase() === ast.value.toLowerCase(),
           );
+        case "tag_not":
+          return !product.tags.some((t) =>
+            prefix ? t.toLowerCase().startsWith(ast.value.toLowerCase()) : t.toLowerCase() === ast.value.toLowerCase(),
+          );
+        case "created_at":
+          return compareQueryDate(product.created_at_override, ast.op, ast.value, prefix);
+        case "updated_at":
+          return compareQueryDate(product.updated_at_override, ast.op, ast.value, prefix);
         case "sku":
           return getProductVariants(store, product.id).some((v) =>
             v.sku ? matchText(v.sku, ast.value, prefix) : false,
