@@ -83,6 +83,7 @@
         "Linear Seed Config",
         "Twilio Seed Config",
         "AI Seed Config",
+        "WebAuthn Seed Config",
         "Custom emulators"
       ]
     },
@@ -323,6 +324,23 @@
         "Stored responses",
         "Control routes",
         "Inspector and call record",
+        "Limits"
+      ]
+    },
+    "/docs/webauthn": {
+      "title": "WebAuthn | emulate",
+      "description": "Local drop-in replacement services for CI and no-network sandboxes. Fully stateful, production-fidelity API emulation.",
+      "ogImage": "/og/webauthn",
+      "ogTitle": "WebAuthn | emulate",
+      "headings": [
+        "Routes",
+        "Register a passkey",
+        "Sign in",
+        "Map the passkey into app state",
+        "Seed config",
+        "Origins and relying party IDs",
+        "Virtual authenticator",
+        "Errors",
         "Limits"
       ]
     },
