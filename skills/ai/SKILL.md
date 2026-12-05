@@ -58,7 +58,7 @@ Generation routes support streaming and send a deterministic id: `x-request-id` 
 ### Anthropic Messages
 
 - Send `model`, `messages`, and a positive integer `max_tokens`. Set `system` at the top level.
-- `output_config.format` accepts a JSON Schema. The result is a `text` block containing JSON.
+- `output_config.format` takes `{ type: "json_schema", schema }`. A bare schema returns 400 `Unsupported output format`. The result is a `text` block containing JSON.
 - Client tools may omit `input_schema`, including bash, text editor, computer use, and memory.
 - Hosted tools return 400: `web_search_*`, `web_fetch_*`, `code_execution_*`, `tool_search_tool_*`, and `mcp_toolset`.
 - Streams use Anthropic message and content block events. Tool inputs use `input_json_delta`.
