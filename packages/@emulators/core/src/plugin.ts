@@ -1,4 +1,4 @@
-import type { Context, Hono } from "./http.js";
+import type { Context, CorsOptions, Hono } from "./http.js";
 import type { Store } from "./store.js";
 import type { WebhookDispatcher } from "./webhooks.js";
 import type { TokenMap, AppEnv } from "./middleware/auth.js";
@@ -32,6 +32,11 @@ export interface ServicePlugin {
   formatError?(error: unknown, c: Context<AppEnv>, status: number): Response | Promise<Response>;
   /** Set to false to skip the shared GitHub-style rate limiter and its X-RateLimit headers. */
   rateLimit?: false;
+  /**
+   * CORS the shared server answers with before the plugin registers its routes. Set to false to answer CORS
+   * headers in the plugin itself, for a service whose routes need origin checks the wildcard would defeat.
+   */
+  cors?: false | CorsOptions;
   /** Set to true so serve() aborts the request signal and stops writing when a client closes a response early. */
   abortOnClose?: boolean;
 }

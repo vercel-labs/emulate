@@ -186,6 +186,36 @@ describe("Collection", () => {
       expect(col.insert({ name: "z" }).id).toBe(1);
     });
   });
+
+  describe("trim", () => {
+    it("deletes the oldest items beyond the cap and keeps the newest", () => {
+      const col = new Collection<User>(["name"]);
+      for (let index = 0; index < 6; index += 1) col.insert({ name: `user-${index}` });
+
+      expect(col.trim(4)).toBe(2);
+      expect(col.all().map((user) => user.name)).toEqual(["user-2", "user-3", "user-4", "user-5"]);
+      expect(col.findBy("name", "user-0")).toHaveLength(0);
+      expect(col.findBy("name", "user-5")).toHaveLength(1);
+      expect(col.trim(10)).toBe(0);
+    });
+
+    it("rejects a negative cap", () => {
+      const col = new Collection<User>();
+      expect(() => col.trim(-1)).toThrow(RangeError);
+    });
+
+    it("counts trims that delete items as writes", () => {
+      const store = new Store();
+      const col = store.collection<User>("users", ["name"]);
+      for (let index = 0; index < 5; index += 1) col.insert({ name: `user-${index}` });
+      const before = store.writes;
+
+      expect(col.trim(10)).toBe(0);
+      expect(store.writes).toBe(before);
+      expect(col.trim(3)).toBe(2);
+      expect(store.writes).toBe(before + 1);
+    });
+  });
 });
 
 describe("Store", () => {
