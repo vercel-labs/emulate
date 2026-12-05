@@ -17,7 +17,7 @@ import type {
   ShopifyTaxonomyCategory,
   ShopifyVariant,
 } from "../store/entities.js";
-import { nowIso } from "./clock.js";
+import { isAtOrBeforeNow, nowIso } from "./clock.js";
 import { emitDomainEvent } from "./events.js";
 import { formatGid } from "./ids.js";
 import { parseDecimalToMinorUnits } from "./money.js";
@@ -92,22 +92,19 @@ export function isResourcePublishedOnStorefront(store: Store, resourceGid: strin
       .map((p) => p.id),
   );
   if (storefrontPubIds.size === 0) return false;
-  const now = nowIso(store);
   return ss.resourcePublications
     .findBy("resource_gid", resourceGid)
-    .some((rp) => storefrontPubIds.has(rp.publication_id) && rp.published_at <= now);
+    .some((rp) => storefrontPubIds.has(rp.publication_id) && isAtOrBeforeNow(store, rp.published_at));
 }
 
 export function isProductVisibleOnStorefront(store: Store, product: ShopifyProduct): boolean {
   if (product.status !== "ACTIVE") return false;
-  if (!product.published_at) return false;
-  if (product.published_at > nowIso(store)) return false;
+  if (!isAtOrBeforeNow(store, product.published_at)) return false;
   return isResourcePublishedOnStorefront(store, formatGid("Product", product.id));
 }
 
 export function isCollectionVisibleOnStorefront(store: Store, collection: ShopifyCollection): boolean {
-  if (!collection.published_at) return false;
-  if (collection.published_at > nowIso(store)) return false;
+  if (!isAtOrBeforeNow(store, collection.published_at)) return false;
   return isResourcePublishedOnStorefront(store, formatGid("Collection", collection.id));
 }
 

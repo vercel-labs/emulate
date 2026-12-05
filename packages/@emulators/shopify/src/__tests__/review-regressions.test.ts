@@ -1,5 +1,6 @@
 import { createServer } from "@emulators/core";
 import { describe, expect, it } from "vitest";
+import { setClockOffsetMs } from "../domain/clock.js";
 import { setMetafield } from "../domain/content.js";
 import { formatGid } from "../domain/ids.js";
 import { convertShopMinorUnits } from "../domain/shop.js";
@@ -1210,5 +1211,221 @@ describe("review thread regressions", () => {
     const collectionAllowed = await gql(app, collectionQuery, { variables: { filters }, ...withToken });
     expect(collectionAllowed.json.errors).toBeUndefined();
     expect(collectionAllowed.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(["gated-tee"]);
+  });
+
+  it("hides future-dated articles on every storefront article surface", async () => {
+    const server = setup({
+      products: [
+        {
+          title: "Future Tee",
+          handle: "future-tee",
+          price: "10.00",
+          published_at: "2099-01-01T00:00:00.000Z",
+        },
+        {
+          title: "Offset Future Tee",
+          handle: "offset-future-tee",
+          price: "10.00",
+          published_at: "2026-06-15T11:30:00-02:00",
+        },
+        {
+          title: "Offset Past Tee",
+          handle: "offset-past-tee",
+          price: "10.00",
+          published_at: "2026-06-15T13:30:00+02:00",
+        },
+      ],
+      collections: [
+        {
+          title: "Offset Future Collection",
+          handle: "offset-future-collection",
+          published_at: "2026-06-15T11:30:00-02:00",
+        },
+        {
+          title: "Offset Past Collection",
+          handle: "offset-past-collection",
+          published_at: "2026-06-15T13:30:00+02:00",
+        },
+      ],
+      blogs: [
+        {
+          handle: "review-journal",
+          title: "Review Journal",
+          articles: [
+            {
+              handle: "past-post",
+              title: "Past Post",
+              content: "Past post body",
+              published_at: "2020-01-01T00:00:00.000Z",
+            },
+            {
+              handle: "future-post",
+              title: "Future Post",
+              content: "Future post body",
+              published_at: "2099-01-01T00:00:00.000Z",
+            },
+            {
+              handle: "offset-future-post",
+              title: "Offset Future Post",
+              content: "Offset future post body",
+              published_at: "2026-06-15T11:30:00-02:00",
+            },
+            {
+              handle: "offset-past-post",
+              title: "Offset Past Post",
+              content: "Offset past post body",
+              published_at: "2026-06-15T13:30:00+02:00",
+            },
+            {
+              handle: "invalid-date-post",
+              title: "Invalid Date Post",
+              content: "Invalid date post body",
+              published_at: "not-a-date",
+            },
+            {
+              handle: "empty-date-post",
+              title: "Empty Date Post",
+              content: "Empty date post body",
+              published_at: "",
+            },
+          ],
+        },
+      ],
+    });
+    // Pin the store clock to 12:00Z so the `-02:00` instant (13:30Z) is future and the `+02:00`
+    // instant (11:30Z) is past regardless of the machine clock.
+    setClockOffsetMs(server.store, Date.parse("2026-06-15T12:00:00.000Z") - Date.now());
+
+    const { app } = server;
+    const ss = getShopifyStore(server.store);
+    const gidOf = (handle: string) => formatGid("Article", ss.articles.findOneBy("handle", handle)!.id);
+    const hidden = ["future-post", "offset-future-post", "invalid-date-post", "empty-date-post"];
+    const visible = ["past-post", "offset-past-post"];
+
+    // Products and collections resolve publication dates with the same timezone-aware comparison.
+    const products = await gql(
+      app,
+      `{
+        future: product(handle: "future-tee") { handle }
+        offsetFuture: product(handle: "offset-future-tee") { handle }
+        offsetPast: product(handle: "offset-past-tee") { handle }
+      }`,
+    );
+    expect(products.json.errors).toBeUndefined();
+    expect(products.json.data.future).toBeNull();
+    expect(products.json.data.offsetFuture).toBeNull();
+    expect(products.json.data.offsetPast).toEqual({ handle: "offset-past-tee" });
+
+    const collections = await gql(app, `{ collections(first: 20) { nodes { handle } } }`);
+    expect(collections.json.errors).toBeUndefined();
+    const collectionHandles = collections.json.data.collections.nodes.map((n: any) => n.handle);
+    expect(collectionHandles).toContain("offset-past-collection");
+    expect(collectionHandles).not.toContain("offset-future-collection");
+
+    const rootArticles = await gql(app, `{ articles(first: 10) { nodes { handle } } }`);
+    expect(rootArticles.json.errors).toBeUndefined();
+    const rootHandles = rootArticles.json.data.articles.nodes.map((n: any) => n.handle);
+    for (const handle of visible) expect(rootHandles).toContain(handle);
+    for (const handle of hidden) expect(rootHandles).not.toContain(handle);
+
+    const blog = await gql(
+      app,
+      `{
+        blog(handle: "review-journal") {
+          articles(first: 10) { nodes { handle } }
+          past: articleByHandle(handle: "past-post") { handle }
+          offsetPast: articleByHandle(handle: "offset-past-post") { handle }
+          future: articleByHandle(handle: "future-post") { handle }
+          offsetFuture: articleByHandle(handle: "offset-future-post") { handle }
+          invalid: articleByHandle(handle: "invalid-date-post") { handle }
+          empty: articleByHandle(handle: "empty-date-post") { handle }
+        }
+      }`,
+    );
+    expect(blog.json.errors).toBeUndefined();
+    expect(blog.json.data.blog.articles.nodes.map((n: any) => n.handle)).toEqual(visible);
+    expect(blog.json.data.blog.past).toEqual({ handle: "past-post" });
+    expect(blog.json.data.blog.offsetPast).toEqual({ handle: "offset-past-post" });
+    expect(blog.json.data.blog.future).toBeNull();
+    expect(blog.json.data.blog.offsetFuture).toBeNull();
+    expect(blog.json.data.blog.invalid).toBeNull();
+    expect(blog.json.data.blog.empty).toBeNull();
+
+    for (const handle of hidden) {
+      const byId = await gql(app, `query ($id: ID!) { article(id: $id) { handle } }`, {
+        variables: { id: gidOf(handle) },
+      });
+      expect(byId.json.errors).toBeUndefined();
+      expect(byId.json.data.article).toBeNull();
+    }
+
+    const byNode = await gql(app, `query ($id: ID!) { node(id: $id) { ... on Article { handle } } }`, {
+      variables: { id: gidOf("invalid-date-post") },
+    });
+    expect(byNode.json.errors).toBeUndefined();
+    expect(byNode.json.data.node).toBeNull();
+
+    const search = await gql(
+      app,
+      `{ search(query: "post", first: 10, types: [ARTICLE]) { nodes { ... on Article { handle } } } }`,
+    );
+    expect(search.json.errors).toBeUndefined();
+    expect(search.json.data.search.nodes.map((n: any) => n.handle)).toEqual(visible);
+
+    const predictive = await gql(app, `{ predictiveSearch(query: "post", limit: 10) { articles { handle } } }`);
+    expect(predictive.json.errors).toBeUndefined();
+    expect(predictive.json.data.predictiveSearch.articles.map((a: any) => a.handle)).toEqual(visible);
+
+    const sitemap = await gql(app, `{ sitemap(type: ARTICLE) { resources(page: 1) { items { handle } } } }`);
+    expect(sitemap.json.errors).toBeUndefined();
+    const sitemapHandles = sitemap.json.data.sitemap.resources.items.map((i: any) => i.handle);
+    for (const handle of visible) expect(sitemapHandles).toContain(handle);
+    for (const handle of hidden) expect(sitemapHandles).not.toContain(handle);
+  });
+
+  it("returns no product options for options(first: 0)", async () => {
+    const { app } = setup();
+    const names = (json: Record<string, any>) => json.data.product.options.map((o: any) => o.name);
+
+    const none = await gql(app, `{ product(handle: "acme-heavyweight-hoodie") { options(first: 0) { name } } }`);
+    expect(none.json.errors).toBeUndefined();
+    expect(none.json.data.product.options).toEqual([]);
+
+    const one = await gql(app, `{ product(handle: "acme-heavyweight-hoodie") { options(first: 1) { name } } }`);
+    expect(one.json.errors).toBeUndefined();
+    expect(names(one.json)).toEqual(["Color"]);
+
+    const all = await gql(app, `{ product(handle: "acme-heavyweight-hoodie") { options { name } } }`);
+    expect(all.json.errors).toBeUndefined();
+    expect(names(all.json)).toEqual(["Color", "Size"]);
+  });
+
+  it("returns empty predictive search lists for a zero or negative limit", async () => {
+    const { app } = setup();
+    const emptyResult = { products: [], collections: [], pages: [], articles: [], queries: [] };
+
+    const zero = await gql(
+      app,
+      `{ predictiveSearch(query: "hoodie", limit: 0) {
+        products { handle }
+        collections { handle }
+        pages { handle }
+        articles { handle }
+        queries { text }
+      } }`,
+    );
+    expect(zero.json.errors).toBeUndefined();
+    expect(zero.json.data.predictiveSearch).toEqual(emptyResult);
+
+    const negative = await gql(
+      app,
+      `{ predictiveSearch(query: "hoodie", limit: -5) { products { handle } queries { text } } }`,
+    );
+    expect(negative.json.errors).toBeUndefined();
+    expect(negative.json.data.predictiveSearch).toEqual({ products: [], queries: [] });
+
+    const fallback = await gql(app, `{ predictiveSearch(query: "hoodie") { products { handle } queries { text } } }`);
+    expect(fallback.json.errors).toBeUndefined();
+    expect(fallback.json.data.predictiveSearch.products.length).toBeGreaterThan(0);
   });
 });

@@ -9,7 +9,7 @@ import {
   getVisibleStorefrontProducts,
   isProductAvailableForSale,
 } from "./catalog.js";
-import { getStorefrontMetafield } from "./content.js";
+import { getStorefrontMetafield, getVisibleStorefrontArticles } from "./content.js";
 import { formatGid } from "./ids.js";
 import { currencyMinorDigits, parseDecimalToMinorUnits } from "./money.js";
 import { getShop, resolveVariantPricingSet, type LocaleContext, type ResolvedVariantPrice } from "./shop.js";
@@ -897,8 +897,7 @@ export function runSearch(
   }
 
   if (wantedTypes.has("ARTICLE")) {
-    const articles = ss.articles
-      .all()
+    const articles = getVisibleStorefrontArticles(store)
       .filter((a) => !qLower || `${a.title} ${a.content} ${a.tags.join(" ")}`.toLowerCase().includes(qLower))
       .sort((a, b) => a.id - b.id);
     for (const a of articles) items.push({ kind: "Article", entity: a });
@@ -926,7 +925,7 @@ export function runPredictiveSearch(
   queries: Array<{ text: string; styledText: string }>;
 } {
   const ss = getShopifyStore(store);
-  const limit = Math.min(Math.max(args.limit ?? 10, 1), 10);
+  const limit = Math.min(Math.max(args.limit ?? 10, 0), 10);
   const types = new Set(
     args.types !== undefined && args.types !== null
       ? args.types
@@ -962,8 +961,7 @@ export function runPredictiveSearch(
     : [];
 
   const articles = types.has("ARTICLE")
-    ? ss.articles
-        .all()
+    ? getVisibleStorefrontArticles(store)
         .filter((a) => !qLower || `${a.title} ${a.content}`.toLowerCase().includes(qLower))
         .slice(0, limit)
     : [];

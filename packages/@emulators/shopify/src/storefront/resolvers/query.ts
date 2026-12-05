@@ -7,7 +7,11 @@ import {
   isCollectionVisibleOnStorefront,
   isProductVisibleOnStorefront,
 } from "../../domain/catalog.js";
-import { getStorefrontMetaobjects } from "../../domain/content.js";
+import {
+  getStorefrontMetaobjects,
+  getVisibleStorefrontArticles,
+  isArticleVisibleOnStorefront,
+} from "../../domain/content.js";
 import { parseGid } from "../../domain/ids.js";
 import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
 import {
@@ -118,7 +122,7 @@ function lookupNodeByGid(ctx: StorefrontContext, gid: string): unknown {
     case "Article": {
       if (parsed.numericId === null) return null;
       const article = ss.articles.get(parsed.numericId);
-      return article ? tagArticle(article) : null;
+      return article && isArticleVisibleOnStorefront(ctx.store, article) ? tagArticle(article) : null;
     }
     case "Menu": {
       if (parsed.numericId === null) return null;
@@ -412,7 +416,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       const parsed = parseGid(args.id);
       if (!parsed || parsed.type !== "Article" || parsed.numericId === null) return null;
       const article = getShopifyStore(ctx.store).articles.get(parsed.numericId);
-      return article ? tagArticle(article) : null;
+      return article && isArticleVisibleOnStorefront(ctx.store, article) ? tagArticle(article) : null;
     },
 
     articles: (
@@ -420,7 +424,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       args: ConnectionArgs & { query?: string | null; sortKey?: string | null; reverse?: boolean | null },
       ctx,
     ) => {
-      let articles = getShopifyStore(ctx.store).articles.all();
+      let articles = getVisibleStorefrontArticles(ctx.store);
       if (args.query?.trim()) {
         const q = args.query.trim().toLowerCase();
         articles = articles.filter((a) => a.title.toLowerCase().includes(q) || a.content.toLowerCase().includes(q));

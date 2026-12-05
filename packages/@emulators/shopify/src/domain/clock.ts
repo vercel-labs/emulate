@@ -11,6 +11,13 @@ export function nowIso(store: Store): string {
   return new Date(nowMs(store)).toISOString();
 }
 
+export function isAtOrBeforeNow(store: Store, iso: string | null | undefined): boolean {
+  if (!iso) return false;
+  const ms = Date.parse(iso);
+  const now = nowMs(store);
+  return Number.isFinite(ms) && Number.isFinite(now) && ms <= now;
+}
+
 export function advanceClockMs(store: Store, deltaMs: number): number {
   const current = store.getData<number>(CLOCK_OFFSET_KEY) ?? 0;
   const next = current + deltaMs;

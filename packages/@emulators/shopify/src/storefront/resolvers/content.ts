@@ -1,4 +1,9 @@
-import { getSitemapPage, getSitemapPagesCount, getStorefrontMetafield } from "../../domain/content.js";
+import {
+  getSitemapPage,
+  getSitemapPagesCount,
+  getStorefrontMetafield,
+  getVisibleStorefrontArticles,
+} from "../../domain/content.js";
 import { formatGid } from "../../domain/ids.js";
 import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
 import { getCountryMeta, getCurrencyMeta, getLanguageMeta } from "../../domain/shop.js";
@@ -223,7 +228,7 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
     authors: (node: { entity: ShopifyBlog }, _args, ctx) => {
       const seen = new Set<string>();
       const authors = [];
-      for (const article of getShopifyStore(ctx.store).articles.findBy("blog_id", node.entity.id)) {
+      for (const article of getVisibleStorefrontArticles(ctx.store, node.entity.id)) {
         const key = `${article.author_name}\0${article.author_email}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -232,9 +237,7 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       return authors;
     },
     articleByHandle: (node: { entity: ShopifyBlog }, args: { handle: string }, ctx) => {
-      const article = getShopifyStore(ctx.store)
-        .articles.findBy("blog_id", node.entity.id)
-        .find((a) => a.handle === args.handle);
+      const article = getVisibleStorefrontArticles(ctx.store, node.entity.id).find((a) => a.handle === args.handle);
       return article ? tagArticle(article) : null;
     },
     articles: (
@@ -242,7 +245,7 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       args: ConnectionArgs & { reverse?: boolean | null; sortKey?: string | null },
       ctx,
     ) => {
-      const articles = [...getShopifyStore(ctx.store).articles.findBy("blog_id", node.entity.id)];
+      const articles = [...getVisibleStorefrontArticles(ctx.store, node.entity.id)];
       articles.sort((a, b) => {
         if (args.sortKey === "PUBLISHED_AT") return a.published_at.localeCompare(b.published_at) || a.id - b.id;
         if (args.sortKey === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;

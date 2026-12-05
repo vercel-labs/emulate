@@ -11,7 +11,7 @@ import type {
   StorefrontAccess,
 } from "../store/entities.js";
 import { getVisibleStorefrontCollections, getVisibleStorefrontProducts, uniqueHandle } from "./catalog.js";
-import { nowIso } from "./clock.js";
+import { isAtOrBeforeNow, nowIso } from "./clock.js";
 import { emitDomainEvent } from "./events.js";
 import { formatGid } from "./ids.js";
 
@@ -135,6 +135,16 @@ export function createArticle(store: Store, input: CreateArticleInput): ShopifyA
     seo_description: input.seo_description ?? null,
     published_at: input.published_at ?? nowIso(store),
   });
+}
+
+export function isArticleVisibleOnStorefront(store: Store, article: ShopifyArticle): boolean {
+  return isAtOrBeforeNow(store, article.published_at);
+}
+
+export function getVisibleStorefrontArticles(store: Store, blogId?: number): ShopifyArticle[] {
+  const ss = getShopifyStore(store);
+  const articles = blogId === undefined ? ss.articles.all() : ss.articles.findBy("blog_id", blogId);
+  return articles.filter((a) => isArticleVisibleOnStorefront(store, a));
 }
 
 export interface CreateMenuItemInput {
@@ -430,7 +440,7 @@ export function getSitemapItems(store: Store, type: string): SitemapItem[] {
         updatedAt: b.updated_at,
       }));
     case "ARTICLE":
-      return ss.articles.all().map((a) => ({
+      return getVisibleStorefrontArticles(store).map((a) => ({
         handle: a.handle,
         title: a.title,
         updatedAt: a.published_at,

@@ -125,7 +125,8 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
     },
     options: (node: { entity: ShopifyProduct }, args: { first?: number | null }, ctx) => {
       const matrix = getProductMatrix(ctx.store, node.entity.id);
-      const opts = args.first ? matrix.options.slice(0, args.first) : matrix.options;
+      const hasFirst = args.first !== undefined && args.first !== null;
+      const opts = hasFirst ? matrix.options.slice(0, Math.max(0, args.first!)) : matrix.options;
       return opts.map(tagOption);
     },
     encodedVariantExistence: (node: { entity: ShopifyProduct }, _args, ctx) =>
