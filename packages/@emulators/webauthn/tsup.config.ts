@@ -7,5 +7,4 @@ export default defineConfig({
   dts: false,
   onSuccess: async () => emitTypes(__dirname),
   sourcemap: true,
-  noExternal: [/^@emulators\/core/],
 });

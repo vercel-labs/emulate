@@ -89,6 +89,17 @@ function encodeClientData(data: { type: string; challenge: string; origin: strin
   return Buffer.from(JSON.stringify({ ...data, crossOrigin: false }));
 }
 
+function decodeUserHandle(userId: unknown): string {
+  if (typeof userId !== "string" || !/^[A-Za-z0-9_-]+$/.test(userId)) {
+    throw new TypeError("options.user.id must be a valid base64url string of 1 to 64 bytes.");
+  }
+  const bytes = Buffer.from(userId, "base64url");
+  if (bytes.length < 1 || bytes.length > 64 || bytes.toString("base64url") !== userId) {
+    throw new TypeError("options.user.id must decode to 1 to 64 bytes in canonical base64url.");
+  }
+  return bytes.toString("base64url");
+}
+
 function attachmentFor(kind: AuthenticatorKind): "platform" | "cross-platform" {
   return kind === "passkey" ? "platform" : "cross-platform";
 }
@@ -111,10 +122,29 @@ export function createVirtualAuthenticator(origin: string, kind: AuthenticatorKi
   const credentials = new Map<string, StoredCredential>();
 
   const create = async (options: PublicKeyCredentialCreationOptionsJSON): Promise<RegistrationResponseJSON> => {
-    if (!options.pubKeyCredParams?.some((params) => params.alg === -7)) {
+    if (!Array.isArray(options.pubKeyCredParams)) {
+      throw new TypeError("options.pubKeyCredParams must be an array.");
+    }
+    if (
+      options.pubKeyCredParams.length > 0 &&
+      !options.pubKeyCredParams.some((params) => params.type === "public-key" && params.alg === -7)
+    ) {
       throw failure("NotSupportedError", "The virtual authenticator only supports ES256 (-7).");
     }
 
+    const attachment = attachmentFor(kind);
+    const requestedAttachment = options.authenticatorSelection?.authenticatorAttachment;
+    if (
+      (requestedAttachment === "platform" || requestedAttachment === "cross-platform") &&
+      requestedAttachment !== attachment
+    ) {
+      throw failure(
+        "NotAllowedError",
+        `Authenticator attachment "${attachment}" does not satisfy "${requestedAttachment}".`,
+      );
+    }
+
+    const userHandle = decodeUserHandle(options.user?.id);
     const rpId = options.rp.id ?? new URL(normalizedOrigin).hostname;
     const excludedIds = new Set((options.excludeCredentials ?? []).map((credential) => credential.id));
     for (const credential of credentials.values()) {
@@ -153,10 +183,16 @@ export function createVirtualAuthenticator(origin: string, kind: AuthenticatorKi
     const credentialIdBase64Url = credentialId.toString("base64url");
     const publicKeyDer = publicKey.export({ type: "spki", format: "der" });
 
+    for (const [existingId, existing] of credentials) {
+      if (existing.rpId === rpId && existing.userHandle === userHandle) {
+        credentials.delete(existingId);
+      }
+    }
+
     credentials.set(credentialIdBase64Url, {
       id: credentialIdBase64Url,
       rpId,
-      userHandle: options.user.id,
+      userHandle,
       privateKey,
       signCount: 0,
     });
@@ -165,7 +201,7 @@ export function createVirtualAuthenticator(origin: string, kind: AuthenticatorKi
       id: credentialIdBase64Url,
       rawId: credentialIdBase64Url,
       type: "public-key",
-      authenticatorAttachment: attachmentFor(kind),
+      authenticatorAttachment: attachment,
       clientExtensionResults: {},
       response: {
         clientDataJSON: encodeClientData({
@@ -194,7 +230,8 @@ export function createVirtualAuthenticator(origin: string, kind: AuthenticatorKi
     const eligible = [...credentials.values()].filter(
       (credential) => credential.rpId === rpId && (!allowedIds || allowedIds.has(credential.id)),
     );
-    const selected = credentialId ? eligible.find((credential) => credential.id === credentialId) : eligible[0];
+    const selected =
+      credentialId !== undefined ? eligible.find((credential) => credential.id === credentialId) : eligible[0];
     if (!selected) {
       throw failure("NotAllowedError", "No matching credential is available.");
     }

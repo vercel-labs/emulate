@@ -38,6 +38,9 @@ const registered = await verifyRegistrationResponse({
   expectedOrigin: origin,
   expectedRPID: rpID,
 });
+if (!registered.verified) {
+  throw new Error("Registration failed");
+}
 
 const authenticationOptions = await generateAuthenticationOptions({
   rpID,
