@@ -13,6 +13,7 @@ import { slack } from "./slack";
 import { stripe } from "./stripe";
 import { twilio } from "./twilio";
 import { vercel } from "./vercel";
+import { webauthn } from "./webauthn";
 import type { ConsoleService } from "./types";
 
 export type { ConsolePreset, ConsoleService, ConsoleVariable, PresetGroup } from "./types";
@@ -34,4 +35,5 @@ export const consoleServices: ConsoleService[] = [
   stripe,
   twilio,
   vercel,
+  webauthn,
 ];
