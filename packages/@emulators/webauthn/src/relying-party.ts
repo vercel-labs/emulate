@@ -79,6 +79,7 @@ interface CredentialRecord extends Entity {
   username: string;
   user_handle: string;
   public_key: string;
+  rp_id: string;
   sign_count: number;
   transports: string[];
   device_type: "singleDevice" | "multiDevice";
@@ -95,13 +96,16 @@ interface Ceremony {
   kind: CeremonyKind;
   username: string | null;
   rpId: string;
+  allowedCredentialIds: ReadonlySet<string> | null;
   state: CeremonyState;
   expires_at: number;
   createdGeneration: number;
+  createdConfigVersion: number;
 }
 
 interface CeremonyBucket {
   generation: number;
+  configVersion: number;
   ceremonies: Map<string, Ceremony>;
 }
 
@@ -125,6 +129,7 @@ const CONFIG_COLLECTION = "webauthn.config";
 const CREDENTIAL_COLLECTION = "webauthn.credentials";
 const DEFAULT_CONFIG_KEY = "default";
 const CEREMONY_TTL_MS = 300_000;
+const SUPPORTED_ALGORITHM_IDS = [-7, -257];
 const SEED_KEYS = new Set(["rp_id", "port", "baseUrl"]);
 const TERMINAL_STATES = new Set<CeremonyState>(["verified", "rejected", "expired"]);
 const TRANSITIONS = {
@@ -142,6 +147,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   }
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
 function storeGeneration(store: Store): number {
@@ -166,13 +175,6 @@ function userHandleBytes(username: string): ByteArray {
   return createHash("sha256").update(username).digest() as ByteArray;
 }
 
-function readTransports(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
-  return value.filter((item): item is string => typeof item === "string");
-}
-
 function project(record: CredentialRecord): Passkey {
   return {
     id: record.credential_id,
@@ -190,16 +192,25 @@ function invalidRequest(message: string): WebAuthnError {
   return new WebAuthnError("invalid_request", message);
 }
 
-function hasWebAuthnConfig(store: Store): boolean {
-  return configCollection(store).findOneBy("key", DEFAULT_CONFIG_KEY) !== undefined;
+function parseHttpUrl(value: string, label: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`Invalid ${label} "${value}" for the webauthn emulator.`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid ${label} "${value}": use an http or https URL.`);
+  }
+  return parsed;
 }
 
-function readRpId(store: Store): string {
+function readRpId(store: Store, baseUrl: string): string {
   const record = configCollection(store).findOneBy("key", DEFAULT_CONFIG_KEY);
-  if (!record) {
-    throw new Error("The webauthn emulator has no relying party configuration.");
+  if (record) {
+    return record.rp_id;
   }
-  return record.rp_id;
+  return normalizeRpId(defaultRpId(baseUrl));
 }
 
 function normalizeRpId(value: string): string {
@@ -224,15 +235,22 @@ function normalizeRpId(value: string): string {
   if (rpId.length > 253 || !rpId.split(".").every((label) => DNS_LABEL.test(label))) {
     throw new Error(`Invalid relying party ID "${value}": use a valid domain name.`);
   }
+  let canonical: string;
+  try {
+    canonical = new URL(`http://${rpId}`).hostname;
+  } catch {
+    throw new Error(`Invalid relying party ID "${value}": use a valid domain name.`);
+  }
+  if (canonical !== rpId || isIpLiteral(canonical)) {
+    throw new Error(
+      `Invalid relying party ID "${value}": use a domain name such as "example.com", not a URL, port, path, or IP address.`,
+    );
+  }
   return rpId;
 }
 
 function defaultRpId(baseUrl: string): string {
-  try {
-    return new URL(baseUrl).hostname;
-  } catch {
-    throw new Error(`Invalid base URL "${baseUrl}" for the webauthn emulator.`);
-  }
+  return parseHttpUrl(baseUrl, "base URL").hostname;
 }
 
 function parseSeedConfig(config: unknown): { rpId?: string } {
@@ -260,8 +278,11 @@ function parseSeedConfig(config: unknown): { rpId?: string } {
   ) {
     throw new Error('The webauthn seed config key "port" must be an integer between 1 and 65535.');
   }
-  if (config.baseUrl !== undefined && (typeof config.baseUrl !== "string" || config.baseUrl.trim().length === 0)) {
-    throw new Error('The webauthn seed config key "baseUrl" must be a non-empty string.');
+  if (config.baseUrl !== undefined) {
+    if (typeof config.baseUrl !== "string" || config.baseUrl.trim().length === 0) {
+      throw new Error('The webauthn seed config key "baseUrl" must be a non-empty string.');
+    }
+    parseHttpUrl(config.baseUrl, "base URL");
   }
   return { rpId };
 }
@@ -270,6 +291,9 @@ function parseSeedConfig(config: unknown): { rpId?: string } {
 export function setWebAuthnConfig(store: Store, baseUrl: string, config?: unknown): void {
   const parsed = parseSeedConfig(config);
   const rpId = normalizeRpId(parsed.rpId ?? defaultRpId(baseUrl));
+  const bucket = getCeremonyBucket(store);
+  bucket.ceremonies.clear();
+  bucket.configVersion += 1;
   const collection = configCollection(store);
   const existing = collection.findOneBy("key", DEFAULT_CONFIG_KEY);
   if (existing) {
@@ -279,18 +303,11 @@ export function setWebAuthnConfig(store: Store, baseUrl: string, config?: unknow
   collection.insert({ key: DEFAULT_CONFIG_KEY, rp_id: rpId });
 }
 
-/** Seeds the default relying party configuration when the store does not have one yet. */
-export function ensureWebAuthnConfig(store: Store, baseUrl: string): void {
-  if (!hasWebAuthnConfig(store)) {
-    setWebAuthnConfig(store, baseUrl);
-  }
-}
-
 function getCeremonyBucket(store: Store): CeremonyBucket {
   const generation = storeGeneration(store);
   const existing = buckets.get(store);
   if (!existing) {
-    const bucket: CeremonyBucket = { generation, ceremonies: new Map() };
+    const bucket: CeremonyBucket = { generation, configVersion: 0, ceremonies: new Map() };
     buckets.set(store, bucket);
     return bucket;
   }
@@ -315,7 +332,7 @@ function transition(ceremonies: Map<string, Ceremony>, ceremony: Ceremony, event
 
 function pruneExpired(ceremonies: Map<string, Ceremony>, now: number): void {
   for (const ceremony of [...ceremonies.values()]) {
-    if (now >= ceremony.expires_at) {
+    if (ceremony.state === "pending" && now >= ceremony.expires_at) {
       transition(ceremonies, ceremony, "expire");
     }
   }
@@ -405,7 +422,20 @@ function counterAdvances(stored: number, next: number): boolean {
 }
 
 /** Returns the relying party operations backed by the given store. */
-export function relyingParty(store: Store) {
+export function relyingParty(store: Store, baseUrl: string) {
+  const assertAllowedOrigin = (originHeader: string | undefined): void => {
+    if (originHeader === undefined) {
+      return;
+    }
+    const rpId = readRpId(store, baseUrl);
+    if (!isAllowedOrigin(originHeader, rpId)) {
+      throw new WebAuthnError(
+        "origin_not_allowed",
+        `Origin "${originHeader}" is not allowed for relying party "${rpId}".`,
+      );
+    }
+  };
+
   const startRegistration = async (username: string): Promise<PublicKeyCredentialCreationOptionsJSON> => {
     if (typeof username !== "string" || username.trim().length === 0) {
       throw invalidRequest("username must be a non-empty string.");
@@ -413,8 +443,11 @@ export function relyingParty(store: Store) {
     const bucket = getCeremonyBucket(store);
     pruneExpired(bucket.ceremonies, Date.now());
     const createdGeneration = storeGeneration(store);
-    const rpId = readRpId(store);
-    const existing = credentialCollection(store).findBy("username", username);
+    const createdConfigVersion = bucket.configVersion;
+    const rpId = readRpId(store, baseUrl);
+    const existing = credentialCollection(store)
+      .findBy("username", username)
+      .filter((credential) => credential.rp_id === rpId);
     const options = await generateRegistrationOptions({
       rpName: "emulate",
       rpID: rpId,
@@ -422,11 +455,11 @@ export function relyingParty(store: Store) {
       userDisplayName: username,
       userID: userHandleBytes(username),
       attestationType: "none",
-      supportedAlgorithmIDs: [-7, -257],
+      supportedAlgorithmIDs: SUPPORTED_ALGORITHM_IDS,
       timeout: CEREMONY_TTL_MS,
       excludeCredentials: existing.map((credential) => ({ id: credential.credential_id })),
     });
-    if (storeGeneration(store) !== createdGeneration) {
+    if (storeGeneration(store) !== createdGeneration || bucket.configVersion !== createdConfigVersion) {
       throw new WebAuthnError("challenge_not_found", "The store changed while the challenge was created.");
     }
     bucket.ceremonies.set(options.challenge, {
@@ -434,9 +467,11 @@ export function relyingParty(store: Store) {
       kind: "registration",
       username,
       rpId,
+      allowedCredentialIds: null,
       state: "pending",
       expires_at: Date.now() + CEREMONY_TTL_MS,
       createdGeneration,
+      createdConfigVersion,
     });
     return options;
   };
@@ -445,14 +480,17 @@ export function relyingParty(store: Store) {
     const bucket = getCeremonyBucket(store);
     pruneExpired(bucket.ceremonies, Date.now());
     const createdGeneration = storeGeneration(store);
-    const rpId = readRpId(store);
+    const createdConfigVersion = bucket.configVersion;
+    const rpId = readRpId(store, baseUrl);
     let scoped: CredentialRecord[] | undefined;
     let ceremonyUsername: string | null = null;
     if (username !== undefined) {
       if (typeof username !== "string" || username.trim().length === 0) {
         throw invalidRequest("username must be a non-empty string.");
       }
-      scoped = credentialCollection(store).findBy("username", username);
+      scoped = credentialCollection(store)
+        .findBy("username", username)
+        .filter((credential) => credential.rp_id === rpId);
       if (scoped.length === 0) {
         throw new WebAuthnError("credential_not_found", "No credentials are registered for this user.");
       }
@@ -463,7 +501,7 @@ export function relyingParty(store: Store) {
       timeout: CEREMONY_TTL_MS,
       allowCredentials: scoped ? scoped.map((credential) => ({ id: credential.credential_id })) : [],
     });
-    if (storeGeneration(store) !== createdGeneration) {
+    if (storeGeneration(store) !== createdGeneration || bucket.configVersion !== createdConfigVersion) {
       throw new WebAuthnError("challenge_not_found", "The store changed while the challenge was created.");
     }
     bucket.ceremonies.set(options.challenge, {
@@ -471,9 +509,11 @@ export function relyingParty(store: Store) {
       kind: "authentication",
       username: ceremonyUsername,
       rpId,
+      allowedCredentialIds: scoped ? new Set(scoped.map((credential) => credential.credential_id)) : null,
       state: "pending",
       expires_at: Date.now() + CEREMONY_TTL_MS,
       createdGeneration,
+      createdConfigVersion,
     });
     return options;
   };
@@ -484,7 +524,12 @@ export function relyingParty(store: Store) {
     const ceremonies = bucket.ceremonies;
     pruneExpired(ceremonies, Date.now());
     const ceremony = ceremonies.get(parsed.clientData.challenge);
-    if (!ceremony || ceremony.kind !== expectedKind || storeGeneration(store) !== ceremony.createdGeneration) {
+    if (
+      !ceremony ||
+      ceremony.kind !== expectedKind ||
+      storeGeneration(store) !== ceremony.createdGeneration ||
+      bucket.configVersion !== ceremony.createdConfigVersion
+    ) {
       throw new WebAuthnError(
         "challenge_not_found",
         "The challenge is unknown, expired, or not valid for this ceremony.",
@@ -505,11 +550,23 @@ export function relyingParty(store: Store) {
         `Origin "${parsed.clientData.origin}" is not allowed for relying party "${ceremony.rpId}".`,
       );
     }
+    const transports = parsed.response.transports;
+    if (transports !== undefined && !isStringArray(transports)) {
+      reject("invalid_request", "The transports field must be an array of strings.");
+    }
+    const validTransports = isStringArray(transports) ? transports : undefined;
 
     let authenticationCredential: CredentialRecord | undefined;
     if (expectedKind === "authentication") {
+      if (ceremony.allowedCredentialIds !== null && !ceremony.allowedCredentialIds.has(parsed.id)) {
+        reject("credential_not_found", "The credential was not part of the issued allowCredentials list.");
+      }
       const found = credentialCollection(store).findOneBy("credential_id", parsed.id);
-      if (!found || (ceremony.username !== null && found.username !== ceremony.username)) {
+      if (
+        !found ||
+        found.rp_id !== ceremony.rpId ||
+        (ceremony.username !== null && found.username !== ceremony.username)
+      ) {
         reject("credential_not_found", "No matching credential is registered.");
       }
       const credential = found as CredentialRecord;
@@ -520,12 +577,7 @@ export function relyingParty(store: Store) {
         if (typeof userHandle !== "string" || userHandle.length === 0 || userHandle !== expectedUserHandle) {
           reject("verification_failed", "The user handle does not match the registered credential.");
         }
-      } else if (
-        userHandle !== undefined &&
-        userHandle !== null &&
-        userHandle !== "" &&
-        userHandle !== expectedUserHandle
-      ) {
+      } else if (userHandle !== undefined && userHandle !== null && userHandle !== expectedUserHandle) {
         reject("verification_failed", "The user handle does not match the registered credential.");
       }
     }
@@ -539,6 +591,7 @@ export function relyingParty(store: Store) {
           expectedOrigin: parsed.clientData.origin,
           expectedRPID: ceremony.rpId,
           requireUserVerification: false,
+          supportedAlgorithmIDs: SUPPORTED_ALGORITHM_IDS,
         });
         if (!verification.verified) {
           throw new Error("Registration verification failed.");
@@ -572,9 +625,20 @@ export function relyingParty(store: Store) {
       }
     }
 
-    if (storeGeneration(store) !== ceremony.createdGeneration) {
-      ceremonies.delete(ceremony.challenge);
+    if (
+      storeGeneration(store) !== ceremony.createdGeneration ||
+      bucket.configVersion !== ceremony.createdConfigVersion ||
+      ceremony.state !== "verifying" ||
+      ceremonies.get(ceremony.challenge) !== ceremony
+    ) {
+      if (ceremonies.get(ceremony.challenge) === ceremony) {
+        ceremonies.delete(ceremony.challenge);
+      }
       throw new WebAuthnError("challenge_not_found", "The store changed while the response was verified.");
+    }
+    if (Date.now() >= ceremony.expires_at) {
+      transition(ceremonies, ceremony, "expire");
+      throw new WebAuthnError("challenge_not_found", "The challenge expired while the response was verified.");
     }
 
     const credentials = credentialCollection(store);
@@ -585,6 +649,10 @@ export function relyingParty(store: Store) {
 
     if (outcome.kind === "registration") {
       const info = outcome.info;
+      if (info.credential.id !== parsed.id) {
+        transition(ceremonies, ceremony, "reject");
+        throw new WebAuthnError("verification_failed", "The verified credential id does not match the response.");
+      }
       if (credentials.findOneBy("credential_id", info.credential.id)) {
         transition(ceremonies, ceremony, "reject");
         throw new WebAuthnError("verification_failed", "This credential is already registered.");
@@ -599,8 +667,9 @@ export function relyingParty(store: Store) {
         username,
         user_handle: userHandleFor(username),
         public_key: Buffer.from(info.credential.publicKey).toString("base64url"),
+        rp_id: ceremony.rpId,
         sign_count: info.credential.counter,
-        transports: info.credential.transports ?? readTransports(parsed.response.transports) ?? [],
+        transports: info.credential.transports ?? validTransports ?? [],
         device_type: info.credentialDeviceType,
         backed_up: info.credentialBackedUp,
         last_used_at: null,
@@ -610,8 +679,15 @@ export function relyingParty(store: Store) {
     }
 
     const info = outcome.info;
+    const authenticated = authenticationCredential as CredentialRecord;
     const latest = credentials.findOneBy("credential_id", parsed.id);
-    if (!latest || latest.username !== (authenticationCredential as CredentialRecord).username) {
+    if (
+      !latest ||
+      latest.id !== authenticated.id ||
+      latest.public_key !== authenticated.public_key ||
+      latest.username !== authenticated.username ||
+      latest.rp_id !== ceremony.rpId
+    ) {
       transition(ceremonies, ceremony, "reject");
       throw new WebAuthnError("credential_not_found", "The credential is no longer registered.");
     }
@@ -620,6 +696,13 @@ export function relyingParty(store: Store) {
       throw new WebAuthnError(
         "verification_failed",
         `Response counter value ${info.newCounter} was lower than expected ${latest.sign_count}.`,
+      );
+    }
+    if (info.credentialDeviceType !== latest.device_type) {
+      transition(ceremonies, ceremony, "reject");
+      throw new WebAuthnError(
+        "verification_failed",
+        "Authenticator backup eligibility changed from registered device type.",
       );
     }
     const updated = credentials.update(latest.id, {
@@ -649,5 +732,6 @@ export function relyingParty(store: Store) {
       }
       credentials.delete(record.id);
     },
+    assertAllowedOrigin,
   };
 }

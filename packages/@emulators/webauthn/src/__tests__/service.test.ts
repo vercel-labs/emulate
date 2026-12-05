@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createServer, Store, type StoreSnapshot } from "@emulators/core";
+import { createServer, Store, type Entity, type StoreSnapshot } from "@emulators/core";
 import type {
   AuthenticationResponseJSON,
   PublicKeyCredentialCreationOptionsJSON,
@@ -20,8 +20,9 @@ import {
   decodeClientData,
   readRegistrationAuthData,
   SECURITY_KEY_FLAGS,
-  tamperSignature,
+  userHandleFor,
   verifyAssertionSignature,
+  wrongKeySignature,
 } from "./fixtures/simplewebauthn-v14-vectors.js";
 
 const baseUrl = "http://localhost:4015";
@@ -34,18 +35,41 @@ interface ErrorBody {
   error: { code: string; message: string };
 }
 
+interface StoredCredential extends Entity {
+  credential_id: string;
+  username: string;
+  user_handle: string;
+  public_key: string;
+  rp_id: string;
+  sign_count: number;
+  transports: string[];
+  device_type: "singleDevice" | "multiDevice";
+  backed_up: boolean;
+  last_used_at: string | null;
+}
+
 function createApp(config: WebAuthnSeedConfig = {}): Server {
   const server = createServer(webauthnPlugin, { baseUrl });
   seedFromConfig(server.store, baseUrl, { rp_id: rpId, ...config });
   return server;
 }
 
-function post(app: App, path: string, body?: unknown): Promise<Response> {
-  return app.request(`${baseUrl}${path}`, {
+function postAt(app: App, origin: string, path: string, body?: unknown): Promise<Response> {
+  return app.request(`${origin}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+}
+
+function post(app: App, path: string, body?: unknown): Promise<Response> {
+  return postAt(app, baseUrl, path, body);
+}
+
+async function credentialsOf(app: App): Promise<Passkey[]> {
+  const response = await app.request(`${baseUrl}/credentials`);
+  expect(response.status).toBe(200);
+  return ((await response.json()) as { credentials: Passkey[] }).credentials;
 }
 
 async function errorOf(response: Response): Promise<ErrorBody["error"]> {
@@ -247,7 +271,7 @@ describe("webauthn relying party", () => {
     seedFromConfig(store, baseUrl, { rp_id: rpId });
     await register(app, authenticator, "alice");
     const inFlight = await assertionFor(app, authenticator, "alice");
-    const rp = relyingParty(store);
+    const rp = relyingParty(store, baseUrl);
     const verifying = rp.finishAuthentication(inFlight.assertion);
     store.reset();
     const writesAfterSecondReset = store.writes;
@@ -270,7 +294,7 @@ describe("webauthn relying party", () => {
     expect(store.writes).toBe(writesAfterRestore);
 
     const inFlight = await assertionFor(app, authenticator, "alice");
-    const rp = relyingParty(store);
+    const rp = relyingParty(store, baseUrl);
     const verifying = rp.finishAuthentication(inFlight.assertion);
     store.restore(snapshot);
     const writesAfterSecondRestore = store.writes;
@@ -354,6 +378,12 @@ describe("webauthn relying party", () => {
     const nulledResponse = await post(app, "/authenticate/verify", nulled.assertion);
     expect(nulledResponse.status).toBe(200);
 
+    const blank = await assertionFor(app, authenticator, "alice");
+    blank.assertion.response.userHandle = "" as unknown as string;
+    const blankResponse = await post(app, "/authenticate/verify", blank.assertion);
+    expect(blankResponse.status).toBe(400);
+    expect((await errorOf(blankResponse)).code).toBe("verification_failed");
+
     const discoverable = await assertionFor(app, authenticator);
     delete discoverable.assertion.response.userHandle;
     const discoverableResponse = await post(app, "/authenticate/verify", discoverable.assertion);
@@ -431,6 +461,10 @@ describe("webauthn relying party", () => {
       /unexpected/,
     );
     expect(() => seedFromConfig(new Store(), baseUrl, { rp_id: "" })).toThrow(/domain name/i);
+    for (const rp_id of ["127.1", "2130706433", "0x7f000001"]) {
+      expect(() => seedFromConfig(new Store(), baseUrl, { rp_id })).toThrow(/domain name/i);
+    }
+    expect(() => seedFromConfig(new Store(), baseUrl, { baseUrl: "ftp://localhost" })).toThrow(/http/i);
 
     const { app, store } = createApp();
     const authenticator = createVirtualAuthenticator(baseUrl);
@@ -505,20 +539,22 @@ describe("webauthn relying party", () => {
     const verified = await post(app, "/authenticate/verify", assertion);
     expect(verified.status).toBe(200);
 
-    const tamperedOptions = await authenticationOptions(app, username);
+    const beforeWrongKey = await credentialsOf(app);
+    const wrongKeyOptions = await authenticationOptions(app, username);
     const validAssertion = buildAssertionVector({
-      challenge: tamperedOptions.challenge,
+      challenge: wrongKeyOptions.challenge,
       rpId,
       origin: baseUrl,
       username,
       keyPair: registration.keyPair,
       credentialId: registration.credentialId,
     });
-    const tampered = tamperSignature(validAssertion);
-    expect(verifyAssertionSignature(tampered, registration.keyPair.publicKeyDer)).toBe(false);
-    const tamperedResponse = await post(app, "/authenticate/verify", tampered);
-    expect(tamperedResponse.status).toBe(400);
-    expect((await errorOf(tamperedResponse)).code).toBe("verification_failed");
+    const wrongKey = wrongKeySignature(validAssertion);
+    expect(verifyAssertionSignature(wrongKey, registration.keyPair.publicKeyDer)).toBe(false);
+    const wrongKeyResponse = await post(app, "/authenticate/verify", wrongKey);
+    expect(wrongKeyResponse.status).toBe(400);
+    expect((await errorOf(wrongKeyResponse)).code).toBe("verification_failed");
+    expect(await credentialsOf(app)).toEqual(beforeWrongKey);
 
     const wrongRpOptions = await authenticationOptions(app, username);
     const wrongRp = buildAssertionVector({
@@ -568,5 +604,257 @@ describe("webauthn relying party", () => {
     const wrongOriginRegistrationResponse = await post(app, "/register/verify", wrongOriginRegistration.response);
     expect(wrongOriginRegistrationResponse.status).toBe(400);
     expect((await errorOf(wrongOriginRegistrationResponse)).code).toBe("origin_not_allowed");
+  });
+
+  it("expires a verifying ceremony without mutating credentials while other requests run", async () => {
+    const { app, store } = createApp();
+    const authenticator = createVirtualAuthenticator(baseUrl, "security-key");
+    await register(app, authenticator, "alice");
+    const before = await credentialsOf(app);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const { assertion } = await assertionFor(app, authenticator, "alice");
+    const rp = relyingParty(store, baseUrl);
+    const verifying = rp.finishAuthentication(assertion).catch((error: unknown) => error);
+    vi.setSystemTime(new Date(Date.now() + 300_001));
+    const unrelated = await post(app, "/register/options", { username: "unrelated" });
+    expect(unrelated.status).toBe(200);
+    expect(await verifying).toMatchObject({ code: "challenge_not_found", status: 404 });
+    expect(await credentialsOf(app)).toEqual(before);
+  });
+
+  it("rejects an in-flight assertion for a deleted and re-registered credential", async () => {
+    const { app, store } = createApp();
+    const username = "alice";
+    const options = await registrationOptions(app, username);
+    const original = buildRegistrationVector({ challenge: options.challenge, rpId, origin: baseUrl, username });
+    const registered = await post(app, "/register/verify", original.response);
+    expect(registered.status).toBe(200);
+    const passkey = (await registered.json()) as Passkey;
+
+    const authOptions = await authenticationOptions(app, username);
+    const assertion = buildAssertionVector({
+      challenge: authOptions.challenge,
+      rpId,
+      origin: baseUrl,
+      username,
+      keyPair: original.keyPair,
+      credentialId: original.credentialId,
+    });
+    const rp = relyingParty(store, baseUrl);
+    const verifying = rp.finishAuthentication(assertion).catch((error: unknown) => error);
+    rp.remove(passkey.id);
+    const replacement = buildRegistrationVector({
+      challenge: "replacement",
+      rpId,
+      origin: baseUrl,
+      username,
+      credentialId: Buffer.from(original.credentialId, "base64url"),
+    });
+    store.collection<StoredCredential>("webauthn.credentials", ["credential_id", "username"]).insert({
+      credential_id: original.credentialId,
+      username,
+      user_handle: userHandleFor(username),
+      public_key: replacement.keyPair.publicKeyDer,
+      rp_id: rpId,
+      sign_count: 0,
+      transports: ["internal"],
+      device_type: "multiDevice",
+      backed_up: true,
+      last_used_at: null,
+    });
+
+    expect(await verifying).toMatchObject({ code: "credential_not_found", status: 404 });
+    expect(await credentialsOf(app)).toEqual([
+      expect.objectContaining({ id: original.credentialId, sign_count: 0, backed_up: true, last_used_at: null }),
+    ]);
+  });
+
+  it("invalidates pending and in-flight ceremonies and isolates credentials when the rp_id changes", async () => {
+    const { app, store } = createApp();
+    const authenticator = createVirtualAuthenticator(baseUrl);
+    const alice = await register(app, authenticator, "alice");
+
+    const pendingOptions = await registrationOptions(app, "bob");
+    const pending = buildRegistrationVector({
+      challenge: pendingOptions.challenge,
+      rpId,
+      origin: baseUrl,
+      username: "bob",
+    });
+    seedFromConfig(store, baseUrl, { rp_id: "example.com" });
+
+    const stale = await post(app, "/register/verify", pending.response);
+    expect(stale.status).toBe(404);
+    expect((await errorOf(stale)).code).toBe("challenge_not_found");
+
+    const scoped = await post(app, "/authenticate/options", { username: "alice" });
+    expect(scoped.status).toBe(404);
+    expect((await errorOf(scoped)).code).toBe("credential_not_found");
+
+    const newOptions = await registrationOptions(app, "alice");
+    expect(newOptions.rp.id).toBe("example.com");
+    expect(newOptions.excludeCredentials ?? []).toHaveLength(0);
+    const created = buildRegistrationVector({
+      challenge: newOptions.challenge,
+      rpId: "example.com",
+      origin: "https://example.com",
+      username: "alice",
+    });
+    expect((await post(app, "/register/verify", created.response)).status).toBe(200);
+
+    const listing = await credentialsOf(app);
+    expect(listing.map((item) => item.id)).toEqual(expect.arrayContaining([alice.passkey.id, created.credentialId]));
+
+    const newScoped = await authenticationOptions(app, "alice");
+    expect(newScoped.allowCredentials?.map((item) => item.id)).toEqual([created.credentialId]);
+
+    const inFlightOptions = await authenticationOptions(app, "alice");
+    const inFlight = buildAssertionVector({
+      challenge: inFlightOptions.challenge,
+      rpId: "example.com",
+      origin: "https://example.com",
+      username: "alice",
+      keyPair: created.keyPair,
+      credentialId: created.credentialId,
+    });
+    const before = await credentialsOf(app);
+    const rp = relyingParty(store, baseUrl);
+    const verifying = rp.finishAuthentication(inFlight).catch((error: unknown) => error);
+    seedFromConfig(store, baseUrl, { rp_id: "localhost" });
+    expect(await verifying).toMatchObject({ code: "challenge_not_found", status: 404 });
+    expect(await credentialsOf(app)).toEqual(before);
+  });
+
+  it("derives the relying party lazily and accepts an explicit rp_id over an IP base URL", async () => {
+    const ipBase = "http://127.0.0.1:4015";
+    const server = createServer(webauthnPlugin, { baseUrl: ipBase });
+    expect(() => seedFromConfig(server.store, ipBase, { rp_id: "localhost" })).not.toThrow();
+    const seeded = await postAt(server.app, ipBase, "/register/options", { username: "alice" });
+    expect(seeded.status).toBe(200);
+    expect(((await seeded.json()) as PublicKeyCredentialCreationOptionsJSON).rp.id).toBe("localhost");
+
+    const { app, store } = createApp();
+    store.reset();
+    const afterReset = await post(app, "/register/options", { username: "after-reset" });
+    expect(afterReset.status).toBe(200);
+    expect(((await afterReset.json()) as PublicKeyCredentialCreationOptionsJSON).rp.id).toBe(rpId);
+
+    store.restore(store.snapshot());
+    const afterRestore = await post(app, "/register/options", { username: "after-restore" });
+    expect(afterRestore.status).toBe(200);
+    expect(((await afterRestore.json()) as PublicKeyCredentialCreationOptionsJSON).rp.id).toBe(rpId);
+  });
+
+  it("rejects a scoped assertion for a credential registered after the options", async () => {
+    const { app } = createApp();
+    const username = "alice";
+    const firstOptions = await registrationOptions(app, username);
+    const first = buildRegistrationVector({ challenge: firstOptions.challenge, rpId, origin: baseUrl, username });
+    expect((await post(app, "/register/verify", first.response)).status).toBe(200);
+
+    const scoped = await authenticationOptions(app, username);
+    expect(scoped.allowCredentials?.map((item) => item.id)).toEqual([first.credentialId]);
+
+    const secondOptions = await registrationOptions(app, username);
+    expect((secondOptions.excludeCredentials ?? []).map((item) => item.id)).toContain(first.credentialId);
+    const second = buildRegistrationVector({ challenge: secondOptions.challenge, rpId, origin: baseUrl, username });
+    expect((await post(app, "/register/verify", second.response)).status).toBe(200);
+
+    const late = buildAssertionVector({
+      challenge: scoped.challenge,
+      rpId,
+      origin: baseUrl,
+      username,
+      keyPair: second.keyPair,
+      credentialId: second.credentialId,
+    });
+    const rejected = await post(app, "/authenticate/verify", late);
+    expect(rejected.status).toBe(404);
+    expect((await errorOf(rejected)).code).toBe("credential_not_found");
+
+    const controlOptions = await authenticationOptions(app, username);
+    const control = buildAssertionVector({
+      challenge: controlOptions.challenge,
+      rpId,
+      origin: baseUrl,
+      username,
+      keyPair: second.keyPair,
+      credentialId: second.credentialId,
+    });
+    expect((await post(app, "/authenticate/verify", control)).status).toBe(200);
+  });
+
+  it("rejects an assertion whose device type differs from the registration", async () => {
+    const { app } = createApp();
+    const username = "alice";
+    const options = await registrationOptions(app, username);
+    const registration = buildRegistrationVector({ challenge: options.challenge, rpId, origin: baseUrl, username });
+    expect((await post(app, "/register/verify", registration.response)).status).toBe(200);
+    const before = await credentialsOf(app);
+
+    const authOptions = await authenticationOptions(app, username);
+    const assertion = buildAssertionVector({
+      challenge: authOptions.challenge,
+      rpId,
+      origin: baseUrl,
+      username,
+      keyPair: registration.keyPair,
+      credentialId: registration.credentialId,
+      flags: SECURITY_KEY_FLAGS,
+    });
+    const response = await post(app, "/authenticate/verify", assertion);
+    expect(response.status).toBe(400);
+    expect((await errorOf(response)).code).toBe("verification_failed");
+    expect(await credentialsOf(app)).toEqual(before);
+  });
+
+  it("rejects malformed transports on registration", async () => {
+    const { app } = createApp();
+    for (const [index, transports] of ["usb", [123]].entries()) {
+      const username = `transport-${index}`;
+      const options = await registrationOptions(app, username);
+      const vector = buildRegistrationVector({ challenge: options.challenge, rpId, origin: baseUrl, username });
+      const malformed = {
+        ...vector.response,
+        response: { ...vector.response.response, transports },
+      } as unknown as typeof vector.response;
+      const response = await post(app, "/register/verify", malformed);
+      expect(response.status).toBe(400);
+      expect((await errorOf(response)).code).toBe("invalid_request");
+    }
+  });
+
+  it("enforces the relying party origin policy on credential routes", async () => {
+    const { app } = createApp();
+    const authenticator = createVirtualAuthenticator(baseUrl);
+    const { passkey } = await register(app, authenticator, "alice");
+
+    const foreignGet = await app.request(`${baseUrl}/credentials`, {
+      headers: { origin: "https://evil.example" },
+    });
+    expect(foreignGet.status).toBe(400);
+    expect((await errorOf(foreignGet)).code).toBe("origin_not_allowed");
+
+    const foreignDelete = await app.request(`${baseUrl}/credentials/${passkey.id}`, {
+      method: "DELETE",
+      headers: { origin: "https://evil.example" },
+    });
+    expect(foreignDelete.status).toBe(400);
+    expect((await errorOf(foreignDelete)).code).toBe("origin_not_allowed");
+    expect(await credentialsOf(app)).toHaveLength(1);
+
+    const allowedGet = await app.request(`${baseUrl}/credentials`, {
+      headers: { origin: "http://localhost:3000" },
+    });
+    expect(allowedGet.status).toBe(200);
+
+    const allowedDelete = await app.request(`${baseUrl}/credentials/${passkey.id}`, {
+      method: "DELETE",
+      headers: { origin: "http://localhost:3000" },
+    });
+    expect(allowedDelete.status).toBe(204);
+    expect(await credentialsOf(app)).toHaveLength(0);
   });
 });
