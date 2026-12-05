@@ -86,9 +86,15 @@ ${warningBanner(error)}
 const DELETE_SCRIPT = `
 const root = document.querySelector("[data-webauthn-root]");
 if (root) {
-  const path = location.pathname;
-  const base = new URL(path.endsWith("/") ? path : path + "/", location.origin);
-  const endpoint = (part) => new URL(part, base).toString();
+  const base = new URL(location.href);
+  base.search = "";
+  base.hash = "";
+  if (!base.pathname.endsWith("/")) base.pathname += "/";
+  const endpoint = (part) => {
+    const target = new URL(part, base);
+    if (target.origin !== location.origin) throw new Error("Refused off-origin request.");
+    return target.toString();
+  };
   const notice = root.querySelector("[data-webauthn-status]");
   const show = (message) => {
     if (notice) notice.textContent = message;
@@ -130,9 +136,15 @@ if (root) {
 const TRY_SCRIPT = `
 const root = document.querySelector("[data-webauthn-root]");
 if (root) {
-  const path = location.pathname;
-  const base = new URL(path.endsWith("/") ? path : path + "/", location.origin);
-  const endpoint = (part) => new URL(part, base).toString();
+  const base = new URL(location.href);
+  base.search = "";
+  base.hash = "";
+  if (!base.pathname.endsWith("/")) base.pathname += "/";
+  const endpoint = (part) => {
+    const target = new URL(part, base);
+    if (target.origin !== location.origin) throw new Error("Refused off-origin request.");
+    return target.toString();
+  };
   const warning = root.querySelector("[data-webauthn-warning]");
   const status = root.querySelector("[data-webauthn-status]");
   const usernameInput = root.querySelector("#webauthn-username");
