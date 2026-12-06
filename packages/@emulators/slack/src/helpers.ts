@@ -63,7 +63,7 @@ interface ParsedField<T> {
 }
 
 export function generateSlackId(prefix: string): string {
-  return prefix + randomBytes(5).toString("hex").toUpperCase().slice(0, 9);
+  return prefix + randomBytes(5).toString("hex").toUpperCase();
 }
 
 export function generateTs(): string {
