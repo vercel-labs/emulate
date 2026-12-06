@@ -837,6 +837,10 @@ export function branchesAndGitRoutes({ app, store, webhooks, baseUrl }: RouteCon
         throw new ApiError(422, "Cannot delete the default branch");
       }
       assertBranchUpdateAllowed(gh, user, repo, branchName, { deletion: true });
+      // Keep the branch tip as the pull request's last head now that the ref is about to disappear.
+      for (const pull of gh.pullRequests.all().filter((candidate) => candidate.head_repo_id === repo.id)) {
+        if (!pull.merged && pull.head_ref === branchName) gh.pullRequests.update(pull.id, { head_sha: r.sha });
+      }
     }
     gh.refs.delete(r.id);
     deleteBranchForHeadRef(gh, repo.id, fullRef);

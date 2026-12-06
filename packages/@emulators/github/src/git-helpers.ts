@@ -241,7 +241,15 @@ export function listAncestors(gh: GitHubStore, repoId: number, headSha: string):
   return out;
 }
 
-function ancestorDistances(gh: GitHubStore, repoId: number, startSha: string): Map<string, number> {
+function findCommitInRepos(gh: GitHubStore, repoIds: number[], sha: string): GitHubCommit | undefined {
+  for (const repoId of repoIds) {
+    const commit = findCommitBySha(gh, repoId, sha);
+    if (commit) return commit;
+  }
+  return undefined;
+}
+
+function ancestorDistances(gh: GitHubStore, repoIds: number[], startSha: string): Map<string, number> {
   const distances = new Map<string, number>();
   const queue: Array<{ sha: string; distance: number }> = [{ sha: startSha, distance: 0 }];
   for (let i = 0; i < queue.length; i++) {
@@ -249,27 +257,67 @@ function ancestorDistances(gh: GitHubStore, repoId: number, startSha: string): M
     const known = distances.get(sha);
     if (known !== undefined && known <= distance) continue;
     distances.set(sha, distance);
-    const commit = findCommitBySha(gh, repoId, sha);
+    const commit = findCommitInRepos(gh, repoIds, sha);
     if (!commit) continue;
     for (const parent of commit.parent_shas) queue.push({ sha: parent, distance: distance + 1 });
   }
   return distances;
 }
 
-/** The best common ancestor of two commits, the base a three-dot comparison and a pull request diff from. */
+/**
+ * The best common ancestor of two commits, the base a three-dot comparison and a pull request diff from. Only the
+ * maximal common ancestors count: an ancestor of another common ancestor cannot be the merge base. Common ancestors
+ * form an ancestor-closed set, so one is dominated as soon as a common child names it as a parent.
+ */
+function findMergeBaseBetween(
+  gh: GitHubStore,
+  baseRepoIds: number[],
+  baseSha: string,
+  headRepoIds: number[],
+  headSha: string,
+): GitHubCommit | undefined {
+  const fromBase = ancestorDistances(gh, baseRepoIds, baseSha);
+  const fromHead = ancestorDistances(gh, headRepoIds, headSha);
+  const common = new Set([...fromBase.keys()].filter((sha) => fromHead.has(sha)));
+  const allRepoIds = [...new Set([...baseRepoIds, ...headRepoIds])];
+
+  const dominated = new Set<string>();
+  for (const sha of common) {
+    const commit = findCommitInRepos(gh, allRepoIds, sha);
+    if (!commit) continue;
+    for (const parent of commit.parent_shas) {
+      if (common.has(parent)) dominated.add(parent);
+    }
+  }
+
+  return [...common]
+    .filter((sha) => !dominated.has(sha))
+    .map((sha) => ({
+      commit: findCommitInRepos(gh, allRepoIds, sha),
+      score: fromBase.get(sha)! + fromHead.get(sha)!,
+    }))
+    .filter((candidate): candidate is { commit: GitHubCommit; score: number } => candidate.commit !== undefined)
+    .sort((a, b) => a.score - b.score || b.commit.id - a.commit.id)[0]?.commit;
+}
+
 export function findMergeBase(
   gh: GitHubStore,
   repoId: number,
   baseSha: string,
   headSha: string,
 ): GitHubCommit | undefined {
-  const fromBase = ancestorDistances(gh, repoId, baseSha);
-  const fromHead = ancestorDistances(gh, repoId, headSha);
-  return [...fromBase.keys()]
-    .filter((sha) => fromHead.has(sha))
-    .map((sha) => ({ commit: findCommitBySha(gh, repoId, sha), score: fromBase.get(sha)! + fromHead.get(sha)! }))
-    .filter((candidate): candidate is { commit: GitHubCommit; score: number } => candidate.commit !== undefined)
-    .sort((a, b) => a.score - b.score || b.commit.id - a.commit.id)[0]?.commit;
+  return findMergeBaseBetween(gh, [repoId], baseSha, [repoId], headSha);
+}
+
+/** The merge base when the base tip lives in one repository and the head tip in another, as with a fork. */
+export function findMergeBaseAcross(
+  gh: GitHubStore,
+  baseRepoId: number,
+  baseSha: string,
+  headRepoId: number,
+  headSha: string,
+): GitHubCommit | undefined {
+  return findMergeBaseBetween(gh, [baseRepoId], baseSha, [headRepoId], headSha);
 }
 
 export function blobText(gh: GitHubStore, repoId: number, sha: string): string | null {

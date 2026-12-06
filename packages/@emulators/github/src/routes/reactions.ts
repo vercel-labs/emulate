@@ -38,11 +38,18 @@ function requiresIssueTracker(kind: Subject): boolean {
   return kind === "issue" || kind === "issue_comment";
 }
 
+/** Each reaction subject belongs to the permission GitHub tracks it under. */
+function permissionsFor(kind: Subject): string[] {
+  if (kind === "issue" || kind === "issue_comment") return ["issues"];
+  if (kind === "review_comment") return ["pull_requests"];
+  return ["contents"];
+}
+
 export function reactionsRoutes({ app, store, baseUrl }: RouteContext): void {
   const gh = getGitHubStore(store);
 
   function register(path: string, kind: Subject, readId: (c: Context) => number) {
-    const permissions = ["issues", "pull_requests"];
+    const permissions = permissionsFor(kind);
     const subject = (c: Context) => {
       const repo = lookupRepo(gh, c.req.param("owner")!, c.req.param("repo")!);
       if (!repo || (requiresIssueTracker(kind) && !repo.has_issues)) throw notFoundResponse();
@@ -99,7 +106,7 @@ export function reactionsRoutes({ app, store, baseUrl }: RouteContext): void {
     app.delete(`${path}/reactions/:reaction_id`, (c) => {
       const repo = lookupRepo(gh, c.req.param("owner")!, c.req.param("repo")!);
       if (!repo || (requiresIssueTracker(kind) && !repo.has_issues)) throw notFoundResponse();
-      assertRepoWrite(gh, c.get("authUser"), repo, permissions);
+      const actor = assertRepoWrite(gh, c.get("authUser"), repo, permissions);
 
       const id = readId(c);
       const reactionId = parseInt(c.req.param("reaction_id")!, 10);
@@ -108,6 +115,8 @@ export function reactionsRoutes({ app, store, baseUrl }: RouteContext): void {
       const reaction = gh.reactions.get(reactionId);
       const column = kind === "issue" ? "issue_number" : "comment_id";
       if (!reaction || reaction.repo_id !== repo.id || reaction[column] !== id) throw notFoundResponse();
+      // GitHub only lets the reaction's author delete it.
+      if (reaction.user_id !== actor.id) throw notFoundResponse();
 
       gh.reactions.delete(reaction.id);
       return c.body(null, 204);

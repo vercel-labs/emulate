@@ -1,6 +1,6 @@
-import type { RouteContext } from "@emulators/core";
+import type { AuthUser, RouteContext } from "@emulators/core";
 import { ApiError, parseJsonBody, parsePagination, setLinkHeader, unauthorized } from "@emulators/core";
-import { assertAuthenticatedUser, canAccessRepo, notFoundResponse } from "../route-helpers.js";
+import { assertAuthenticatedUser, canAccessRepo, getActorUser, notFoundResponse } from "../route-helpers.js";
 import { getGitHubStore } from "../store.js";
 import type { GitHubStore } from "../store.js";
 import type { GitHubRepo, GitHubUser } from "../entities.js";
@@ -67,6 +67,39 @@ function reposForAffiliations(gh: GitHubStore, user: GitHubUser, affiliations: S
 function repoVisibility(repo: GitHubRepo): Visibility {
   if (repo.visibility === "internal") return "internal";
   return repo.private ? "private" : "public";
+}
+
+/** A classic token needs the repo scope before its user sees any private repository. */
+function tokenSeesPrivateRepos(authUser: AuthUser | undefined): boolean {
+  if (!authUser) return false;
+  if (authUser.installation) return true;
+  return authUser.scopes.includes("repo");
+}
+
+/** Whether a member reaches a private organization repository through an org-wide, team, or collaborator grant. */
+function orgMemberCanReadRepo(gh: GitHubStore, user: GitHubUser, repo: GitHubRepo): boolean {
+  if (repo.owner_type !== "Organization") return true;
+  const org = gh.orgs.get(repo.owner_id);
+  if (!org) return false;
+  if (org.default_repository_permission !== "none") return true;
+  if (gh.collaborators.findBy("repo_id", repo.id).some((collaborator) => collaborator.user_id === user.id)) {
+    return true;
+  }
+
+  const memberships = gh.teamMembers.findBy("user_id", user.id).filter((membership) => {
+    return gh.teams.get(membership.team_id)?.org_id === org.id;
+  });
+  const isAdmin = memberships.some((membership) => {
+    const team = gh.teams.get(membership.team_id);
+    return team?.slug === "members" && membership.role === "maintainer";
+  });
+  if (isAdmin) return true;
+
+  return memberships.some((membership) => {
+    const team = gh.teams.get(membership.team_id);
+    if (!team || team.permission === "none") return false;
+    return gh.teamRepos.findBy("team_id", team.id).some((link) => link.repo_id === repo.id);
+  });
 }
 
 function sortRepos(
@@ -192,12 +225,12 @@ export function usersRoutes({ app, store, baseUrl }: RouteContext): void {
       if (typeRaw !== "all" && typeRaw !== "owner" && typeRaw !== "member") {
         throw new ApiError(422, "Invalid type parameter");
       }
-      // `member` means repositories reached through organization membership; collaborators come with `all`.
+      // `member` means repositories reached through a collaborator row or organization membership.
       affiliations =
         typeRaw === "owner"
           ? new Set<Affiliation>(["owner"])
           : typeRaw === "member"
-            ? new Set<Affiliation>(["organization_member"])
+            ? new Set<Affiliation>(["collaborator", "organization_member"])
             : new Set<Affiliation>(AFFILIATIONS);
     }
 
@@ -221,9 +254,13 @@ export function usersRoutes({ app, store, baseUrl }: RouteContext): void {
     }
 
     const { page, per_page } = parsePagination(c);
-    const allRepos = sortRepos(reposForAffiliations(gh, user, affiliations), sort, direction).filter(
-      (repo) => canAccessRepo(gh, authUser, repo) && (visibility === "all" || repoVisibility(repo) === visibility),
-    );
+    const allRepos = sortRepos(reposForAffiliations(gh, user, affiliations), sort, direction).filter((repo) => {
+      if (!canAccessRepo(gh, authUser, repo)) return false;
+      if (visibility !== "all" && repoVisibility(repo) !== visibility) return false;
+      if (repo.private && !tokenSeesPrivateRepos(authUser)) return false;
+      if (repo.private && !orgMemberCanReadRepo(gh, user, repo)) return false;
+      return true;
+    });
     const total = allRepos.length;
     const start = (page - 1) * per_page;
     const items = allRepos.slice(start, start + per_page).map((r) => formatRepo(r, gh, baseUrl));
@@ -279,8 +316,15 @@ export function usersRoutes({ app, store, baseUrl }: RouteContext): void {
       throw new ApiError(422, "Invalid direction parameter");
     }
 
+    const authUser = c.get("authUser");
+    const viewer = authUser ? getActorUser(gh, authUser) : undefined;
     const { page, per_page } = parsePagination(c);
-    const allRepos = sortRepos(listReposForUser(gh, user, type), sort, direction);
+    const allRepos = sortRepos(listReposForUser(gh, user, type), sort, direction).filter((repo) => {
+      if (!canAccessRepo(gh, authUser, repo)) return false;
+      if (repo.private && !tokenSeesPrivateRepos(authUser)) return false;
+      if (repo.private && viewer && !orgMemberCanReadRepo(gh, viewer, repo)) return false;
+      return true;
+    });
     const total = allRepos.length;
     const start = (page - 1) * per_page;
     const items = allRepos.slice(start, start + per_page).map((r) => formatRepo(r, gh, baseUrl));

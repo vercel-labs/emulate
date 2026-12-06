@@ -223,6 +223,22 @@ describe("issue and pull request comment counts and reactions", () => {
     expect(issueReaction.status).toBe(404);
   });
 
+  it("refuses to delete another user's reaction", async () => {
+    const number = await createIssue(app);
+    const path = `/repos/octocat/hello-world/issues/${number}`;
+    const reaction = await react(app, path, "+1", "other-token");
+
+    const removed = await app.request(`${base}${path}/reactions/${reaction.id}`, {
+      method: "DELETE",
+      headers: readHeaders("test-token"),
+    });
+    expect(removed.status).toBe(404);
+
+    const listed = await app.request(`${base}${path}/reactions`, { headers: readHeaders() });
+    const ids = ((await listed.json()) as Array<{ id: number }>).map((item) => item.id);
+    expect(ids).toContain(reaction.id);
+  });
+
   it("rejects unknown reaction content", async () => {
     const number = await createIssue(app);
     const res = await app.request(`${base}/repos/octocat/hello-world/issues/${number}/reactions`, {
