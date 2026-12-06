@@ -20,6 +20,7 @@ export const PAGE_TITLES: Record<string, string> = {
   stripe: "Stripe",
   ai: "AI Responses",
   expo: "Expo Push",
+  shopify: "Shopify Storefront API",
   authentication: "Authentication",
   architecture: "Architecture",
 };

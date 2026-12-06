@@ -1,0 +1,137 @@
+---
+title: "Shopify Storefront API"
+navTitle: "Shopify"
+---
+
+Stateful Shopify Storefront GraphQL API emulation built against Shopify's `2026-10` Storefront schema. Includes catalog, variant matrices, `@inContext` localization, collections, faceted filtering, search, carts, local checkout, content, metafields, metaobjects, deterministic PNG placeholders, and an inspector with a coverage ledger.
+
+## Start
+
+```bash
+# Shopify only (starts on http://localhost:4000)
+npx emulate --service shopify
+
+# Serve over HTTPS at https://shopify.emulate.localhost
+npx emulate --service shopify --portless
+```
+
+When all services are started together, Shopify listens on `http://localhost:4016`.
+
+## URL Mapping
+
+| Real Shopify URL | Emulator URL |
+|------------------|--------------|
+| `https://{shop}.myshopify.com/api/{version}/graphql.json` | `$SHOPIFY_EMULATOR_URL/api/{version}/graphql.json` |
+| `https://{shop}.myshopify.com/cart/c/{token}?key={key}` | `$SHOPIFY_EMULATOR_URL/cart/c/{token}?key={key}` |
+| `https://cdn.shopify.com/s/files/...` | `$SHOPIFY_EMULATOR_URL/cdn/shop/files/{name}` |
+
+## SDKs and HTTPS
+
+`@shopify/storefront-api-client` (via `@shopify/graphql-client`) rewrites `storeDomain` to `https://`. Storefronts such as `vercel/commerce` and `vercel/shop` also construct `https://` URLs from `SHOPIFY_STORE_DOMAIN`.
+
+- Local dev: run `npx emulate --service shopify --portless` and set the store domain to `shopify.emulate.localhost`.
+- Hydrogen: `@shopify/hydrogen`'s `createStorefrontClient` preserves an explicit `http://localhost:<port>` domain.
+- In-process tests: pass `customFetchApi` to `@shopify/storefront-api-client` to route requests to your emulator URL over HTTP.
+
+## Auth
+
+The Storefront endpoint supports all three Shopify access modes:
+
+- Tokenless access (no token header)
+- Public access token (`X-Shopify-Storefront-Access-Token`)
+- Private delegate access token (`Shopify-Storefront-Private-Token` with optional `Shopify-Storefront-Buyer-IP`)
+
+By default, tokenless requests and any non-empty token are accepted. Known seeded tokens still enforce their kind, so sending a private token in `X-Shopify-Storefront-Access-Token` returns `401`. Default seeded tokens are `shptka_emulate_public` and `shptka_emulate_private`.
+
+Enable strict checks in seed config:
+
+- `shopify.strict_tokens: true`: rejects unknown tokens with `401` and blocks tokenless access to menus, tags, metafields, metaobjects, and customers with `ACCESS_DENIED`.
+- `shopify.strict_scopes: true`: enforces `unauthenticated_*` scopes per field.
+- `shopify.strict_coverage: true`: returns a `NOT_IMPLEMENTED` error whenever a query touches an unimplemented nullable or list field.
+
+## GraphQL Coverage
+
+Supported queries:
+
+- `shop` (brand, `primaryDomain`, `paymentSettings`, policies)
+- `localization` (`country`, `language`, `availableCountries`, `availableLanguages`, `market`)
+- `product`, `productByHandle`, `products`, `productRecommendations`, `productTags`, `productTypes`
+- `collection`, `collectionByHandle`, `collections`
+- `cart`
+- `search`, `predictiveSearch`
+- `menu`, `page`, `pageByHandle`, `pages`, `blog`, `blogByHandle`, `blogs`, `article`, `articles`
+- `sitemap` (`PRODUCT`, `COLLECTION`, `PAGE`, `BLOG`, `ARTICLE`, `METAOBJECT`)
+- `metaobject`, `metaobjects`, `locations`, `publicApiVersions`, `node`, `nodes`
+
+Supported mutations:
+
+- `cartCreate`
+- `cartLinesAdd`, `cartLinesUpdate`, `cartLinesRemove`
+- `cartDiscountCodesUpdate`
+- `cartBuyerIdentityUpdate`
+- `cartNoteUpdate`, `cartAttributesUpdate`
+
+Unimplemented mutations return `NOT_IMPLEMENTED`. Unimplemented nullable query fields return `null`, unimplemented lists or connections return empty results, and unimplemented non-null scalars or objects return `NOT_IMPLEMENTED`. Every unimplemented field hit is recorded in `extensions.emulate.unimplemented` and shown in the inspector's Coverage tab.
+
+### Variant Matrix and Cart Behavior
+
+- `encodedVariantExistence` and `encodedVariantAvailability` use Shopify's `v1_` encoding compatible with `@shopify/hydrogen`'s decoder, derived together with `selectedOrFirstAvailableVariant`, `variantBySelectedOptions`, `adjacentVariants`, and `optionValues.firstSelectableVariant`.
+- `cartLinesAdd` merges lines matching variant, attributes, and selling plan. `cartLinesUpdate` with `quantity: 0` removes the line.
+- Requesting more than tracked stock with `DENY` inventory policy clamps quantity and returns a `MERCHANDISE_NOT_ENOUGH_STOCK` or `MERCHANDISE_OUT_OF_STOCK` warning.
+- Completing local checkout at `cart.checkoutUrl` (`/cart/c/:token`) decrements tracked inventory and marks the cart completed so subsequent `cart(id:)` reads return `null`.
+
+## Seed Config
+
+```yaml
+shopify:
+  shop:
+    name: Emulate Demo Store
+    currency: USD
+  markets:
+    - handle: us
+      name: United States
+      countries: [US]
+      currency: USD
+      languages: [EN]
+      primary: true
+  products:
+    - title: Classic Hoodie
+      handle: classic-hoodie
+      vendor: Acme
+      product_type: Apparel
+      tags: [hoodie, apparel]
+      options:
+        - name: Color
+          values: [Black, Gray]
+        - name: Size
+          values: [S, M, L]
+      price: "68.00"
+      inventory_quantity: 10
+  collections:
+    - title: All Products
+      handle: all
+      product_handles: [classic-hoodie]
+  discounts:
+    - code: SAVE10
+      kind: PERCENTAGE
+      value: 10
+  storefront_tokens:
+    - token: shptka_emulate_public
+      kind: sf_public
+    - token: shptka_emulate_private
+      kind: sf_private
+```
+
+Without a config file, emulate seeds a demo catalog including a sparse multi-option product with swatches and an out-of-stock variant, a single-variant `Default Title` product, collections and menus compatible with `vercel/commerce` and `vercel/shop`, discount codes (`SAVE10`, `FLAT5`), pages, a blog article, policies, and a metaobject.
+
+## Images and `next/image`
+
+`/cdn/shop/files/:name` serves deterministic PNG images (honoring `width` and `height` query params). Because Next.js storefronts typically restrict `images.remotePatterns` to `cdn.shopify.com`, either set `shopify.image_base_url` in seed config or add the emulator host and `unoptimized: true` in dev `next.config.ts` (shown in the Inspector's Overview tab).
+
+## Inspector
+
+Open `GET /` for tabs covering Overview (env and `next.config.ts` snippets), Products, Collections, Carts, Markets, Tokens, and Coverage.
+
+## Current Limits
+
+Shopify Admin API, Customer Account API, Shopify UCP MCP (`/api/ucp/mcp`), selling plan pricing adjustments, currency FX conversion, translations, and order records are not implemented in this phase.

@@ -139,6 +139,17 @@ AI API coverage:
   In a project config with services, the seed goes under services.<name>.seed, not a top-level ai block.
   Docs: https://emulate.dev/docs/ai
 
+Shopify Storefront API coverage:
+  Serves the full 2026-10 Shopify Storefront GraphQL schema at POST /api/:version/graphql.json (and /api/graphql.json).
+  Supports @inContext localization, products, variants, v1_ encoded variant existence/availability, collections,
+  faceted ProductFilter filtering, search, predictiveSearch, cart CRUD and discount codes, menus, pages, blogs,
+  articles, sitemap, metafields, metaobjects, deterministic PNG placeholders at /cdn/shop/files/*, and a local
+  checkout page at /cart/c/:token that decrements tracked inventory and completes the cart.
+  Tokenless access, X-Shopify-Storefront-Access-Token, and Shopify-Storefront-Private-Token are accepted by default;
+  set shopify.strict_tokens, shopify.strict_scopes, or shopify.strict_coverage to enforce strict validation.
+  Use 'npx emulate --service shopify --portless' for https://shopify.emulate.localhost with SDKs that require HTTPS.
+  Docs: https://emulate.dev/docs/shopify
+
 Microsoft OAuth coverage:
   Refresh tokens are bound to the issuing client and require its client_id and client_secret, or client_secret_basic.
   Legacy refresh records without a stored client binding remain supported.

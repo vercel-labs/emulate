@@ -34,6 +34,7 @@ All services listen on IPv4 loopback (`127.0.0.1`) by default:
 | Twilio    | 4013        |
 | AI        | 4014        |
 | Expo      | 4015        |
+| Shopify   | 4016        |
 
 ## CLI
 
