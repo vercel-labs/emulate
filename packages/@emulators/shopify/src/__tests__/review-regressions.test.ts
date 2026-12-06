@@ -1428,4 +1428,501 @@ describe("review thread regressions", () => {
     expect(fallback.json.errors).toBeUndefined();
     expect(fallback.json.data.predictiveSearch.products.length).toBeGreaterThan(0);
   });
+
+  it("rejects cart mutations that exceed 250 input lines without mutating the cart", async () => {
+    const { app } = setup({
+      products: [{ title: "Batch Tee", handle: "batch-tee", price: "10.00", inventory_quantity: 1000 }],
+    });
+    const variantId = await firstVariant(app, "batch-tee");
+    const overLimit = Array.from({ length: 251 }, () => ({ merchandiseId: variantId, quantity: 1 }));
+
+    const created = await gql(
+      app,
+      `mutation ($lines: [CartLineInput!]!) {
+        cartCreate(input: { lines: $lines }) {
+          cart { id }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { lines: overLimit } },
+    );
+    expect(created.json.errors).toBeUndefined();
+    expect(created.json.data.cartCreate.cart).toBeNull();
+    expect(created.json.data.cartCreate.userErrors).toHaveLength(1);
+    expect(created.json.data.cartCreate.userErrors[0].code).toBe("INVALID");
+
+    const seeded = await gql(
+      app,
+      `mutation ($id: ID!) {
+        cartCreate(input: { lines: [{ merchandiseId: $id, quantity: 1 }] }) {
+          cart { id lines(first: 10) { nodes { quantity } } }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { id: variantId } },
+    );
+    expect(seeded.json.data.cartCreate.userErrors).toEqual([]);
+    const cartId = seeded.json.data.cartCreate.cart.id as string;
+
+    const added = await gql(
+      app,
+      `mutation ($cartId: ID!, $lines: [CartLineInput!]!) {
+        cartLinesAdd(cartId: $cartId, lines: $lines) {
+          cart { lines(first: 10) { nodes { quantity } } }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { cartId, lines: overLimit } },
+    );
+    expect(added.json.errors).toBeUndefined();
+    expect(added.json.data.cartLinesAdd.userErrors).toHaveLength(1);
+    expect(added.json.data.cartLinesAdd.userErrors[0].code).toBe("INVALID");
+    expect(added.json.data.cartLinesAdd.cart.lines.nodes.map((n: any) => n.quantity)).toEqual([1]);
+  });
+
+  it("merges repeated cart lines by variant, canonical attributes, and selling plan while preserving order", async () => {
+    const { app } = setup({
+      products: [{ title: "Merge Tee", handle: "merge-tee", price: "10.00", inventory_quantity: 1000 }],
+    });
+    const variantId = await firstVariant(app, "merge-tee");
+
+    const r = await gql(
+      app,
+      `mutation ($lines: [CartLineInput!]!) {
+        cartCreate(input: { lines: $lines }) {
+          cart {
+            lines(first: 10) {
+              nodes {
+                quantity
+                attributes { key value }
+              }
+            }
+          }
+          userErrors { code message }
+        }
+      }`,
+      {
+        variables: {
+          lines: [
+            {
+              merchandiseId: variantId,
+              quantity: 2,
+              attributes: [
+                { key: "color", value: "Red" },
+                { key: "size", value: "M" },
+              ],
+            },
+            {
+              merchandiseId: variantId,
+              quantity: 3,
+              attributes: [
+                { key: "size", value: "M" },
+                { key: "color", value: "Red" },
+              ],
+            },
+            {
+              merchandiseId: variantId,
+              quantity: 4,
+              attributes: [
+                { key: "color", value: "Blue" },
+                { key: "size", value: "M" },
+              ],
+            },
+            { merchandiseId: variantId, quantity: 5 },
+          ],
+        },
+      },
+    );
+    expect(r.json.errors).toBeUndefined();
+    expect(r.json.data.cartCreate.userErrors).toEqual([]);
+
+    const nodes = r.json.data.cartCreate.cart.lines.nodes as Array<{
+      quantity: number;
+      attributes: Array<{ key: string; value: string }>;
+    }>;
+    expect(nodes.map((n) => n.quantity)).toEqual([5, 4, 5]);
+    expect(nodes.map((n) => Object.fromEntries(n.attributes.map((a) => [a.key, a.value])))).toEqual([
+      { color: "Red", size: "M" },
+      { color: "Blue", size: "M" },
+      {},
+    ]);
+  });
+
+  it("hides MediaImage nodes owned only by future-dated articles or unpublished collections", async () => {
+    const { app, store } = setup({
+      products: [
+        {
+          title: "Visible Product",
+          handle: "visible-product",
+          price: "10.00",
+          images: [{ url: "https://cdn.example.com/product.png" }],
+        },
+      ],
+      blogs: [
+        {
+          handle: "news",
+          title: "News",
+          articles: [
+            {
+              title: "Published Story",
+              handle: "published-story",
+              content: "Published body",
+              image_url: "https://cdn.example.com/published-story.png",
+            },
+            {
+              title: "Future Story",
+              handle: "future-story",
+              content: "Future body",
+              image_url: "https://cdn.example.com/future-story.png",
+              published_at: "2099-01-01T00:00:00.000Z",
+            },
+          ],
+        },
+      ],
+      collections: [
+        {
+          title: "Hidden Collection",
+          handle: "hidden-collection",
+          published: false,
+          image: { url: "https://cdn.example.com/hidden-collection.png", alt: "Hidden collection image" },
+        },
+      ],
+    });
+
+    const media = getShopifyStore(store).media.all();
+    const mediaGid = (alt: string) => formatGid("MediaImage", media.find((m) => m.alt === alt)!.id);
+    const publishedArticleGid = mediaGid("Published Story");
+    const futureArticleGid = mediaGid("Future Story");
+    const hiddenCollectionGid = mediaGid("Hidden collection image");
+    const productGid = mediaGid("Visible Product");
+
+    const nodeById = async (id: string) => {
+      const r = await gql(app, `query ($id: ID!) { node(id: $id) { id } }`, { variables: { id } });
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.node;
+    };
+
+    expect(await nodeById(futureArticleGid)).toBeNull();
+    expect(await nodeById(hiddenCollectionGid)).toBeNull();
+    expect((await nodeById(publishedArticleGid)).id).toBe(publishedArticleGid);
+    expect((await nodeById(productGid)).id).toBe(productGid);
+
+    const batch = await gql(app, `query ($ids: [ID!]!) { nodes(ids: $ids) { id } }`, {
+      variables: { ids: [futureArticleGid, hiddenCollectionGid, publishedArticleGid, productGid] },
+    });
+    expect(batch.json.errors).toBeUndefined();
+    expect(batch.json.data.nodes.map((n: any) => n?.id ?? null)).toEqual([null, null, publishedArticleGid, productGid]);
+  });
+
+  it("resolves media nodes through every owner type and hides orphans or draft swatches", async () => {
+    const { app, store } = setup({
+      products: [
+        {
+          title: "Visible Product",
+          handle: "visible-product",
+          price: "10.00",
+          images: [{ url: "https://cdn.example.com/product.png" }],
+        },
+        {
+          title: "Draft Product",
+          handle: "draft-product",
+          price: "10.00",
+          status: "DRAFT",
+          options: [
+            {
+              name: "Color",
+              values: [{ name: "Crimson", swatch_image_url: "https://cdn.example.com/crimson.png" }],
+            },
+          ],
+        },
+      ],
+      blogs: [
+        {
+          handle: "news",
+          title: "News",
+          articles: [
+            {
+              title: "Future Story",
+              handle: "future-story",
+              content: "Future body",
+              image_url: "https://cdn.example.com/future-story.png",
+              published_at: "2099-01-01T00:00:00.000Z",
+            },
+          ],
+        },
+      ],
+      collections: [
+        {
+          title: "Visible Collection",
+          handle: "visible-collection",
+          image: { url: "https://cdn.example.com/visible-collection.png", alt: "Visible collection image" },
+        },
+      ],
+    });
+
+    const ss = getShopifyStore(store);
+    const productMedia = ss.media.findOneBy("alt", "Visible Product")!;
+    const swatchMedia = ss.media.findOneBy("alt", "Crimson")!;
+    const futureArticleMedia = ss.media.findOneBy("alt", "Future Story")!;
+    const collectionMedia = ss.media.findOneBy("alt", "Visible collection image")!;
+    const orphanMedia = ss.media.insert({
+      product_id: null,
+      kind: "IMAGE",
+      url: "https://cdn.example.com/orphan.png",
+      alt: "Orphan media",
+      width: 1200,
+      height: 800,
+      position: 0,
+      preview_url: "https://cdn.example.com/orphan.png",
+      sources: [],
+    });
+
+    // Share the visible collection image with the hidden article: one visible owner is enough.
+    const futureArticle = ss.articles.findOneBy("handle", "future-story")!;
+    ss.articles.update(futureArticle.id, { image_media_id: collectionMedia.id });
+
+    const mediaGid = (id: number) => formatGid("MediaImage", id);
+    const nodeById = async (id: number) => {
+      const r = await gql(app, `query ($id: ID!) { node(id: $id) { id } }`, { variables: { id: mediaGid(id) } });
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.node;
+    };
+
+    expect((await nodeById(productMedia.id)).id).toBe(mediaGid(productMedia.id));
+    expect(await nodeById(swatchMedia.id)).toBeNull();
+    expect(await nodeById(orphanMedia.id)).toBeNull();
+    // The future article image lost its only owner after the share above.
+    expect(await nodeById(futureArticleMedia.id)).toBeNull();
+    expect((await nodeById(collectionMedia.id)).id).toBe(mediaGid(collectionMedia.id));
+
+    const batch = await gql(app, `query ($ids: [ID!]!) { nodes(ids: $ids) { id } }`, {
+      variables: {
+        ids: [swatchMedia.id, orphanMedia.id, collectionMedia.id, productMedia.id].map(mediaGid),
+      },
+    });
+    expect(batch.json.errors).toBeUndefined();
+    expect(batch.json.data.nodes.map((n: any) => n?.id ?? null)).toEqual([
+      null,
+      null,
+      mediaGid(collectionMedia.id),
+      mediaGid(productMedia.id),
+    ]);
+  });
+
+  it("resolves shared media when any visible owner is authorized for the request", async () => {
+    const { app, store } = setup({
+      strict_tokens: true,
+      strict_scopes: true,
+      storefront_tokens: [
+        { token: "tok_collections", kind: "sf_public", scopes: ["unauthenticated_read_collection_listings"] },
+        { token: "tok_content", kind: "sf_public", scopes: ["unauthenticated_read_content"] },
+      ],
+      products: [
+        {
+          title: "Shared Product",
+          handle: "shared-product",
+          price: "10.00",
+          images: [{ url: "https://cdn.example.com/shared-product.png" }],
+        },
+        {
+          title: "Product Only",
+          handle: "product-only",
+          price: "10.00",
+          images: [{ url: "https://cdn.example.com/product-only.png" }],
+        },
+      ],
+      collections: [
+        {
+          title: "Shared Collection",
+          handle: "shared-collection",
+          image: { url: "https://cdn.example.com/shared-collection.png", alt: "Shared collection image" },
+        },
+      ],
+      blogs: [
+        {
+          handle: "journal",
+          title: "Journal",
+          articles: [
+            {
+              title: "Article Only",
+              handle: "article-only",
+              content: "Body",
+              image_url: "https://cdn.example.com/article-only.png",
+            },
+          ],
+        },
+      ],
+    });
+
+    const ss = getShopifyStore(store);
+    const sharedProductMedia = ss.media.findOneBy("alt", "Shared Product")!;
+    const productOnlyMedia = ss.media.findOneBy("alt", "Product Only")!;
+    const articleOnlyMedia = ss.media.findOneBy("alt", "Article Only")!;
+    const collection = ss.collections.findOneBy("handle", "shared-collection")!;
+    ss.collections.update(collection.id, { image_media_id: sharedProductMedia.id });
+
+    const mediaGid = (id: number) => formatGid("MediaImage", id);
+    const withToken = (token: string) => ({ headers: { "X-Shopify-Storefront-Access-Token": token } });
+    const queryNode = (id: number, token: string) =>
+      gql(app, `query ($id: ID!) { node(id: $id) { id } }`, {
+        variables: { id: mediaGid(id) },
+        ...withToken(token),
+      });
+
+    const sharedForCollections = await queryNode(sharedProductMedia.id, "tok_collections");
+    expect(sharedForCollections.json.errors).toBeUndefined();
+    expect(sharedForCollections.json.data.node.id).toBe(mediaGid(sharedProductMedia.id));
+
+    const productOnlyForCollections = await queryNode(productOnlyMedia.id, "tok_collections");
+    expect(productOnlyForCollections.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+
+    const sharedForContent = await queryNode(sharedProductMedia.id, "tok_content");
+    expect(sharedForContent.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+
+    const articleForCollections = await queryNode(articleOnlyMedia.id, "tok_collections");
+    expect(articleForCollections.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+
+    const articleForContent = await queryNode(articleOnlyMedia.id, "tok_content");
+    expect(articleForContent.json.errors).toBeUndefined();
+    expect(articleForContent.json.data.node.id).toBe(mediaGid(articleOnlyMedia.id));
+  });
+
+  it("enforces the line attribute cap on cartLinesUpdate and byte limits on creation", async () => {
+    const { app } = setup({
+      products: [{ title: "Attribute Tee", handle: "attribute-tee", price: "10.00", inventory_quantity: 1000 }],
+    });
+    const variantId = await firstVariant(app, "attribute-tee");
+
+    const created = await gql(
+      app,
+      `mutation ($id: ID!) {
+        cartCreate(input: { lines: [{ merchandiseId: $id, quantity: 1, attributes: [{ key: "k", value: "v" }] }] }) {
+          cart { id lines(first: 10) { nodes { id attributes { key value } } } }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { id: variantId } },
+    );
+    expect(created.json.data.cartCreate.userErrors).toEqual([]);
+    const cartId = created.json.data.cartCreate.cart.id as string;
+    const lineId = created.json.data.cartCreate.cart.lines.nodes[0].id as string;
+
+    const tooManyAttributes = Array.from({ length: 51 }, (_, index) => ({ key: `k${index}`, value: "v" }));
+    const updated = await gql(
+      app,
+      `mutation ($cartId: ID!, $lineId: ID!, $attributes: [AttributeInput!]!) {
+        cartLinesUpdate(cartId: $cartId, lines: [{ id: $lineId, attributes: $attributes }]) {
+          cart { lines(first: 10) { nodes { attributes { key value } } } }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { cartId, lineId, attributes: tooManyAttributes } },
+    );
+    expect(updated.json.errors).toBeUndefined();
+    expect(updated.json.data.cartLinesUpdate.userErrors).toHaveLength(1);
+    expect(updated.json.data.cartLinesUpdate.userErrors[0].code).toBe("INVALID");
+    expect(updated.json.data.cartLinesUpdate.cart.lines.nodes[0].attributes).toEqual([{ key: "k", value: "v" }]);
+
+    const oversized = await gql(
+      app,
+      `mutation ($id: ID!, $value: String!) {
+        cartCreate(input: { lines: [{ merchandiseId: $id, quantity: 1, attributes: [{ key: "k", value: $value }] }] }) {
+          cart { id }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { id: variantId, value: "x".repeat(1025) } },
+    );
+    expect(oversized.json.data.cartCreate.cart).toBeNull();
+    expect(oversized.json.data.cartCreate.userErrors[0].code).toBe("INVALID");
+  });
+
+  it("keeps null and empty selling plan ids on separate cart lines", async () => {
+    const { app } = setup({
+      products: [{ title: "Plan Tee", handle: "plan-tee", price: "10.00", inventory_quantity: 1000 }],
+    });
+    const variantId = await firstVariant(app, "plan-tee");
+
+    const r = await gql(
+      app,
+      `mutation ($lines: [CartLineInput!]!) {
+        cartCreate(input: { lines: $lines }) {
+          cart { lines(first: 10) { nodes { quantity } } }
+          userErrors { code message }
+        }
+      }`,
+      {
+        variables: {
+          lines: [
+            { merchandiseId: variantId, quantity: 1 },
+            { merchandiseId: variantId, quantity: 2, sellingPlanId: "" },
+          ],
+        },
+      },
+    );
+    expect(r.json.errors).toBeUndefined();
+    expect(r.json.data.cartCreate.userErrors).toEqual([]);
+    expect(r.json.data.cartCreate.cart.lines.nodes.map((n: any) => n.quantity)).toEqual([1, 2]);
+  });
+
+  it("caps discount code inputs consistently on cartCreate and cartDiscountCodesUpdate", async () => {
+    const { app } = setup({
+      products: [{ title: "Discount Tee", handle: "discount-tee", price: "10.00" }],
+    });
+    const variantId = await firstVariant(app, "discount-tee");
+    const codes = (count: number) => Array.from({ length: count }, () => "SAVE10");
+
+    const createOver = await gql(
+      app,
+      `mutation ($id: ID!, $codes: [String!]!) {
+        cartCreate(input: { lines: [{ merchandiseId: $id, quantity: 1 }], discountCodes: $codes }) {
+          cart { id }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { id: variantId, codes: codes(251) } },
+    );
+    expect(createOver.json.data.cartCreate.cart).toBeNull();
+    expect(createOver.json.data.cartCreate.userErrors[0].code).toBe("INVALID");
+
+    const createAtCap = await gql(
+      app,
+      `mutation ($id: ID!, $codes: [String!]!) {
+        cartCreate(input: { lines: [{ merchandiseId: $id, quantity: 1 }], discountCodes: $codes }) {
+          cart { id discountCodes { code } }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { id: variantId, codes: codes(250) } },
+    );
+    expect(createAtCap.json.data.cartCreate.userErrors).toEqual([]);
+    expect(createAtCap.json.data.cartCreate.cart.discountCodes).toEqual([{ code: "SAVE10" }]);
+    const cartId = createAtCap.json.data.cartCreate.cart.id as string;
+
+    const updateOver = await gql(
+      app,
+      `mutation ($cartId: ID!, $codes: [String!]!) {
+        cartDiscountCodesUpdate(cartId: $cartId, discountCodes: $codes) {
+          cart { discountCodes { code } }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { cartId, codes: codes(251) } },
+    );
+    expect(updateOver.json.data.cartDiscountCodesUpdate.userErrors[0].code).toBe("INVALID");
+    expect(updateOver.json.data.cartDiscountCodesUpdate.cart.discountCodes).toEqual([{ code: "SAVE10" }]);
+
+    const updateAtCap = await gql(
+      app,
+      `mutation ($cartId: ID!, $codes: [String!]!) {
+        cartDiscountCodesUpdate(cartId: $cartId, discountCodes: $codes) {
+          cart { discountCodes { code } }
+          userErrors { code message }
+        }
+      }`,
+      { variables: { cartId, codes: codes(250) } },
+    );
+    expect(updateAtCap.json.data.cartDiscountCodesUpdate.userErrors).toEqual([]);
+    expect(updateAtCap.json.data.cartDiscountCodesUpdate.cart.discountCodes).toEqual([{ code: "SAVE10" }]);
+  });
 });

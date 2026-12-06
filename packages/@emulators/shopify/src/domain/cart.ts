@@ -74,6 +74,61 @@ export interface CartCreateInputRecord {
   buyerIdentity?: CartBuyerIdentityInputRecord | null;
 }
 
+const MAX_CART_LINE_INPUTS = 250;
+const MAX_CART_LINES = 500;
+const MAX_CART_ATTRIBUTES = 250;
+const MAX_LINE_ATTRIBUTES = 50;
+const MAX_ATTRIBUTE_KEY_BYTES = 255;
+const MAX_ATTRIBUTE_VALUE_BYTES = 1024;
+const MAX_DISCOUNT_CODE_INPUTS = 250;
+
+function lineMergeKey(variantId: number, attributeSig: string, sellingPlanId: string | null): string {
+  return JSON.stringify([variantId, attributeSig, sellingPlanId]);
+}
+
+function indexCartLines(lines: readonly ShopifyCartLineRecord[]): Map<string, ShopifyCartLineRecord> {
+  const index = new Map<string, ShopifyCartLineRecord>();
+  for (const line of lines) {
+    const key = lineMergeKey(line.variant_id, attributeSignature(line.attributes), line.selling_plan_id);
+    if (!index.has(key)) index.set(key, line);
+  }
+  return index;
+}
+
+function tooManyValuesError(field: string[], message: string): CartUserErrorResult {
+  return { code: "INVALID", field, message };
+}
+
+function validateAttributes(
+  attrs: Array<{ key: string; value?: string | null }> | null | undefined,
+  field: string[],
+  maxCount: number,
+  owner: "cart" | "cart line",
+): CartUserErrorResult | null {
+  if (!attrs) return null;
+  if (attrs.length > maxCount) {
+    return tooManyValuesError(field, `A ${owner} cannot have more than ${maxCount} attributes.`);
+  }
+  for (let index = 0; index < attrs.length; index++) {
+    const attribute = attrs[index]!;
+    if (Buffer.byteLength(attribute.key, "utf8") > MAX_ATTRIBUTE_KEY_BYTES) {
+      return {
+        code: "INVALID",
+        field: [...field, String(index), "key"],
+        message: `Attribute keys cannot exceed ${MAX_ATTRIBUTE_KEY_BYTES} bytes.`,
+      };
+    }
+    if (Buffer.byteLength(attribute.value ?? "", "utf8") > MAX_ATTRIBUTE_VALUE_BYTES) {
+      return {
+        code: "INVALID",
+        field: [...field, String(index), "value"],
+        message: `Attribute values cannot exceed ${MAX_ATTRIBUTE_VALUE_BYTES} bytes.`,
+      };
+    }
+  }
+  return null;
+}
+
 function normalizeAttributes(attrs?: Array<{ key: string; value?: string | null }> | null): ShopifyAttribute[] {
   if (!attrs || attrs.length === 0) return [];
   return attrs.map((a) => ({ key: a.key, value: a.value ?? null }));
@@ -81,7 +136,13 @@ function normalizeAttributes(attrs?: Array<{ key: string; value?: string | null 
 
 function attributeSignature(attrs: readonly ShopifyAttribute[]): string {
   return JSON.stringify(
-    [...attrs].sort((a, b) => a.key.localeCompare(b.key) || (a.value ?? "").localeCompare(b.value ?? "")),
+    [...attrs].sort((a, b) => {
+      if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+      const aValue = a.value ?? "";
+      const bValue = b.value ?? "";
+      if (aValue === bValue) return 0;
+      return aValue < bValue ? -1 : 1;
+    }),
   );
 }
 
@@ -427,12 +488,23 @@ function validateAndMergeLines(
   additions: readonly CartLineInputRecord[],
   cartToken: string,
 ): { lines: ShopifyCartLineRecord[]; userErrors: CartUserErrorResult[]; warnings: CartWarningResult[] } {
+  if (additions.length > MAX_CART_LINE_INPUTS) {
+    return {
+      lines: [],
+      userErrors: [
+        tooManyValuesError(["lines"], `A single mutation cannot process more than ${MAX_CART_LINE_INPUTS} lines.`),
+      ],
+      warnings: [],
+    };
+  }
+
   const userErrors: CartUserErrorResult[] = [];
   const warnings: CartWarningResult[] = [];
   const nextLines = existingLines.map((l) => ({
     ...l,
     attributes: l.attributes.map((a) => ({ ...a })),
   }));
+  const lineIndex = indexCartLines(nextLines);
 
   additions.forEach((input, idx) => {
     const qty = input.quantity ?? 1;
@@ -455,30 +527,49 @@ function validateAndMergeLines(
       return;
     }
 
+    const attributeError = validateAttributes(
+      input.attributes,
+      ["lines", String(idx), "attributes"],
+      MAX_LINE_ATTRIBUTES,
+      "cart line",
+    );
+    if (attributeError) {
+      userErrors.push(attributeError);
+      return;
+    }
     const attrs = normalizeAttributes(input.attributes);
+
+    // Canonicalize attributes once per input so merging below is a single map lookup.
     const sig = attributeSignature(attrs);
     const sellingPlanId = input.sellingPlanId ?? null;
-
-    const existing = nextLines.find(
-      (l) =>
-        l.variant_id === variant.id && attributeSignature(l.attributes) === sig && l.selling_plan_id === sellingPlanId,
-    );
+    const key = lineMergeKey(variant.id, sig, sellingPlanId);
+    const existing = lineIndex.get(key);
 
     if (existing) {
       existing.quantity += qty;
     } else {
-      nextLines.push({
+      const line: ShopifyCartLineRecord = {
         line_uuid: randomUUID(),
         variant_id: variant.id,
         quantity: qty,
         attributes: attrs,
         selling_plan_id: sellingPlanId,
-      });
+      };
+      nextLines.push(line);
+      lineIndex.set(key, line);
     }
   });
 
   if (userErrors.length > 0) {
     return { lines: [], userErrors, warnings: [] };
+  }
+
+  if (nextLines.length > MAX_CART_LINES) {
+    return {
+      lines: [],
+      userErrors: [tooManyValuesError(["lines"], `A cart cannot contain more than ${MAX_CART_LINES} lines.`)],
+      warnings: [],
+    };
   }
 
   const clamped = clampLinesAggregateStock(store, nextLines, cartToken, warnings);
@@ -523,6 +614,18 @@ export function createCart(
       field: ["input", "note"],
       message: "Cart note cannot exceed 5000 characters.",
     });
+  }
+  const attributeError = validateAttributes(input?.attributes, ["input", "attributes"], MAX_CART_ATTRIBUTES, "cart");
+  if (attributeError) {
+    userErrors.push(attributeError);
+  }
+  if (input?.discountCodes && input.discountCodes.length > MAX_DISCOUNT_CODE_INPUTS) {
+    userErrors.push(
+      tooManyValuesError(
+        ["input", "discountCodes"],
+        `A cart cannot have more than ${MAX_DISCOUNT_CODE_INPUTS} discount codes.`,
+      ),
+    );
   }
   if (userErrors.length > 0) {
     return { cart: null, userErrors, warnings: [] };
@@ -599,12 +702,23 @@ export function cartLinesUpdate(
     };
   }
 
+  if (updates.length > MAX_CART_LINE_INPUTS) {
+    return {
+      cart,
+      userErrors: [
+        tooManyValuesError(["lines"], `A single mutation cannot process more than ${MAX_CART_LINE_INPUTS} lines.`),
+      ],
+      warnings: [],
+    };
+  }
+
   const userErrors: CartUserErrorResult[] = [];
   const warnings: CartWarningResult[] = [];
   const nextLines = cart.lines.map((l) => ({
     ...l,
     attributes: l.attributes.map((a) => ({ ...a })),
   }));
+  const linesByUuid = new Map(nextLines.map((l) => [l.line_uuid, l]));
   const removals = new Set<string>();
 
   updates.forEach((upd, idx) => {
@@ -618,7 +732,7 @@ export function cartLinesUpdate(
       return;
     }
 
-    const line = nextLines.find((l) => l.line_uuid === parsedLine.lineUuid);
+    const line = linesByUuid.get(parsedLine.lineUuid);
     if (!line) {
       userErrors.push({
         code: "INVALID",
@@ -642,6 +756,16 @@ export function cartLinesUpdate(
     }
 
     if (upd.attributes !== undefined && upd.attributes !== null) {
+      const attributeError = validateAttributes(
+        upd.attributes,
+        ["lines", String(idx), "attributes"],
+        MAX_LINE_ATTRIBUTES,
+        "cart line",
+      );
+      if (attributeError) {
+        userErrors.push(attributeError);
+        return;
+      }
       line.attributes = normalizeAttributes(upd.attributes);
     }
 
@@ -692,6 +816,15 @@ export function cartLinesRemove(store: Store, cartGid: string, lineIds: readonly
   }
 
   const existingUuids = new Set(cart.lines.map((l) => l.line_uuid));
+  if (lineIds.length > MAX_CART_LINE_INPUTS) {
+    return {
+      cart,
+      userErrors: [
+        tooManyValuesError(["lineIds"], `A single mutation cannot process more than ${MAX_CART_LINE_INPUTS} line ids.`),
+      ],
+      warnings: [],
+    };
+  }
   const removeUuids = new Set<string>();
   const userErrors: CartUserErrorResult[] = [];
   const warnings: CartWarningResult[] = [];
@@ -744,6 +877,18 @@ export function cartDiscountCodesUpdate(
     };
   }
 
+  if (discountCodes.length > MAX_DISCOUNT_CODE_INPUTS) {
+    return {
+      cart,
+      userErrors: [
+        tooManyValuesError(
+          ["discountCodes"],
+          `A cart cannot have more than ${MAX_DISCOUNT_CODE_INPUTS} discount codes.`,
+        ),
+      ],
+      warnings: [],
+    };
+  }
   const normalized = normalizeDiscountCodes(discountCodes);
   const updated = updateRow(ss.carts, cart.id, {
     discount_codes: normalized,
@@ -838,6 +983,10 @@ export function cartAttributesUpdate(
       userErrors: [{ code: "INVALID", field: ["cartId"], message: "The specified cart does not exist." }],
       warnings: [],
     };
+  }
+  const attributeError = validateAttributes(attributes, ["attributes"], MAX_CART_ATTRIBUTES, "cart");
+  if (attributeError) {
+    return { cart, userErrors: [attributeError], warnings: [] };
   }
   const updated = updateRow(ss.carts, cart.id, {
     attributes: normalizeAttributes(attributes),

@@ -26,6 +26,7 @@ import {
 import { getShop } from "../../domain/shop.js";
 import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import { getShopifyStore } from "../../store/collections.js";
+import type { ShopifyMedia } from "../../store/entities.js";
 import {
   tagArticle,
   tagBlog,
@@ -42,6 +43,88 @@ import {
   type StorefrontContext,
 } from "../context.js";
 import { formatFilter, metafieldFilterAccess } from "./shared.js";
+
+type MediaOwnerType = "Product" | "Article" | "Collection";
+
+interface MediaOwner {
+  type: MediaOwnerType;
+  id: number;
+}
+
+// Owner lookups are shared across every media id in a request, so a 250-id `nodes` call pays a
+// single scan per collection instead of one scan per id.
+const mediaOwnerIndexCache = new WeakMap<StorefrontContext, Map<number, MediaOwner[]>>();
+
+function getMediaOwnerIndex(ctx: StorefrontContext): Map<number, MediaOwner[]> {
+  const cached = mediaOwnerIndexCache.get(ctx);
+  if (cached) return cached;
+
+  const ss = getShopifyStore(ctx.store);
+  const index = new Map<number, MediaOwner[]>();
+  const addOwner = (mediaId: number | null | undefined, owner: MediaOwner) => {
+    if (mediaId === null || mediaId === undefined) return;
+    const owners = index.get(mediaId);
+    if (owners) {
+      owners.push(owner);
+    } else {
+      index.set(mediaId, [owner]);
+    }
+  };
+
+  for (const media of ss.media.all()) {
+    if (media.product_id !== null) addOwner(media.id, { type: "Product", id: media.product_id });
+  }
+  for (const optionValue of ss.productOptionValues.all()) {
+    addOwner(optionValue.swatch?.image_media_id, { type: "Product", id: optionValue.product_id });
+  }
+  for (const article of ss.articles.all()) {
+    addOwner(article.image_media_id, { type: "Article", id: article.id });
+  }
+  for (const collection of ss.collections.all()) {
+    addOwner(collection.image_media_id, { type: "Collection", id: collection.id });
+  }
+
+  mediaOwnerIndexCache.set(ctx, index);
+  return index;
+}
+
+function isMediaOwnerVisible(ctx: StorefrontContext, owner: MediaOwner): boolean {
+  const ss = getShopifyStore(ctx.store);
+  switch (owner.type) {
+    case "Product": {
+      const product = ss.products.get(owner.id);
+      return product !== undefined && isProductVisibleOnStorefront(ctx.store, product);
+    }
+    case "Article": {
+      const article = ss.articles.get(owner.id);
+      return article !== undefined && isArticleVisibleOnStorefront(ctx.store, article);
+    }
+    case "Collection": {
+      const collection = ss.collections.get(owner.id);
+      return collection !== undefined && isCollectionVisibleOnStorefront(ctx.store, collection);
+    }
+    default:
+      return false;
+  }
+}
+
+/**
+ * Media resolves only while at least one of its owners is visible on the Storefront API and
+ * authorized for the current request. Media without a recognized owner stays hidden.
+ */
+function resolveMediaNode(ctx: StorefrontContext, media: ShopifyMedia): unknown {
+  const owners = getMediaOwnerIndex(ctx).get(media.id) ?? [];
+  const visibleOwners = owners.filter((owner) => isMediaOwnerVisible(ctx, owner));
+  if (visibleOwners.length === 0) return null;
+
+  let denial: string | null = null;
+  for (const owner of visibleOwners) {
+    const ownerDenied = checkStorefrontResourceAccess(ctx.auth, ctx.store, owner.type);
+    if (!ownerDenied) return tagMedia(media);
+    denial ??= ownerDenied;
+  }
+  throw new GraphQLError(denial ?? "Access denied.", { extensions: { code: "ACCESS_DENIED" } });
+}
 
 function lookupNodeByGid(ctx: StorefrontContext, gid: string): unknown {
   const parsed = parseGid(gid);
@@ -101,13 +184,7 @@ function lookupNodeByGid(ctx: StorefrontContext, gid: string): unknown {
       if (parsed.numericId === null) return null;
       const media = ss.media.get(parsed.numericId);
       if (!media) return null;
-      if (media.product_id !== null) {
-        const ownerDenied = checkStorefrontResourceAccess(ctx.auth, ctx.store, "Product");
-        if (ownerDenied) throw new GraphQLError(ownerDenied, { extensions: { code: "ACCESS_DENIED" } });
-        const owner = ss.products.get(media.product_id);
-        if (!owner || !isProductVisibleOnStorefront(ctx.store, owner)) return null;
-      }
-      return tagMedia(media);
+      return resolveMediaNode(ctx, media);
     }
     case "Page": {
       if (parsed.numericId === null) return null;
