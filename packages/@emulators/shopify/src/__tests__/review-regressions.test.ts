@@ -2682,4 +2682,72 @@ describe("review thread regressions", () => {
     expect(page2.json.errors).toBeUndefined();
     expect(page2.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(["charlie-tee"]);
   });
+
+  it("paginates manual collections with sortKey RELEVANCE in join order without dropping products", async () => {
+    const server = setup({
+      products: [
+        { title: "First Seeded", handle: "first-seeded", price: "10.00" },
+        { title: "Second Seeded", handle: "second-seeded", price: "20.00" },
+        { title: "Third Seeded", handle: "third-seeded", price: "30.00" },
+      ],
+      collections: [
+        {
+          title: "Manual Relevance",
+          handle: "manual-relevance",
+          product_handles: ["third-seeded", "first-seeded", "second-seeded"],
+        },
+      ],
+    });
+    const { app } = server;
+
+    const all = await gql(
+      app,
+      `{ collection(handle: "manual-relevance") { products(first: 10, sortKey: RELEVANCE) { nodes { handle } } } }`,
+    );
+    expect(all.json.errors).toBeUndefined();
+    const expected = ["third-seeded", "first-seeded", "second-seeded"];
+    expect(all.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(expected);
+
+    const paged: string[] = [];
+    let after: string | null = null;
+    for (let i = 0; i < 5; i++) {
+      const res = await gql(
+        app,
+        `query ($after: String) { collection(handle: "manual-relevance") {
+          products(first: 1, after: $after, sortKey: RELEVANCE) {
+            nodes { handle }
+            pageInfo { hasNextPage endCursor }
+          }
+        } }`,
+        { variables: { after } },
+      );
+      expect(res.json.errors).toBeUndefined();
+      const conn = res.json.data.collection.products;
+      paged.push(...conn.nodes.map((n: any) => n.handle));
+      if (!conn.pageInfo.hasNextPage) break;
+      after = conn.pageInfo.endCursor;
+    }
+    expect(paged).toEqual(expected);
+
+    const reversedPaged: string[] = [];
+    let revAfter: string | null = null;
+    for (let i = 0; i < 5; i++) {
+      const res = await gql(
+        app,
+        `query ($after: String) { collection(handle: "manual-relevance") {
+          products(first: 1, after: $after, sortKey: RELEVANCE, reverse: true) {
+            nodes { handle }
+            pageInfo { hasNextPage endCursor }
+          }
+        } }`,
+        { variables: { after: revAfter } },
+      );
+      expect(res.json.errors).toBeUndefined();
+      const conn = res.json.data.collection.products;
+      reversedPaged.push(...conn.nodes.map((n: any) => n.handle));
+      if (!conn.pageInfo.hasNextPage) break;
+      revAfter = conn.pageInfo.endCursor;
+    }
+    expect(reversedPaged).toEqual([...expected].reverse());
+  });
 });

@@ -5,6 +5,7 @@ import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js"
 import {
   applyProductFilters,
   computeProductFacets,
+  preservesIncomingProductOrder,
   productKeysetOrder,
   sortProducts,
   type ProductFilterInput,
@@ -77,13 +78,17 @@ export const collectionResolvers: FieldResolverMap<StorefrontContext> = {
       // shift the position of the products that follow it. Rule-based collections ignore joins and
       // keep their rule-based order, matching `getCollectionProducts`.
       const usesManualOrder = !(node.entity.rules && node.entity.rules.length > 0);
-      const manualOrder = new Map<number, number>(
-        usesManualOrder && (sortKey === "MANUAL" || sortKey === "COLLECTION_DEFAULT")
-          ? getShopifyStore(ctx.store)
-              .collectionProducts.findBy("collection_id", node.entity.id)
-              .map((join) => [join.product_id, join.position])
-          : [],
-      );
+      const manualOrder = new Map<number, number>();
+      if (usesManualOrder && preservesIncomingProductOrder(sortKey)) {
+        const joins = getShopifyStore(ctx.store)
+          .collectionProducts.findBy("collection_id", node.entity.id)
+          .sort((a, b) => a.position - b.position || a.product_id - b.product_id);
+        for (const join of joins) {
+          if (!manualOrder.has(join.product_id)) {
+            manualOrder.set(join.product_id, join.position);
+          }
+        }
+      }
       const order = productKeysetOrder(ctx.store, sorted, sortKey, ctx.locale, {
         manualOrder: manualOrder.size > 0 ? manualOrder : undefined,
       });

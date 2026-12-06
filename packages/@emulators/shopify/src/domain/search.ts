@@ -902,6 +902,11 @@ export function computeProductFacets(
   return filters;
 }
 
+export function preservesIncomingProductOrder(sortKey: string | null | undefined): boolean {
+  const key = sortKey ?? "ID";
+  return key === "MANUAL" || key === "COLLECTION_DEFAULT" || key === "RELEVANCE";
+}
+
 export function sortProducts(
   store: Store,
   products: readonly ShopifyProduct[],
@@ -920,7 +925,7 @@ export function sortProducts(
     return Math.min(...variants.map((v) => priceSet.prices.get(v.id)?.priceMinor ?? 0));
   };
 
-  if (key !== "MANUAL" && key !== "COLLECTION_DEFAULT" && key !== "RELEVANCE") {
+  if (!preservesIncomingProductOrder(key)) {
     list.sort((a, b) => {
       let cmp = 0;
       switch (key) {

@@ -600,9 +600,11 @@ export function createCollection(store: Store, input: CreateCollectionInput): Sh
 
   if (input.product_handles && input.product_handles.length > 0) {
     let pos = 1;
+    const seenProductIds = new Set<number>();
     for (const prodHandle of input.product_handles) {
       const prod = ss.products.findOneBy("handle", prodHandle);
-      if (!prod) continue;
+      if (!prod || seenProductIds.has(prod.id)) continue;
+      seenProductIds.add(prod.id);
       insertRow(ss.collectionProducts, {
         collection_id: collection.id,
         product_id: prod.id,
@@ -649,20 +651,25 @@ function matchesRule(product: ShopifyProduct, rule: ShopifyCollectionRule): bool
 export function getCollectionProducts(store: Store, collection: ShopifyCollection): ShopifyProduct[] {
   const ss = getShopifyStore(store);
   if (collection.rules && collection.rules.length > 0) {
-    return getVisibleStorefrontProducts(store).filter((product) =>
-      collection.disjunctive
-        ? collection.rules!.some((r) => matchesRule(product, r))
-        : collection.rules!.every((r) => matchesRule(product, r)),
-    );
+    return getVisibleStorefrontProducts(store)
+      .filter((product) =>
+        collection.disjunctive
+          ? collection.rules!.some((r) => matchesRule(product, r))
+          : collection.rules!.every((r) => matchesRule(product, r)),
+      )
+      .sort((a, b) => a.id - b.id);
   }
 
   const joins = ss.collectionProducts
     .findBy("collection_id", collection.id)
-    .sort((a, b) => a.position - b.position || a.id - b.id);
+    .sort((a, b) => a.position - b.position || a.product_id - b.product_id);
   const products: ShopifyProduct[] = [];
+  const seen = new Set<number>();
   for (const j of joins) {
+    if (seen.has(j.product_id)) continue;
     const prod = ss.products.get(j.product_id);
     if (prod && isProductVisibleOnStorefront(store, prod)) {
+      seen.add(j.product_id);
       products.push(prod);
     }
   }

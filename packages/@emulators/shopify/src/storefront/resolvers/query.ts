@@ -26,6 +26,7 @@ import {
   computeProductFacets,
   filterProductsByQuery,
   getProductRecommendations,
+  preservesIncomingProductOrder,
   productKeysetOrder,
   runPredictiveSearch,
   runSearch,
@@ -321,6 +322,9 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
     ) => {
       const visible = getVisibleStorefrontProducts(ctx.store);
       const queried = filterProductsByQuery(ctx.store, visible, args.query, ctx.locale, { mode: "products" });
+      if (preservesIncomingProductOrder(args.sortKey)) {
+        queried.sort((a, b) => a.id - b.id);
+      }
       const facets = computeProductFacets(ctx.store, queried, ctx.locale);
       const sorted = sortProducts(ctx.store, queried, args.sortKey, args.reverse, ctx.locale);
       const order = productKeysetOrder(ctx.store, sorted, args.sortKey, ctx.locale);
@@ -548,7 +552,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
         const q = args.query.trim().toLowerCase();
         blogs = blogs.filter((b) => b.title.toLowerCase().includes(q) || b.handle.toLowerCase().includes(q));
       }
-      blogs.sort((a, b) => (args.sortKey === "TITLE" ? a.title.localeCompare(b.title) : a.id - b.id));
+      blogs.sort((a, b) => (args.sortKey === "TITLE" ? a.title.localeCompare(b.title) || a.id - b.id : a.id - b.id));
       if (args.reverse) blogs.reverse();
       const order = fieldKeysetOrder(
         (b: (typeof blogs)[number]) => (args.sortKey === "TITLE" ? [b.title] : [b.id]),
@@ -623,6 +627,8 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       const byUpdatedAt = args.sortKey === "updated_at";
       if (byUpdatedAt) {
         list.sort((a, b) => compareTimestamps(a.updated_at_override, b.updated_at_override) || a.id - b.id);
+      } else {
+        list.sort((a, b) => a.id - b.id);
       }
       if (args.reverse) list.reverse();
       const order = fieldKeysetOrder(
