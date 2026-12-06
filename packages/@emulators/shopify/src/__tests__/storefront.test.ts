@@ -852,8 +852,14 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
       "item four",
     ]);
 
-    // The same limit applies when PRODUCT and QUERY are requested together.
+    // The default `limitScope: ALL` shares one budget across types, so a single slot goes to
+    // products and no query suggestions are returned.
     expect(await predictive(", types: [PRODUCT, QUERY], limit: 1")).toEqual({
+      queries: [],
+      products: ["item-one"],
+    });
+    // `EACH` applies the limit per type, including query suggestions.
+    expect(await predictive(", types: [PRODUCT, QUERY], limit: 1, limitScope: EACH")).toEqual({
       queries: ["item one"],
       products: ["item-one"],
     });

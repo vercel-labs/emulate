@@ -1429,6 +1429,485 @@ describe("review thread regressions", () => {
     expect(fallback.json.data.predictiveSearch.products.length).toBeGreaterThan(0);
   });
 
+  it("resolves now in created_at and updated_at product filters", async () => {
+    const { app } = setup({
+      products: [
+        {
+          title: "Past Tee",
+          handle: "past-tee",
+          price: "10.00",
+          created_at: "2025-01-01T00:00:00.000Z",
+          updated_at: "2025-01-01T00:00:00.000Z",
+        },
+        {
+          title: "Future Tee",
+          handle: "future-tee",
+          price: "10.00",
+          created_at: "2099-01-01T00:00:00.000Z",
+          updated_at: "2025-02-01T00:00:00.000Z",
+          published_at: "2020-01-01T00:00:00.000Z",
+        },
+        {
+          title: "Stale Tee",
+          handle: "stale-tee",
+          price: "10.00",
+          created_at: "2025-03-01T00:00:00.000Z",
+          updated_at: "2099-01-01T00:00:00.000Z",
+        },
+      ],
+    });
+
+    const handles = async (query: string) => {
+      const r = await gql(app, `query ($q: String!) { products(first: 10, query: $q) { nodes { handle } } }`, {
+        variables: { q: query },
+      });
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.products.nodes.map((n: any) => n.handle);
+    };
+
+    expect(await handles("created_at:<now")).toEqual(["past-tee", "stale-tee"]);
+    expect(await handles("created_at:<=now")).toEqual(["past-tee", "stale-tee"]);
+    expect(await handles("created_at:>now")).toEqual(["future-tee"]);
+    expect(await handles("updated_at:<NOW")).toEqual(["past-tee", "future-tee"]);
+    expect(await handles("updated_at:>=now")).toEqual(["stale-tee"]);
+  });
+
+  it("applies predictiveSearch limitScope across all result types", async () => {
+    const { app } = setup({
+      products: [
+        { title: "Mug One", handle: "mug-one" },
+        { title: "Mug Two", handle: "mug-two" },
+      ],
+      collections: [
+        { title: "Mug Collection One", handle: "mug-collection-one" },
+        { title: "Mug Collection Two", handle: "mug-collection-two" },
+      ],
+      pages: [
+        { title: "Mug Page One", handle: "mug-page-one", body: "one" },
+        { title: "Mug Page Two", handle: "mug-page-two", body: "two" },
+      ],
+      blogs: [
+        {
+          title: "Mug Blog",
+          handle: "mug-blog",
+          articles: [
+            { title: "Mug Article One", handle: "mug-article-one" },
+            { title: "Mug Article Two", handle: "mug-article-two" },
+          ],
+        },
+      ],
+    });
+
+    const collect = async (args: string) => {
+      const r = await gql(
+        app,
+        `{ predictiveSearch(query: "mug"${args}) {
+          products { handle }
+          collections { handle }
+          pages { handle }
+          articles { handle }
+          queries { text }
+        } }`,
+      );
+      expect(r.json.errors).toBeUndefined();
+      const result = r.json.data.predictiveSearch;
+      const total =
+        result.products.length +
+        result.collections.length +
+        result.pages.length +
+        result.articles.length +
+        result.queries.length;
+      return {
+        products: result.products.map((p: any) => p.handle),
+        collections: result.collections.map((c: any) => c.handle),
+        pages: result.pages.map((p: any) => p.handle),
+        articles: result.articles.map((a: any) => a.handle),
+        queries: result.queries.map((q: any) => q.text),
+        total,
+      };
+    };
+
+    const allScoped = await collect(", limit: 2, limitScope: ALL");
+    expect(allScoped.total).toBe(2);
+    expect(allScoped.products).toEqual(["mug-one"]);
+    expect(allScoped.collections).toEqual(["mug-collection-one"]);
+    expect(allScoped.pages).toEqual([]);
+    expect(allScoped.articles).toEqual([]);
+    expect(allScoped.queries).toEqual([]);
+
+    // Omitting limitScope uses the documented ALL default, which also covers query suggestions.
+    expect((await collect(", limit: 2")).total).toBe(2);
+
+    // ALL never exceeds the limit for larger result sets either.
+    expect((await collect(", limit: 3, limitScope: ALL")).total).toBe(3);
+
+    const each = await collect(", limit: 2, limitScope: EACH");
+    expect(each.products).toEqual(["mug-one", "mug-two"]);
+    expect(each.collections).toEqual(["mug-collection-one", "mug-collection-two"]);
+    expect(each.pages).toEqual(["mug-page-one", "mug-page-two"]);
+    expect(each.articles).toEqual(["mug-article-one", "mug-article-two"]);
+    expect(each.queries).toEqual(["mug one", "mug two"]);
+  });
+
+  it("applies predictiveSearch searchableFields to collections, pages, and articles only", async () => {
+    const { app } = setup({
+      products: [{ title: "Powder Jacket", handle: "powder-jacket", price: "10.00", description: "snow conditions" }],
+      collections: [
+        { title: "Winter Gear", handle: "winter-gear", description: "snow ready" },
+        { title: "Snow Shop", handle: "snow-shop" },
+      ],
+      pages: [
+        { title: "Snow Report", handle: "snow-report", body: "fresh powder" },
+        { title: "Boarding Guide", handle: "boarding-guide", body: "snow conditions" },
+      ],
+      blogs: [
+        {
+          title: "Weather Blog",
+          handle: "weather-blog",
+          articles: [
+            { title: "Powder Day", handle: "powder-day", content: "snow forecast" },
+            { title: "Snow Week", handle: "snow-week", content: "sunny" },
+          ],
+        },
+      ],
+    });
+
+    const hits = async (args: string) => {
+      const r = await gql(
+        app,
+        `{ predictiveSearch(query: "snow"${args}) {
+          products { handle }
+          collections { handle }
+          pages { handle }
+          articles { handle }
+        } }`,
+      );
+      expect(r.json.errors).toBeUndefined();
+      const result = r.json.data.predictiveSearch;
+      return {
+        products: result.products.map((p: any) => p.handle),
+        collections: result.collections.map((c: any) => c.handle),
+        pages: result.pages.map((p: any) => p.handle),
+        articles: result.articles.map((a: any) => a.handle),
+      };
+    };
+
+    // Products always search every product field, so the body match still counts. The other types
+    // default to title-only matching, so body-only pages, articles, and collections stay out.
+    expect(await hits("")).toEqual({
+      products: ["powder-jacket"],
+      collections: ["snow-shop"],
+      pages: ["snow-report"],
+      articles: ["snow-week"],
+    });
+    expect(await hits(", searchableFields: [TITLE]")).toEqual({
+      products: ["powder-jacket"],
+      collections: ["snow-shop"],
+      pages: ["snow-report"],
+      articles: ["snow-week"],
+    });
+    expect(await hits(", searchableFields: [BODY]")).toEqual({
+      products: ["powder-jacket"],
+      collections: ["winter-gear"],
+      pages: ["boarding-guide"],
+      articles: ["powder-day"],
+    });
+  });
+
+  it("applies search prefix rules to page and article results", async () => {
+    const { app } = setup({
+      pages: [
+        { title: "Snow Day", handle: "snow-day", body: "powder" },
+        { title: "Snowboarding Guide", handle: "snowboarding-guide", body: "resort" },
+      ],
+      blogs: [
+        {
+          title: "Board Blog",
+          handle: "board-blog",
+          articles: [
+            { title: "Snowboarding Basics", handle: "snowboarding-basics", content: "resort" },
+            { title: "Snow Report", handle: "snow-report-article", content: "powder" },
+          ],
+        },
+      ],
+    });
+
+    const nodes = async (args: string) => {
+      const r = await gql(
+        app,
+        `{ search(query: "snow", first: 10${args}, types: [PAGE, ARTICLE]) {
+          nodes { __typename ... on Page { handle } ... on Article { handle } }
+        } }`,
+      );
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.search.nodes.map((n: any) => `${n.__typename}:${n.handle}`);
+    };
+
+    expect(await nodes(", prefix: NONE")).toEqual(["Page:snow-day", "Article:snow-report-article"]);
+    // NONE is the default, so partial words never match.
+    expect(await nodes("")).toEqual(["Page:snow-day", "Article:snow-report-article"]);
+    expect(await nodes(", prefix: LAST")).toEqual([
+      "Page:snow-day",
+      "Page:snowboarding-guide",
+      "Article:snowboarding-basics",
+      "Article:snow-report-article",
+    ]);
+  });
+
+  it("orders timestamp sorts by instant across offset RFC 3339 values", async () => {
+    const earlier = "2025-06-15T13:30:00+02:00";
+    const later = "2025-06-15T12:00:00.000Z";
+    const { app } = setup({
+      products: [
+        {
+          title: "Offset Tee",
+          handle: "offset-tee",
+          price: "10.00",
+          created_at: earlier,
+          updated_at: earlier,
+          published_at: "2020-01-01T00:00:00.000Z",
+        },
+        {
+          title: "Utc Tee",
+          handle: "utc-tee",
+          price: "10.00",
+          created_at: later,
+          updated_at: later,
+          published_at: "2020-01-01T00:00:00.000Z",
+        },
+      ],
+      collections: [
+        { title: "Offset Mixed", handle: "offset-mixed", updated_at: later },
+        { title: "Utc Mixed", handle: "utc-mixed", updated_at: earlier },
+      ],
+      pages: [
+        { title: "Offset Page", handle: "offset-page", body: "a", updated_at: later },
+        { title: "Utc Page", handle: "utc-page", body: "b", updated_at: earlier },
+      ],
+      blogs: [
+        {
+          title: "Offset Blog",
+          handle: "offset-blog",
+          articles: [
+            { title: "Offset Post", handle: "offset-post", published_at: later },
+            { title: "Utc Post", handle: "utc-post", published_at: earlier },
+          ],
+        },
+      ],
+      metaobjects: [
+        { type: "banner", handle: "offset-banner", fields: { title: "A" }, updated_at: later },
+        { type: "banner", handle: "utc-banner", fields: { title: "B" }, updated_at: earlier },
+      ],
+    });
+
+    const r = await gql(
+      app,
+      `{
+        products(first: 5, sortKey: CREATED_AT) { nodes { handle } }
+        collections(first: 5, sortKey: UPDATED_AT) { nodes { handle } }
+        pages(first: 5, sortKey: UPDATED_AT) { nodes { handle } }
+        articles(first: 5, sortKey: PUBLISHED_AT) { nodes { handle } }
+        metaobjects(type: "banner", first: 5, sortKey: "updated_at") { nodes { handle } }
+      }`,
+    );
+    expect(r.json.errors).toBeUndefined();
+    const handles = (path: string[]) => path.reduce((acc: any, key: string) => acc[key], r.json.data);
+    expect(handles(["products", "nodes"]).map((n: any) => n.handle)).toEqual(["offset-tee", "utc-tee"]);
+    expect(handles(["collections", "nodes"]).map((n: any) => n.handle)).toEqual(["utc-mixed", "offset-mixed"]);
+    expect(handles(["pages", "nodes"]).map((n: any) => n.handle)).toEqual(["utc-page", "offset-page"]);
+    expect(handles(["articles", "nodes"]).map((n: any) => n.handle)).toEqual(["utc-post", "offset-post"]);
+    expect(handles(["metaobjects", "nodes"]).map((n: any) => n.handle)).toEqual(["utc-banner", "offset-banner"]);
+  });
+
+  it("resumes title- and price-sorted pages after the cursor item leaves the result set", async () => {
+    const seedPagedStore = () =>
+      setup({
+        products: [
+          { title: "Delta Tee", handle: "delta-tee", price: "20.00" },
+          { title: "Alpha Tee", handle: "alpha-tee", price: "30.00" },
+          { title: "Charlie Tee", handle: "charlie-tee", price: "40.00" },
+          { title: "Bravo Tee", handle: "bravo-tee", price: "10.00" },
+        ],
+        collections: [
+          {
+            title: "Sorted",
+            handle: "sorted",
+            product_handles: ["delta-tee", "alpha-tee", "charlie-tee", "bravo-tee"],
+          },
+        ],
+      });
+
+    // TITLE order (alpha, bravo, charlie, delta) differs from id order, so a key fallback resumes wrong.
+    const titleServer = seedPagedStore();
+    const titlePage1 = await gql(
+      titleServer.app,
+      `{ products(first: 2, sortKey: TITLE) { nodes { handle } pageInfo { endCursor } } }`,
+    );
+    expect(titlePage1.json.errors).toBeUndefined();
+    expect(titlePage1.json.data.products.nodes.map((n: any) => n.handle)).toEqual(["alpha-tee", "bravo-tee"]);
+    const titleCursor = titlePage1.json.data.products.pageInfo.endCursor;
+    const titleStore = getShopifyStore(titleServer.store);
+    titleStore.products.delete(titleStore.products.findOneBy("handle", "bravo-tee")!.id);
+    const titlePage2 = await gql(
+      titleServer.app,
+      `query ($after: String) { products(first: 2, sortKey: TITLE, after: $after) { nodes { handle } } }`,
+      { variables: { after: titleCursor } },
+    );
+    expect(titlePage2.json.errors).toBeUndefined();
+    expect(titlePage2.json.data.products.nodes.map((n: any) => n.handle)).toEqual(["charlie-tee", "delta-tee"]);
+
+    // PRICE order (bravo, delta, alpha, charlie) also disagrees with id order.
+    const priceServer = seedPagedStore();
+    const pricePage1 = await gql(
+      priceServer.app,
+      `{ products(first: 2, sortKey: PRICE) { nodes { handle } pageInfo { endCursor } } }`,
+    );
+    expect(pricePage1.json.data.products.nodes.map((n: any) => n.handle)).toEqual(["bravo-tee", "delta-tee"]);
+    const priceCursor = pricePage1.json.data.products.pageInfo.endCursor;
+    const priceStore = getShopifyStore(priceServer.store);
+    priceStore.products.delete(priceStore.products.findOneBy("handle", "delta-tee")!.id);
+    const pricePage2 = await gql(
+      priceServer.app,
+      `query ($after: String) { products(first: 2, sortKey: PRICE, after: $after) { nodes { handle } } }`,
+      { variables: { after: priceCursor } },
+    );
+    expect(pricePage2.json.errors).toBeUndefined();
+    expect(pricePage2.json.data.products.nodes.map((n: any) => n.handle)).toEqual(["alpha-tee", "charlie-tee"]);
+
+    const collectionServer = seedPagedStore();
+    const collectionPage1 = await gql(
+      collectionServer.app,
+      `{ collection(handle: "sorted") { products(first: 2, sortKey: PRICE) {
+        nodes { handle }
+        pageInfo { endCursor }
+      } } }`,
+    );
+    expect(collectionPage1.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual([
+      "bravo-tee",
+      "delta-tee",
+    ]);
+    const collectionCursor = collectionPage1.json.data.collection.products.pageInfo.endCursor;
+    const collectionStore = getShopifyStore(collectionServer.store);
+    collectionStore.products.delete(collectionStore.products.findOneBy("handle", "delta-tee")!.id);
+    const collectionPage2 = await gql(
+      collectionServer.app,
+      `query ($after: String) { collection(handle: "sorted") { products(first: 2, sortKey: PRICE, after: $after) {
+        nodes { handle }
+      } } }`,
+      { variables: { after: collectionCursor } },
+    );
+    expect(collectionPage2.json.errors).toBeUndefined();
+    expect(collectionPage2.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual([
+      "alpha-tee",
+      "charlie-tee",
+    ]);
+
+    // Manual collections page by persisted join position, so removing a product before the cursor
+    // does not shift the products that follow it.
+    const manualServer = setup({
+      products: [
+        { title: "Delta Tee", handle: "delta-tee", price: "10.00" },
+        { title: "Alpha Tee", handle: "alpha-tee", price: "10.00" },
+        { title: "Charlie Tee", handle: "charlie-tee", price: "10.00" },
+        { title: "Bravo Tee", handle: "bravo-tee", price: "10.00" },
+      ],
+      collections: [
+        {
+          title: "Manual",
+          handle: "manual",
+          product_handles: ["bravo-tee", "charlie-tee", "alpha-tee", "delta-tee"],
+        },
+      ],
+    });
+    const manualPage1 = await gql(
+      manualServer.app,
+      `{ collection(handle: "manual") { products(first: 3) {
+        nodes { handle }
+        pageInfo { endCursor }
+      } } }`,
+    );
+    expect(manualPage1.json.errors).toBeUndefined();
+    expect(manualPage1.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual([
+      "bravo-tee",
+      "charlie-tee",
+      "alpha-tee",
+    ]);
+    const manualCursor = manualPage1.json.data.collection.products.pageInfo.endCursor;
+    const manualStore = getShopifyStore(manualServer.store);
+    manualStore.products.delete(manualStore.products.findOneBy("handle", "charlie-tee")!.id);
+    const manualPage2 = await gql(
+      manualServer.app,
+      `query ($after: String) { collection(handle: "manual") { products(first: 3, after: $after) {
+        nodes { handle }
+      } } }`,
+      { variables: { after: manualCursor } },
+    );
+    expect(manualPage2.json.errors).toBeUndefined();
+    expect(manualPage2.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(["delta-tee"]);
+  });
+
+  it("resumes search pagination after the last item of a page sells out", async () => {
+    const server = setup({
+      products: [
+        { title: "Delta Tee", handle: "delta-tee", price: "20.00" },
+        { title: "Alpha Tee", handle: "alpha-tee", price: "30.00" },
+        { title: "Charlie Tee", handle: "charlie-tee", price: "40.00" },
+        { title: "Bravo Tee", handle: "bravo-tee", price: "10.00" },
+      ],
+    });
+    const ss = getShopifyStore(server.store);
+    const sellOut = (handle: string) => {
+      const product = ss.products.findOneBy("handle", handle)!;
+      for (const variant of ss.variants.findBy("product_id", product.id)) {
+        for (const level of ss.inventoryLevels.findBy("inventory_item_id", variant.inventory_item_id)) {
+          ss.inventoryLevels.update(level.id, { available: 0 });
+        }
+      }
+    };
+
+    const page1 = await gql(
+      server.app,
+      `{ search(query: "", first: 2, types: [PRODUCT], sortKey: PRICE) {
+        nodes { ... on Product { handle } }
+        pageInfo { endCursor }
+      } }`,
+    );
+    expect(page1.json.errors).toBeUndefined();
+    expect(page1.json.data.search.nodes.map((n: any) => n.handle)).toEqual(["bravo-tee", "delta-tee"]);
+    const cursor = page1.json.data.search.pageInfo.endCursor;
+
+    // Selling out the cursor product demotes it to the end, so page 2 must continue at the next price.
+    sellOut("delta-tee");
+    const page2 = await gql(
+      server.app,
+      `query ($after: String) { search(query: "", first: 2, types: [PRODUCT], sortKey: PRICE, after: $after) {
+        nodes { ... on Product { handle } }
+      } }`,
+      { variables: { after: cursor } },
+    );
+    expect(page2.json.errors).toBeUndefined();
+    expect(page2.json.data.search.nodes.map((n: any) => n.handle)).toEqual(["alpha-tee", "charlie-tee"]);
+
+    const page3 = await gql(
+      server.app,
+      `query ($after: String) { search(query: "", first: 2, types: [PRODUCT], sortKey: PRICE, after: $after) {
+        nodes { ... on Product { handle } }
+      } }`,
+      {
+        variables: {
+          after: (
+            await gql(
+              server.app,
+              `{ search(query: "", first: 3, types: [PRODUCT], sortKey: PRICE) { pageInfo { endCursor } } }`,
+            )
+          ).json.data.search.pageInfo.endCursor,
+        },
+      },
+    );
+    expect(page3.json.errors).toBeUndefined();
+    expect(page3.json.data.search.nodes.map((n: any) => n.handle)).toEqual(["delta-tee"]);
+  });
+
   it("rejects cart mutations that exceed 250 input lines without mutating the cart", async () => {
     const { app } = setup({
       products: [{ title: "Batch Tee", handle: "batch-tee", price: "10.00", inventory_quantity: 1000 }],
@@ -1924,5 +2403,283 @@ describe("review thread regressions", () => {
     );
     expect(updateAtCap.json.data.cartDiscountCodesUpdate.userErrors).toEqual([]);
     expect(updateAtCap.json.data.cartDiscountCodesUpdate.cart.discountCodes).toEqual([{ code: "SAVE10" }]);
+  });
+  it("paginates reversed search results across product and page ranks", async () => {
+    const { app } = setup({
+      products: [
+        { title: "Cheap Tee", handle: "cheap-tee", price: "10.00" },
+        { title: "Expensive Tee", handle: "expensive-tee", price: "30.00" },
+      ],
+      pages: [{ title: "Search Help", handle: "search-help", body: "sizing" }],
+    });
+
+    const first = await gql(
+      app,
+      `{ search(query: "", first: 2, types: [PRODUCT, PAGE], sortKey: PRICE, reverse: true) {
+        nodes { __typename ... on Product { handle } ... on Page { handle } }
+        pageInfo { endCursor hasNextPage }
+      } }`,
+    );
+    expect(first.json.errors).toBeUndefined();
+    expect(first.json.data.search.nodes.map((n: any) => `${n.__typename}:${n.handle}`)).toEqual([
+      "Product:expensive-tee",
+      "Product:cheap-tee",
+    ]);
+    expect(first.json.data.search.pageInfo.hasNextPage).toBe(true);
+
+    const second = await gql(
+      app,
+      `query ($after: String) {
+        search(query: "", first: 2, types: [PRODUCT, PAGE], sortKey: PRICE, reverse: true, after: $after) {
+          nodes { __typename ... on Product { handle } ... on Page { handle } }
+        }
+      }`,
+      { variables: { after: first.json.data.search.pageInfo.endCursor } },
+    );
+    expect(second.json.errors).toBeUndefined();
+    expect(second.json.data.search.nodes.map((n: any) => `${n.__typename}:${n.handle}`)).toEqual(["Page:search-help"]);
+  });
+
+  it("matches only the final term as a word prefix under prefix LAST", async () => {
+    const { app } = setup({
+      pages: [
+        { title: "Red Snowboard", handle: "red-snowboard", body: "a" },
+        { title: "Redwood Snowboard", handle: "redwood-snowboard", body: "b" },
+        { title: "Red Unsnowed", handle: "red-unsnowed", body: "c" },
+      ],
+    });
+
+    const handles = async (args: string) => {
+      const r = await gql(
+        app,
+        `{ search(query: "red snow", first: 10, types: [PAGE]${args}) { nodes { ... on Page { handle } } } }`,
+      );
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.search.nodes.map((n: any) => n.handle);
+    };
+
+    expect(await handles(", prefix: LAST")).toEqual(["red-snowboard"]);
+    // Earlier terms still need whole-word matches and NONE never matches partial words.
+    expect(await handles("")).toEqual([]);
+  });
+
+  it("keeps Product.variants in position order unless an explicit sort key is given", async () => {
+    const server = setup({
+      products: [
+        {
+          title: "Order Tee",
+          handle: "order-tee",
+          options: [{ name: "Size", values: ["S", "M"] }],
+          variants: [
+            { selected_options: { Size: "S" }, price: "10.00" },
+            { selected_options: { Size: "M" }, price: "20.00" },
+          ],
+        },
+      ],
+    });
+    const ss = getShopifyStore(server.store);
+    const product = ss.products.findOneBy("handle", "order-tee")!;
+    const medium = ss.variants.findBy("product_id", product.id).find((variant) => variant.title === "M")!;
+    ss.variants.update(medium.id, { position: 0 });
+
+    const titles = async (args: string) => {
+      const r = await gql(
+        server.app,
+        `{ product(handle: "order-tee") { variants(first: 5${args}) { nodes { title } } } }`,
+      );
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.product.variants.nodes.map((n: any) => n.title);
+    };
+
+    expect(await titles("")).toEqual(["M", "S"]);
+    expect(await titles(", sortKey: ID")).toEqual(["S", "M"]);
+  });
+
+  it("round-trips invalid timestamp positions and rejects malformed cursors", async () => {
+    const { app } = setup({
+      pages: [
+        { title: "Bad One", handle: "bad-one", body: "a", updated_at: "not-a-date" },
+        { title: "Bad Two", handle: "bad-two", body: "b", updated_at: "" },
+        { title: "Good Page", handle: "good-page", body: "c", updated_at: "2025-01-01T00:00:00.000Z" },
+      ],
+    });
+
+    const first = await gql(
+      app,
+      `{ pages(first: 2, sortKey: UPDATED_AT) { nodes { handle } pageInfo { endCursor } } }`,
+    );
+    expect(first.json.errors).toBeUndefined();
+    expect(first.json.data.pages.nodes.map((n: any) => n.handle)).toEqual(["good-page", "bad-one"]);
+    const cursor = first.json.data.pages.pageInfo.endCursor as string;
+    const payload = JSON.parse(Buffer.from(cursor, "base64").toString("utf8"));
+    expect(JSON.stringify(payload.o)).not.toContain("null");
+
+    const second = await gql(
+      app,
+      `query ($after: String) { pages(first: 2, sortKey: UPDATED_AT, after: $after) { nodes { handle } } }`,
+      { variables: { after: cursor } },
+    );
+    expect(second.json.errors).toBeUndefined();
+    expect(second.json.data.pages.nodes.map((n: any) => n.handle)).toEqual(["bad-two"]);
+
+    for (const invalid of ["garbage", "a".repeat(5000)]) {
+      const r = await gql(app, `query ($after: String) { pages(first: 1, after: $after) { nodes { handle } } }`, {
+        variables: { after: invalid },
+      });
+      expect(r.json.errors[0].message).toBe("Invalid cursor");
+      expect(r.json.errors[0].message).not.toContain(invalid.slice(0, 8));
+    }
+  });
+  it("passes direction into Blog.articles cursors", async () => {
+    const { app } = setup({
+      blogs: [
+        {
+          title: "Solo Blog",
+          handle: "solo-blog",
+          articles: [
+            { title: "First Post", handle: "first-post" },
+            { title: "Second Post", handle: "second-post" },
+          ],
+        },
+      ],
+    });
+
+    const ascending = await gql(
+      app,
+      `{ blog(handle: "solo-blog") { articles(first: 1) { nodes { handle } pageInfo { endCursor } } } }`,
+    );
+    expect(ascending.json.errors).toBeUndefined();
+    expect(ascending.json.data.blog.articles.nodes.map((n: any) => n.handle)).toEqual(["first-post"]);
+    const cursor = ascending.json.data.blog.articles.pageInfo.endCursor;
+
+    // A singleton reversed page still resolves without endpoint inference.
+    const reversed = await gql(
+      app,
+      `{ blog(handle: "solo-blog") { articles(first: 1, reverse: true) { nodes { handle } } } }`,
+    );
+    expect(reversed.json.errors).toBeUndefined();
+    expect(reversed.json.data.blog.articles.nodes.map((n: any) => n.handle)).toEqual(["second-post"]);
+
+    const mismatched = await gql(
+      app,
+      `query ($after: String) {
+        blog(handle: "solo-blog") { articles(first: 1, reverse: true, after: $after) { nodes { handle } } }
+      }`,
+      { variables: { after: cursor } },
+    );
+    expect(mismatched.json.errors[0].message).toBe("Invalid cursor");
+  });
+
+  it("rejects search cursors minted for the opposite direction", async () => {
+    const { app } = setup({
+      products: [
+        { title: "Cheap Tee", handle: "cheap-tee", price: "10.00" },
+        { title: "Expensive Tee", handle: "expensive-tee", price: "30.00" },
+      ],
+    });
+
+    const ascending = await gql(
+      app,
+      `{ search(query: "", first: 1, types: [PRODUCT], sortKey: PRICE) {
+        nodes { ... on Product { handle } }
+        pageInfo { endCursor }
+      } }`,
+    );
+    expect(ascending.json.errors).toBeUndefined();
+    expect(ascending.json.data.search.nodes.map((n: any) => n.handle)).toEqual(["cheap-tee"]);
+    const cursor = ascending.json.data.search.pageInfo.endCursor;
+
+    const nextAscending = await gql(
+      app,
+      `query ($after: String) {
+        search(query: "", first: 5, types: [PRODUCT], sortKey: PRICE, after: $after) {
+          nodes { ... on Product { handle } }
+        }
+      }`,
+      { variables: { after: cursor } },
+    );
+    expect(nextAscending.json.errors).toBeUndefined();
+    expect(nextAscending.json.data.search.nodes.map((n: any) => n.handle)).toEqual(["expensive-tee"]);
+
+    const wrongDirection = await gql(
+      app,
+      `query ($after: String) {
+        search(query: "", first: 5, types: [PRODUCT], sortKey: PRICE, reverse: true, after: $after) {
+          nodes { ... on Product { handle } }
+        }
+      }`,
+      { variables: { after: cursor } },
+    );
+    expect(wrongDirection.json.errors[0].message).toBe("Invalid cursor");
+  });
+
+  it("prefixes only the final term node in compound queries", async () => {
+    const { app } = setup({
+      pages: [
+        { title: "Red Snowboard", handle: "red-snowboard", body: "a" },
+        { title: "Redwood Sled", handle: "redwood-sled", body: "b" },
+        { title: "Snow Redwood", handle: "snow-redwood", body: "c" },
+      ],
+    });
+
+    const handles = async (query: string) => {
+      const r = await gql(
+        app,
+        `query ($q: String!) {
+          search(query: $q, first: 10, types: [PAGE], prefix: LAST) { nodes { ... on Page { handle } } }
+        }`,
+        { variables: { q: query } },
+      );
+      expect(r.json.errors).toBeUndefined();
+      return r.json.data.search.nodes.map((n: any) => n.handle);
+    };
+
+    // The leading `red` of the first OR branch stays whole-word, so `Redwood Sled` is excluded,
+    // while the trailing `red` in the second branch still matches `Redwood` as a word prefix.
+    expect(await handles("red OR (snow AND red)")).toEqual(["red-snowboard", "snow-redwood"]);
+    expect(await handles("red snow")).toEqual(["red-snowboard"]);
+  });
+
+  it("keeps rule-based collections in rule order even when handles are seeded", async () => {
+    const server = setup({
+      products: [
+        { title: "Delta Tee", handle: "delta-tee", price: "10.00", tags: ["sale"] },
+        { title: "Alpha Tee", handle: "alpha-tee", price: "10.00", tags: ["sale"] },
+        { title: "Charlie Tee", handle: "charlie-tee", price: "10.00", tags: ["sale"] },
+      ],
+      collections: [
+        {
+          title: "Rule Set",
+          handle: "rule-set",
+          rules: [{ column: "TAG", relation: "EQUALS", condition: "sale" }],
+          product_handles: ["charlie-tee", "alpha-tee", "delta-tee"],
+        },
+      ],
+    });
+    const { app } = server;
+
+    const page1 = await gql(
+      app,
+      `{ collection(handle: "rule-set") { products(first: 2) {
+        nodes { handle }
+        pageInfo { endCursor }
+      } } }`,
+    );
+    expect(page1.json.errors).toBeUndefined();
+    // Rule-based order is product id order, not the seeded join order.
+    expect(page1.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(["delta-tee", "alpha-tee"]);
+    const cursor = page1.json.data.collection.products.pageInfo.endCursor;
+
+    const ss = getShopifyStore(server.store);
+    ss.products.delete(ss.products.findOneBy("handle", "alpha-tee")!.id);
+    const page2 = await gql(
+      app,
+      `query ($after: String) { collection(handle: "rule-set") { products(first: 2, after: $after) {
+        nodes { handle }
+      } } }`,
+      { variables: { after: cursor } },
+    );
+    expect(page2.json.errors).toBeUndefined();
+    expect(page2.json.data.collection.products.nodes.map((n: any) => n.handle)).toEqual(["charlie-tee"]);
   });
 });

@@ -14,7 +14,7 @@ import {
 import { getStorefrontMetafield } from "../../domain/content.js";
 import { formatGid } from "../../domain/ids.js";
 import { moneyV2 } from "../../domain/money.js";
-import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
+import { compareTextOrderTuples, paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
 import { getShop, resolveVariantPricingSet } from "../../domain/shop.js";
 import type { SelectedOptionInput } from "../../domain/variant-matrix.js";
 import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
@@ -144,21 +144,41 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
     ) => {
       const shop = getShop(ctx.store);
       const variants = [...getProductVariants(ctx.store, node.entity.id)];
-      if (args.sortKey === "PRICE") {
-        const { prices } = resolveVariantPricingSet(variants, ctx.locale, shop.currency);
-        variants.sort((a, b) => prices.get(a.id)!.priceMinor - prices.get(b.id)!.priceMinor || a.id - b.id);
-      } else if (args.sortKey === "TITLE") {
+      const variantSortKey =
+        args.sortKey === "PRICE" || args.sortKey === "TITLE" || args.sortKey === "SKU" || args.sortKey === "ID"
+          ? args.sortKey
+          : "POSITION";
+      let prices: Map<number, { priceMinor: number }> | null = null;
+      if (variantSortKey === "PRICE") {
+        prices = resolveVariantPricingSet(variants, ctx.locale, shop.currency).prices;
+        variants.sort((a, b) => prices!.get(a.id)!.priceMinor - prices!.get(b.id)!.priceMinor || a.id - b.id);
+      } else if (variantSortKey === "TITLE") {
         variants.sort((a, b) => a.title.localeCompare(b.title) || a.id - b.id);
-      } else if (args.sortKey === "SKU") {
+      } else if (variantSortKey === "SKU") {
         variants.sort((a, b) => (a.sku ?? "").localeCompare(b.sku ?? "") || a.id - b.id);
-      } else if (args.sortKey === "ID") {
+      } else if (variantSortKey === "ID") {
         variants.sort((a, b) => a.id - b.id);
+      } else {
+        variants.sort((a, b) => a.position - b.position || a.id - b.id);
       }
       if (args.reverse) variants.reverse();
       return paginateKeyset(
         variants.map((v) => tagVariant(v)),
         args,
         (v) => String(v.entity.id),
+        {
+          order: {
+            valuesOf: (v) => {
+              if (variantSortKey === "PRICE") return [prices?.get(v.entity.id)?.priceMinor ?? 0, v.entity.id];
+              if (variantSortKey === "TITLE") return [v.entity.title, v.entity.id];
+              if (variantSortKey === "SKU") return [v.entity.sku ?? "", v.entity.id];
+              if (variantSortKey === "POSITION") return [v.entity.position, v.entity.id];
+              return [v.entity.id, v.entity.id];
+            },
+            compareValues: compareTextOrderTuples,
+            direction: args.reverse ? "desc" : "asc",
+          },
+        },
       );
     },
     selectedOrFirstAvailableVariant: (

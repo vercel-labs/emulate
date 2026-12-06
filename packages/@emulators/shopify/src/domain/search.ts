@@ -1,6 +1,12 @@
 import type { Store } from "@emulators/core";
 import { getShopifyStore } from "../store/collections.js";
-import type { ShopifyArticle, ShopifyCollection, ShopifyPage, ShopifyProduct } from "../store/entities.js";
+import type {
+  ShopifyArticle,
+  ShopifyCollection,
+  ShopifyPage,
+  ShopifyProduct,
+  ShopifyVariant,
+} from "../store/entities.js";
 import {
   getCollectionsForProduct,
   getProductMatrix,
@@ -9,9 +15,11 @@ import {
   getVisibleStorefrontProducts,
   isProductAvailableForSale,
 } from "./catalog.js";
+import { compareTimestamps, nowMs, timestampSortKey } from "./clock.js";
 import { getStorefrontMetafield, getVisibleStorefrontArticles } from "./content.js";
 import { formatGid } from "./ids.js";
 import { currencyMinorDigits, parseDecimalToMinorUnits } from "./money.js";
+import { compareTextOrderTuples, type KeysetOrderValues, type OrderTuple } from "./pagination.js";
 import { getShop, resolveVariantPricingSet, type LocaleContext, type ResolvedVariantPrice } from "./shop.js";
 
 export interface ProductFilterInput {
@@ -44,7 +52,7 @@ export interface ComputedFilter {
   values: ComputedFilterValue[];
 }
 
-type QueryAst =
+export type QueryAst =
   | { kind: "term"; field: string | null; op: ":" | "<" | "<=" | ">" | ">="; value: string; prefix: boolean }
   | { kind: "not"; child: QueryAst }
   | { kind: "and"; left: QueryAst; right: QueryAst }
@@ -221,14 +229,29 @@ const PRODUCT_QUERY_FIELDS = new Set([
 
 const SEARCH_QUERY_FIELDS = new Set(["title", "vendor", "product_type", "tag", "sku"]);
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeText(value: string): string {
+  return value.normalize("NFC").toLowerCase();
+}
+
+/**
+ * Matches `needle` starting on a word boundary. With `prefix` the rest of the word may continue;
+ * without it the match must also end on a word boundary, so `snow` never matches `snowboarding`.
+ */
+function matchWord(haystack: string, needle: string, prefix: boolean): boolean {
+  const tail = prefix ? "" : "($|[^\\p{L}\\p{N}])";
+  const pattern = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(needle)}${tail}`, "iu");
+  return pattern.test(haystack);
+}
+
 function matchText(haystack: string, needle: string, prefix: boolean): boolean {
-  const h = haystack.toLowerCase();
-  const n = needle.toLowerCase();
+  const h = normalizeText(haystack);
+  const n = normalizeText(needle);
   if (!n) return true;
-  if (prefix) {
-    return h.split(/\s+/).some((word) => word.startsWith(n)) || h.includes(n);
-  }
-  return h.includes(n);
+  return matchWord(h, n, prefix);
 }
 
 function compareNumeric(actual: number, op: ":" | "<" | "<=" | ">" | ">=", target: number): boolean {
@@ -266,9 +289,17 @@ function compareQueryDate(
   op: ":" | "<" | "<=" | ">" | ">=",
   value: string,
   prefix: boolean,
+  now: number,
 ): boolean {
   const needle = value.trim();
   if (!needle) return true;
+
+  // `now` is a documented date value, so it resolves against the store clock instead of `Date.parse`.
+  if (needle.toLowerCase() === "now") {
+    const actual = Date.parse(actualIso);
+    if (Number.isNaN(actual) || !Number.isFinite(now)) return false;
+    return compareNumeric(actual, op, now);
+  }
 
   if (op === ":") {
     if (prefix || /^\d{4}(-\d{2}(-\d{2})?)?$/.test(needle)) {
@@ -299,30 +330,155 @@ function compareQueryDate(
   return compareNumeric(actual, op, target);
 }
 
+/** `searchableFields` defaults when predictive search omits the argument: title only. */
+const DEFAULT_COLLECTION_SEARCH_FIELDS = ["TITLE"];
+const DEFAULT_PAGE_SEARCH_FIELDS = ["TITLE"];
+const DEFAULT_ARTICLE_SEARCH_FIELDS = ["TITLE"];
+
+/**
+ * Products ignore `searchableFields` and always match every product field, including variant data.
+ * `HANDLE` is not a `SearchableField` value but stays searchable for product queries.
+ */
+const PRODUCT_FULL_SEARCH_FIELDS = [
+  "TITLE",
+  "BODY",
+  "TAG",
+  "VENDOR",
+  "PRODUCT_TYPE",
+  "VARIANTS_TITLE",
+  "VARIANTS_SKU",
+  "VARIANTS_BARCODE",
+  "HANDLE",
+];
+
+interface ParsedTextQuery {
+  ast: QueryAst | null;
+}
+
+function joinSearchFields(
+  sources: Readonly<Record<string, string | string[] | null | undefined>>,
+  fields: readonly string[],
+): string {
+  const parts: string[] = [];
+  for (const field of fields) {
+    const value = sources[field];
+    if (!value) continue;
+    parts.push(Array.isArray(value) ? value.join(" ") : value);
+  }
+  return parts.join(" ");
+}
+
+function variantSearchValues(variants: readonly ShopifyVariant[], pick: (variant: ShopifyVariant) => string | null) {
+  return variants.map((variant) => pick(variant) ?? "").join(" ");
+}
+
+function productSearchBlob(store: Store, product: ShopifyProduct, fields: readonly string[]): string {
+  const variants = fields.some((field) => field.startsWith("VARIANTS_")) ? getProductVariants(store, product.id) : [];
+  return joinSearchFields(
+    {
+      TITLE: product.title,
+      BODY: product.description,
+      VENDOR: product.vendor,
+      PRODUCT_TYPE: product.product_type,
+      TAG: product.tags,
+      HANDLE: product.handle,
+      VARIANTS_TITLE: variantSearchValues(variants, (variant) => variant.title),
+      VARIANTS_SKU: variantSearchValues(variants, (variant) => variant.sku),
+      VARIANTS_BARCODE: variantSearchValues(variants, (variant) => variant.barcode),
+    },
+    fields,
+  );
+}
+
+function collectionSearchBlob(collection: ShopifyCollection, fields: readonly string[]): string {
+  return joinSearchFields({ TITLE: collection.title, BODY: collection.description }, fields);
+}
+
+function pageSearchBlob(page: ShopifyPage, fields: readonly string[]): string {
+  return joinSearchFields({ TITLE: page.title, BODY: page.body }, fields);
+}
+
+function articleSearchBlob(article: ShopifyArticle, fields: readonly string[]): string {
+  return joinSearchFields(
+    { TITLE: article.title, BODY: article.content, AUTHOR: article.author_name, TAG: article.tags },
+    fields,
+  );
+}
+
+/** Marks the single final lexical term node as a word prefix, leaving earlier terms exact. */
+function markLastTermPrefix(ast: QueryAst): void {
+  switch (ast.kind) {
+    case "term":
+      ast.prefix = true;
+      return;
+    case "not":
+      markLastTermPrefix(ast.child);
+      return;
+    case "and":
+    case "or":
+      markLastTermPrefix(ast.right);
+      return;
+  }
+}
+
+function evalTextAst(text: string, ast: QueryAst): boolean {
+  switch (ast.kind) {
+    case "not":
+      return !evalTextAst(text, ast.child);
+    case "and":
+      return evalTextAst(text, ast.left) && evalTextAst(text, ast.right);
+    case "or":
+      return evalTextAst(text, ast.left) || evalTextAst(text, ast.right);
+    case "term":
+      return matchText(text, ast.value, ast.prefix);
+  }
+}
+
+const EMPTY_QUERY_FIELDS = new Set<string>();
+
+/** Parses a free-text query once per request; fields are handled by the caller's blob. */
+function parseTextQuery(query: string, prefixLastWord: boolean): ParsedTextQuery {
+  const ast = parseShopifyQuery(query, EMPTY_QUERY_FIELDS);
+  if (ast && prefixLastWord) markLastTermPrefix(ast);
+  return { ast };
+}
+
+/**
+ * Matches an assembled search blob against a pre-parsed query, so pages, articles, and collections
+ * reuse one AST and the same AND/OR/NOT grammar as products.
+ */
+function matchesTextQuery(text: string, parsed: ParsedTextQuery): boolean {
+  if (!parsed.ast) return true;
+  return evalTextAst(text, parsed.ast);
+}
+
 function evalProductAst(
   store: Store,
   product: ShopifyProduct,
   ast: QueryAst,
   locale: LocaleContext,
-  prefixLastWord: boolean,
+  now: number,
+  fullTextBlob: boolean,
 ): boolean {
   switch (ast.kind) {
     case "not":
-      return !evalProductAst(store, product, ast.child, locale, prefixLastWord);
+      return !evalProductAst(store, product, ast.child, locale, now, fullTextBlob);
     case "and":
       return (
-        evalProductAst(store, product, ast.left, locale, prefixLastWord) &&
-        evalProductAst(store, product, ast.right, locale, prefixLastWord)
+        evalProductAst(store, product, ast.left, locale, now, fullTextBlob) &&
+        evalProductAst(store, product, ast.right, locale, now, fullTextBlob)
       );
     case "or":
       return (
-        evalProductAst(store, product, ast.left, locale, prefixLastWord) ||
-        evalProductAst(store, product, ast.right, locale, prefixLastWord)
+        evalProductAst(store, product, ast.left, locale, now, fullTextBlob) ||
+        evalProductAst(store, product, ast.right, locale, now, fullTextBlob)
       );
     case "term": {
-      const prefix = ast.prefix || prefixLastWord;
+      const prefix = ast.prefix;
       if (ast.field === null) {
-        const blob = `${product.title} ${product.description} ${product.vendor} ${product.product_type} ${product.tags.join(" ")} ${product.handle}`;
+        const blob = fullTextBlob
+          ? productSearchBlob(store, product, PRODUCT_FULL_SEARCH_FIELDS)
+          : `${product.title} ${product.description} ${product.vendor} ${product.product_type} ${product.tags.join(" ")} ${product.handle}`;
         return matchText(blob, ast.value, prefix);
       }
       switch (ast.field) {
@@ -343,9 +499,9 @@ function evalProductAst(
             prefix ? t.toLowerCase().startsWith(ast.value.toLowerCase()) : t.toLowerCase() === ast.value.toLowerCase(),
           );
         case "created_at":
-          return compareQueryDate(product.created_at_override, ast.op, ast.value, prefix);
+          return compareQueryDate(product.created_at_override, ast.op, ast.value, prefix, now);
         case "updated_at":
-          return compareQueryDate(product.updated_at_override, ast.op, ast.value, prefix);
+          return compareQueryDate(product.updated_at_override, ast.op, ast.value, prefix, now);
         case "sku":
           return getProductVariants(store, product.id).some((v) =>
             v.sku ? matchText(v.sku, ast.value, prefix) : false,
@@ -374,18 +530,39 @@ function evalProductAst(
   }
 }
 
+export interface ProductQueryOptions {
+  /** `search` matches every product field, including variant data; `products` matches the legacy blob. */
+  mode?: "products" | "search";
+  prefixLastWord?: boolean;
+  /** Clock instant shared by every `created_at`/`updated_at` predicate in the request. */
+  now?: number;
+}
+
+/** Applies a pre-parsed product query so a request parses its query only once. */
+export function filterProductsByAst(
+  store: Store,
+  products: readonly ShopifyProduct[],
+  ast: QueryAst | null,
+  locale: LocaleContext,
+  options: ProductQueryOptions = {},
+): ShopifyProduct[] {
+  if (!ast) return [...products];
+  const now = options.now ?? nowMs(store);
+  if (options.prefixLastWord) markLastTermPrefix(ast);
+  const fullTextBlob = options.mode === "search";
+  return products.filter((product) => evalProductAst(store, product, ast, locale, now, fullTextBlob));
+}
+
 export function filterProductsByQuery(
   store: Store,
   products: readonly ShopifyProduct[],
   query: string | null | undefined,
   locale: LocaleContext,
-  options: { mode?: "products" | "search"; prefixLastWord?: boolean } = {},
+  options: ProductQueryOptions = {},
 ): ShopifyProduct[] {
   if (!query || !query.trim()) return [...products];
   const allowed = options.mode === "search" ? SEARCH_QUERY_FIELDS : PRODUCT_QUERY_FIELDS;
-  const ast = parseShopifyQuery(query, allowed);
-  if (!ast) return [...products];
-  return products.filter((p) => evalProductAst(store, p, ast, locale, Boolean(options.prefixLastWord)));
+  return filterProductsByAst(store, products, parseShopifyQuery(query, allowed), locale, options);
 }
 
 /**
@@ -761,10 +938,10 @@ export function sortProducts(
           break;
         case "CREATED":
         case "CREATED_AT":
-          cmp = a.created_at_override.localeCompare(b.created_at_override);
+          cmp = compareTimestamps(a.created_at_override, b.created_at_override);
           break;
         case "UPDATED_AT":
-          cmp = a.updated_at_override.localeCompare(b.updated_at_override);
+          cmp = compareTimestamps(a.updated_at_override, b.updated_at_override);
           break;
         case "BEST_SELLING":
           cmp = a.id - b.id;
@@ -780,6 +957,60 @@ export function sortProducts(
 
   if (reverse) list.reverse();
   return list;
+}
+
+/**
+ * Mirrors `sortProducts` as a keyset order so cursors carry each product's sort position. Manual and
+ * relevance sorts keep the caller's incoming order, which `manualOrder` can describe with indexes.
+ */
+export function productKeysetOrder(
+  store: Store,
+  products: readonly ShopifyProduct[],
+  sortKey: string | null | undefined,
+  locale: LocaleContext,
+  options: { manualOrder?: ReadonlyMap<number, number> } = {},
+): KeysetOrderValues<ShopifyProduct> {
+  const key = sortKey ?? "ID";
+  let minPriceMinor: Map<number, number> | null = null;
+  if (key === "PRICE") {
+    const { prices } = resolveProductsPricingSet(store, products, locale);
+    minPriceMinor = new Map();
+    for (const product of products) {
+      const variants = getProductVariants(store, product.id);
+      let min = Number.POSITIVE_INFINITY;
+      for (const variant of variants) {
+        min = Math.min(min, prices.get(variant.id)?.priceMinor ?? Number.POSITIVE_INFINITY);
+      }
+      minPriceMinor.set(product.id, Number.isFinite(min) ? min : 0);
+    }
+  }
+
+  const valuesOf = (product: ShopifyProduct): OrderTuple => {
+    switch (key) {
+      case "TITLE":
+        return [product.title, product.id];
+      case "VENDOR":
+        return [product.vendor, product.id];
+      case "PRODUCT_TYPE":
+        return [product.product_type, product.id];
+      case "PRICE":
+        return [minPriceMinor?.get(product.id) ?? 0, product.id];
+      case "CREATED":
+      case "CREATED_AT":
+        return [...timestampSortKey(product.created_at_override), product.id];
+      case "UPDATED_AT":
+        return [...timestampSortKey(product.updated_at_override), product.id];
+      case "BEST_SELLING":
+      case "MANUAL":
+      case "COLLECTION_DEFAULT":
+      case "RELEVANCE":
+      case "ID":
+      default:
+        return [options.manualOrder?.get(product.id) ?? product.id, product.id];
+    }
+  };
+
+  return { valuesOf, compareValues: compareTextOrderTuples };
 }
 
 export function getProductRecommendations(
@@ -860,6 +1091,9 @@ export function runSearch(
   const ss = getShopifyStore(store);
   const wantedTypes = new Set(args.types !== undefined && args.types !== null ? args.types : ["PRODUCT"]);
   const prefixLastWord = args.prefix === "LAST";
+  // One AST and one clock instant for the whole request, shared by every matched resource.
+  const parsedText = parseTextQuery(args.query, prefixLastWord);
+  const now = nowMs(store);
   const items: SearchItem[] = [];
   // Shopify's LAST default places unavailable products after every other matching result, so those
   // are held back and appended after pages and articles.
@@ -867,10 +1101,13 @@ export function runSearch(
   let facets: ComputedFilter[] = [];
 
   if (wantedTypes.has("PRODUCT")) {
-    let matched = filterProductsByQuery(store, getVisibleStorefrontProducts(store), args.query, locale, {
-      mode: "search",
-      prefixLastWord,
-    });
+    let matched = filterProductsByAst(
+      store,
+      getVisibleStorefrontProducts(store),
+      parseShopifyQuery(args.query, SEARCH_QUERY_FIELDS),
+      locale,
+      { mode: "search", prefixLastWord, now },
+    );
     const unavailableMode = args.unavailableProducts ?? "LAST";
     if (unavailableMode === "HIDE") {
       matched = matched.filter((p) => isProductAvailableForSale(store, p.id));
@@ -887,18 +1124,17 @@ export function runSearch(
     }
   }
 
-  const qLower = args.query.trim().toLowerCase();
   if (wantedTypes.has("PAGE")) {
     const pages = ss.pages
       .all()
-      .filter((p) => !qLower || `${p.title} ${p.body}`.toLowerCase().includes(qLower))
+      .filter((p) => matchesTextQuery(`${p.title} ${p.body}`, parsedText))
       .sort((a, b) => a.id - b.id);
     for (const p of pages) items.push({ kind: "Page", entity: p });
   }
 
   if (wantedTypes.has("ARTICLE")) {
     const articles = getVisibleStorefrontArticles(store)
-      .filter((a) => !qLower || `${a.title} ${a.content} ${a.tags.join(" ")}`.toLowerCase().includes(qLower))
+      .filter((a) => matchesTextQuery(`${a.title} ${a.content} ${a.tags.join(" ")}`, parsedText))
       .sort((a, b) => a.id - b.id);
     for (const a of articles) items.push({ kind: "Article", entity: a });
   }
@@ -908,12 +1144,65 @@ export function runSearch(
   return { items, productFilters: facets };
 }
 
+type PredictiveQuerySuggestion = { text: string; styledText: string };
+
+type PredictiveBucket = ShopifyProduct | ShopifyCollection | ShopifyPage | ShopifyArticle | PredictiveQuerySuggestion;
+
+/**
+ * Splits the predictive result budget across resource types. `EACH` gives every type its own
+ * `limit`; `ALL` shares a single budget, handing out one slot per type in turn so a small limit
+ * never returns several times the requested count.
+ */
+function allocatePredictiveResults(
+  buckets: readonly [
+    readonly ShopifyProduct[],
+    readonly ShopifyCollection[],
+    readonly ShopifyPage[],
+    readonly ShopifyArticle[],
+    readonly PredictiveQuerySuggestion[],
+  ],
+  limit: number,
+  scope: string | null | undefined,
+): [ShopifyProduct[], ShopifyCollection[], ShopifyPage[], ShopifyArticle[], PredictiveQuerySuggestion[]] {
+  if (scope === "EACH") {
+    return [
+      buckets[0].slice(0, limit),
+      buckets[1].slice(0, limit),
+      buckets[2].slice(0, limit),
+      buckets[3].slice(0, limit),
+      buckets[4].slice(0, limit),
+    ];
+  }
+  const allocated: Array<PredictiveBucket[]> = [[], [], [], [], []];
+  let remaining = limit;
+  for (let index = 0; remaining > 0; index++) {
+    let progressed = false;
+    for (let bucketIndex = 0; bucketIndex < buckets.length && remaining > 0; bucketIndex++) {
+      const bucket = buckets[bucketIndex] as readonly PredictiveBucket[];
+      if (index >= bucket.length) continue;
+      allocated[bucketIndex]!.push(bucket[index]!);
+      remaining--;
+      progressed = true;
+    }
+    if (!progressed) break;
+  }
+  return allocated as [
+    ShopifyProduct[],
+    ShopifyCollection[],
+    ShopifyPage[],
+    ShopifyArticle[],
+    PredictiveQuerySuggestion[],
+  ];
+}
+
 export function runPredictiveSearch(
   store: Store,
   args: {
     query: string;
     limit?: number | null;
+    limitScope?: string | null;
     types?: readonly string[] | null;
+    searchableFields?: readonly string[] | null;
     unavailableProducts?: string | null;
   },
   locale: LocaleContext,
@@ -932,50 +1221,63 @@ export function runPredictiveSearch(
       : ["PRODUCT", "COLLECTION", "PAGE", "ARTICLE", "QUERY"],
   );
   const qLower = args.query.trim().toLowerCase();
+  // One AST and one clock instant for the whole request.
+  const parsedText = parseTextQuery(args.query, true);
+  const now = nowMs(store);
+  // An explicit empty list behaves like an omitted one so predictive search never goes blank.
+  // Products ignore `searchableFields`; the other resources default to title-only matching.
+  const requestedFields = args.searchableFields && args.searchableFields.length > 0 ? args.searchableFields : null;
+  const collectionFields = requestedFields ?? DEFAULT_COLLECTION_SEARCH_FIELDS;
+  const pageFields = requestedFields ?? DEFAULT_PAGE_SEARCH_FIELDS;
+  const articleFields = requestedFields ?? DEFAULT_ARTICLE_SEARCH_FIELDS;
 
   const needProducts = types.has("PRODUCT") || (types.has("QUERY") && Boolean(qLower));
   const matchedProducts = needProducts
-    ? filterProductsByQuery(store, getVisibleStorefrontProducts(store), args.query, locale, {
-        mode: "search",
-        prefixLastWord: true,
-      })
+    ? filterProductsByAst(
+        store,
+        getVisibleStorefrontProducts(store),
+        parseShopifyQuery(args.query, SEARCH_QUERY_FIELDS),
+        locale,
+        { mode: "search", prefixLastWord: true, now },
+      )
     : [];
 
   // Match search() semantics, including the LAST default: omitting unavailableProducts demotes
   // sold-out products while HIDE drops them. Both run before the limit so the result set stays full.
   const productResults = applyUnavailableProductsMode(store, matchedProducts, args.unavailableProducts);
 
-  const products = types.has("PRODUCT") ? productResults.slice(0, limit) : [];
-
-  const collections = types.has("COLLECTION")
-    ? getVisibleStorefrontCollections(store)
-        .filter((c) => !qLower || `${c.title} ${c.description}`.toLowerCase().includes(qLower))
-        .slice(0, limit)
+  const collectionHits = types.has("COLLECTION")
+    ? getVisibleStorefrontCollections(store).filter((collection) =>
+        matchesTextQuery(collectionSearchBlob(collection, collectionFields), parsedText),
+      )
     : [];
 
-  const pages = types.has("PAGE")
-    ? ss.pages
-        .all()
-        .filter((p) => !qLower || `${p.title} ${p.body}`.toLowerCase().includes(qLower))
-        .slice(0, limit)
+  const pageHits = types.has("PAGE")
+    ? ss.pages.all().filter((page) => matchesTextQuery(pageSearchBlob(page, pageFields), parsedText))
     : [];
 
-  const articles = types.has("ARTICLE")
-    ? getVisibleStorefrontArticles(store)
-        .filter((a) => !qLower || `${a.title} ${a.content}`.toLowerCase().includes(qLower))
-        .slice(0, limit)
+  const articleHits = types.has("ARTICLE")
+    ? getVisibleStorefrontArticles(store).filter((article) =>
+        matchesTextQuery(articleSearchBlob(article, articleFields), parsedText),
+      )
     : [];
 
   // `unavailableProducts` controls product results only, so query suggestions keep using the full
-  // match set and are not reordered or dropped based on inventory. They are still capped by `limit`
-  // (and by the four-suggestion ceiling) so a small limit is honored for every predictive type.
-  const queries =
+  // match set and are not reordered or dropped based on inventory. The four-suggestion ceiling is
+  // applied before allocation so `limitScope` also covers them.
+  const queryHits =
     types.has("QUERY") && qLower
-      ? matchedProducts.slice(0, Math.min(limit, 4)).map((p) => ({
+      ? matchedProducts.slice(0, 4).map((p) => ({
           text: p.title.toLowerCase(),
           styledText: p.title.toLowerCase(),
         }))
       : [];
+
+  const [products, collections, pages, articles, queries] = allocatePredictiveResults(
+    [types.has("PRODUCT") ? productResults : [], collectionHits, pageHits, articleHits, queryHits],
+    limit,
+    args.limitScope ?? "ALL",
+  );
 
   return { products, collections, pages, articles, queries };
 }

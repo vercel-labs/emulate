@@ -21,7 +21,7 @@ import type {
   ShopifyShop,
 } from "../../store/entities.js";
 import { tagArticle, tagBlog, tagMenuItem, tagMetafield, type StorefrontContext } from "../context.js";
-import { mediaToImageRecord, resolveStoreUrl } from "./shared.js";
+import { articleKeysetOrder, mediaToImageRecord, resolveStoreUrl, sortArticles } from "./shared.js";
 
 function formatPolicy(policy: ShopifyPolicyRecord | undefined, baseUrl: string) {
   if (!policy) return null;
@@ -245,15 +245,16 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       args: ConnectionArgs & { reverse?: boolean | null; sortKey?: string | null },
       ctx,
     ) => {
-      const articles = [...getVisibleStorefrontArticles(ctx.store, node.entity.id)];
-      articles.sort((a, b) => {
-        if (args.sortKey === "PUBLISHED_AT") return a.published_at.localeCompare(b.published_at) || a.id - b.id;
-        if (args.sortKey === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;
-        if (args.sortKey === "UPDATED_AT") return a.updated_at.localeCompare(b.updated_at) || a.id - b.id;
-        return a.id - b.id;
-      });
+      const articles = sortArticles(getVisibleStorefrontArticles(ctx.store, node.entity.id), args.sortKey);
       if (args.reverse) articles.reverse();
-      return paginateKeyset(articles.map(tagArticle), args, (a) => String(a.entity.id));
+      const order = articleKeysetOrder(args.sortKey);
+      return paginateKeyset(articles.map(tagArticle), args, (a) => String(a.entity.id), {
+        order: {
+          valuesOf: (a) => order.valuesOf(a.entity),
+          compareValues: order.compareValues,
+          direction: args.reverse ? "desc" : "asc",
+        },
+      });
     },
     metafield: (node: { entity: ShopifyBlog }, args: { namespace?: string | null; key: string }, ctx) => {
       const mf = getStorefrontMetafield(ctx.store, formatGid("Blog", node.entity.id), "BLOG", args.namespace, args.key);

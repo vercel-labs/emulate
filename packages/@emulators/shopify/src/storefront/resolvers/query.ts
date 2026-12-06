@@ -5,19 +5,28 @@ import {
   getVisibleStorefrontCollections,
   getVisibleStorefrontProducts,
   isCollectionVisibleOnStorefront,
+  isProductAvailableForSale,
   isProductVisibleOnStorefront,
 } from "../../domain/catalog.js";
+import { compareTimestamps, timestampSortKey } from "../../domain/clock.js";
 import {
   getStorefrontMetaobjects,
   getVisibleStorefrontArticles,
   isArticleVisibleOnStorefront,
 } from "../../domain/content.js";
 import { parseGid } from "../../domain/ids.js";
-import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
+import {
+  compareTextOrderTuples,
+  paginateKeyset,
+  type ConnectionArgs,
+  type KeysetOrderValues,
+  type OrderTuple,
+} from "../../domain/pagination.js";
 import {
   computeProductFacets,
   filterProductsByQuery,
   getProductRecommendations,
+  productKeysetOrder,
   runPredictiveSearch,
   runSearch,
   sortProducts,
@@ -42,13 +51,27 @@ import {
   tagVariant,
   type StorefrontContext,
 } from "../context.js";
-import { formatFilter, metafieldFilterAccess } from "./shared.js";
+import { articleKeysetOrder, formatFilter, metafieldFilterAccess, sortArticles } from "./shared.js";
 
 type MediaOwnerType = "Product" | "Article" | "Collection";
 
 interface MediaOwner {
   type: MediaOwnerType;
   id: number;
+}
+
+/**
+ * Builds a keyset order for connections whose sort key is a field rather than the node id, so a
+ * cursor keeps pointing at the same sort position when its item leaves the result set.
+ */
+function fieldKeysetOrder<T>(
+  valuesOf: (item: T) => readonly (string | number)[],
+  idOf: (item: T) => number,
+): KeysetOrderValues<T> {
+  return {
+    valuesOf: (item) => [...valuesOf(item), idOf(item)],
+    compareValues: compareTextOrderTuples,
+  };
 }
 
 // Owner lookups are shared across every media id in a request, so a 250-id `nodes` call pays a
@@ -300,7 +323,14 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       const queried = filterProductsByQuery(ctx.store, visible, args.query, ctx.locale, { mode: "products" });
       const facets = computeProductFacets(ctx.store, queried, ctx.locale);
       const sorted = sortProducts(ctx.store, queried, args.sortKey, args.reverse, ctx.locale);
-      const connection = paginateKeyset(sorted.map(tagProduct), args, (p) => String(p.entity.id));
+      const order = productKeysetOrder(ctx.store, sorted, args.sortKey, ctx.locale);
+      const connection = paginateKeyset(sorted.map(tagProduct), args, (p) => String(p.entity.id), {
+        order: {
+          valuesOf: (p) => order.valuesOf(p.entity),
+          compareValues: order.compareValues,
+          direction: args.reverse ? "desc" : "asc",
+        },
+      });
       return {
         ...connection,
         filters: facets.map((f) => formatFilter(ctx, f)),
@@ -330,7 +360,9 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       const tags = Array.from(new Set(getVisibleStorefrontProducts(ctx.store).flatMap((p) => p.tags))).sort((a, b) =>
         a.localeCompare(b),
       );
-      return paginateKeyset(tags, { first: args.first }, (tag) => tag);
+      return paginateKeyset(tags, { first: args.first }, (tag) => tag, {
+        order: { valuesOf: (tag) => [tag], compareValues: compareTextOrderTuples, direction: "asc" },
+      });
     },
 
     productTypes: (_src, args: { first: number }, ctx) => {
@@ -341,7 +373,9 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
             .filter(Boolean),
         ),
       ).sort((a, b) => a.localeCompare(b));
-      return paginateKeyset(types, { first: args.first }, (t) => t);
+      return paginateKeyset(types, { first: args.first }, (t) => t, {
+        order: { valuesOf: (type) => [type], compareValues: compareTextOrderTuples, direction: "asc" },
+      });
     },
 
     collection: (_src, args: { handle?: string | null; id?: string | null }, ctx) => {
@@ -389,15 +423,30 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
             c.description.toLowerCase().includes(q),
         );
       }
+      const sortKey = args.sortKey === "TITLE" || args.sortKey === "UPDATED_AT" ? args.sortKey : "ID";
       cols.sort((a, b) => {
-        if (args.sortKey === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;
-        if (args.sortKey === "UPDATED_AT")
-          return a.updated_at_override.localeCompare(b.updated_at_override) || a.id - b.id;
+        if (sortKey === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;
+        if (sortKey === "UPDATED_AT")
+          return compareTimestamps(a.updated_at_override, b.updated_at_override) || a.id - b.id;
         return a.id - b.id;
       });
       if (args.reverse) cols.reverse();
+      const order = fieldKeysetOrder(
+        (c: (typeof cols)[number]) => {
+          if (sortKey === "TITLE") return [c.title];
+          if (sortKey === "UPDATED_AT") return timestampSortKey(c.updated_at_override);
+          return [c.id];
+        },
+        (c) => c.id,
+      );
       return {
-        ...paginateKeyset(cols.map(tagCollection), args, (c) => String(c.entity.id)),
+        ...paginateKeyset(cols.map(tagCollection), args, (c) => String(c.entity.id), {
+          order: {
+            valuesOf: (c) => order.valuesOf(c.entity),
+            compareValues: order.compareValues,
+            direction: args.reverse ? "desc" : "asc",
+          },
+        }),
         totalCount: cols.length,
       };
     },
@@ -445,14 +494,29 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
         const q = args.query.trim().toLowerCase();
         pages = pages.filter((p) => p.title.toLowerCase().includes(q) || p.handle.toLowerCase().includes(q));
       }
+      const sortKey = args.sortKey === "TITLE" || args.sortKey === "UPDATED_AT" ? args.sortKey : "ID";
       pages.sort((a, b) => {
-        if (args.sortKey === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;
-        if (args.sortKey === "UPDATED_AT")
-          return a.updated_at_override.localeCompare(b.updated_at_override) || a.id - b.id;
+        if (sortKey === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;
+        if (sortKey === "UPDATED_AT")
+          return compareTimestamps(a.updated_at_override, b.updated_at_override) || a.id - b.id;
         return a.id - b.id;
       });
       if (args.reverse) pages.reverse();
-      return paginateKeyset(pages.map(tagPage), args, (p) => String(p.entity.id));
+      const order = fieldKeysetOrder(
+        (p: (typeof pages)[number]) => {
+          if (sortKey === "TITLE") return [p.title];
+          if (sortKey === "UPDATED_AT") return timestampSortKey(p.updated_at_override);
+          return [p.id];
+        },
+        (p) => p.id,
+      );
+      return paginateKeyset(pages.map(tagPage), args, (p) => String(p.entity.id), {
+        order: {
+          valuesOf: (p) => order.valuesOf(p.entity),
+          compareValues: order.compareValues,
+          direction: args.reverse ? "desc" : "asc",
+        },
+      });
     },
 
     blog: (_src, args: { handle?: string | null; id?: string | null }, ctx) => {
@@ -486,7 +550,17 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       }
       blogs.sort((a, b) => (args.sortKey === "TITLE" ? a.title.localeCompare(b.title) : a.id - b.id));
       if (args.reverse) blogs.reverse();
-      return paginateKeyset(blogs.map(tagBlog), args, (b) => String(b.entity.id));
+      const order = fieldKeysetOrder(
+        (b: (typeof blogs)[number]) => (args.sortKey === "TITLE" ? [b.title] : [b.id]),
+        (b) => b.id,
+      );
+      return paginateKeyset(blogs.map(tagBlog), args, (b) => String(b.entity.id), {
+        order: {
+          valuesOf: (b) => order.valuesOf(b.entity),
+          compareValues: order.compareValues,
+          direction: args.reverse ? "desc" : "asc",
+        },
+      });
     },
 
     article: (_src, args: { id: string }, ctx) => {
@@ -506,14 +580,16 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
         const q = args.query.trim().toLowerCase();
         articles = articles.filter((a) => a.title.toLowerCase().includes(q) || a.content.toLowerCase().includes(q));
       }
-      articles.sort((a, b) => {
-        if (args.sortKey === "PUBLISHED_AT") return a.published_at.localeCompare(b.published_at) || a.id - b.id;
-        if (args.sortKey === "UPDATED_AT") return a.updated_at.localeCompare(b.updated_at) || a.id - b.id;
-        if (args.sortKey === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;
-        return a.id - b.id;
-      });
+      articles = sortArticles(articles, args.sortKey);
       if (args.reverse) articles.reverse();
-      return paginateKeyset(articles.map(tagArticle), args, (a) => String(a.entity.id));
+      const order = articleKeysetOrder(args.sortKey);
+      return paginateKeyset(articles.map(tagArticle), args, (a) => String(a.entity.id), {
+        order: {
+          valuesOf: (a) => order.valuesOf(a.entity),
+          compareValues: order.compareValues,
+          direction: args.reverse ? "desc" : "asc",
+        },
+      });
     },
 
     sitemap: (_src, args: { type: string }) => ({ type: args.type }),
@@ -544,11 +620,22 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const list = [...getStorefrontMetaobjects(ctx.store, args.type)];
-      if (args.sortKey === "updated_at") {
-        list.sort((a, b) => a.updated_at_override.localeCompare(b.updated_at_override) || a.id - b.id);
+      const byUpdatedAt = args.sortKey === "updated_at";
+      if (byUpdatedAt) {
+        list.sort((a, b) => compareTimestamps(a.updated_at_override, b.updated_at_override) || a.id - b.id);
       }
       if (args.reverse) list.reverse();
-      return paginateKeyset(list.map(tagMetaobject), args, (m) => String(m.entity.id));
+      const order = fieldKeysetOrder(
+        (m: (typeof list)[number]) => (byUpdatedAt ? timestampSortKey(m.updated_at_override) : [m.id]),
+        (m) => m.id,
+      );
+      return paginateKeyset(list.map(tagMetaobject), args, (m) => String(m.entity.id), {
+        order: {
+          valuesOf: (m) => order.valuesOf(m.entity),
+          compareValues: order.compareValues,
+          direction: args.reverse ? "desc" : "asc",
+        },
+      });
     },
 
     search: (
@@ -594,7 +681,43 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
         if (item.kind === "Page") return tagPage(item.entity);
         return tagArticle(item.entity);
       });
-      const connection = paginateKeyset(tagged, args, (item) => `${item.__kind}:${item.entity.id}`);
+      // Availability can change between pages, so cursors store a fixed-width position for each
+      // result: rank, kind, sort value, node id. Ranks always ascend (in-stock products, pages,
+      // articles, sold-out products) while product sort values and ids follow `reverse`. Pages and
+      // articles keep the id order in which they were emitted.
+      const unavailableMode = args.unavailableProducts ?? "LAST";
+      const reverse = Boolean(args.reverse);
+      const productEntities = items.flatMap((item) => (item.kind === "Product" ? [item.entity] : []));
+      const productOrder = productKeysetOrder(
+        ctx.store,
+        productEntities,
+        args.sortKey === "PRICE" ? "PRICE" : "ID",
+        ctx.locale,
+      );
+      const valuesOf = (item: (typeof tagged)[number]): OrderTuple => {
+        if (item.__kind === "Page") return [1, 0, 0, item.entity.id];
+        if (item.__kind === "Article") return [2, 0, 0, item.entity.id];
+        const rank = unavailableMode === "LAST" && !isProductAvailableForSale(ctx.store, item.entity.id) ? 3 : 0;
+        const [sortValue] = productOrder.valuesOf(item.entity);
+        return [rank, 1, Number(sortValue ?? item.entity.id), item.entity.id];
+      };
+      const compareValues = (a: OrderTuple, b: OrderTuple): number => {
+        const rank = Number(a[0]) - Number(b[0]);
+        if (rank !== 0) return rank;
+        const kind = Number(a[1]);
+        const kindDiff = kind - Number(b[1]);
+        if (kindDiff !== 0) return kindDiff;
+        const directional = kind === 1 && reverse ? -1 : 1;
+        const value = Number(a[2]) - Number(b[2]);
+        if (value !== 0) return directional * value;
+        return directional * (Number(a[3]) - Number(b[3]));
+      };
+      const ordered = [...tagged].sort((a, b) => compareValues(valuesOf(a), valuesOf(b)));
+      const connection = paginateKeyset(ordered, args, (item) => `${item.__kind}:${item.entity.id}`, {
+        // Bucket ranks ascend along the list; product values and ids already encode `reverse`, so
+        // the comparator is ascending while cursors are minted for the requested direction only.
+        order: { valuesOf, compareValues, direction: "asc", cursorDirection: reverse ? "desc" : "asc" },
+      });
       return {
         ...connection,
         totalCount: items.length,
@@ -607,7 +730,9 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       args: {
         query: string;
         limit?: number | null;
+        limitScope?: string | null;
         types?: string[] | null;
+        searchableFields?: string[] | null;
         unavailableProducts?: string | null;
       },
       ctx,

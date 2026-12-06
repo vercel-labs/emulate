@@ -18,6 +18,30 @@ export function isAtOrBeforeNow(store: Store, iso: string | null | undefined): b
   return Number.isFinite(ms) && Number.isFinite(now) && ms <= now;
 }
 
+/**
+ * Orders two RFC 3339 timestamps by instant rather than by text, so values written with different
+ * offsets sort correctly. Unparseable timestamps sort after every valid one.
+ */
+export function compareTimestamps(a: string | null | undefined, b: string | null | undefined): number {
+  const left = Date.parse(a ?? "");
+  const right = Date.parse(b ?? "");
+  const leftValid = Number.isFinite(left);
+  const rightValid = Number.isFinite(right);
+  if (!leftValid && !rightValid) return 0;
+  if (!leftValid) return 1;
+  if (!rightValid) return -1;
+  return left - right;
+}
+
+/**
+ * JSON-safe sort key for a timestamp: `[0, epochMs]` for a parseable value and `[1, 0]` for an
+ * invalid one, so invalid values sort last without leaking `Infinity` into cursors.
+ */
+export function timestampSortKey(iso: string | null | undefined): [number, number] {
+  const parsed = Date.parse(iso ?? "");
+  return Number.isFinite(parsed) ? [0, parsed] : [1, 0];
+}
+
 export function advanceClockMs(store: Store, deltaMs: number): number {
   const current = store.getData<number>(CLOCK_OFFSET_KEY) ?? 0;
   const next = current + deltaMs;

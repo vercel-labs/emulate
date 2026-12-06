@@ -1,8 +1,10 @@
 import { checkStorefrontFieldAccess } from "../../auth/storefront.js";
+import { compareTimestamps, timestampSortKey } from "../../domain/clock.js";
 import { formatGid } from "../../domain/ids.js";
+import { compareTextOrderTuples, type KeysetOrderValues, type OrderTuple } from "../../domain/pagination.js";
 import type { ComputedFilter, MetafieldFilterAccess } from "../../domain/search.js";
 import { getRuntimeSettings, getShopifyStore } from "../../store/collections.js";
-import type { ShopifyMedia, ShopifyMetafield } from "../../store/entities.js";
+import type { ShopifyArticle, ShopifyMedia, ShopifyMetafield } from "../../store/entities.js";
 import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import { tagMedia, type StorefrontContext } from "../context.js";
 
@@ -31,6 +33,46 @@ export function resolveAssetUrl(ctx: StorefrontContext, pathOrUrl: string): stri
   const base = (settings.imageBaseUrl ?? ctx.baseUrl).replace(/\/+$/, "");
   const cleanPath = pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`;
   return `${base}${cleanPath}`;
+}
+
+export type ArticleSortKey = "PUBLISHED_AT" | "UPDATED_AT" | "TITLE" | "ID";
+
+export function articleSortKeyOf(sortKey: string | null | undefined): ArticleSortKey {
+  if (sortKey === "PUBLISHED_AT" || sortKey === "UPDATED_AT" || sortKey === "TITLE") return sortKey;
+  return "ID";
+}
+
+/** JSON-safe timestamp position: `[0, epochMs, id]` for valid values, `[1, 0, id]` for invalid ones. */
+export function timestampOrderTuple(iso: string | null | undefined, id: number): OrderTuple {
+  return [...timestampSortKey(iso), id];
+}
+
+export function sortArticles(
+  articles: readonly ShopifyArticle[],
+  sortKey: string | null | undefined,
+): ShopifyArticle[] {
+  const key = articleSortKeyOf(sortKey);
+  const list = [...articles];
+  list.sort((a, b) => {
+    if (key === "PUBLISHED_AT") return compareTimestamps(a.published_at, b.published_at) || a.id - b.id;
+    if (key === "UPDATED_AT") return compareTimestamps(a.updated_at, b.updated_at) || a.id - b.id;
+    if (key === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;
+    return a.id - b.id;
+  });
+  return list;
+}
+
+export function articleKeysetOrder(sortKey: string | null | undefined): KeysetOrderValues<ShopifyArticle> {
+  const key = articleSortKeyOf(sortKey);
+  return {
+    valuesOf: (article): OrderTuple => {
+      if (key === "PUBLISHED_AT") return timestampOrderTuple(article.published_at, article.id);
+      if (key === "UPDATED_AT") return timestampOrderTuple(article.updated_at, article.id);
+      if (key === "TITLE") return [article.title, article.id];
+      return [article.id, article.id];
+    },
+    compareValues: compareTextOrderTuples,
+  };
 }
 
 export interface ImageRecord {
