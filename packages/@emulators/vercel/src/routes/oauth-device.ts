@@ -49,6 +49,25 @@ function expired(grant: DeviceGrant): boolean {
   return Date.now() - grant.createdAt > DEVICE_TTL_MS;
 }
 
+function normalizeUserCode(code: string): string {
+  return code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+function findGrantByUserCode(grants: Map<string, DeviceGrant>, userCode: string): DeviceGrant | undefined {
+  const normalized = normalizeUserCode(userCode);
+  if (!normalized) return undefined;
+  for (const grant of grants.values()) {
+    if (normalizeUserCode(grant.userCode) === normalized) return grant;
+  }
+  return undefined;
+}
+
+function pruneExpiredGrants(grants: Map<string, DeviceGrant>): void {
+  for (const [deviceCode, grant] of grants) {
+    if (expired(grant)) grants.delete(deviceCode);
+  }
+}
+
 async function readBody(c: Context): Promise<Record<string, unknown>> {
   const contentType = c.req.header("Content-Type") ?? "";
   if (contentType.includes("application/json")) {
@@ -87,6 +106,9 @@ export function deviceRoutes({ app, store, baseUrl }: RouteContext): void {
     const clientId = typeof body.client_id === "string" ? body.client_id : "";
     const scope = typeof body.scope === "string" && body.scope ? body.scope : "openid";
 
+    if (!clientId) {
+      return c.json({ error: "invalid_request", error_description: "The client_id parameter is required." }, 400);
+    }
     if (vs.integrations.all().length > 0) {
       const integration = vs.integrations.findOneBy("client_id", clientId);
       if (!integration)
@@ -94,6 +116,7 @@ export function deviceRoutes({ app, store, baseUrl }: RouteContext): void {
     }
 
     const grants = getGrantMap(store);
+    pruneExpiredGrants(grants);
     const deviceCode = randomBytes(32).toString("base64url");
     const userCode = uniqueUserCode(grants);
     grants.set(deviceCode, {
@@ -107,6 +130,7 @@ export function deviceRoutes({ app, store, baseUrl }: RouteContext): void {
       lastPolledAt: 0,
     });
 
+    c.header("Cache-Control", "no-store");
     return c.json({
       device_code: deviceCode,
       user_code: userCode,
@@ -144,7 +168,9 @@ export function deviceRoutes({ app, store, baseUrl }: RouteContext): void {
       return c.html(renderCardPage("Connect a device", "Enter the code shown on your device.", body, SERVICE_LABEL));
     }
 
-    const grant = [...getGrantMap(store).values()].find((candidate) => candidate.userCode === userCode);
+    const grants = getGrantMap(store);
+    pruneExpiredGrants(grants);
+    const grant = findGrantByUserCode(grants, userCode);
     if (!grant) {
       return c.html(
         renderCardPage(
@@ -156,8 +182,9 @@ export function deviceRoutes({ app, store, baseUrl }: RouteContext): void {
         400,
       );
     }
-    const subtitle = `Approve sign-in for the device showing <strong>${escapeHtml(userCode)}</strong>.`;
-    const body = users.length === 0 ? '<p class="empty">No users in the emulator store.</p>' : buttons(userCode);
+    const canonicalCode = grant.userCode;
+    const subtitle = `Approve sign-in for the device showing <strong>${escapeHtml(canonicalCode)}</strong>.`;
+    const body = users.length === 0 ? '<p class="empty">No users in the emulator store.</p>' : buttons(canonicalCode);
     return c.html(renderCardPage("Connect a device", subtitle, body, SERVICE_LABEL));
   });
 
@@ -166,8 +193,10 @@ export function deviceRoutes({ app, store, baseUrl }: RouteContext): void {
     const userCode = bodyStr(body.user_code);
     const username = bodyStr(body.username);
     const decision = bodyStr(body.decision);
-    const grant = [...getGrantMap(store).values()].find((candidate) => candidate.userCode === userCode);
-    if (!grant || expired(grant)) {
+    const grants = getGrantMap(store);
+    pruneExpiredGrants(grants);
+    const grant = findGrantByUserCode(grants, userCode);
+    if (!grant) {
       return c.html(
         renderCardPage(
           "Code not found",
@@ -175,6 +204,12 @@ export function deviceRoutes({ app, store, baseUrl }: RouteContext): void {
           "",
           SERVICE_LABEL,
         ),
+        400,
+      );
+    }
+    if (grant.status !== "pending") {
+      return c.html(
+        renderCardPage("Code already used", "This code has already been approved or denied.", "", SERVICE_LABEL),
         400,
       );
     }
@@ -207,6 +242,7 @@ export function exchangeDeviceGrant(
   tokenMap: TokenMap | undefined,
   body: Record<string, unknown>,
 ): Response {
+  c.header("Cache-Control", "no-store");
   const vs = getVercelStore(store);
   const deviceCode = typeof body.device_code === "string" ? body.device_code : "";
   const grants = getGrantMap(store);
@@ -216,7 +252,7 @@ export function exchangeDeviceGrant(
 
   if (!grant) return fail("invalid_grant", "The device code is invalid or expired.");
   const clientId = typeof body.client_id === "string" ? body.client_id : "";
-  if (grant.clientId && clientId !== grant.clientId)
+  if (!clientId || clientId !== grant.clientId)
     return fail("invalid_grant", "The device code was issued to another client.");
   if (expired(grant)) {
     grants.delete(deviceCode);
@@ -229,7 +265,7 @@ export function exchangeDeviceGrant(
   if (grant.status === "pending") {
     const now = Date.now();
     if (grant.lastPolledAt !== 0 && now - grant.lastPolledAt < grant.interval * 1000)
-      return fail("slow_down", "The client is polling too quickly.", 429);
+      return fail("slow_down", "The client is polling too quickly.");
     grant.lastPolledAt = now;
     return fail("authorization_pending", "The authorization request is still pending.");
   }

@@ -157,6 +157,7 @@ export function oauthRoutes(context: RouteContext): void {
   // ---------- Token exchange ----------
 
   app.post("/login/oauth/token", async (c) => {
+    c.header("Cache-Control", "no-store");
     const contentType = c.req.header("Content-Type") ?? "";
     const pendingCodes = getPendingCodes(store);
     debug("vercel.oauth", `[Vercel token] Content-Type: ${contentType}`);
@@ -167,7 +168,6 @@ export function oauthRoutes(context: RouteContext): void {
     );
 
     const rawText = await c.req.text();
-    debug("vercel.oauth", `[Vercel token] raw body: ${rawText.slice(0, 500)}`);
 
     let body: Record<string, unknown>;
     if (contentType.includes("application/json")) {
@@ -222,8 +222,11 @@ export function oauthRoutes(context: RouteContext): void {
           401,
         );
       }
-      // The device grant is for public clients: the device code, not a client secret, is the credential it polls with.
-      if (grantType !== DEVICE_GRANT_TYPE && !constantTimeSecretEqual(bodyClientSecret, integration.client_secret)) {
+      // Device grants are for public clients, where the device code is the credential; a secret is optional,
+      // but a secret that is supplied must still match.
+      const secretSupplied = bodyClientSecret !== "";
+      const secretMatches = constantTimeSecretEqual(bodyClientSecret, integration.client_secret);
+      if ((grantType !== DEVICE_GRANT_TYPE || secretSupplied) && !secretMatches) {
         debug("vercel.oauth", `[Vercel token] REJECTED: client_secret mismatch`);
         return c.json(
           { error: "invalid_client", error_description: "The client_id and/or client_secret passed are incorrect." },
