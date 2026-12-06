@@ -107,6 +107,15 @@ export const verify = unsupportedFunction("crypto.verify");
 export const createSign = unsupportedFunction("crypto.createSign");
 export const createVerify = unsupportedFunction("crypto.createVerify");
 
+/** X509Certificate verifies a key against a certificate, which the playground does not do; the class
+ * exists so the Google service-account module and the Okta SAML signer, which import it at module scope,
+ * bundle, and constructing one throws the playground error. */
+export class X509Certificate {
+  constructor(..._args: never[]) {
+    throw unsupported("new crypto.X509Certificate");
+  }
+}
+
 const nodeCrypto = {
   createHash,
   createHmac,
@@ -124,6 +133,7 @@ const nodeCrypto = {
   verify,
   createSign,
   createVerify,
+  X509Certificate,
 };
 
 export default nodeCrypto;
