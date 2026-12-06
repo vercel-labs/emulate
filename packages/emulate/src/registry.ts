@@ -42,6 +42,7 @@ const SERVICE_NAME_LIST = [
   "twilio",
   "discord",
   "ai",
+  "expo",
 ] as const;
 export type ServiceName = (typeof SERVICE_NAME_LIST)[number];
 export const SERVICE_NAMES: readonly ServiceName[] = SERVICE_NAME_LIST;
@@ -584,7 +585,7 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
   twilio: {
     label: "Twilio API emulator",
     endpoints:
-      "accounts, API keys, phone numbers, Programmable Messaging, Messaging Services, Verify, Voice, webhooks, simulator, inspector",
+      "accounts, API keys, phone numbers, available phone number search, Programmable Messaging, Messaging Services, Verify, Voice, webhooks, simulator, inspector",
     async load() {
       const mod = await import("@emulators/twilio");
       return { plugin: mod.twilioPlugin, seedFromConfig: mod.seedFromConfig };
@@ -674,9 +675,9 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
     },
   },
   ai: {
-    label: "AI provider emulator for OpenAI Responses, Chat Completions, and Anthropic Messages",
+    label: "AI provider emulator for OpenAI, Anthropic, Gemini, and media, video, and decision APIs",
     endpoints:
-      "OpenAI Responses, Chat Completions, Anthropic Messages, models list, stored responses, call record, live rules, reset, inspector",
+      "OpenAI Responses, Chat Completions, Anthropic Messages, Gemini generateContent, OpenAI and xAI images, OpenAI and ElevenLabs audio, OpenAI, xAI, and Veo video jobs, decision models, models list, stored responses, call record, live rules, reset, inspector",
     async load() {
       const mod = await import("@emulators/ai");
       return { plugin: mod.aiPlugin, seedFromConfig: mod.seedFromConfig };
@@ -694,6 +695,31 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
             id: "greeting",
             match: { textContains: "hello" },
             reply: [{ type: "text", text: "Hello from the emulate AI service." }],
+          },
+        ],
+      },
+    },
+  },
+  expo: {
+    label: "Expo Push Service emulator",
+    endpoints:
+      "push send (single, batch, gzip), tickets, receipts, injectable failures, seeded variants, sent-message record, inbox",
+    async load() {
+      const mod = await import("@emulators/expo");
+      return { plugin: mod.expoPlugin, seedFromConfig: mod.seedFromConfig };
+    },
+    defaultFallback() {
+      return { login: "expo_test", id: 1, scopes: [] };
+    },
+    initConfig: {
+      expo: {
+        seed: 1,
+        devices: [{ token: "ExponentPushToken[test-device]", project: "@acme/app", platform: "ios" }],
+        failures: [
+          {
+            id: "gone",
+            match: { token: "ExponentPushToken[gone]" },
+            fail: { at: "receipt", error: "DeviceNotRegistered" },
           },
         ],
       },

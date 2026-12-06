@@ -2,7 +2,7 @@ import type { AppEnv, ContentfulStatusCode, Context, ServicePlugin, Store } from
 import { aiErrorBody, registerAiRoutes, setAiSeed, SUPPORTED_DATA_PATHS } from "./dispatch.js";
 import { AiRequestError } from "./errors.js";
 import { parseConfig } from "./rules.js";
-import type { AiConfig, Rule } from "./types.js";
+import type { AiConfig, AiApiKeySeed, Rule } from "./types.js";
 
 export type * from "./types.js";
 export { AiRequestError, AiConfigError } from "./errors.js";
@@ -16,6 +16,8 @@ export interface AiSeedConfig {
   random?: Partial<AiConfig["random"]>;
   models?: AiConfig["models"];
   rules?: Array<Omit<Rule, "match"> & { match?: Rule["match"] }>;
+  keys?: AiApiKeySeed[];
+  managementKey?: string;
 }
 
 /** Renders every AI error and unmatched path in the OpenAI error envelope. */

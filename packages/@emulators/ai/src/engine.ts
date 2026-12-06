@@ -1,8 +1,31 @@
 import type { Store } from "@emulators/core";
 import { defaultEvents, estimateUsage, eventText, eventTokens, strictMissFailure, toolCallPrefix } from "./defaults.js";
-import { matchRule, ruleEvents } from "./rules.js";
+import { matchRule, ruleEvents, variantIndex } from "./rules.js";
 import { getAiState, nextId, type AiState } from "./state.js";
-import type { AIRequest, FinishReason, Outcome, Reply, ReplyEvent, Rule } from "./types.js";
+import type {
+  AIRequest,
+  FinishReason,
+  HttpFailure,
+  Outcome,
+  Reply,
+  ReplyEvent,
+  Rule,
+  RuleReplyEvent,
+  RuleSnapshot,
+  StreamFault,
+  Timing,
+} from "./types.js";
+
+/** What the engine decided for one media request; `events` is absent when no rule matched and the emulator generates the output. */
+export type MediaOutcome =
+  | {
+      kind: "reply";
+      events?: RuleReplyEvent[];
+      matched: RuleSnapshot | { default: "generated" };
+      timing: Timing;
+      fault?: StreamFault;
+    }
+  | { kind: "error"; failure: HttpFailure; matched: RuleSnapshot | null };
 
 /** How the request's own limits ended a reply: untouched, cut at a stop sequence, or cut at the token cap. */
 type Ending = { kind: "complete" } | { kind: "stop_sequence"; sequence: string } | { kind: "max_tokens" };
@@ -98,14 +121,6 @@ function replyOf(request: AIRequest, events: ReplyEvent[], finish?: FinishReason
   return limited.ending.kind === "stop_sequence" ? { ...reply, stopSequence: limited.ending.sequence } : reply;
 }
 
-function hashText(value: string): number {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash = Math.imul(hash ^ value.charCodeAt(index), 0x01000193) >>> 0;
-  }
-  return hash;
-}
-
 /**
  * Builds the rule body for one hit, folding its seeded variant over the rule-level defaults.
  * Each rule counts its own hits, so interleaved calls still rotate through the shuffled order.
@@ -132,20 +147,6 @@ function applyVariant(rule: Rule, state: AiState): Rule {
     ...(timing === undefined ? {} : { timing }),
     ...(fault === undefined ? {} : { fault }),
   };
-}
-
-function variantIndex(seed: number, ruleId: string, hit: number, length: number): number {
-  if (length <= 1) return 0;
-  let state = (seed ^ hashText(ruleId)) >>> 0;
-  const order = Array.from({ length }, (_, index) => index);
-  for (let index = length - 1; index > 0; index -= 1) {
-    state = (Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) + 0x297a2d39) >>> 0;
-    const swap = state % (index + 1);
-    const value = order[index];
-    order[index] = order[swap];
-    order[swap] = value;
-  }
-  return order[hit % length];
 }
 
 function idFactory(state: AiState): (prefix: string) => string {
@@ -191,4 +192,26 @@ export function decide(store: Store, request: AIRequest): Outcome {
     timing: { ...state.config.timing },
     reply: replyOf(request, events),
   };
+}
+
+/** Decides one media request: the first matching rule of its task under budget, else generated output or the strict-mode failure. */
+export function decideMedia(store: Store, request: AIRequest, sample: RuleReplyEvent): MediaOutcome {
+  const state = getAiState(store);
+  const match = matchRule(state.config, state.budgets, request);
+  if ("rule" in match) {
+    const rule = applyVariant(match.rule, state);
+    if (rule.error) return { kind: "error", matched: match.snapshot, failure: rule.error };
+    return {
+      kind: "reply",
+      matched: match.snapshot,
+      timing: { ...state.config.timing, ...rule.timing },
+      ...(rule.reply ? { events: rule.reply } : {}),
+      ...(rule.fault ? { fault: rule.fault } : {}),
+    };
+  }
+  if (state.config.strict) {
+    const ruleIds = state.config.rules.map((rule) => rule.id);
+    return { kind: "error", matched: null, failure: strictMissFailure(request, match.exhausted, ruleIds, sample) };
+  }
+  return { kind: "reply", matched: { default: "generated" }, timing: { ...state.config.timing } };
 }

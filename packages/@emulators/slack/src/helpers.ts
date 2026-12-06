@@ -163,9 +163,17 @@ export function slackConversationJoinScope(ch: SlackChannel): SlackScopeRequirem
 }
 
 export async function parseSlackBody(c: Context): Promise<Record<string, unknown>> {
+  const query = Object.fromEntries(new URL(c.req.url).searchParams.entries());
+  // Slack rejects a GET or HEAD body. Query arguments are the whole request.
+  if (c.req.method === "GET" || c.req.method === "HEAD") return query;
+
   const contentType = c.req.header("Content-Type") ?? "";
   const rawText = await c.req.text();
+  // Body values win when the same argument is also in the query string.
+  return { ...query, ...parseSlackEncodedBody(contentType, rawText) };
+}
 
+function parseSlackEncodedBody(contentType: string, rawText: string): Record<string, unknown> {
   if (contentType.includes("application/json")) {
     try {
       const parsed = JSON.parse(rawText) as unknown;
@@ -195,6 +203,8 @@ export function slackBotMessageFields(
 ): Partial<SlackMessage> {
   const bot = getSlackStore(store).bots.findOneBy("bot_id", botId);
   const resolvedAppId = appId ?? bot?.app_id;
+  // Slack falls back to its stock bot avatars when a workspace leaves the icon empty.
+  const botIcon = bot?.icons.image_48;
   return {
     bot_id: botId,
     ...(resolvedAppId ? { app_id: resolvedAppId } : {}),
@@ -208,14 +218,27 @@ export function slackBotMessageFields(
             updated: Math.floor(Date.parse(bot.updated_at) / 1000),
             team_id: teamId,
             icons: {
-              image_36: bot.icons.image_48,
-              image_48: bot.icons.image_48,
-              image_72: bot.icons.image_48,
+              image_36: botIcon || "https://a.slack-edge.com/80588/img/plugins/app/bot_36.png",
+              image_48: botIcon || "https://a.slack-edge.com/80588/img/plugins/app/bot_48.png",
+              image_72: botIcon || "https://a.slack-edge.com/80588/img/plugins/app/service_72.png",
             },
           },
         }
       : {}),
   };
+}
+
+/** Thread replies carry the root message author so apps can attribute the reply without re-reading the thread. */
+export function findSlackThreadParent(
+  store: Store,
+  channelId: string,
+  threadTs: string | undefined,
+  ts?: string,
+): SlackMessage | undefined {
+  if (!threadTs || threadTs === ts) return undefined;
+  return getSlackStore(store)
+    .messages.all()
+    .find((message) => message.ts === threadTs && message.channel_id === channelId);
 }
 
 export function formatSlackMessage(msg: SlackMessage) {
@@ -249,6 +272,7 @@ export function formatSlackMessage(msg: SlackMessage) {
     ...(msg.reply_broadcast !== undefined ? { reply_broadcast: msg.reply_broadcast } : {}),
     ...(msg.edited ? { edited: msg.edited } : {}),
     ...(msg.thread_ts ? { thread_ts: msg.thread_ts } : {}),
+    ...(msg.parent_user_id ? { parent_user_id: msg.parent_user_id } : {}),
     ...(msg.reply_count > 0 ? { reply_count: msg.reply_count, reply_users: msg.reply_users } : {}),
     ...(msg.reactions.length > 0 ? { reactions: msg.reactions } : {}),
   };
@@ -301,6 +325,8 @@ export function formatSlackPermalink(baseUrl: string, channel: string, msg: Slac
 export function formatSlackScheduledMessage(msg: SlackScheduledMessage) {
   return {
     text: msg.text,
+    user: msg.user,
+    ...(msg.team ? { team: msg.team } : {}),
     type: msg.type,
     subtype: msg.subtype,
     ...(msg.username ? { username: msg.username } : {}),
@@ -319,6 +345,7 @@ export function formatSlackScheduledMessage(msg: SlackScheduledMessage) {
     ...(msg.unfurl_media !== undefined ? { unfurl_media: msg.unfurl_media } : {}),
     ...(msg.reply_broadcast !== undefined ? { reply_broadcast: msg.reply_broadcast } : {}),
     ...(msg.thread_ts ? { thread_ts: msg.thread_ts } : {}),
+    ...(msg.parent_user_id ? { parent_user_id: msg.parent_user_id } : {}),
   };
 }
 

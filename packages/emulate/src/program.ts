@@ -26,6 +26,8 @@ Framework adapters:
 
 MCP:
   Run 'npx emulate mcp' for stdio tools backed by CLI commands.
+  Supports protocol 2026-07-28 and legacy versions. Stop runs immediately,
+  list runs alongside a pending start, and other commands queue in order.
 
 Networking:
   Built-in and custom listeners bind to 127.0.0.1 by default.
@@ -110,9 +112,21 @@ Resend API coverage:
   Rejected batches create no emails or webhooks. Validated sends record resend.send_attempts in saved state.
   Idempotency replays and malformed requests do not add attempts; rejected sends can be retried with the same key.
 
+Expo Push API coverage:
+  POST /--/api/v2/push/send takes one message or an array, to as a token or an array, gzip and deflate bodies included.
+  POST /--/api/v2/push/getReceipts returns receipts by ticket id. Ticket ids repeat for the same expo.seed.
+  Failure rules in expo.failures inject ticket, receipt, and whole-request errors; a list of faults cycles
+  in a seed-shuffled order. Set EXPO_BASE_URL to the emulator URL before importing expo-server-sdk.
+  Sent messages at GET /_expo/messages; rules, devices, and reset at /_expo/*; inbox at /inbox.
+
 AI API coverage:
-  Serves OpenAI Responses, Chat Completions, and Anthropic Messages at any path prefix, unary and streamed.
+  Serves OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent, unary and streamed.
   Rules script text, structured output, tool calls, reasoning, refusals, errors, and stream faults.
+  Serves OpenAI and xAI image generations and edits with real, deterministic image files; match.task: image scopes rules.
+  Serves OpenAI speech, transcription, translation, and Chat Completions audio, plus ElevenLabs speech and transcription.
+  Serves OpenAI, xAI, and Veo video jobs; each status read advances a job from queued to in_progress to completed or failed.
+  Serves OpenAI, Gemini, TypeSafe, OpenRouter, and Perplexity decision models with deterministic probabilities.
+  Serves the Vercel AI Gateway protocol at /v4/ai for @ai-sdk/gateway: text, images, speech, transcription, video, and decisions.
   Rules may list reply variants; ai.random.seed makes the pick repeat on every run.
   ai.timing.ttftMs delays the first byte of every reply, streamed or not.
   ai.timing.chunkDelayMs accepts a list to vary the gap between frames, and structured output streams between JSON tokens.
@@ -145,7 +159,9 @@ Configuration:
   --generated-secrets-file <path>.
 
 Twilio API coverage:
-  Accounts, API keys, phone numbers, Messaging, Verify, Voice, Conversations, webhooks, simulators, and inspector.
+  Accounts, API keys, phone numbers, available phone number search, Messaging, Verify, Voice, Conversations, webhooks,
+  simulators, and inspector. Search numbers to buy with GET
+  /2010-04-01/Accounts/{AccountSid}/AvailablePhoneNumbers/{CountryCode}/{Local|Mobile|TollFree}.json.
 
 Slack interactivity:
   Configure slack.oauth_apps[].interactivity_url and slack.signing_secret for signed button and modal callbacks.

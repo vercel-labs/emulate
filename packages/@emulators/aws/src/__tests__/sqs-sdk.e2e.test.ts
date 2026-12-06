@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   SQSClient,
   CreateQueueCommand,
@@ -17,7 +17,7 @@ describe("AWS plugin - real @aws-sdk/client-sqs E2E", () => {
   let sqs: SQSClient;
   let close: () => Promise<void>;
 
-  beforeAll(async () => {
+  beforeEach(async () => {
     const target = await startAwsTarget();
     close = target.close;
     sqs = new SQSClient({
@@ -28,7 +28,7 @@ describe("AWS plugin - real @aws-sdk/client-sqs E2E", () => {
     });
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     sqs?.destroy();
     await close?.();
   });
