@@ -50,6 +50,9 @@ importers:
       '@emulators/core':
         specifier: workspace:*
         version: link:../../packages/@emulators/core
+      '@emulators/expo':
+        specifier: workspace:*
+        version: link:../../packages/@emulators/expo
       '@emulators/github':
         specifier: workspace:*
         version: link:../../packages/@emulators/github
@@ -83,6 +86,9 @@ importers:
       '@emulators/vercel':
         specifier: workspace:*
         version: link:../../packages/@emulators/vercel
+      '@emulators/webauthn':
+        specifier: workspace:*
+        version: link:../../packages/@emulators/webauthn
       '@noble/hashes':
         specifier: ^2.4.0
         version: 2.4.0
