@@ -7,10 +7,10 @@ A standalone reference relying party for WebAuthn. It issues registration and au
 It is a relying party, not an identity provider: it issues no tokens, cookies, or sessions, and it does not manage user accounts. An application keeps its own session and calls the emulator to check that a passkey belongs to the user.
 
 ```bash
-npx emulate start --service webauthn --port 4015
+npx emulate start --service webauthn --port 4016
 ```
 
-Examples on this page use port 4015, the port WebAuthn gets when all services start. A sole WebAuthn service without `--port` starts on 4000. Use `http://localhost:<port>` and never `127.0.0.1`: W3C WebAuthn requires a domain relying party ID, and the emulator rejects IP literals for `rp_id`.
+Examples on this page use port 4016, the port WebAuthn gets when all services start. A sole WebAuthn service without `--port` starts on 4000. Use `http://localhost:<port>` and never `127.0.0.1`: W3C WebAuthn requires a domain relying party ID, and the emulator rejects IP literals for `rp_id`.
 
 ## Routes
 
@@ -26,7 +26,7 @@ Examples on this page use port 4015, the port WebAuthn gets when all services st
 Verify routes take the credential JSON that a browser or virtual authenticator produced, and passkey routes return the passkey itself. A username scopes authentication to that user's passkeys; `{}` requests a discoverable credential for usernameless sign-in.
 
 ```bash
-curl -s -X POST http://localhost:4015/register/options \
+curl -s -X POST http://localhost:4016/register/options \
   -H 'content-type: application/json' \
   -d '{"username":"ada"}'
 ```
@@ -38,7 +38,7 @@ Registration is two calls: options, then verify. The client produces the respons
 ```typescript
 import { createVirtualAuthenticator } from "@emulators/webauthn";
 
-const emulator = "http://localhost:4015";
+const emulator = "http://localhost:4016";
 const authenticator = createVirtualAuthenticator("http://localhost:3000");
 
 const post = (path: string, body: unknown) =>
@@ -53,7 +53,7 @@ const registration = await authenticator.create(options);
 const passkey = await post("/register/verify", registration);
 ```
 
-The origin passed to the authenticator is the application's origin, not the emulator's. The emulator validates it against `rp_id`, so an app on `http://localhost:3000` verifies against the emulator on `http://localhost:4015`.
+The origin passed to the authenticator is the application's origin, not the emulator's. The emulator validates it against `rp_id`, so an app on `http://localhost:3000` verifies against the emulator on `http://localhost:4016`.
 
 ## Sign in
 
@@ -118,7 +118,7 @@ In a project config with a `services:` map, the seed goes under `services.<name>
 
 ## Origins and relying party IDs
 
-An origin is accepted when it uses `https:`, or `http://localhost` with any `*.localhost` subdomain, and its hostname equals `rp_id` or is a subdomain of it. The check is structural, so ports do not matter: an app on `http://localhost:3000` works against the emulator on `http://localhost:4015` with no configuration. Cross-origin responses are rejected.
+An origin is accepted when it uses `https:`, or `http://localhost` with any `*.localhost` subdomain, and its hostname equals `rp_id` or is a subdomain of it. The check is structural, so ports do not matter: an app on `http://localhost:3000` works against the emulator on `http://localhost:4016` with no configuration. Cross-origin responses are rejected.
 
 A page served from `127.0.0.1` cannot register a passkey for `localhost`, or the reverse, because W3C WebAuthn keys credentials to a domain relying party ID.
 

@@ -34,7 +34,7 @@ All services listen on IPv4 loopback (`127.0.0.1`) by default. No config file ne
 - **Linear** on `http://localhost:4012`
 - **Twilio** on `http://localhost:4013`
 - **AI** on `http://localhost:4014`
-- **WebAuthn** on `http://localhost:4015`
+- **WebAuthn** on `http://localhost:4016`
 
 Stripe webhooks configured with a secret include a `Stripe-Signature` header signed over the timestamp and raw request body.
 
@@ -1550,10 +1550,10 @@ A standalone reference relying party for passkey registration and sign-in. It is
 ### Base URL
 
 ```bash
-npx emulate start --service webauthn --port 4015
+npx emulate start --service webauthn --port 4016
 ```
 
-A single selected service otherwise uses the base port, normally 4000. In an all-services run, `webauthn` listens on port 4015. Use `http://localhost:<port>`, never `127.0.0.1`: W3C WebAuthn requires a domain relying party ID, and the emulator rejects IP literals.
+A single selected service otherwise uses the base port, normally 4000. In an all-services run, `webauthn` listens on port 4016. Use `http://localhost:<port>`, never `127.0.0.1`: W3C WebAuthn requires a domain relying party ID, and the emulator rejects IP literals.
 
 ### Routes
 
@@ -1573,7 +1573,7 @@ The virtual authenticator drives the flow in tests, and a browser frontend makes
 ```typescript
 import { createVirtualAuthenticator } from '@emulators/webauthn'
 
-const emulator = 'http://localhost:4015'
+const emulator = 'http://localhost:4016'
 const authenticator = createVirtualAuthenticator('http://localhost:3000')
 
 const post = (path: string, body: unknown) =>
@@ -1607,7 +1607,7 @@ const session = {
 }
 ```
 
-The authenticator's origin is the application's origin, not the emulator's. The emulator checks it against `rp_id`, so an app on `http://localhost:3000` works against the emulator on `http://localhost:4015`.
+The authenticator's origin is the application's origin, not the emulator's. The emulator checks it against `rp_id`, so an app on `http://localhost:3000` works against the emulator on `http://localhost:4016`.
 
 ### Seed config
 

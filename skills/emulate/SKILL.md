@@ -522,7 +522,7 @@ Then use these in your app to construct API and OAuth URLs. See each service's s
 
 For OpenAI-compatible AI clients, set `OPENAI_BASE_URL=http://localhost:4014/v1` and any `OPENAI_API_KEY`. See the **ai** skill (`skills/ai/SKILL.md`) for the Responses and Chat Completions setup, rules, and control routes.
 
-For WebAuthn, point the client at `http://localhost:4015`, never `127.0.0.1`, and keep the app's own origin, such as `http://localhost:3000`. See the **webauthn** skill (`skills/webauthn/SKILL.md`) for registration, sign-in, and the virtual authenticator.
+For WebAuthn, point the client at `http://localhost:4016`, never `127.0.0.1`, and keep the app's own origin, such as `http://localhost:3000`. See the **webauthn** skill (`skills/webauthn/SKILL.md`) for registration, sign-in, and the virtual authenticator.
 
 ## Framework Integration (Embedded Mode)
 

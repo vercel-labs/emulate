@@ -13,10 +13,10 @@ npm install @emulators/webauthn
 ## WebAuthn service
 
 ```bash
-npx emulate start --service webauthn --port 4015
+npx emulate start --service webauthn --port 4016
 ```
 
-A single selected service otherwise uses the base port, normally 4000. In an all-services run, `webauthn` listens on port 4015.
+A single selected service otherwise uses the base port, normally 4000. In an all-services run, `webauthn` listens on port 4016.
 
 | Method   | Path                     | Body                                          | Response                                   |
 | -------- | ------------------------ | --------------------------------------------- | ------------------------------------------ |
@@ -32,11 +32,11 @@ Credential payloads use the W3C WebAuthn JSON shapes with no extra envelope. A u
 The service is a reference relying party, not an identity provider. It issues no tokens, cookies, or sessions, and it does not manage user accounts. An application keeps its own session.
 
 ```bash
-curl -s -X POST http://localhost:4015/register/options \
+curl -s -X POST http://localhost:4016/register/options \
   -H 'content-type: application/json' \
   -d '{"username":"ada"}'
 
-curl -s http://localhost:4015/credentials
+curl -s http://localhost:4016/credentials
 ```
 
 Errors use one envelope:
@@ -63,7 +63,7 @@ webauthn:
   rp_id: localhost
 ```
 
-`rp_id` sets the relying party ID and defaults to the hostname of the advertised `baseUrl`, usually `localhost`. It rejects IP literals such as `127.0.0.1`. Origins must use `https:`, or `http://localhost` with any `*.localhost` subdomain, and their hostname must equal `rp_id` or be a subdomain of it. The check is structural, so an app on `http://localhost:3000` works against the emulator on `http://localhost:4015` with no configuration. The block also accepts the usual `port` and `baseUrl` overrides, and any other key fails startup with its path.
+`rp_id` sets the relying party ID and defaults to the hostname of the advertised `baseUrl`, usually `localhost`. It rejects IP literals such as `127.0.0.1`. Origins must use `https:`, or `http://localhost` with any `*.localhost` subdomain, and their hostname must equal `rp_id` or be a subdomain of it. The check is structural, so an app on `http://localhost:3000` works against the emulator on `http://localhost:4016` with no configuration. The block also accepts the usual `port` and `baseUrl` overrides, and any other key fails startup with its path.
 
 Always use `http://localhost:<port>`, never `127.0.0.1`: W3C WebAuthn requires a domain relying party ID.
 

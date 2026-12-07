@@ -13,15 +13,15 @@ It is not an identity provider. It issues no tokens, cookies, or sessions, and i
 ## Start
 
 ```bash
-npx emulate start --service webauthn --port 4015
+npx emulate start --service webauthn --port 4016
 ```
 
-A single selected service otherwise uses the base port, normally 4000. In an all-services run, `webauthn` listens on port 4015.
+A single selected service otherwise uses the base port, normally 4000. In an all-services run, `webauthn` listens on port 4016.
 
 | What        | URL                              |
 | ----------- | -------------------------------- |
-| Relying party | `http://localhost:4015`        |
-| Credentials | `http://localhost:4015/credentials` |
+| Relying party | `http://localhost:4016`        |
+| Credentials | `http://localhost:4016/credentials` |
 
 Programmatically:
 
@@ -30,7 +30,7 @@ import { createEmulator } from "emulate";
 
 const webauthn = await createEmulator({
   service: "webauthn",
-  port: 4015,
+  port: 4016,
   seed: { webauthn: { rp_id: "localhost" } },
 });
 ```
@@ -51,13 +51,13 @@ Always use `http://localhost:<port>`, never `127.0.0.1`. W3C WebAuthn requires a
 Bodies and responses carry no extra envelope: the verify routes take the credential JSON itself, and the passkey routes return the passkey itself. Pass `{}` to `/authenticate/options` for a discoverable credential (usernameless sign-in), or pass a username to scope the request to that user's stored passkeys.
 
 ```bash
-curl -s -X POST http://localhost:4015/register/options \
+curl -s -X POST http://localhost:4016/register/options \
   -H 'content-type: application/json' \
   -d '{"username":"ada"}'
 ```
 
 ```bash
-curl -s http://localhost:4015/credentials
+curl -s http://localhost:4016/credentials
 ```
 
 ## Register a passkey
@@ -65,7 +65,7 @@ curl -s http://localhost:4015/credentials
 ```typescript
 import { createVirtualAuthenticator } from "@emulators/webauthn";
 
-const emulator = "http://localhost:4015";
+const emulator = "http://localhost:4016";
 const authenticator = createVirtualAuthenticator("http://localhost:3000");
 
 const post = (path: string, body: unknown) =>
@@ -80,7 +80,7 @@ const registration = await authenticator.create(options);
 const passkey = await post("/register/verify", registration);
 ```
 
-The authenticator's origin is your app's origin, not the emulator's. The emulator checks that origin against `rp_id`, so an app on `http://localhost:3000` verifies against the emulator on `http://localhost:4015`.
+The authenticator's origin is your app's origin, not the emulator's. The emulator checks that origin against `rp_id`, so an app on `http://localhost:3000` verifies against the emulator on `http://localhost:4016`.
 
 Registration options include the user's stored credentials in `excludeCredentials`, so registering a second passkey for the same username throws `InvalidStateError` in the virtual authenticator. Delete the old passkey first, or register with a new authenticator instance.
 
@@ -126,7 +126,7 @@ webauthn:
 
 `rp_id` sets the relying party ID and defaults to the hostname of the advertised `baseUrl`, usually `localhost`. Set it to your app's domain when the app and the emulator share one. IP literals such as `127.0.0.1` are rejected. The block also accepts the usual `port` and `baseUrl` overrides, and any other key fails startup with its path.
 
-The origin in a client response must use `https:`, or `http://localhost` and its `*.localhost` subdomains, and its hostname must equal `rp_id` or be a subdomain of it. The check is structural, so an app on `http://localhost:3000` works against the emulator on `http://localhost:4015` with no configuration: the ports differ, the hostname does not.
+The origin in a client response must use `https:`, or `http://localhost` and its `*.localhost` subdomains, and its hostname must equal `rp_id` or be a subdomain of it. The check is structural, so an app on `http://localhost:3000` works against the emulator on `http://localhost:4016` with no configuration: the ports differ, the hostname does not.
 
 In a project config with a `services:` map, the seed goes under `services.<name>.seed`.
 
@@ -168,7 +168,7 @@ Challenges expire after five minutes, so call `/register/options` or `/authentic
 ## Verify
 
 ```bash
-curl -s http://localhost:4015/credentials | jq
+curl -s http://localhost:4016/credentials | jq
 ```
 
 The list shows each passkey's id, username, transports, device type, backup state, signature counter, and timestamps.
