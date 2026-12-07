@@ -25,6 +25,7 @@ import { reviewsRoutes } from "./routes/reviews.js";
 import { labelsAndMilestonesRoutes } from "./routes/labels.js";
 import { branchesAndGitRoutes } from "./routes/branches.js";
 import { contentsRoutes } from "./routes/contents.js";
+import { archivesRoutes } from "./routes/archives.js";
 import { commitsRoutes } from "./routes/commits.js";
 import { getOrCreateMembersTeam, orgsAndTeamsRoutes } from "./routes/orgs.js";
 import { releasesRoutes } from "./routes/releases.js";
@@ -722,6 +723,7 @@ export const githubPlugin: ServicePlugin = {
     appsRoutes(ctx);
     installationTokenRoutes(ctx);
     contentsRoutes(ctx);
+    archivesRoutes(ctx);
     // Registered last: the catch-all /commits/:ref{.+} route must not shadow
     // /commits/:sha/comments (comments.ts) or /commits/:ref/check-* (checks.ts).
     commitsRoutes(ctx);

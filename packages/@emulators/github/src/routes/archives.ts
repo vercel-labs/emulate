@@ -1,0 +1,587 @@
+import { crc32, gzipSync } from "zlib";
+import { ApiError } from "@emulators/core";
+import type { AppEnv, Context, RouteContext } from "@emulators/core";
+import { getGitHubStore } from "../store.js";
+import type { GitHubStore } from "../store.js";
+import type { GitHubCommit, GitHubRepo } from "../entities.js";
+import { lookupRepo } from "../helpers.js";
+import { assertRepoContentsRead, notFoundResponse, ownerLoginOf } from "../route-helpers.js";
+import { blobBytes, flattenTree, resolveRefToCommit } from "../git-helpers.js";
+
+type ArchiveFormat = "tarball" | "zipball";
+
+interface ArchiveEntry {
+  /** Slash separated path inside the archive. Directory paths end with "/". */
+  path: string;
+  kind: "file" | "directory" | "symlink";
+  /** Unix permission bits, for example 0o644 or 0o755. */
+  mode: number;
+  /** File bytes, or the link target for symlinks. Empty for directories. */
+  data: Buffer;
+}
+
+const FORMATS: Record<ArchiveFormat, { segment: string; extension: string; contentType: string }> = {
+  tarball: { segment: "legacy.tar.gz", extension: "tar.gz", contentType: "application/x-gzip" },
+  zipball: { segment: "legacy.zip", extension: "zip", contentType: "application/zip" },
+};
+
+const EMPTY = Buffer.alloc(0);
+const TAR_BLOCK = 512;
+const TAR_RECORD = 10240;
+const TAR_NAME_LENGTH = 100;
+const TAR_PREFIX_LENGTH = 155;
+/** Largest mtime the 11 octal digits of a ustar header hold: 2242-03-16T12:56:31Z. */
+const TAR_MTIME_MAX = 0o77777777777;
+
+// GitHub caps archive download work, and so does the emulator: a tree walk that expands
+// without limits buffers every blob and can exhaust memory before a response exists.
+const MAX_ARCHIVE_ENTRIES = 10_000;
+const MAX_ARCHIVE_DEPTH = 64;
+const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
+/** A chain of symlinks counts as a loop once it runs this long, which mirrors the kernel. */
+const SYMLINK_HOP_LIMIT = 40;
+
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+const WINDOWS_ABSOLUTE_TARGET = /^[a-zA-Z]:/;
+
+/**
+ * GitHub names the archive root `<owner>-<repo>-<short sha>`. Reject any path that
+ * could escape it, so a tree with hostile entry names cannot write outside the
+ * extracted directory.
+ */
+function archiveSafePath(path: string): string | undefined {
+  if (!path || path.includes("\0") || path.includes("\\")) return undefined;
+  const segments = path.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return undefined;
+  return path;
+}
+
+function archivePrefix(repo: GitHubRepo, commit: GitHubCommit): string {
+  return `${repo.full_name.replace(/\//g, "-")}-${commit.sha.slice(0, 7)}`;
+}
+
+/**
+ * A symlink target that cannot leave the archive on its own: relative, without
+ * control characters, backslashes, or a Windows drive prefix.
+ */
+function isArchiveRelativeTarget(target: string): boolean {
+  if (!target || target.startsWith("/") || target.includes("\\")) return false;
+  if (WINDOWS_ABSOLUTE_TARGET.test(target)) return false;
+  return !CONTROL_CHARACTERS.test(target);
+}
+
+/**
+ * Resolves a symlink target the way an extractor would, following chained links in
+ * the archive, and returns the archive path it lands on. Returns undefined when the
+ * target climbs above the archive root or the chain runs past the hop limit.
+ */
+function resolveSymlinkPath(linkPath: string, target: string, targets: Map<string, string>): string | undefined {
+  const resolved = linkPath.split("/");
+  // Start in the directory that holds the link, never above the archive root entry.
+  resolved.pop();
+  let pending = target.split("/");
+  let hops = 0;
+
+  while (pending.length > 0) {
+    const segment = pending.shift()!;
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (resolved.length <= 1) return undefined;
+      resolved.pop();
+      continue;
+    }
+    resolved.push(segment);
+    const chained = targets.get(resolved.join("/"));
+    if (chained === undefined) continue;
+    if (++hops > SYMLINK_HOP_LIMIT) return undefined;
+    resolved.pop();
+    pending = [...chained.split("/"), ...pending];
+  }
+
+  return resolved.join("/");
+}
+
+/**
+ * Drops the symlinks that would write outside the extracted directory: absolute
+ * targets, targets carrying control characters, and targets that resolve outside
+ * the archive root, including through a chain of symlinks. A chain is resolved
+ * against every link in the tree, so a link that points at an escaping link goes
+ * too. Relative links that stay inside the root are kept, as GitHub keeps them.
+ */
+function dropEscapingSymlinks(entries: Map<string, ArchiveEntry>): void {
+  const targets = new Map<string, string>();
+  for (const entry of entries.values()) {
+    if (entry.kind === "symlink") targets.set(entry.path, entry.data.toString("utf8"));
+  }
+
+  const escaping: string[] = [];
+  for (const [path, target] of targets) {
+    if (!isArchiveRelativeTarget(target) || resolveSymlinkPath(path, target, targets) === undefined)
+      escaping.push(path);
+  }
+  for (const path of escaping) entries.delete(path);
+}
+
+function collectEntries(gh: GitHubStore, repo: GitHubRepo, commit: GitHubCommit, prefix: string): ArchiveEntry[] {
+  const flat = flattenTree(gh, repo.id, commit.tree_sha);
+  const blobs = new Map(gh.blobs.findBy("repo_id", repo.id).map((blob) => [blob.sha, blob]));
+  const entries = new Map<string, ArchiveEntry>();
+  const directories = new Set<string>();
+  let totalBytes = 0;
+
+  const assertBudget = () => {
+    if (entries.size > MAX_ARCHIVE_ENTRIES) {
+      throw new ApiError(
+        422,
+        `Repository tree has more than ${MAX_ARCHIVE_ENTRIES} archive entries, so it cannot be archived`,
+      );
+    }
+    if (totalBytes > MAX_ARCHIVE_BYTES) {
+      throw new ApiError(
+        413,
+        `Repository tree holds more than ${MAX_ARCHIVE_BYTES} bytes of file content, so it cannot be archived`,
+      );
+    }
+  };
+  const assertDepth = (path: string) => {
+    if (path.split("/").length > MAX_ARCHIVE_DEPTH) {
+      throw new ApiError(
+        422,
+        `Repository tree is deeper than ${MAX_ARCHIVE_DEPTH} directories, so it cannot be archived`,
+      );
+    }
+  };
+  const addDirectory = (path: string) => {
+    if (directories.has(path)) return;
+    directories.add(path);
+    entries.set(`${path}/`, { path: `${path}/`, kind: "directory", mode: 0o755, data: EMPTY });
+    assertBudget();
+  };
+
+  // Directories come from the archive-safe paths themselves, so a rejected path
+  // cannot leave a parent directory behind.
+  addDirectory(prefix);
+  for (const path of flat.blobs.keys()) {
+    const safe = archiveSafePath(path);
+    if (!safe) continue;
+    assertDepth(safe);
+    const segments = safe.split("/");
+    for (let index = 1; index < segments.length; index++)
+      addDirectory(`${prefix}/${segments.slice(0, index).join("/")}`);
+  }
+
+  for (const [path, entry] of flat.blobs) {
+    const safe = archiveSafePath(path);
+    if (!safe) continue;
+    assertDepth(safe);
+    const archivePath = `${prefix}/${safe}`;
+    if (entry.type === "commit" || entry.mode === "160000") {
+      // Submodules are empty directories in a git archive.
+      addDirectory(archivePath);
+      continue;
+    }
+    const blob = blobs.get(entry.sha);
+    if (!blob) continue;
+    const data = blobBytes(blob);
+    totalBytes += data.byteLength;
+    entries.set(
+      archivePath,
+      entry.mode === "120000"
+        ? { path: archivePath, kind: "symlink", mode: 0o777, data }
+        : { path: archivePath, kind: "file", mode: entry.mode === "100755" ? 0o755 : 0o644, data },
+    );
+    assertBudget();
+  }
+
+  dropEscapingSymlinks(entries);
+  return sanitizeEntries([...entries.values()]);
+}
+
+/**
+ * Drops entries that would extract through a symlink or overwrite a file with a
+ * directory. Git cannot represent either shape, but the emulator's tree API
+ * accepts flat paths, so the archive enforces it.
+ */
+function sanitizeEntries(entries: ArchiveEntry[]): ArchiveEntry[] {
+  const parents = new Set<string>();
+  for (const entry of entries) {
+    const segments = entry.path.replace(/\/$/, "").split("/");
+    for (let index = 1; index < segments.length; index++) parents.add(segments.slice(0, index).join("/"));
+  }
+
+  // A path that holds other paths wins over a file of the same name. A symlink
+  // keeps its own entry and its children are dropped below, because extracting
+  // through a symlink could write outside the archive.
+  const shadows = new Set(
+    entries
+      .filter((entry) => entry.kind === "file" && parents.has(entry.path.replace(/\/$/, "")))
+      .map((entry) => entry.path.replace(/\/$/, "")),
+  );
+  const files = new Set(
+    entries
+      .filter((entry) => entry.kind !== "directory" && !shadows.has(entry.path.replace(/\/$/, "")))
+      .map((entry) => entry.path.replace(/\/$/, "")),
+  );
+  const symlinks = new Set(entries.filter((entry) => entry.kind === "symlink").map((entry) => entry.path));
+
+  const kept = entries.filter((entry) => {
+    const path = entry.path.replace(/\/$/, "");
+    if (entry.kind !== "directory" && shadows.has(path)) return false;
+    if (entry.kind === "directory" && files.has(path)) return false;
+    const segments = path.split("/");
+    for (let index = 1; index < segments.length; index++) {
+      if (symlinks.has(segments.slice(0, index).join("/"))) return false;
+    }
+    return true;
+  });
+  return dropCaseCollisions(
+    kept.sort((left, right) => Buffer.compare(Buffer.from(left.path), Buffer.from(right.path))),
+  );
+}
+
+/**
+ * Keeps the first entry of any path pair that collides on a case-insensitive
+ * filesystem, checking every parent component too, so the tar and zip archives of
+ * one tree hold the same entries. Entries arrive sorted, so the winner is stable.
+ */
+function dropCaseCollisions(entries: ArchiveEntry[]): ArchiveEntry[] {
+  const known = new Map<string, string>();
+  return entries.filter((entry) => {
+    const segments = entry.path.replace(/\/$/, "").split("/");
+    const components = segments.map((_, index) => segments.slice(0, index + 1).join("/"));
+    const collides = components.some((component) => {
+      const existing = known.get(component.toLowerCase());
+      return existing !== undefined && existing !== component;
+    });
+    if (collides) return false;
+    for (const component of components) known.set(component.toLowerCase(), component);
+    return true;
+  });
+}
+
+function tarSeconds(mtime: Date): number {
+  const milliseconds = mtime.getTime();
+  return Number.isFinite(milliseconds) ? Math.floor(milliseconds / 1000) : 0;
+}
+
+/** Clamps a timestamp to the range a ustar header can write. */
+function tarHeaderSeconds(seconds: number): number {
+  return Math.min(TAR_MTIME_MAX, Math.max(0, seconds));
+}
+
+function padToBlock(data: Buffer): Buffer {
+  const remainder = data.byteLength % TAR_BLOCK;
+  return remainder === 0 ? data : Buffer.concat([data, Buffer.alloc(TAR_BLOCK - remainder)]);
+}
+
+function writeOctal(header: Buffer, offset: number, length: number, value: number): void {
+  header.write(value.toString(8).padStart(length - 1, "0"), offset, length - 1, "ascii");
+}
+
+interface TarHeaderFields {
+  name: string;
+  prefix?: string;
+  mode: number;
+  size: number;
+  mtime: number;
+  typeflag: "0" | "2" | "5" | "x";
+  linkname?: string;
+}
+
+function tarHeader(fields: TarHeaderFields): Buffer {
+  const header = Buffer.alloc(TAR_BLOCK);
+  header.write(fields.name, 0, TAR_NAME_LENGTH, "utf8");
+  writeOctal(header, 100, 8, fields.mode);
+  writeOctal(header, 108, 8, 0);
+  writeOctal(header, 116, 8, 0);
+  writeOctal(header, 124, 12, fields.size);
+  writeOctal(header, 136, 12, fields.mtime);
+  header.write(fields.typeflag, 156, 1, "ascii");
+  header.write(fields.linkname ?? "", 157, TAR_NAME_LENGTH, "utf8");
+  header.write("ustar", 257, 5, "ascii");
+  header.write("00", 263, 2, "ascii");
+  header.write("root", 265, 32, "utf8");
+  header.write("root", 297, 32, "utf8");
+  if (fields.prefix) header.write(fields.prefix, 345, TAR_PREFIX_LENGTH, "utf8");
+
+  header.fill(0x20, 148, 156);
+  let checksum = 0;
+  for (const byte of header) checksum += byte;
+  header.write(checksum.toString(8).padStart(6, "0"), 148, 6, "ascii");
+  header[154] = 0;
+  header[155] = 0x20;
+  return header;
+}
+
+/** Split a long path across the ustar name and prefix fields, when it fits. */
+function splitTarName(path: string): { name: string; prefix: string } | undefined {
+  if (Buffer.byteLength(path, "utf8") <= TAR_NAME_LENGTH) return { name: path, prefix: "" };
+  for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+    const prefix = path.slice(0, slash);
+    const name = path.slice(slash + 1);
+    if (!name) continue;
+    if (Buffer.byteLength(prefix, "utf8") <= TAR_PREFIX_LENGTH && Buffer.byteLength(name, "utf8") <= TAR_NAME_LENGTH) {
+      return { name, prefix };
+    }
+  }
+  return undefined;
+}
+
+/** A pax extended header record: its leading length counts itself. */
+function paxRecord(key: string, value: string): Buffer {
+  const payload = ` ${key}=${value}\n`;
+  const payloadLength = Buffer.byteLength(payload, "utf8");
+  let total = payloadLength + 1;
+  for (;;) {
+    const next = String(total).length + payloadLength;
+    if (next === total) break;
+    total = next;
+  }
+  return Buffer.from(`${total}${payload}`, "utf8");
+}
+
+function tarEntry(entry: ArchiveEntry, mtime: number): Buffer[] {
+  const typeflag = entry.kind === "directory" ? "5" : entry.kind === "symlink" ? "2" : "0";
+  const data = entry.kind === "file" ? entry.data : EMPTY;
+  const linkname = entry.kind === "symlink" ? entry.data.toString("utf8") : "";
+  const split = splitTarName(entry.path);
+
+  const records: Buffer[] = [];
+  if (!split) records.push(paxRecord("path", entry.path));
+  if (Buffer.byteLength(linkname, "utf8") > TAR_NAME_LENGTH) records.push(paxRecord("linkpath", linkname));
+  // The ustar mtime holds 11 octal digits. A commit timestamp outside that range, or
+  // a negative one, travels in a pax extended header while the ustar header keeps a
+  // clamped fallback, so a far future commit cannot truncate or overflow the field.
+  const outOfRange = mtime < 0 || mtime > TAR_MTIME_MAX;
+  if (outOfRange) records.push(paxRecord("mtime", String(mtime)));
+  const headerMtime = tarHeaderSeconds(mtime);
+
+  const blocks: Buffer[] = [];
+  if (records.length > 0) {
+    const pax = Buffer.concat(records);
+    blocks.push(
+      tarHeader({ name: "PaxHeaders", mode: 0o644, size: pax.byteLength, mtime: headerMtime, typeflag: "x" }),
+      padToBlock(pax),
+    );
+  }
+  blocks.push(
+    tarHeader({
+      name: split?.name ?? entry.path,
+      prefix: split?.prefix,
+      mode: entry.mode,
+      size: data.byteLength,
+      mtime: headerMtime,
+      typeflag,
+      linkname,
+    }),
+  );
+  if (data.byteLength > 0) blocks.push(padToBlock(data));
+  return blocks;
+}
+
+/** Gzipped POSIX ustar archive. Paths too long for ustar use pax extended headers. */
+function createTarball(entries: ArchiveEntry[], mtime: Date): Buffer {
+  const seconds = tarSeconds(mtime);
+  const blocks: Buffer[] = [];
+  for (const entry of entries) blocks.push(...tarEntry(entry, seconds));
+  blocks.push(Buffer.alloc(TAR_BLOCK * 2));
+
+  const tar = Buffer.concat(blocks);
+  const remainder = tar.byteLength % TAR_RECORD;
+  const padded = remainder === 0 ? tar : Buffer.concat([tar, Buffer.alloc(TAR_RECORD - remainder)]);
+  return gzipSync(padded, { level: 9 });
+}
+
+/** DOS timestamps hold years 1980 to 2107 and even seconds. */
+const DOS_DATE_MIN = Date.UTC(1980, 0, 1, 0, 0, 0);
+const DOS_DATE_MAX = Date.UTC(2107, 11, 31, 23, 59, 58);
+
+function dosDateTime(date: Date): { time: number; date: number } {
+  const milliseconds = date.getTime();
+  // Clamp before reading the parts: a commit dated before 1980 or after 2107 would
+  // put a negative or 8 bit year into the packed fields and overflow the write.
+  const clamped = Number.isFinite(milliseconds)
+    ? Math.min(DOS_DATE_MAX, Math.max(DOS_DATE_MIN, milliseconds))
+    : DOS_DATE_MIN;
+  const valid = new Date(clamped);
+  return {
+    time: (valid.getUTCHours() << 11) | (valid.getUTCMinutes() << 5) | (valid.getUTCSeconds() >> 1),
+    date: ((valid.getUTCFullYear() - 1980) << 9) | ((valid.getUTCMonth() + 1) << 5) | valid.getUTCDate(),
+  };
+}
+
+const ZIP_LOCAL_HEADER = 0x04034b50;
+const ZIP_CENTRAL_HEADER = 0x02014b50;
+const ZIP_END_OF_CENTRAL_DIRECTORY = 0x06054b50;
+const ZIP_VERSION = 20;
+const ZIP_MADE_BY_UNIX = (3 << 8) | ZIP_VERSION;
+const ZIP_UTF8_NAMES = 0x0800;
+const ZIP_DIRECTORY_ATTRIBUTE = 0x10;
+const ZIP32_MAX = 0xffffffff;
+const ZIP32_FIELD_MAX = 0xffff;
+
+interface Zip32EntrySize {
+  path: string;
+  /** Stored size in bytes; symlinks store their target text. */
+  size: number;
+}
+
+/**
+ * Checks the ZIP32 field limits before a single buffer is allocated. File names,
+ * the entry count, every size, and every offset are 16 or 32 bits wide, and writing
+ * a value past the field throws a RangeError once the buffers already exist.
+ */
+export function assertZip32Bounds(entries: Zip32EntrySize[]): void {
+  if (entries.length > ZIP32_FIELD_MAX) {
+    throw new ApiError(
+      422,
+      `Archive has ${entries.length} entries, more than the ${ZIP32_FIELD_MAX} a ZIP32 archive holds`,
+    );
+  }
+
+  let offset = 0;
+  let centralSize = 0;
+  for (const entry of entries) {
+    const nameLength = Buffer.byteLength(entry.path, "utf8");
+    if (nameLength > ZIP32_FIELD_MAX) {
+      throw new ApiError(
+        422,
+        `Archive entry path is ${nameLength} bytes, longer than the ${ZIP32_FIELD_MAX} a ZIP32 file name holds`,
+      );
+    }
+    if (entry.size >= ZIP32_MAX) {
+      throw new ApiError(422, `Archive entry is ${entry.size} bytes, larger than a ZIP32 archive records`);
+    }
+    if (offset >= ZIP32_MAX) {
+      throw new ApiError(422, `Archive grows past the ZIP32 offset limit of ${ZIP32_MAX} bytes`);
+    }
+    centralSize += 46 + nameLength;
+    if (centralSize >= ZIP32_MAX) {
+      throw new ApiError(422, `Archive central directory grows past the ZIP32 offset limit of ${ZIP32_MAX} bytes`);
+    }
+    offset += 30 + nameLength + entry.size;
+  }
+  if (offset >= ZIP32_MAX) {
+    throw new ApiError(422, `Archive grows past the ZIP32 offset limit of ${ZIP32_MAX} bytes`);
+  }
+}
+
+/**
+ * Zip archive with stored entries and Unix modes in the external attributes, like
+ * `git archive --format=zip`. Zip64 is not supported.
+ */
+function createZipball(entries: ArchiveEntry[], mtime: Date): Buffer {
+  assertZip32Bounds(
+    entries.map((entry) => ({ path: entry.path, size: entry.kind === "directory" ? 0 : entry.data.byteLength })),
+  );
+  const { time, date } = dosDateTime(mtime);
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const name = Buffer.from(entry.path, "utf8");
+    const data = entry.kind === "directory" ? EMPTY : entry.data;
+    const checksum = crc32(data);
+    const typeBits = entry.kind === "directory" ? 0o040000 : entry.kind === "symlink" ? 0o120000 : 0o100000;
+    const external =
+      (((typeBits | entry.mode) << 16) | (entry.kind === "directory" ? ZIP_DIRECTORY_ATTRIBUTE : 0)) >>> 0;
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(ZIP_LOCAL_HEADER, 0);
+    local.writeUInt16LE(ZIP_VERSION, 4);
+    local.writeUInt16LE(ZIP_UTF8_NAMES, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(time, 10);
+    local.writeUInt16LE(date, 12);
+    local.writeUInt32LE(checksum, 14);
+    local.writeUInt32LE(data.byteLength, 18);
+    local.writeUInt32LE(data.byteLength, 22);
+    local.writeUInt16LE(name.byteLength, 26);
+    local.writeUInt16LE(0, 28);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(ZIP_CENTRAL_HEADER, 0);
+    central.writeUInt16LE(ZIP_MADE_BY_UNIX, 4);
+    central.writeUInt16LE(ZIP_VERSION, 6);
+    central.writeUInt16LE(ZIP_UTF8_NAMES, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(time, 12);
+    central.writeUInt16LE(date, 14);
+    central.writeUInt32LE(checksum, 16);
+    central.writeUInt32LE(data.byteLength, 20);
+    central.writeUInt32LE(data.byteLength, 24);
+    central.writeUInt16LE(name.byteLength, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(external, 38);
+    central.writeUInt32LE(offset, 42);
+
+    localParts.push(local, name, data);
+    centralParts.push(central, name);
+    offset += local.byteLength + name.byteLength + data.byteLength;
+  }
+
+  const centralSize = centralParts.reduce((total, part) => total + part.byteLength, 0);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(ZIP_END_OF_CENTRAL_DIRECTORY, 0);
+  end.writeUInt16LE(0, 4);
+  end.writeUInt16LE(0, 6);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralSize, 12);
+  end.writeUInt32LE(offset, 16);
+  end.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, end]);
+}
+
+export function archivesRoutes({ app, store, baseUrl }: RouteContext): void {
+  const gh = getGitHubStore(store);
+
+  const commitFor = (c: Context<AppEnv>, repo: GitHubRepo): GitHubCommit => {
+    const ref = c.req.param("ref");
+    const commit = resolveRefToCommit(gh, repo, ref || undefined);
+    if (!commit) throw notFoundResponse();
+    return commit;
+  };
+
+  const redirect = (c: Context<AppEnv>, format: ArchiveFormat) => {
+    const owner = c.req.param("owner")!;
+    const repo = lookupRepo(gh, owner, c.req.param("repo")!);
+    if (!repo) throw notFoundResponse();
+    assertRepoContentsRead(gh, c.get("authUser"), repo);
+
+    const commit = commitFor(c, repo);
+    const location = `${baseUrl}/${encodeURIComponent(ownerLoginOf(gh, repo))}/${encodeURIComponent(repo.name)}/${FORMATS[format].segment}/${commit.sha}`;
+    return c.redirect(location, 302);
+  };
+
+  const download = (c: Context<AppEnv>, format: ArchiveFormat) => {
+    const owner = c.req.param("owner")!;
+    const repo = lookupRepo(gh, owner, c.req.param("repo")!);
+    if (!repo) throw notFoundResponse();
+    assertRepoContentsRead(gh, c.get("authUser"), repo);
+
+    const commit = commitFor(c, repo);
+    const prefix = archivePrefix(repo, commit);
+    const entries = collectEntries(gh, repo, commit, prefix);
+    const mtime = new Date(commit.committer_date);
+    const bytes = format === "tarball" ? createTarball(entries, mtime) : createZipball(entries, mtime);
+    const filename = `${prefix}.${FORMATS[format].extension}`;
+
+    return c.file(bytes, FORMATS[format].contentType, {
+      "Content-Disposition": `attachment; filename=${filename}`,
+      "Content-Length": String(bytes.byteLength),
+    });
+  };
+
+  for (const format of ["tarball", "zipball"] as const) {
+    app.get(`/repos/:owner/:repo/${format}`, (c) => redirect(c, format));
+    app.get(`/repos/:owner/:repo/${format}/`, (c) => redirect(c, format));
+    app.get(`/repos/:owner/:repo/${format}/:ref{.+}`, (c) => redirect(c, format));
+    app.get(`/:owner/:repo/${FORMATS[format].segment}/:ref{.+}`, (c) => download(c, format));
+  }
+}
