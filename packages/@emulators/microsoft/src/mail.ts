@@ -1,0 +1,1170 @@
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "crypto";
+import type { Store } from "@emulators/core";
+import type {
+  MicrosoftAttachment,
+  MicrosoftMailFolder,
+  MicrosoftMessage,
+  MicrosoftRecipient,
+  MicrosoftUser,
+} from "./entities.js";
+import type { MicrosoftStore } from "./store.js";
+
+const DELTA_SECRET_KEY = "microsoft.mail.deltaSecret";
+const DELTA_SEQ_KEY = "microsoft.mail.deltaSeq";
+const TOMBSTONE_KEY = "microsoft.mail.tombstones";
+const EVICTED_KEY = "microsoft.mail.evictedTombstones";
+const SNAPSHOT_KEY = "microsoft.mail.deltaSnapshots";
+export const MAX_TOMBSTONES = 5000;
+const DELTA_SNAPSHOT_TTL_MS = 15 * 60 * 1000;
+
+/** Cap on the whole request body, so a streaming upload can never buffer without bound. */
+export const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
+/** Cap on the number of file attachments in one message. */
+export const MAX_ATTACHMENT_COUNT = 20;
+/** Cap on the decoded size of one attachment. */
+export const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
+/** Cap on the decoded size of all attachments in one message. */
+export const MAX_ATTACHMENTS_TOTAL_BYTES = 6 * 1024 * 1024;
+
+const MAX_FILTER_LENGTH = 512;
+const MAX_FILTER_CLAUSES = 8;
+const MAX_SUBJECT_LENGTH = 4000;
+
+/** Thrown for malformed or unsupported `$filter` and `$orderby` input. */
+export class MailQueryError extends Error {}
+
+/** Thrown for malformed message payloads, including attachment validation failures. */
+export class MailPayloadError extends Error {}
+
+interface WellKnownFolderDefinition {
+  wellKnownName: string;
+  displayName: string;
+}
+
+/** Default top-level folders every mailbox starts with. */
+export const WELL_KNOWN_FOLDERS: WellKnownFolderDefinition[] = [
+  { wellKnownName: "inbox", displayName: "Inbox" },
+  { wellKnownName: "drafts", displayName: "Drafts" },
+  { wellKnownName: "sentitems", displayName: "Sent Items" },
+  { wellKnownName: "deleteditems", displayName: "Deleted Items" },
+  { wellKnownName: "archive", displayName: "Archive" },
+  { wellKnownName: "junkemail", displayName: "Junk Email" },
+  { wellKnownName: "outbox", displayName: "Outbox" },
+];
+
+export function mailboxKey(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function folderIdFor(user: MicrosoftUser, seed: string): string {
+  return "AAMkAD" + createHash("sha256").update(`${user.oid}:${seed}`).digest("base64url");
+}
+
+export function newMessageId(): string {
+  return "AAMkAD" + randomBytes(30).toString("base64url");
+}
+
+export function newChangeKey(): string {
+  return randomBytes(12).toString("base64url");
+}
+
+function newAttachmentId(): string {
+  return "AAMkAD" + randomBytes(18).toString("base64url");
+}
+
+export function findUserForMailbox(ms: MicrosoftStore, identifier: string): MicrosoftUser | undefined {
+  const needle = mailboxKey(identifier);
+  return ms.users
+    .all()
+    .find(
+      (user) =>
+        user.oid === identifier || mailboxKey(user.email) === needle || mailboxKey(user.preferred_username) === needle,
+    );
+}
+
+export function findUserByAddress(ms: MicrosoftStore, address: string): MicrosoftUser | undefined {
+  const needle = mailboxKey(address);
+  return ms.users.all().find((user) => mailboxKey(user.email) === needle);
+}
+
+export function findUserByOid(ms: MicrosoftStore, oid: string): MicrosoftUser | undefined {
+  return ms.users.all().find((user) => user.oid === oid);
+}
+
+export function foldersFor(ms: MicrosoftStore, user: MicrosoftUser): MicrosoftMailFolder[] {
+  return ms.mailFolders.findBy("user_email", user.email);
+}
+
+/** Creates the default folder set for a mailbox the first time it is used. */
+export function ensureMailbox(ms: MicrosoftStore, user: MicrosoftUser): void {
+  if (foldersFor(ms, user).length > 0) return;
+  for (const definition of WELL_KNOWN_FOLDERS) {
+    ms.mailFolders.insert({
+      user_email: user.email,
+      folder_id: folderIdFor(user, definition.wellKnownName),
+      display_name: definition.displayName,
+      parent_folder_id: null,
+      well_known_name: definition.wellKnownName,
+    });
+  }
+}
+
+export function findMailFolder(
+  ms: MicrosoftStore,
+  user: MicrosoftUser,
+  folderIdOrName: string,
+): MicrosoftMailFolder | undefined {
+  const folders = foldersFor(ms, user);
+  const needle = folderIdOrName.trim();
+  const byId = folders.find((folder) => folder.folder_id === needle);
+  if (byId) return byId;
+  const lower = needle.toLowerCase();
+  return folders.find((folder) => folder.well_known_name?.toLowerCase() === lower);
+}
+
+export function childFoldersOf(ms: MicrosoftStore, parent: MicrosoftMailFolder): MicrosoftMailFolder[] {
+  return ms.mailFolders
+    .findBy("user_email", parent.user_email)
+    .filter((folder) => folder.parent_folder_id === parent.folder_id);
+}
+
+export function messagesInFolder(ms: MicrosoftStore, folder: MicrosoftMailFolder): MicrosoftMessage[] {
+  return ms.messages
+    .findBy("user_email", folder.user_email)
+    .filter((message) => message.folder_id === folder.folder_id);
+}
+
+export function messagesFor(ms: MicrosoftStore, user: MicrosoftUser): MicrosoftMessage[] {
+  return ms.messages.findBy("user_email", user.email);
+}
+
+export function createFolderRecord(
+  ms: MicrosoftStore,
+  user: MicrosoftUser,
+  displayName: string,
+  parent: MicrosoftMailFolder | null,
+): MicrosoftMailFolder {
+  const seed = parent ? `${parent.folder_id}:${randomUUID()}` : `custom:${randomUUID()}`;
+  return ms.mailFolders.insert({
+    user_email: user.email,
+    folder_id: folderIdFor(user, seed),
+    display_name: displayName,
+    parent_folder_id: parent?.folder_id ?? null,
+    well_known_name: null,
+  });
+}
+
+export function formatMailFolder(
+  ms: MicrosoftStore,
+  folder: MicrosoftMailFolder,
+  select: string[] | null = null,
+): Record<string, unknown> {
+  const messages = messagesInFolder(ms, folder);
+  const resource: Record<string, unknown> = {
+    id: folder.folder_id,
+    displayName: folder.display_name,
+    parentFolderId: folder.parent_folder_id,
+    childFolderCount: childFoldersOf(ms, folder).length,
+    totalItemCount: messages.length,
+    unreadItemCount: messages.filter((message) => !message.is_read).length,
+  };
+  if (folder.well_known_name) {
+    resource.wellKnownName = folder.well_known_name;
+  }
+  return applySelect(resource, select);
+}
+
+export function formatRecipient(recipient: MicrosoftRecipient): Record<string, unknown> {
+  return { emailAddress: { name: recipient.name, address: recipient.address } };
+}
+
+export function formatAttachment(attachment: MicrosoftAttachment): Record<string, unknown> {
+  return {
+    "@odata.type": "#microsoft.graph.fileAttachment",
+    id: attachment.attachment_id,
+    name: attachment.name,
+    contentType: attachment.content_type,
+    size: attachment.size,
+    isInline: attachment.is_inline,
+    contentBytes: attachment.content_bytes,
+  };
+}
+
+export function formatMessage(
+  message: MicrosoftMessage,
+  options: { select?: string[] | null; includeAttachments?: boolean } = {},
+): Record<string, unknown> {
+  const resource: Record<string, unknown> = {
+    "@odata.etag": `W/"${message.change_key}"`,
+    id: message.graph_id,
+    createdDateTime: message.created_at,
+    lastModifiedDateTime: message.updated_at,
+    receivedDateTime: message.received_at,
+    sentDateTime: message.sent_at,
+    hasAttachments: message.has_attachments,
+    subject: message.subject,
+    bodyPreview: message.body_preview,
+    importance: message.importance,
+    isDraft: message.is_draft,
+    isRead: message.is_read,
+    changeKey: message.change_key,
+    internetMessageId: message.internet_message_id,
+    conversationId: message.conversation_id,
+    parentFolderId: message.folder_id,
+    body: { contentType: message.body_content_type, content: message.body_content },
+    from: { emailAddress: { name: message.from_name, address: message.from_address } },
+    sender: { emailAddress: { name: message.from_name, address: message.from_address } },
+    toRecipients: message.to_recipients.map(formatRecipient),
+    ccRecipients: message.cc_recipients.map(formatRecipient),
+    bccRecipients: message.bcc_recipients.map(formatRecipient),
+  };
+  if (options.includeAttachments) {
+    resource.attachments = message.attachments.map(formatAttachment);
+  }
+  return applySelect(resource, options.select ?? null);
+}
+
+export function applySelect(resource: Record<string, unknown>, select: string[] | null): Record<string, unknown> {
+  if (!select || select.length === 0) return resource;
+  const selected: Record<string, unknown> = {};
+  for (const field of select) {
+    if (Object.hasOwn(resource, field)) {
+      selected[field] = resource[field];
+    }
+  }
+  selected.id = resource.id;
+  return selected;
+}
+
+export function parseSelect(raw: string | null | undefined): string[] | null {
+  if (!raw) return null;
+  const fields = raw
+    .split(",")
+    .map((field) => field.trim())
+    .filter(Boolean);
+  return fields.length > 0 ? fields : null;
+}
+
+export function parseTop(raw: string | null | undefined, fallback: number): number {
+  const parsed = Number.parseInt(raw ?? "", 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.min(parsed, 1000);
+}
+
+export function parseSkip(raw: string | null | undefined): number {
+  const parsed = Number.parseInt(raw ?? "", 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return parsed;
+}
+
+// ---------- OData filter and orderby parsing ----------
+
+export type MailFilter = (message: MicrosoftMessage) => boolean;
+
+const CLAUSE_PATTERN = /^([A-Za-z][A-Za-z0-9_.]*)\s+(eq|ne|ge|gt|le|lt)\s+([\s\S]+)$/;
+const QUOTED_VALUE = /^'([\s\S]*)'$/;
+const BOOLEAN_VALUE = /^(true|false)$/i;
+const NUMBER_VALUE = /^-?\d+(?:\.\d+)?$/;
+const DATE_VALUE = /^\d{4}-\d{2}-\d{2}/;
+
+/** Splits `$filter` on top-level `and`, ignoring `and` inside single-quoted literals. */
+function splitFilterClauses(filter: string): string[] {
+  const clauses: string[] = [];
+  let start = 0;
+  let inQuote = false;
+  for (let index = 0; index < filter.length; index += 1) {
+    const char = filter[index];
+    if (char === "'") {
+      if (inQuote && filter[index + 1] === "'") {
+        index += 1;
+        continue;
+      }
+      inQuote = !inQuote;
+      continue;
+    }
+    if (inQuote) continue;
+    if ((char === " " || char === "\t") && filter.slice(index, index + 5).toLowerCase() === " and ") {
+      clauses.push(filter.slice(start, index));
+      start = index + 5;
+      index += 4;
+    }
+  }
+  if (inQuote) throw new MailQueryError("Unterminated string literal.");
+  clauses.push(filter.slice(start));
+  return clauses;
+}
+
+function parseLiteral(raw: string): string | boolean {
+  const value = raw.trim();
+  if (!value) throw new MailQueryError("Missing comparison value.");
+  if (value.startsWith("'")) {
+    const match = QUOTED_VALUE.exec(value);
+    if (!match) throw new MailQueryError("Unterminated string literal.");
+    const body = match[1];
+    const unescaped = body.replace(/''/g, "'");
+    if (unescaped.includes("'")) throw new MailQueryError("Unterminated string literal.");
+    return unescaped;
+  }
+  if (BOOLEAN_VALUE.test(value)) return value.toLowerCase() === "true";
+  if (NUMBER_VALUE.test(value)) return value;
+  if (DATE_VALUE.test(value)) return value;
+  throw new MailQueryError(`Unsupported comparison value '${value}'.`);
+}
+
+function compileClause(rawClause: string): MailFilter {
+  const clause = rawClause.trim();
+  if (!clause) throw new MailQueryError("Empty filter clause.");
+  const match = CLAUSE_PATTERN.exec(clause);
+  if (!match) throw new MailQueryError(`Unsupported filter clause '${clause}'.`);
+  const field = match[1].toLowerCase();
+  const operator = match[2].toLowerCase();
+  const value = parseLiteral(match[3]);
+
+  if (field === "isread" || field === "isdraft" || field === "hasattachments") {
+    if (typeof value !== "boolean") throw new MailQueryError(`'${match[1]}' requires a boolean value.`);
+    if (operator !== "eq" && operator !== "ne") {
+      throw new MailQueryError(`'${match[1]}' only supports eq and ne.`);
+    }
+    return (message) => {
+      const actual =
+        field === "isread" ? message.is_read : field === "isdraft" ? message.is_draft : message.has_attachments;
+      return operator === "eq" ? actual === value : actual !== value;
+    };
+  }
+
+  if (field === "receiveddatetime") {
+    if (typeof value !== "string") throw new MailQueryError("'receivedDateTime' requires a date/time value.");
+    const expected = Date.parse(value);
+    if (Number.isNaN(expected)) throw new MailQueryError(`'${value}' is not a valid date/time value.`);
+    return (message) => {
+      const actual = Date.parse(message.received_at);
+      if (Number.isNaN(actual)) return true;
+      if (operator === "ge") return actual >= expected;
+      if (operator === "gt") return actual > expected;
+      if (operator === "le") return actual <= expected;
+      if (operator === "lt") return actual < expected;
+      if (operator === "ne") return actual !== expected;
+      return actual === expected;
+    };
+  }
+
+  if (field === "subject") {
+    if (typeof value !== "string") throw new MailQueryError("'subject' requires a string value.");
+    if (operator !== "eq" && operator !== "ne") throw new MailQueryError("'subject' only supports eq and ne.");
+    return (message) => (operator === "eq" ? message.subject === value : message.subject !== value);
+  }
+
+  throw new MailQueryError(`Unsupported filter field '${match[1]}'.`);
+}
+
+/**
+ * Parses the subset of OData `$filter` that clients use against messages, once per request.
+ * Unsupported or malformed syntax raises `MailQueryError` instead of being ignored.
+ */
+export function parseMessageFilter(raw: string | null | undefined): MailFilter | null {
+  const filter = (raw ?? "").trim();
+  if (!filter) return null;
+  if (filter.length > MAX_FILTER_LENGTH) {
+    throw new MailQueryError(`The filter is longer than ${MAX_FILTER_LENGTH} characters.`);
+  }
+  const clauses = splitFilterClauses(filter)
+    .map((clause) => clause.trim())
+    .filter(Boolean);
+  if (clauses.length === 0) throw new MailQueryError("The filter has no clauses.");
+  if (clauses.length > MAX_FILTER_CLAUSES) {
+    throw new MailQueryError(`The filter has more than ${MAX_FILTER_CLAUSES} clauses.`);
+  }
+  const predicates = clauses.map(compileClause);
+  return (message) => predicates.every((predicate) => predicate(message));
+}
+
+/** Applies a filter to one message, treating unsupported syntax as a non-match. */
+export function messageMatchesFilter(message: MicrosoftMessage, filter: string | null | undefined): boolean {
+  let predicate: MailFilter | null;
+  try {
+    predicate = parseMessageFilter(filter);
+  } catch (error) {
+    if (error instanceof MailQueryError) return false;
+    throw error;
+  }
+  return predicate ? predicate(message) : true;
+}
+
+export interface MailOrderBy {
+  field: "received_at" | "sent_at" | "subject" | "is_read";
+  direction: 1 | -1;
+}
+
+const ORDER_BY_FIELDS: Record<string, MailOrderBy["field"]> = {
+  receiveddatetime: "received_at",
+  sentdatetime: "sent_at",
+  subject: "subject",
+  isread: "is_read",
+};
+
+export function parseOrderBy(raw: string | null | undefined): MailOrderBy {
+  const value = (raw ?? "").trim();
+  if (!value) return { field: "received_at", direction: -1 };
+  if (value.includes(",")) throw new MailQueryError("Only one $orderby field is supported.");
+  const parts = value.split(/\s+/);
+  if (parts.length > 2) throw new MailQueryError(`Unsupported $orderby expression '${value}'.`);
+  const field = ORDER_BY_FIELDS[parts[0].toLowerCase()];
+  if (!field) throw new MailQueryError(`Unsupported $orderby field '${parts[0]}'.`);
+  const rawDirection = (parts[1] ?? "desc").toLowerCase();
+  if (rawDirection !== "asc" && rawDirection !== "desc") {
+    throw new MailQueryError(`Unsupported $orderby direction '${parts[1]}'.`);
+  }
+  return { field, direction: rawDirection === "asc" ? 1 : -1 };
+}
+
+export function sortMessages(messages: MicrosoftMessage[], orderBy: MailOrderBy): MicrosoftMessage[] {
+  return [...messages].sort((left, right) => {
+    let comparison: number;
+    if (orderBy.field === "subject") {
+      comparison = left.subject.localeCompare(right.subject);
+    } else if (orderBy.field === "is_read") {
+      comparison = Number(left.is_read) - Number(right.is_read);
+    } else {
+      comparison = Date.parse(left[orderBy.field]) - Date.parse(right[orderBy.field]) || 0;
+    }
+    if (comparison === 0) comparison = left.delta_seq - right.delta_seq;
+    return comparison * orderBy.direction;
+  });
+}
+
+// ---------- Delta sync ----------
+
+export interface DeltaToken {
+  version: 2;
+  kind: "delta" | "next";
+  /** Canonical mailbox identifier (the user object id) */
+  mailbox: string;
+  folder: string;
+  /** Frozen snapshot a continuation token pages through; empty for delta tokens */
+  snapshot: string;
+  offset: number;
+  /** High-water mark of the round, or the cursor a delta link resumes from */
+  cursor: number;
+  /** Normalized query binding */
+  filter: string;
+  select: string;
+  expand: string;
+  top: number;
+}
+
+export interface DeltaSnapshotEntry {
+  kind: "message" | "removed";
+  graph_id: string;
+  seq: number;
+}
+
+export interface DeltaSnapshot {
+  id: string;
+  mailbox: string;
+  folder: string;
+  created_at: number;
+  /** Delta sequence the round was frozen at */
+  high_water: number;
+  entries: DeltaSnapshotEntry[];
+}
+
+export type DeltaChange =
+  | { kind: "message"; seq: number; message: MicrosoftMessage }
+  | { kind: "removed"; seq: number; graph_id: string };
+
+export interface MailTombstone {
+  seq: number;
+  user_email: string;
+  folder_id: string;
+  graph_id: string;
+}
+
+type EvictedWatermarks = Record<string, number>;
+
+function deltaSecret(store: Store): string {
+  let secret = store.getData<string>(DELTA_SECRET_KEY);
+  if (!secret) {
+    secret = randomBytes(32).toString("hex");
+    store.setData(DELTA_SECRET_KEY, secret);
+  }
+  return secret;
+}
+
+export function currentDeltaSeq(store: Store): number {
+  return store.getData<number>(DELTA_SEQ_KEY) ?? 0;
+}
+
+export function allocateDeltaSeq(store: Store): number {
+  const next = currentDeltaSeq(store) + 1;
+  store.setData(DELTA_SEQ_KEY, next);
+  return next;
+}
+
+export function encodeDeltaToken(store: Store, token: DeltaToken): string {
+  const body = Buffer.from(JSON.stringify(token), "utf8").toString("base64url");
+  const signature = createHmac("sha256", deltaSecret(store)).update(body).digest("base64url");
+  return `${body}.${signature}`;
+}
+
+export function decodeDeltaToken(store: Store, raw: string): DeltaToken | null {
+  const separator = raw.lastIndexOf(".");
+  if (separator <= 0) return null;
+  const body = raw.slice(0, separator);
+  const signature = raw.slice(separator + 1);
+  if (!body || !signature) return null;
+
+  const expected = createHmac("sha256", deltaSecret(store)).update(body).digest();
+  const provided = Buffer.from(signature, "base64url");
+  if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+
+  const token = parsed as Record<string, unknown>;
+  if (token.version !== 2) return null;
+  if (token.kind !== "delta" && token.kind !== "next") return null;
+  if (typeof token.mailbox !== "string" || token.mailbox.length === 0) return null;
+  if (typeof token.folder !== "string" || token.folder.length === 0) return null;
+  if (typeof token.snapshot !== "string") return null;
+  if (token.kind === "next" && token.snapshot.length === 0) return null;
+  if (token.kind === "delta" && token.snapshot.length !== 0) return null;
+  if (typeof token.cursor !== "number" || !Number.isInteger(token.cursor) || token.cursor < 0) return null;
+  if (typeof token.offset !== "number" || !Number.isInteger(token.offset) || token.offset < 0) return null;
+  if (typeof token.filter !== "string") return null;
+  if (typeof token.select !== "string") return null;
+  if (typeof token.expand !== "string") return null;
+  if (typeof token.top !== "number" || !Number.isInteger(token.top) || token.top <= 0) return null;
+
+  return {
+    version: 2,
+    kind: token.kind,
+    mailbox: token.mailbox,
+    folder: token.folder,
+    snapshot: token.snapshot,
+    offset: token.offset,
+    cursor: token.cursor,
+    filter: token.filter,
+    select: token.select,
+    expand: token.expand,
+    top: token.top,
+  };
+}
+
+function deltaSnapshots(store: Store): Map<string, DeltaSnapshot> {
+  const cutoff = Date.now() - DELTA_SNAPSHOT_TTL_MS;
+  const stored = store.getData<Map<string, DeltaSnapshot>>(SNAPSHOT_KEY) ?? new Map<string, DeltaSnapshot>();
+  let pruned = false;
+  for (const [id, snapshot] of stored) {
+    if (snapshot.created_at < cutoff) {
+      stored.delete(id);
+      pruned = true;
+    }
+  }
+  if (pruned || store.getData(SNAPSHOT_KEY) === undefined) store.setData(SNAPSHOT_KEY, stored);
+  return stored;
+}
+
+export function saveDeltaSnapshot(store: Store, snapshot: Omit<DeltaSnapshot, "id" | "created_at">): DeltaSnapshot {
+  const snapshots = deltaSnapshots(store);
+  const stored: DeltaSnapshot = { ...snapshot, id: randomUUID(), created_at: Date.now() };
+  snapshots.set(stored.id, stored);
+  store.setData(SNAPSHOT_KEY, snapshots);
+  return stored;
+}
+
+export function findDeltaSnapshot(store: Store, id: string): DeltaSnapshot | undefined {
+  if (!id) return undefined;
+  return deltaSnapshots(store).get(id);
+}
+
+export function listTombstones(store: Store): MailTombstone[] {
+  return store.getData<MailTombstone[]>(TOMBSTONE_KEY) ?? [];
+}
+
+function evictedWatermarks(store: Store): EvictedWatermarks {
+  return store.getData<EvictedWatermarks>(EVICTED_KEY) ?? {};
+}
+
+function watermarkKey(userEmail: string, folderId: string): string {
+  return `${mailboxKey(userEmail)}|${folderId}`;
+}
+
+/** Highest tombstone sequence evicted for a folder, used to reject stale cursors. */
+export function evictedTombstoneSeq(store: Store, userEmail: string, folderId: string): number {
+  return evictedWatermarks(store)[watermarkKey(userEmail, folderId)] ?? 0;
+}
+
+export function recordTombstone(store: Store, entry: Omit<MailTombstone, "seq"> & { seq?: number }): void {
+  const tombstones = listTombstones(store);
+  tombstones.push({
+    seq: entry.seq ?? allocateDeltaSeq(store),
+    user_email: entry.user_email,
+    folder_id: entry.folder_id,
+    graph_id: entry.graph_id,
+  });
+  if (tombstones.length > MAX_TOMBSTONES) {
+    const evicted = tombstones.splice(0, tombstones.length - MAX_TOMBSTONES);
+    const watermarks = evictedWatermarks(store);
+    for (const tombstone of evicted) {
+      const key = watermarkKey(tombstone.user_email, tombstone.folder_id);
+      watermarks[key] = Math.max(watermarks[key] ?? 0, tombstone.seq);
+    }
+    store.setData(EVICTED_KEY, watermarks);
+  }
+  store.setData(TOMBSTONE_KEY, tombstones);
+}
+
+export function collectFolderChanges(
+  ms: MicrosoftStore,
+  store: Store,
+  folder: MicrosoftMailFolder,
+  cursor: number,
+  highWater: number,
+): DeltaChange[] {
+  const live = messagesInFolder(ms, folder);
+  const liveIds = new Set(live.map((message) => message.graph_id));
+  const changes: DeltaChange[] = [];
+
+  for (const message of live) {
+    if (message.delta_seq > cursor && message.delta_seq <= highWater) {
+      changes.push({ kind: "message", seq: message.delta_seq, message });
+    }
+  }
+
+  const folderOwner = mailboxKey(folder.user_email);
+  for (const tombstone of listTombstones(store)) {
+    if (tombstone.folder_id !== folder.folder_id) continue;
+    if (mailboxKey(tombstone.user_email) !== folderOwner) continue;
+    if (tombstone.seq <= cursor || tombstone.seq > highWater) continue;
+    if (liveIds.has(tombstone.graph_id)) continue;
+    changes.push({ kind: "removed", seq: tombstone.seq, graph_id: tombstone.graph_id });
+  }
+
+  changes.sort((left, right) => left.seq - right.seq);
+  return changes;
+}
+
+export interface DeltaSnapshotOptions {
+  mailbox: string;
+  cursor: number;
+  highWater: number;
+  initial: boolean;
+  filter: MailFilter | null;
+}
+
+/**
+ * Freezes one delta round into an immutable snapshot. Paging later reads this snapshot,
+ * so a message deleted mid-pagination cannot shift the remaining pages.
+ */
+export function createDeltaSnapshot(
+  ms: MicrosoftStore,
+  store: Store,
+  folder: MicrosoftMailFolder,
+  options: DeltaSnapshotOptions,
+): DeltaSnapshot {
+  const entries: DeltaSnapshotEntry[] = [];
+
+  if (options.initial) {
+    const messages = messagesInFolder(ms, folder).filter((message) => !options.filter || options.filter(message));
+    for (const message of sortMessages(messages, { field: "received_at", direction: -1 })) {
+      entries.push({ kind: "message", graph_id: message.graph_id, seq: message.delta_seq });
+    }
+  } else {
+    const changes = collectFolderChanges(ms, store, folder, options.cursor, options.highWater);
+    for (const change of changes) {
+      if (change.kind === "removed") {
+        entries.push({ kind: "removed", graph_id: change.graph_id, seq: change.seq });
+      } else if (!options.filter || options.filter(change.message)) {
+        entries.push({ kind: "message", graph_id: change.message.graph_id, seq: change.seq });
+      }
+    }
+  }
+
+  return saveDeltaSnapshot(store, {
+    mailbox: options.mailbox,
+    folder: folder.folder_id,
+    high_water: options.highWater,
+    entries,
+  });
+}
+
+/** Renders one frozen snapshot entry, marking messages that left the folder as removed. */
+export function formatSnapshotEntry(
+  ms: MicrosoftStore,
+  user: MicrosoftUser,
+  folder: MicrosoftMailFolder,
+  entry: DeltaSnapshotEntry,
+  options: { select?: string[] | null; includeAttachments?: boolean } = {},
+): Record<string, unknown> {
+  const message =
+    entry.kind === "message" ? messagesFor(ms, user).find((item) => item.graph_id === entry.graph_id) : undefined;
+  if (!message || message.folder_id !== folder.folder_id) {
+    return { id: entry.graph_id, "@removed": { reason: "deleted" } };
+  }
+  return formatMessage(message, options);
+}
+
+// ---------- Message parsing ----------
+
+export interface MessageInput {
+  subject: string;
+  bodyContentType: "text" | "html";
+  bodyContent: string;
+  to: MicrosoftRecipient[];
+  cc: MicrosoftRecipient[];
+  bcc: MicrosoftRecipient[];
+  attachments: MicrosoftAttachment[];
+  isRead: boolean;
+  importance: string;
+  internetMessageId?: string;
+}
+
+const ADDRESS_PATTERN = /^[^\s@<>()[\],;:"]+@[^\s@<>()[\],;:"]+$/;
+const MEDIA_TYPE_PATTERN = /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+
+export function isValidAddress(address: string): boolean {
+  if (!address || address.length > 320) return false;
+  if (/[\x00-\x1f\x7f]/.test(address)) return false;
+  return ADDRESS_PATTERN.test(address);
+}
+
+/** Accepts only a plain `type/subtype` media type, without parameters. */
+export function parseMediaType(value: string): string | null {
+  const trimmed = value.trim();
+  if (!MEDIA_TYPE_PATTERN.test(trimmed)) return null;
+  return trimmed.toLowerCase();
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+export function parseRecipients(value: unknown): MicrosoftRecipient[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new MailPayloadError("Recipient collections must be arrays.");
+  const recipients: MicrosoftRecipient[] = [];
+  for (const raw of value) {
+    const record = asRecord(raw);
+    if (!record) throw new MailPayloadError("Each recipient must be an object.");
+    const addressRecord = asRecord(record.emailAddress) ?? record;
+    const address = stringValue(addressRecord.address)?.trim() ?? "";
+    if (!isValidAddress(address)) {
+      throw new MailPayloadError(`The recipient address '${address}' is not a valid email address.`);
+    }
+    recipients.push({ name: stringValue(addressRecord.name)?.trim() ?? "", address });
+  }
+  return recipients;
+}
+
+/** Decodes strict canonical base64, or returns null when the input is not canonical. */
+function decodeCanonicalBase64(value: string): Buffer | null {
+  const cleaned = value.replace(/\s+/g, "");
+  if (cleaned.length % 4 !== 0) return null;
+  if (cleaned.length === 0) return Buffer.alloc(0);
+  if (!BASE64_PATTERN.test(cleaned)) return null;
+  const bytes = Buffer.from(cleaned, "base64");
+  if (bytes.toString("base64") !== cleaned) return null;
+  return bytes;
+}
+
+function sanitizeAttachmentName(value: string | undefined): string {
+  const name = (value ?? "")
+    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/[\r\n]/g, " ")
+    .trim();
+  return name || "attachment";
+}
+
+export function parseAttachments(value: unknown): MicrosoftAttachment[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new MailPayloadError("The attachments property must be an array.");
+  if (value.length > MAX_ATTACHMENT_COUNT) {
+    throw new MailPayloadError(`A message can carry at most ${MAX_ATTACHMENT_COUNT} attachments.`);
+  }
+
+  const attachments: MicrosoftAttachment[] = [];
+  let totalBytes = 0;
+
+  for (const raw of value) {
+    const record = asRecord(raw);
+    if (!record) throw new MailPayloadError("Each attachment must be an object.");
+    const name = sanitizeAttachmentName(stringValue(record.name));
+    const rawType = stringValue(record.contentType);
+    const contentType = rawType ? parseMediaType(rawType) : "application/octet-stream";
+    if (!contentType) {
+      throw new MailPayloadError(`The attachment contentType '${rawType}' is not a valid media type.`);
+    }
+
+    const encoded = stringValue(record.contentBytes);
+    if (encoded === undefined) throw new MailPayloadError(`The attachment '${name}' is missing contentBytes.`);
+    const bytes = decodeCanonicalBase64(encoded);
+    if (!bytes) throw new MailPayloadError(`The attachment '${name}' contentBytes is not canonical base64.`);
+    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new MailPayloadError(`The attachment '${name}' is larger than ${MAX_ATTACHMENT_BYTES} bytes.`);
+    }
+    totalBytes += bytes.byteLength;
+    if (totalBytes > MAX_ATTACHMENTS_TOTAL_BYTES) {
+      throw new MailPayloadError(`The attachments total more than ${MAX_ATTACHMENTS_TOTAL_BYTES} bytes.`);
+    }
+
+    const contentId = stringValue(record.contentId)?.trim();
+    if (contentId && /[\x00-\x1f\x7f<>]/.test(contentId)) {
+      throw new MailPayloadError(`The attachment '${name}' has an invalid contentId.`);
+    }
+
+    attachments.push({
+      attachment_id: stringValue(record.id) ?? newAttachmentId(),
+      name,
+      content_type: contentType,
+      size: bytes.byteLength,
+      content_bytes: bytes.toString("base64"),
+      is_inline: record.isInline === true,
+      content_id: contentId || null,
+    });
+  }
+
+  return attachments;
+}
+
+function normalizeSubject(value: string | undefined): string {
+  if (!value) return "";
+  return value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").slice(0, MAX_SUBJECT_LENGTH);
+}
+
+function normalizeImportance(value: string | undefined): string {
+  const importance = (value ?? "").trim().toLowerCase();
+  return importance === "low" || importance === "high" ? importance : "normal";
+}
+
+export function parseMessageInput(body: Record<string, unknown>): MessageInput {
+  const bodyRecord = asRecord(body.body);
+  const contentType = stringValue(bodyRecord?.contentType) ?? stringValue(body.contentType) ?? "text";
+  return {
+    subject: normalizeSubject(stringValue(body.subject)),
+    bodyContentType: contentType.toLowerCase() === "html" ? "html" : "text",
+    bodyContent: stringValue(bodyRecord?.content) ?? stringValue(body.content) ?? "",
+    to: parseRecipients(body.toRecipients),
+    cc: parseRecipients(body.ccRecipients),
+    bcc: parseRecipients(body.bccRecipients),
+    attachments: parseAttachments(body.attachments),
+    isRead: body.isRead === true,
+    importance: normalizeImportance(stringValue(body.importance)),
+    internetMessageId: stringValue(body.internetMessageId),
+  };
+}
+
+export function previewBody(contentType: "text" | "html", content: string): string {
+  const text =
+    contentType === "html"
+      ? content
+          .replace(/<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<script[\s\S]*?<\/script>/gi, " ")
+          .replace(/<[^>]+>/g, " ")
+      : content;
+  return text.replace(/\s+/g, " ").trim().slice(0, 255);
+}
+
+export function cloneAttachments(attachments: MicrosoftAttachment[]): MicrosoftAttachment[] {
+  return attachments.map((attachment) => ({ ...attachment, attachment_id: newAttachmentId() }));
+}
+
+export function insertMessage(
+  ms: MicrosoftStore,
+  store: Store,
+  user: MicrosoftUser,
+  folder: MicrosoftMailFolder,
+  input: MessageInput & {
+    isDraft?: boolean;
+    receivedAt?: string;
+    sentAt?: string;
+    /** Internal envelope sender for delivered copies; the mailbox always owns `from`. */
+    envelopeFrom?: MicrosoftRecipient;
+  },
+): MicrosoftMessage {
+  const now = new Date().toISOString();
+  const from = input.envelopeFrom ?? { name: user.name, address: user.email };
+  return ms.messages.insert({
+    user_email: user.email,
+    graph_id: newMessageId(),
+    folder_id: folder.folder_id,
+    change_key: newChangeKey(),
+    delta_seq: allocateDeltaSeq(store),
+    internet_message_id: input.internetMessageId ?? `<${randomUUID()}@emulate.local>`,
+    conversation_id: randomUUID(),
+    subject: input.subject,
+    body_content_type: input.bodyContentType,
+    body_content: input.bodyContent,
+    body_preview: previewBody(input.bodyContentType, input.bodyContent),
+    from_name: from.name,
+    from_address: from.address,
+    to_recipients: input.to,
+    cc_recipients: input.cc,
+    bcc_recipients: input.bcc,
+    received_at: input.receivedAt ?? now,
+    sent_at: input.sentAt ?? now,
+    is_read: input.isRead,
+    is_draft: input.isDraft ?? false,
+    has_attachments: input.attachments.length > 0,
+    importance: input.importance,
+    attachments: input.attachments,
+  });
+}
+
+export function updateMessage(
+  ms: MicrosoftStore,
+  store: Store,
+  message: MicrosoftMessage,
+  patch: Partial<MicrosoftMessage>,
+): MicrosoftMessage {
+  const updated = ms.messages.update(message.id, {
+    ...patch,
+    change_key: newChangeKey(),
+    delta_seq: allocateDeltaSeq(store),
+  });
+  if (!updated) {
+    throw new Error(`Microsoft message ${message.graph_id} disappeared while updating`);
+  }
+  return updated;
+}
+
+export function moveMessage(
+  ms: MicrosoftStore,
+  store: Store,
+  message: MicrosoftMessage,
+  destination: MicrosoftMailFolder,
+): MicrosoftMessage {
+  recordTombstone(store, {
+    user_email: message.user_email,
+    folder_id: message.folder_id,
+    graph_id: message.graph_id,
+  });
+  return updateMessage(ms, store, message, { folder_id: destination.folder_id });
+}
+
+export function removeMessage(ms: MicrosoftStore, store: Store, message: MicrosoftMessage): void {
+  recordTombstone(store, {
+    user_email: message.user_email,
+    folder_id: message.folder_id,
+    graph_id: message.graph_id,
+  });
+  ms.messages.delete(message.id);
+}
+
+/**
+ * Delivers a copy of a sent message to the inbox of every local recipient. Recipient
+ * copies keep `To` and `Cc` but drop blind recipients; only the sender's Sent Items
+ * copy retains `Bcc`.
+ */
+export function deliverMessage(ms: MicrosoftStore, store: Store, message: MicrosoftMessage): void {
+  const recipients = [...message.to_recipients, ...message.cc_recipients, ...message.bcc_recipients];
+  const delivered = new Set<string>();
+  const envelopeFrom = { name: message.from_name, address: message.from_address };
+
+  for (const recipient of recipients) {
+    const key = mailboxKey(recipient.address);
+    if (delivered.has(key)) continue;
+    const target = findUserByAddress(ms, recipient.address);
+    if (!target) continue;
+    delivered.add(key);
+
+    ensureMailbox(ms, target);
+    const inbox = findMailFolder(ms, target, "inbox");
+    if (!inbox) continue;
+
+    insertMessage(ms, store, target, inbox, {
+      subject: message.subject,
+      bodyContentType: message.body_content_type,
+      bodyContent: message.body_content,
+      to: message.to_recipients,
+      cc: message.cc_recipients,
+      bcc: [],
+      attachments: cloneAttachments(message.attachments),
+      isRead: false,
+      isDraft: false,
+      receivedAt: new Date().toISOString(),
+      sentAt: message.sent_at,
+      importance: message.importance,
+      envelopeFrom,
+    });
+  }
+}
+
+// ---------- Raw MIME ----------
+
+const CRLF = "\r\n";
+const ATTR_CHARS = /[A-Za-z0-9!#$&+.^_`|~-]/;
+const DISPLAY_SPECIALS = /[()<>@,;:\\".[\]]/;
+
+/** Replaces lone surrogates with U+FFFD so the value is always valid UTF-16. */
+function wellFormed(value: string): string {
+  let output = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        output += value[index] + value[index + 1];
+        index += 1;
+      } else {
+        output += "\ufffd";
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      output += "\ufffd";
+      continue;
+    }
+    output += value[index];
+  }
+  return output;
+}
+
+/** Strips CR, LF, and control characters from a header value. */
+function sanitizeHeaderValue(value: string): string {
+  return wellFormed(value)
+    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function encodeHeaderText(value: string): string {
+  const clean = sanitizeHeaderValue(value);
+  if (/^[\x20-\x7e]*$/.test(clean)) return clean;
+  const words: string[] = [];
+  let current = "";
+  for (const char of wellFormed(clean)) {
+    if (current && Buffer.byteLength(current + char, "utf8") > 45) {
+      words.push(current);
+      current = "";
+    }
+    current += char;
+  }
+  if (current) words.push(current);
+  return words.map((word) => `=?UTF-8?B?${Buffer.from(word, "utf8").toString("base64")}?=`).join(`${CRLF} `);
+}
+
+function quoteDisplayName(name: string): string | null {
+  const clean = sanitizeHeaderValue(name);
+  if (!clean) return null;
+  if (/[^\x20-\x7e]/.test(clean)) return encodeHeaderText(clean);
+  if (DISPLAY_SPECIALS.test(clean)) return `"${clean.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  return clean;
+}
+
+function formatAddress(name: string, address: string): string | null {
+  if (!isValidAddress(address)) return null;
+  const display = quoteDisplayName(name);
+  return display ? `${display} <${address}>` : `<${address}>`;
+}
+
+function formatAddressList(recipients: MicrosoftRecipient[]): string {
+  const formatted = recipients
+    .map((recipient) => formatAddress(recipient.name, recipient.address))
+    .filter((value): value is string => value !== null);
+  return formatted.join(", ");
+}
+
+function sanitizeParameterValue(value: string): string {
+  return wellFormed(value)
+    .replace(/[^\x20-\x7e]/g, "_")
+    .replace(/["\\]/g, "_");
+}
+
+/** Percent-encodes UTF-8 bytes without `encodeURIComponent`, so lone surrogates cannot throw. */
+function encodeExtendedValue(value: string): string {
+  let encoded = "";
+  for (const byte of Buffer.from(wellFormed(value), "utf8")) {
+    const char = String.fromCharCode(byte);
+    encoded += ATTR_CHARS.test(char) ? char : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return encoded;
+}
+
+/** One serializer for every MIME parameter: quoted ASCII plus RFC 2231 for non-ASCII. */
+function serializeParameter(name: string, value: string): string {
+  const parts = [`${name}="${sanitizeParameterValue(value)}"`];
+  if (/[^\x20-\x7e]/.test(value)) {
+    parts.push(`${name}*=UTF-8''${encodeExtendedValue(value)}`);
+  }
+  return parts.join("; ");
+}
+
+function wrapBase64(value: string): string {
+  const chunks = value.match(/.{1,76}/g);
+  return chunks ? chunks.join(CRLF) : "";
+}
+
+function canonicalBase64(value: string): string {
+  const bytes = decodeCanonicalBase64(value);
+  return bytes ? bytes.toString("base64") : "";
+}
+
+function normalizeBody(value: string): string {
+  return value.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").join(CRLF);
+}
+
+function formatDate(value: string): string {
+  const parsed = new Date(value);
+  return (Number.isNaN(parsed.getTime()) ? new Date() : parsed).toUTCString();
+}
+
+/** Builds the RFC 5322 / MIME bytes that Microsoft Graph returns from `/$value`. */
+export function buildRawMimeMessage(message: MicrosoftMessage): Buffer {
+  const contentType = message.body_content_type === "html" ? "text/html" : "text/plain";
+  const to = formatAddressList(message.to_recipients) || "undisclosed-recipients:;";
+  const cc = formatAddressList(message.cc_recipients);
+  const from = formatAddress(message.from_name, message.from_address);
+  const headers = [
+    `Date: ${formatDate(message.sent_at)}`,
+    ...(from ? [`From: ${from}`] : []),
+    `To: ${to}`,
+    ...(cc ? [`Cc: ${cc}`] : []),
+    `Subject: ${encodeHeaderText(message.subject)}`,
+    `Message-ID: ${sanitizeHeaderValue(message.internet_message_id)}`,
+    "MIME-Version: 1.0",
+  ];
+
+  const body = normalizeBody(message.body_content);
+
+  if (message.attachments.length === 0) {
+    const lines = [...headers, `Content-Type: ${contentType}; charset="utf-8"`, "Content-Transfer-Encoding: 8bit", ""];
+    return Buffer.from(lines.join(CRLF) + CRLF + body + CRLF, "utf8");
+  }
+
+  const boundary = `----=_emulate_${randomBytes(12).toString("hex")}`;
+  const lines = [...headers, `Content-Type: multipart/mixed; ${serializeParameter("boundary", boundary)}`, ""];
+
+  lines.push(`--${boundary}`);
+  lines.push(`Content-Type: ${contentType}; charset="utf-8"`);
+  lines.push("Content-Transfer-Encoding: 8bit");
+  lines.push("");
+  lines.push(body);
+
+  for (const attachment of message.attachments) {
+    const disposition = attachment.is_inline ? "inline" : "attachment";
+    const partType = parseMediaType(attachment.content_type) ?? "application/octet-stream";
+    lines.push(`--${boundary}`);
+    lines.push(`Content-Type: ${partType}; ${serializeParameter("name", attachment.name)}`);
+    lines.push("Content-Transfer-Encoding: base64");
+    lines.push(`Content-Disposition: ${disposition}; ${serializeParameter("filename", attachment.name)}`);
+    if (attachment.content_id) {
+      lines.push(`Content-ID: <${sanitizeHeaderValue(attachment.content_id)}>`);
+    }
+    lines.push("");
+    lines.push(wrapBase64(canonicalBase64(attachment.content_bytes)));
+  }
+
+  lines.push(`--${boundary}--`);
+  return Buffer.from(lines.join(CRLF) + CRLF, "utf8");
+}
