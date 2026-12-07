@@ -18,6 +18,14 @@ export function deflateSync(data: Uint8Array): Uint8Array {
   return zlibSync(data);
 }
 
+export function createGunzip(): never {
+  throw new Error("zlib.createGunzip is not available in the browser playground");
+}
+
+export function createInflate(): never {
+  throw new Error("zlib.createInflate is not available in the browser playground");
+}
+
 export function zstdDecompressSync(): never {
   throw new Error("zlib.zstdDecompressSync is not available in the browser playground");
 }

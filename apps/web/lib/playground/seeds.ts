@@ -17,6 +17,7 @@ export const fallbackUsers: Record<string, AuthFallback> = {
   mongoatlas: { login: "admin", id: 1, scopes: [] },
   okta: { login: "testuser@okta.local", id: 1, scopes: ["openid", "profile", "email", "groups"] },
   resend: { login: "re_test_admin", id: 1, scopes: [] },
+  shopify: { login: "shopify_storefront", id: 1, scopes: [] },
   slack: { login: "U000000001", id: 1, scopes: [] },
   stripe: { login: "sk_test_admin", id: 1, scopes: [] },
   twilio: { login: "AC00000000000000000000000000000000", id: 1, scopes: [] },
@@ -95,6 +96,20 @@ export const seeds: Record<string, Record<string, unknown> | undefined> = {
         client_secret: "emu_clerk_client_secret",
         name: "emulate playground",
         redirect_uris: [`${origin}/oauth/api/auth/callback/clerk`, signInFlow],
+      },
+    ],
+  },
+  expo: {
+    seed: 1,
+    devices: [
+      { token: "ExponentPushToken[test-device]", project: "@acme/app", platform: "ios" },
+      { token: "ExponentPushToken[old-device]", registered: false },
+    ],
+    failures: [
+      {
+        id: "gone",
+        match: { token: "ExponentPushToken[gone]" },
+        fail: { at: "receipt", error: "DeviceNotRegistered" },
       },
     ],
   },
@@ -267,6 +282,39 @@ export const seeds: Record<string, Record<string, unknown> | undefined> = {
   resend: {
     domains: [{ name: "example.com" }],
   },
+  shopify: {
+    shop: { name: "Playground Store", currency: "USD" },
+    products: [
+      {
+        title: "Classic Hoodie",
+        handle: "classic-hoodie",
+        vendor: "Acme",
+        product_type: "Apparel",
+        tags: ["hoodie", "apparel"],
+        options: [{ name: "Size", values: ["S", "M", "L"] }],
+        price: "68.00",
+        inventory_quantity: 10,
+      },
+      {
+        title: "Everyday Cap",
+        handle: "everyday-cap",
+        vendor: "Acme",
+        product_type: "Accessories",
+        price: "28.00",
+        inventory_quantity: 15,
+      },
+    ],
+    collections: [{ title: "All Products", handle: "all", product_handles: ["classic-hoodie", "everyday-cap"] }],
+    pages: [
+      {
+        handle: "about",
+        title: "About the playground store",
+        body: "<p>Every product here is emulated locally in your browser.</p>",
+      },
+    ],
+    discounts: [{ code: "SAVE10", kind: "PERCENTAGE", value: 10 }],
+    storefront_tokens: [{ token: "shptka_emulate_public", kind: "sf_public" }],
+  },
   slack: {
     users: [{ name: "alice", real_name: "Alice Example" }],
     oauth_apps: [
@@ -351,4 +399,5 @@ export const seeds: Record<string, Record<string, unknown> | undefined> = {
     teams: [{ slug: "playground-team", name: "Playground Team" }],
     projects: [{ name: "playground-app", framework: "nextjs" }],
   },
+  webauthn: undefined,
 };

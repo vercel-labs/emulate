@@ -484,7 +484,7 @@ export function serve(options: ServeOptions): Server {
         return;
       }
       const message = err instanceof Error ? err.message : "Internal Server Error";
-      res.statusCode = err instanceof InvalidHostError ? 400 : 500;
+      res.statusCode = err instanceof BadRequestError ? 400 : 500;
       res.setHeader("Content-Type", "text/plain; charset=UTF-8");
       res.end(message);
     } finally {
@@ -629,7 +629,9 @@ function appendBodyValue<T>(target: Record<string, T | T[]>, key: string, value:
   }
 }
 
-class InvalidHostError extends Error {
+class BadRequestError extends Error {}
+
+class InvalidHostError extends BadRequestError {
   constructor() {
     super("Invalid Host header");
   }
@@ -645,9 +647,26 @@ function hostAuthority(host: string): string {
   return host;
 }
 
+function requestUrl(rawTarget: string, host: string): URL {
+  if (!rawTarget.startsWith("/") || rawTarget.startsWith("//") || rawTarget.startsWith("/\\")) {
+    throw new BadRequestError("Invalid request target");
+  }
+  const base = new URL(`http://${host}`);
+  let url: URL;
+  try {
+    url = new URL(rawTarget, base);
+  } catch {
+    throw new BadRequestError("Invalid request target");
+  }
+  if (url.origin !== base.origin) {
+    throw new BadRequestError("Invalid request target");
+  }
+  return url;
+}
+
 function nodeRequestToFetchRequest(req: IncomingMessage, signal?: AbortSignal): Request {
   const host = hostAuthority(req.headers.host ?? "localhost");
-  const url = new URL(req.url ?? "/", `http://${host}`);
+  const url = requestUrl(req.url ?? "/", host);
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (value == null) continue;

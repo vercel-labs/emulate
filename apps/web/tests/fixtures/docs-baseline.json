@@ -83,6 +83,7 @@
         "Linear Seed Config",
         "Twilio Seed Config",
         "AI Seed Config",
+        "WebAuthn Seed Config",
         "Custom emulators"
       ]
     },
@@ -324,6 +325,43 @@
         "Control routes",
         "Inspector and call record",
         "Limits"
+      ]
+    },
+    "/docs/webauthn": {
+      "title": "WebAuthn | emulate",
+      "description": "Local drop-in replacement services for CI and no-network sandboxes. Fully stateful, production-fidelity API emulation.",
+      "ogImage": "/og/webauthn",
+      "ogTitle": "WebAuthn | emulate",
+      "headings": [
+        "Routes",
+        "Register a passkey",
+        "Sign in",
+        "Browser inspector and try it",
+        "Map the passkey into app state",
+        "Seed config",
+        "Origins and relying party IDs",
+        "Virtual authenticator",
+        "Playwright CDP virtual authenticator",
+        "Errors",
+        "Limits"
+      ]
+    },
+    "/docs/shopify": {
+      "title": "Shopify Storefront API | emulate",
+      "description": "Local drop-in replacement services for CI and no-network sandboxes. Fully stateful, production-fidelity API emulation.",
+      "ogImage": "/og/shopify",
+      "ogTitle": "Shopify Storefront API | emulate",
+      "headings": [
+        "Start",
+        "URL Mapping",
+        "SDKs and HTTPS",
+        "Auth",
+        "GraphQL Coverage",
+        "Variant Matrix and Cart Behavior",
+        "Seed Config",
+        "Images and next/image",
+        "Inspector",
+        "Current Limits"
       ]
     },
     "/docs/authentication": {

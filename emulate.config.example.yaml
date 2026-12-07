@@ -416,6 +416,9 @@ expo:
         at: receipt
         error: DeviceNotRegistered
 
+webauthn:
+  rp_id: localhost
+
 shopify:
   shop:
     name: Emulate Demo Store

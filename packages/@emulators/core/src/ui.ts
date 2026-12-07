@@ -473,6 +473,8 @@ export interface CheckoutPageOptions {
   minorDigits?: number;
   sessionId: string;
   cancelUrl?: string | null;
+  /** Values submitted with the checkout form, for state a cookie cannot carry across a mounted prefix. */
+  hiddenFields?: Record<string, string>;
 }
 
 const CHECKOUT_SYMBOLS: Record<string, string> = {
@@ -544,6 +546,10 @@ export function renderCheckoutPage(opts: CheckoutPageOptions, service?: string):
 
   const merchant = opts.merchantName ? escapeHtml(opts.merchantName) : "Checkout";
 
+  const hiddenFieldsHtml = Object.entries(opts.hiddenFields ?? {})
+    .map(([name, value]) => `\n      <input type="hidden" name="${escapeAttr(name)}" value="${escapeAttr(value)}"/>`)
+    .join("");
+
   return `${head("Checkout")}
 <body>
 ${emuBar(service)}
@@ -558,7 +564,7 @@ ${emuBar(service)}
     ${totalsHtml}
   </div>
   <div class="checkout-form-side">
-    <form method="post" action="/checkout/${escapeAttr(opts.sessionId)}/complete">
+    <form method="post" action="/checkout/${escapeAttr(opts.sessionId)}/complete">${hiddenFieldsHtml}
       <div class="checkout-form-section">
         <label class="checkout-form-label">Email</label>
         <input type="email" name="email" class="checkout-input" placeholder="you@example.com"/>

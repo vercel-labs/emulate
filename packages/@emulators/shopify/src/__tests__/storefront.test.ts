@@ -866,3 +866,147 @@ describe("Shopify Storefront HTTP + GraphQL API", () => {
     expect((await predictive(", types: [PRODUCT], limit: 2")).products).toEqual(["item-one", "item-two"]);
   });
 });
+
+describe("checkout under a mounted prefix", () => {
+  // The browser playground serves every emulator behind a Service Worker mount, so checkout
+  // renders and posts under that prefix while the cookie path and form action must follow it.
+  const mountedBaseUrl = "http://playground.local/playground/emulate/shopify";
+  const seed = { products: [{ title: "Mount Tee", handle: "mount-tee", price: "20.00", inventory_quantity: 3 }] };
+
+  function mountedSetup() {
+    const server = createServer(shopifyPlugin, { baseUrl: mountedBaseUrl });
+    shopifyPlugin.seed!(server.store, server.baseUrl);
+    seedFromConfig(server.store, server.baseUrl, seed);
+    return server;
+  }
+
+  async function createCart(app: ReturnType<typeof mountedSetup>["app"]) {
+    const variant = await gql(app, `{ productByHandle(handle: "mount-tee") { variants(first: 1) { nodes { id } } } }`);
+    const variantId = variant.json.data.productByHandle.variants.nodes[0].id as string;
+    const created = await gql(
+      app,
+      `mutation ($id: ID!) { cartCreate(input: { lines: [{ merchandiseId: $id, quantity: 1 }] }) { cart { checkoutUrl } } }`,
+      { variables: { id: variantId } },
+    );
+    const checkoutUrl = new URL(created.json.data.cartCreate.cart.checkoutUrl);
+    const token = checkoutUrl.pathname.split("/").pop()!;
+    const key = checkoutUrl.searchParams.get("key")!;
+    return { token, key };
+  }
+
+  it("carries the validated key in the form and scopes the cookie to the mounted prefix", async () => {
+    const { app } = mountedSetup();
+    const { token, key } = await createCart(app);
+
+    const checkout = await app.request(`/cart/c/${token}?key=${key}`);
+    expect(checkout.status).toBe(200);
+    const html = await checkout.text();
+    expect(html).toContain(`<input type="hidden" name="shopify_checkout_key" value="${key}"/>`);
+    expect(checkout.headers.get("Set-Cookie")).toContain(`Path=/playground/emulate/shopify/checkout/${token}/complete`);
+  });
+
+  it("completes checkout from the hidden form key when no cookie is sent", async () => {
+    const { app } = mountedSetup();
+    const { token, key } = await createCart(app);
+
+    const checkout = await app.request(`/cart/c/${token}?key=${key}`);
+    const hidden = (await checkout.text()).match(
+      /<input type="hidden" name="shopify_checkout_key" value="([^"]*)"\/>/,
+    )?.[1];
+    expect(hidden).toBe(key);
+
+    const complete = await app.request(`/checkout/${token}/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `shopify_checkout_key=${hidden}&email=buyer%40example.com`,
+    });
+    expect(complete.status).toBe(200);
+    const body = await complete.text();
+    expect(body).toContain("Order confirmed");
+    expect(body).toContain("buyer@example.com");
+  });
+
+  it("completes checkout from a multipart or JSON body under the cap", async () => {
+    const multipartServer = mountedSetup();
+    const multipartCart = await createCart(multipartServer.app);
+    const form = new FormData();
+    form.set("shopify_checkout_key", multipartCart.key);
+    form.set("email", "multipart@example.com");
+    const multipart = await multipartServer.app.request(`/checkout/${multipartCart.token}/complete`, {
+      method: "POST",
+      body: form,
+    });
+    expect(multipart.status).toBe(200);
+    expect(await multipart.text()).toContain("multipart@example.com");
+
+    const jsonServer = mountedSetup();
+    const jsonCart = await createCart(jsonServer.app);
+    const json = await jsonServer.app.request(`/checkout/${jsonCart.token}/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shopify_checkout_key: jsonCart.key, email: "json@example.com" }),
+    });
+    expect(json.status).toBe(200);
+    expect(await json.text()).toContain("json@example.com");
+  });
+
+  it("rejects an oversized checkout form body with 413 before buffering it", async () => {
+    const { app } = mountedSetup();
+    const { token } = await createCart(app);
+
+    // A declared length over the cap is refused without reading the body.
+    const declared = await app.request(`/checkout/${token}/complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Content-Length": String(64 * 1024),
+      },
+      body: "email=buyer%40example.com",
+    });
+    expect(declared.status).toBe(413);
+
+    // A chunked body without a length is cut off once it crosses the cap.
+    const chunk = new TextEncoder().encode(`email=${"a".repeat(8 * 1024)}`);
+    let remaining = 8;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (remaining === 0) {
+          controller.close();
+          return;
+        }
+        remaining -= 1;
+        controller.enqueue(chunk);
+      },
+    });
+    const chunked = await app.request(`/checkout/${token}/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: stream,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" });
+    expect(chunked.status).toBe(413);
+  });
+
+  it("still rejects missing and wrong keys when no cookie is sent", async () => {
+    const { app } = mountedSetup();
+    const { token } = await createCart(app);
+    const form = { "Content-Type": "application/x-www-form-urlencoded" };
+
+    const missing = await app.request(`/checkout/${token}/complete`, {
+      method: "POST",
+      headers: form,
+      body: "email=buyer%40example.com",
+    });
+    expect(missing.status).toBe(404);
+
+    const wrong = await app.request(`/checkout/${token}/complete`, {
+      method: "POST",
+      headers: form,
+      body: "shopify_checkout_key=deadbeefdeadbeefdeadbeef&email=buyer%40example.com",
+    });
+    expect(wrong.status).toBe(404);
+
+    const wrongQuery = await app.request(`/cart/c/${token}?key=deadbeefdeadbeefdeadbeef`);
+    expect(wrongQuery.status).toBe(404);
+  });
+});

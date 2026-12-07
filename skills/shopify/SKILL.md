@@ -20,7 +20,7 @@ npx emulate --service shopify
 npx emulate --service shopify --portless
 ```
 
-Default URL: `http://localhost:4016` when all services are started, or `http://localhost:4000` when Shopify is the only service.
+Default URL: `http://localhost:4017` when all services are started, or `http://localhost:4000` when Shopify is the only service.
 
 ## SDKs and HTTPS
 
