@@ -50,6 +50,9 @@ importers:
       '@emulators/core':
         specifier: workspace:*
         version: link:../../packages/@emulators/core
+      '@emulators/expo':
+        specifier: workspace:*
+        version: link:../../packages/@emulators/expo
       '@emulators/github':
         specifier: workspace:*
         version: link:../../packages/@emulators/github

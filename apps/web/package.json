@@ -23,6 +23,7 @@
     "@emulators/aws": "workspace:*",
     "@emulators/clerk": "workspace:*",
     "@emulators/core": "workspace:*",
+    "@emulators/expo": "workspace:*",
     "@emulators/github": "workspace:*",
     "@emulators/google": "workspace:*",
     "@emulators/linear": "workspace:*",

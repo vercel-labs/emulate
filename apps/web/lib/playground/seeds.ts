@@ -98,6 +98,20 @@ export const seeds: Record<string, Record<string, unknown> | undefined> = {
       },
     ],
   },
+  expo: {
+    seed: 1,
+    devices: [
+      { token: "ExponentPushToken[test-device]", project: "@acme/app", platform: "ios" },
+      { token: "ExponentPushToken[old-device]", registered: false },
+    ],
+    failures: [
+      {
+        id: "gone",
+        match: { token: "ExponentPushToken[gone]" },
+        fail: { at: "receipt", error: "DeviceNotRegistered" },
+      },
+    ],
+  },
   github: {
     oauth_apps: [
       {

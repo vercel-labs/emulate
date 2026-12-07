@@ -15,6 +15,7 @@ import * as ai from "@emulators/ai";
 import * as apple from "@emulators/apple";
 import * as aws from "@emulators/aws";
 import * as clerk from "@emulators/clerk";
+import * as expo from "@emulators/expo";
 import * as github from "@emulators/github";
 import * as google from "@emulators/google";
 import * as linear from "@emulators/linear";
@@ -60,6 +61,7 @@ const emulators: Record<string, AdapterEmulatorModule> = {
   apple,
   aws,
   clerk,
+  expo,
   github,
   google,
   linear,
