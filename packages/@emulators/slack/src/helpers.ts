@@ -1,10 +1,12 @@
 import { randomBytes } from "crypto";
+import { isIP } from "node:net";
 import type { Context } from "@emulators/core";
 import type { ContentfulStatusCode } from "@emulators/core";
 import type { Store } from "@emulators/core";
 import { getSlackStore } from "./store.js";
 import type {
   SlackChannel,
+  SlackEventSubscription,
   SlackFile,
   SlackJsonObject,
   SlackMessage,
@@ -63,7 +65,7 @@ interface ParsedField<T> {
 }
 
 export function generateSlackId(prefix: string): string {
-  return prefix + randomBytes(5).toString("hex").toUpperCase().slice(0, 9);
+  return prefix + randomBytes(5).toString("hex").toUpperCase();
 }
 
 export function generateTs(): string {
@@ -320,6 +322,177 @@ export function formatSlackPermalink(baseUrl: string, channel: string, msg: Slac
 
   const params = new URLSearchParams({ thread_ts: msg.thread_ts, cid: channel });
   return `${permalink}?${params.toString()}`;
+}
+
+export const SLACK_APP_SUBSCRIPTION_REPO_PREFIX = "slack-app:";
+
+export const SLACK_MESSAGE_SUBSCRIPTIONS = [
+  "message.channels",
+  "message.groups",
+  "message.im",
+  "message.mpim",
+] as const;
+
+/**
+ * Slack app manifests use the `message` shorthand for all four conversation scopes. An omitted list
+ * subscribes to every event, while an explicit empty list subscribes to none. Returns undefined when an
+ * entry is blank or not a string, so callers can reject the request instead of guessing.
+ */
+export function normalizeSlackBotEvents(value: string[] | string | undefined): string[] | undefined {
+  if (value === undefined) return ["*"];
+
+  const entries: string[] = [];
+  for (const item of Array.isArray(value) ? value : [value]) {
+    if (typeof item !== "string") return undefined;
+    // Seeded strings accept comma or whitespace separated lists; manifest arrays hold one event per entry.
+    for (const part of Array.isArray(value) ? [item] : item.split(/[,\s]+/)) {
+      const name = part.trim();
+      if (!name) return undefined;
+      entries.push(name);
+    }
+  }
+
+  if (entries.includes("*")) return ["*"];
+  const expanded = new Set<string>();
+  for (const name of entries) {
+    if (name === "message") {
+      for (const subscription of SLACK_MESSAGE_SUBSCRIPTIONS) expanded.add(subscription);
+    } else {
+      expanded.add(name);
+    }
+  }
+  return [...expanded];
+}
+
+const SLACK_BLOCKED_EGRESS_HOSTS = new Set(["0", "0.0.0.0", "metadata.google.internal"]);
+
+function isBlockedSlackIpv4(host: string): boolean {
+  const [a, b, c] = host.split(".").map((part) => Number.parseInt(part, 10));
+  // Unspecified addresses, link-local (including 169.254.169.254 cloud metadata), and aliyun metadata.
+  if (a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  return a === 100 && b === 100 && c === 100;
+}
+
+/** Cloud metadata, unspecified, and link-local destinations never receive event callbacks. */
+function isBlockedSlackEgressHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || SLACK_BLOCKED_EGRESS_HOSTS.has(host)) return true;
+  if (host === "::" || host === "::0") return true;
+
+  const version = isIP(host);
+  if (version === 4) return isBlockedSlackIpv4(host);
+  if (version === 6) {
+    if (host === "fe80" || host.startsWith("fe80:")) return true;
+    if (host === "fd00:ec2::254") return true;
+    // IPv4-mapped addresses hide the cloud metadata address behind an IPv6 host, in dotted or hex form.
+    const mapped = /^::ffff:(?:(\d{1,3}(?:\.\d{1,3}){3})|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(host);
+    if (mapped) {
+      if (mapped[1]) return isBlockedSlackIpv4(mapped[1]);
+      const high = Number.parseInt(mapped[2]!, 16);
+      const low = Number.parseInt(mapped[3]!, 16);
+      return isBlockedSlackIpv4([high >> 8, high & 0xff, low >> 8, low & 0xff].join("."));
+    }
+  }
+  return false;
+}
+
+function parseSlackUrl(value: unknown): URL | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    if (url.username || url.password) return undefined;
+    if (!url.hostname) return undefined;
+    return url;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Only absolute HTTP(S) URLs without embedded credentials can receive callbacks. */
+export function parseSlackHttpUrl(value: unknown): string | undefined {
+  return parseSlackUrl(value)?.toString();
+}
+
+/** The origins a workspace allowlists for event receivers, in addition to public and loopback hosts. */
+export function slackAllowedEventOrigins(store: Store): string[] {
+  return store.getData<string[]>("slack.event_subscription_allowed_origins") ?? [];
+}
+
+/**
+ * Event subscription destinations must be HTTP(S) without credentials and must not point at unspecified,
+ * link-local, or cloud metadata addresses. Loopback hosts stay available for local receivers, and
+ * `allowedOrigins` lets a workspace point subscriptions at private hosts it trusts.
+ */
+export function parseSlackRequestUrl(value: unknown, allowedOrigins: readonly string[] = []): string | undefined {
+  const url = parseSlackUrl(value);
+  if (!url) return undefined;
+  if (isAllowlistedSlackOrigin(url, allowedOrigins)) return url.toString();
+  if (isBlockedSlackEgressHost(url.hostname)) return undefined;
+  return url.toString();
+}
+
+function isAllowlistedSlackOrigin(url: URL, allowedOrigins: readonly string[]): boolean {
+  return allowedOrigins.some((origin) => {
+    const allowed = parseSlackUrl(origin);
+    return allowed !== undefined && (allowed.origin === url.origin || allowed.hostname === url.hostname);
+  });
+}
+
+/** `response_url_base` stands in for Slack's hooks host, so only its origin is meaningful. */
+export function parseSlackOriginUrl(value: unknown): string | undefined {
+  const url = parseSlackUrl(value);
+  if (!url) return undefined;
+  if (url.pathname !== "/" || url.search || url.hash) return undefined;
+  return url.origin;
+}
+
+export function normalizeSlackEventSubscription(
+  input: {
+    request_url: unknown;
+    bot_events?: string[] | string;
+    signing_secret?: string;
+  },
+  options: { allowedOrigins?: readonly string[] } = {},
+): SlackEventSubscription | undefined {
+  const requestUrl = parseSlackRequestUrl(input.request_url, options.allowedOrigins);
+  if (!requestUrl) return undefined;
+  const botEvents = normalizeSlackBotEvents(input.bot_events);
+  if (!botEvents) return undefined;
+
+  const signingSecret = typeof input.signing_secret === "string" ? input.signing_secret.trim() : "";
+  return {
+    request_url: requestUrl,
+    bot_events: botEvents,
+    ...(signingSecret ? { signing_secret: signingSecret } : {}),
+  };
+}
+
+/** The response payload for a subscription, which reports whether a signing secret is set without echoing it. */
+export function formatSlackEventSubscription(subscription: SlackEventSubscription) {
+  return {
+    request_url: subscription.request_url,
+    bot_events: subscription.bot_events,
+    has_signing_secret: Boolean(subscription.signing_secret?.trim()),
+  };
+}
+
+export function slackResponseUrl(store: Store, baseUrl: string, responseId: string): string {
+  const configured = parseSlackOriginUrl(store.getData<string>("slack.response_url_base"));
+  if (configured) return new URL(`/actions/${responseId}`, configured).toString();
+  return new URL(`/_slack/response/${responseId}`, baseUrl).toString();
+}
+
+export function slackMessageSubscriptionName(channel: SlackChannel | undefined): string | undefined {
+  if (!channel) return undefined;
+  if (channel.is_im) return "message.im";
+  if (channel.is_mpim) return "message.mpim";
+  if (channel.is_private) return "message.groups";
+  return "message.channels";
 }
 
 export function formatSlackScheduledMessage(msg: SlackScheduledMessage) {
