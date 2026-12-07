@@ -26,6 +26,7 @@ A single selected service otherwise uses the base port, normally 4000. In an all
 | `POST`   | `/authenticate/verify`   | `AuthenticationResponseJSON`                  | `Passkey`                                  |
 | `GET`    | `/credentials`           | none                                          | `{ "credentials": Passkey[] }`             |
 | `DELETE` | `/credentials/:id`       | none                                          | `204`                                      |
+| `GET`    | `/`                      | none                                          | HTML inspector (`?tab=credentials`, `?tab=try`) |
 
 Credential payloads use the W3C WebAuthn JSON shapes with no extra envelope. A username scopes authentication to that user's passkeys; `{}` requests a discoverable credential for usernameless sign-in.
 
@@ -38,6 +39,12 @@ curl -s -X POST http://localhost:4016/register/options \
 
 curl -s http://localhost:4016/credentials
 ```
+
+### Browser inspector
+
+`GET /` serves a browser page for trying passkeys by hand. `?tab=credentials` lists the stored passkeys and deletes them. `?tab=try` registers and signs in through the browser's WebAuthn API, so Touch ID, Face ID, Windows Hello, an Android hybrid QR code, or a security key completes the ceremony.
+
+Open `http://localhost:<port>/?tab=try`. On `http://127.0.0.1:<port>` the page shows a hostname warning, because WebAuthn rejects IP relying party IDs.
 
 Errors use one envelope:
 

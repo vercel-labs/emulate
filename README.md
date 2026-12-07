@@ -1563,8 +1563,9 @@ A single selected service otherwise uses the base port, normally 4000. In an all
 - `POST /authenticate/verify` - an `AuthenticationResponseJSON` returns a `Passkey`
 - `GET /credentials` - stored passkeys as `{ "credentials": Passkey[] }`
 - `DELETE /credentials/:id` - removes one passkey and returns `204`
+- `GET /` - browser inspector: `?tab=credentials` lists and deletes passkeys, `?tab=try` registers and signs in
 
-Credential payloads use the W3C WebAuthn JSON shapes with no extra envelope.
+Credential payloads use the W3C WebAuthn JSON shapes with no extra envelope. Open `http://localhost:<port>/?tab=try` to register and sign in with the browser's WebAuthn API, where Touch ID, Face ID, Windows Hello, an Android hybrid QR code, or a security key completes the ceremony. Opening the page on `http://127.0.0.1:<port>` shows a hostname warning, because WebAuthn rejects IP relying party IDs.
 
 ### Registration and sign-in
 

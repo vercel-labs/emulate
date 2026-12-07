@@ -22,6 +22,7 @@ A single selected service otherwise uses the base port, normally 4000. In an all
 | ----------- | -------------------------------- |
 | Relying party | `http://localhost:4016`        |
 | Credentials | `http://localhost:4016/credentials` |
+| Inspector | `http://localhost:4016/?tab=try` |
 
 Programmatically:
 
@@ -94,6 +95,14 @@ const passkey = await post("/authenticate/verify", assertion);
 
 With `{}`, drop the username and let the authenticator pick the first credential it holds for the relying party. Pass a credential ID as the second argument to `get` to choose a specific one.
 
+## Browser inspector and try it
+
+`GET /` serves a browser inspector. `?tab=credentials` lists the stored passkeys and deletes them. `?tab=try` registers and signs in through the browser's WebAuthn API, so Touch ID, Face ID, Windows Hello, an Android hybrid QR code, or a security key completes the ceremony.
+
+Open `http://localhost:<port>/?tab=try`. On `http://127.0.0.1:<port>` the page shows a hostname warning, because WebAuthn rejects IP relying party IDs.
+
+Mounted through `@emulators/adapter-next` or `@emulators/adapter-nuxt`, each service sits under `<mount path>/<service>`, so the default mount puts the inspector at `http://localhost:3000/emulate/webauthn?tab=try`. On `localhost`, `rp_id` defaults to `localhost` and real authenticators work without extra configuration. Without `publicUrl`, the adapter treats the request host as untrusted and refuses non-localhost hosts; set `publicUrl` on the adapter or `rp_id` in the WebAuthn seed config when serving on a custom hostname.
+
 ## Use it from an app
 
 The returned passkey is whatever your app stores next to its own user record. A mapper keeps the fields you need:
@@ -145,6 +154,43 @@ Use `"passkey"` for Touch ID, Face ID, Android biometrics, and synced passkeys. 
 - `get(options, credentialId?)` asserts a held credential from `PublicKeyCredentialRequestOptionsJSON` and returns an `AuthenticationResponseJSON`.
 
 Private keys stay inside the authenticator instance; only public keys and signatures are sent. `create` throws `InvalidStateError` when an excluded credential is already registered, and `NotSupportedError` when the request does not offer ES256 (`-7`). `get` throws `NotAllowedError` when no held credential matches the relying party and `allowCredentials` filter.
+
+## Playwright CDP virtual authenticator
+
+In Chromium, attach a virtual authenticator over CDP and let the Try it tab run a real ceremony:
+
+```typescript
+import { chromium } from "playwright";
+
+const browser = await chromium.launch();
+const context = await browser.newContext();
+const page = await context.newPage();
+const client = await context.newCDPSession(page);
+
+await client.send("WebAuthn.enable");
+const { authenticatorId } = await client.send("WebAuthn.addVirtualAuthenticator", {
+  options: {
+    protocol: "ctap2",
+    transport: "internal",
+    hasResidentKey: true,
+    hasUserVerification: true,
+    isUserVerified: true,
+    automaticPresenceSimulation: true,
+  },
+});
+
+await page.goto("http://localhost:4016/?tab=try");
+```
+
+`transport: "internal"` presents a platform authenticator, so registering and signing in on the page complete with no prompt while automatic presence simulation stays on. Remove the authenticator with `WebAuthn.removeVirtualAuthenticator` when the test ends.
+
+Other browser automation tools use the same virtual authenticator protocols:
+
+- **agent-browser:** launch or connect with `--cdp <port>` (for example `agent-browser --args "--remote-debugging-port=9222" open http://localhost:4016/?tab=try`), send `WebAuthn.enable` and `WebAuthn.addVirtualAuthenticator` to the page's CDP WebSocket from `http://127.0.0.1:9222/json`, then drive the page with `agent-browser fill` and `agent-browser click`.
+- **Puppeteer:** call `await page.createCDPSession()` and send the same `WebAuthn.enable` and `WebAuthn.addVirtualAuthenticator` commands.
+- **Selenium and WebDriver:** use the W3C WebAuthn WebDriver extension (`driver.addVirtualAuthenticator(options)` and `driver.removeVirtualAuthenticator()`), which works across Chromium, Firefox, and Safari WebDriver without CDP.
+
+This drives the browser's WebAuthn implementation and virtual authenticator layer. It does not exercise native macOS, iOS, Windows, or Android biometric prompts, so keep one manual run with a real authenticator when the page changes.
 
 ## Errors
 
