@@ -2361,6 +2361,40 @@ describe("Slack plugin - team.info", () => {
   });
 });
 
+describe("Slack plugin - bots.info", () => {
+  let app: SlackTestApp["app"];
+  let store: Store;
+
+  beforeEach(() => {
+    ({ app, store } = createTestApp());
+  });
+
+  it("returns app_id, user_id and updated for the bot", async () => {
+    getSlackStore(store).bots.insert({
+      bot_id: "B000000888",
+      app_id: "A000000888",
+      user_id: "U000000888",
+      name: "info-bot",
+      deleted: false,
+      icons: { image_48: "" },
+    });
+
+    const res = await app.request(`${base}/api/bots.info`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ bot: "B000000888" }),
+    });
+    const body = (await res.json()) as any;
+    expect(body.ok).toBe(true);
+    expect(body.bot.id).toBe("B000000888");
+    expect(body.bot.name).toBe("info-bot");
+    expect(body.bot.app_id).toBe("A000000888");
+    expect(body.bot.user_id).toBe("U000000888");
+    expect(typeof body.bot.updated).toBe("number");
+    expect(body.bot.updated).toBeGreaterThan(0);
+  });
+});
+
 describe("Slack plugin - seedFromConfig", () => {
   it("seeds custom team, users, channels, and bots", () => {
     const store = new Store();
