@@ -568,6 +568,17 @@ describe("Google plugin integration", () => {
     expect(stopRes.status).toBe(200);
   });
 
+  it("returns the seeded mailbox profile with the current historyId", async () => {
+    const res = await app.request(`${base}/gmail/v1/users/me/profile`, {
+      headers: authHeaders(),
+    });
+    expect(res.status).toBe(200);
+
+    const body = (await res.json()) as { emailAddress: string; historyId: string };
+    expect(body.emailAddress).toBe("testuser@example.com");
+    expect(BigInt(body.historyId)).toBeGreaterThan(0n);
+  });
+
   it("lists settings resources and applies Gmail filters to matching messages", async () => {
     const sendAsRes = await app.request(`${base}/gmail/v1/users/me/settings/sendAs`, {
       headers: authHeaders(),
