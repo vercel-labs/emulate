@@ -400,6 +400,10 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
   }
 }
 
+function slackWebApiAcceptsGet(method: string, path: string): boolean {
+  return method.toUpperCase() === "POST" && (path === "/api" || path.startsWith("/api/"));
+}
+
 export const slackPlugin: ServicePlugin = {
   name: "slack",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
@@ -431,23 +435,44 @@ export const slackPlugin: ServicePlugin = {
     });
 
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
-    authRoutes(ctx);
-    appsRoutes(ctx);
-    chatRoutes(ctx);
-    conversationsRoutes(ctx);
-    usersRoutes(ctx);
-    reactionsRoutes(ctx);
-    teamRoutes(ctx);
-    oauthRoutes(ctx);
-    webhookRoutes(ctx);
-    filesRoutes(ctx);
-    pinsRoutes(ctx);
-    bookmarksRoutes(ctx);
-    viewsRoutes(ctx);
-    interactionRoutes(ctx);
-    eventRetryRoutes(ctx);
-    samlRoutes(ctx);
-    inspectorRoutes(ctx);
+    // Slack accepts Web API arguments as a GET query string, a POST body, or both.
+    // Mirror each /api POST route onto GET. Leave block-actions simulation and other non-API routes alone.
+    const originalOn = app.on;
+    app.on = ((
+      method: string,
+      path: string,
+      ...handlers: Parameters<Hono<AppEnv>["on"]> extends [string, string, ...infer Rest] ? Rest : never
+    ) => {
+      const registered = originalOn.call(app, method, path, ...handlers);
+      if (
+        slackWebApiAcceptsGet(method, path) &&
+        !app.routeTable.some((route) => route.method === "GET" && route.path === path)
+      ) {
+        originalOn.call(app, "GET", path, ...handlers);
+      }
+      return registered;
+    }) as Hono<AppEnv>["on"];
+    try {
+      authRoutes(ctx);
+      appsRoutes(ctx);
+      chatRoutes(ctx);
+      conversationsRoutes(ctx);
+      usersRoutes(ctx);
+      reactionsRoutes(ctx);
+      teamRoutes(ctx);
+      oauthRoutes(ctx);
+      webhookRoutes(ctx);
+      filesRoutes(ctx);
+      pinsRoutes(ctx);
+      bookmarksRoutes(ctx);
+      viewsRoutes(ctx);
+      interactionRoutes(ctx);
+      eventRetryRoutes(ctx);
+      samlRoutes(ctx);
+      inspectorRoutes(ctx);
+    } finally {
+      app.on = originalOn;
+    }
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);

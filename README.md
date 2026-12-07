@@ -136,7 +136,7 @@ The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
 
 For access from a container or another machine, use `npx emulate start --host 0.0.0.0`. Set `--base-url` to a URL reachable by those clients when using OAuth redirects or other advertised URLs.
 
-To control a local emulator from an MCP client, run `npx emulate mcp`. Results remove terminal escapes and redact URL credentials and sensitive query values while preserving clean URLs. See the [MCP server guide](https://emulate.dev/docs/mcp) for client setup and tool behavior.
+To control a local emulator from an MCP client, run `npx emulate mcp`. The server supports protocol `2026-07-28` and legacy versions, runs `list` calls alongside a pending start, queues other commands, and answers `notifications/cancelled`. Results remove terminal escapes and redact URL credentials and sensitive query values while preserving clean URLs. See the [MCP server guide](https://emulate.dev/docs/mcp) for client setup and tool behavior.
 
 ## HTTPS with portless
 
@@ -1446,6 +1446,8 @@ const result = await generateText({ model: 'anthropic/claude-sonnet-5', prompt: 
 - `POST /v1/chat/completions` - Chat Completions, unary or streamed
 - `POST /v1/responses` - Responses, unary or streamed
 - `POST /v1/messages` - Anthropic Messages, unary or streamed
+- `POST /v1/messages/count_tokens` - Anthropic token count, using the same input estimate as `usage.input_tokens`
+- `POST /v1/messages/batches`, `GET /v1/messages/batches/{id}`, `GET /v1/messages/batches/{id}/results` - Anthropic Message Batches, ended immediately and answered with the same rules as Messages. An instance keeps its newest batches, up to 1,000 batches and 64 MiB of results in total, and a create whose results would exceed 64 MiB fails with `413 request_too_large`
 - `GET /v1/responses/{id}` - retrieve a stored response
 - `DELETE /v1/responses/{id}` - delete a stored response
 - `GET /v1/models` - list configured and previously requested model ids
@@ -1561,7 +1563,7 @@ Attachments are input only. The emulator never reads their contents to produce a
 
 On the OpenAI routes, result-changing features outside this version return a native 400 naming the feature: hosted tools, custom tools, allowed tool choice, background mode, the Conversations API, multiple candidates, audio input, audio output, and legacy functions.
 
-On the Messages route, tools carry `input_schema`, except Anthropic-defined client tools (bash, text editor, computer use, memory), which are accepted by name without one. Server-side tools (web search, web fetch, code execution, tool search, MCP toolset) return a 400. A base64 image source must be `image/jpeg`, `image/png`, `image/gif`, or `image/webp`, and a base64 document source must be `application/pdf`. Messages errors use Anthropic's envelope, and a validation error starts with the failing field, as in `max_tokens: Expected a number.` Unsupported paths under `/v1/messages`, such as `count_tokens`, and any request with an `anthropic-version` header get a `not_found_error` in the same envelope.
+On the Messages route, tools carry `input_schema`, except Anthropic-defined client tools (bash, text editor, computer use, memory), which are accepted by name without one. Server-side tools (web search, web fetch, code execution, tool search, MCP toolset) return a 400. A base64 image source must be `image/jpeg`, `image/png`, `image/gif`, or `image/webp`, and a base64 document source must be `application/pdf`. Messages errors use Anthropic's envelope, and a validation error starts with the failing field, as in `max_tokens: Expected a number.` Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, get a `not_found_error` in the same envelope. `POST /v1/messages/count_tokens` does not require `max_tokens`, returns `{ "input_tokens": n }` from the same estimate as a later `messages.create`, records the call, and still fails when an error rule matches. Message Batches create, retrieve, and results use Anthropic's batch object and JSONL results, answering each request with the same rules as `POST /v1/messages` before returning.
 
 Paths with no route return the native 404 naming the supported paths: Gemini, embeddings, image generation, file uploads, input item listing, token counting, and response cancellation.
 
@@ -1843,7 +1845,7 @@ import { filePersistence } from '@emulators/core'
 persistence: filePersistence('.emulate/state.json'),
 ```
 
-The persistence adapter loads on cold start and saves after mutations. Generated identities also require atomic create-or-read `initialize`; see `@emulators/core`.
+The persistence adapter loads on cold start and saves after any request that changes state. Generated identities also require atomic create-or-read `initialize`; see `@emulators/core`.
 
 ## Nuxt Integration
 
@@ -1938,7 +1940,7 @@ export default defineEventHandler(createEmulateHandler({
 }))
 ```
 
-The persistence adapter loads on cold start and saves after mutations. Generated identities also require atomic create-or-read `initialize`; see `@emulators/core`.
+The persistence adapter loads on cold start and saves after any request that changes state. Generated identities also require atomic create-or-read `initialize`; see `@emulators/core`.
 
 ## Architecture
 

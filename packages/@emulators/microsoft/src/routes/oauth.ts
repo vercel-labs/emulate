@@ -85,6 +85,7 @@ async function createIdToken(
     oid: user.oid,
     tid: user.tenant_id,
     ver: "2.0",
+    ...(user.xms_edov !== undefined ? { xms_edov: user.xms_edov } : {}),
     ...(nonce ? { nonce } : {}),
   })
     .setProtectedHeader({ alg: "RS256", kid: KID, typ: "JWT" })

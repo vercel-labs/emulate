@@ -37,6 +37,7 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
   const webhooks = new WebhookDispatcher();
 
   const tokenMap: TokenMap = new Map();
+  store.track(tokenMap);
   if (options.tokens) {
     for (const [token, user] of Object.entries(options.tokens)) {
       tokenMap.set(token, {
@@ -61,7 +62,7 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
     return defaultErrorHandler(err, c);
   };
   app.onError(renderError);
-  app.use("*", cors());
+  if (plugin.cors !== false) app.use("*", cors(plugin.cors));
   app.use("*", createErrorHandler(docsUrl));
   app.use("*", authMiddleware(tokenMap, options.appKeyResolver, options.fallbackUser));
 

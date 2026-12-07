@@ -40,7 +40,7 @@ const ai = await createEmulator({
 
 ## Point Clients at the Emulator
 
-Any path prefix works, such as `/v1` or `/api/v1`. The format is selected from the end of the path, so `.../chat/completions` uses Chat Completions, `.../responses` uses Responses, and `.../messages` uses Anthropic Messages. The Anthropic SDK appends `/v1/messages`, so point it at the origin without `/v1`. API keys are accepted but never required, stored, or logged. Any model id is accepted and echoed back. Every generation response carries a deterministic request id: `x-request-id` on the OpenAI routes and `request-id` on the Anthropic Messages route.
+Any path prefix works, such as `/v1` or `/api/v1`. The format is selected from the end of the path, so `.../chat/completions` uses Chat Completions, `.../responses` uses Responses, and `.../messages` uses Anthropic Messages. The Anthropic SDK appends `/v1/messages`, so point it at the origin without `/v1`. API keys are accepted but never required or logged, and generation routes accept any key. OpenRouter key management routes keep hashed key metadata when a test provisions keys. Any model id is accepted and echoed back. Every generation response carries a deterministic request id: `x-request-id` on the OpenAI routes and `request-id` on the Anthropic Messages route.
 
 ### Official OpenAI SDK
 
@@ -622,6 +622,24 @@ ai:
           answers: { damaged: 0.97, team: billing, urgency: 2 }
 ```
 
+### OpenRouter API keys
+
+Provision keys the way OpenRouter's management API does. `POST /v1/keys` returns the new secret once as `key` and its record as `data`; `GET /v1/keys` lists records, `GET`, `PATCH`, and `DELETE /v1/keys/{hash}` address one by `data.hash`, and `GET /v1/key` reports the key that sent the request (a Bearer token is required). Errors are `{ "error": { "code": 404, "message": "Resource not found" } }`.
+
+Seed keys and a management key to keep secrets stable across runs:
+
+```yaml
+ai:
+  managementKey: ops-management-key
+  keys:
+    - name: tenant-a
+      key: tenant-a-key
+      limit: 10
+      limit_reset: monthly
+```
+
+The key routes accept any token unless `managementKey` is set; then only that token may create, list, read, update, or delete keys, while `GET /v1/key` still reports provisioned keys. Runtime-created keys are cleared by `POST /_ai/reset`, and seeded keys are restored.
+
 ### Strict mode
 
 Set `ai.strict: true` to fail unmatched requests with a native 400. The message names the request's model and tools and includes the missing rule as YAML for a seed file and as a JSON body for `PUT /_ai/rules`. The JSON body keeps strict mode on, but `PUT /_ai/rules` replaces the whole configuration. Read the current rules with `GET /_ai/rules`, add the missing rule to them, send the result back, and retry. Replace the placeholder reply text first: it becomes the live reply if you send it unchanged.
@@ -663,7 +681,7 @@ On the OpenAI routes, result-changing features outside this version return a nat
 - audio input and output on Responses
 - legacy functions
 
-On the Messages route, tools carry `input_schema`, except Anthropic-defined client tools (bash, text editor, computer use, memory), which are accepted by name without one. Server-side tools (web search, web fetch, code execution, tool search, MCP toolset) return a 400. A base64 image source must be `image/jpeg`, `image/png`, `image/gif`, or `image/webp`, and a base64 document source must be `application/pdf`. Messages errors use Anthropic's envelope, and a validation error starts with the failing field, as in `max_tokens: Expected a number.` Unsupported paths under `/v1/messages`, such as `count_tokens`, and any request with an `anthropic-version` header get a `not_found_error` in the same envelope.
+On the Messages route, tools carry `input_schema`, except Anthropic-defined client tools (bash, text editor, computer use, memory), which are accepted by name without one. Server-side tools (web search, web fetch, code execution, tool search, MCP toolset) return a 400. A base64 image source must be `image/jpeg`, `image/png`, `image/gif`, or `image/webp`, and a base64 document source must be `application/pdf`. Messages errors use Anthropic's envelope, and a validation error starts with the failing field, as in `max_tokens: Expected a number.` Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, get a `not_found_error` in the same envelope. `POST /v1/messages/count_tokens` returns the same input estimate as `usage.input_tokens` and records the call. A matching error rule can still fail that count, but a reply rule is left for the following `messages.create`. `POST /v1/messages/batches` ends immediately. Retrieve it with `GET /v1/messages/batches/{id}` and read JSONL results from `GET /v1/messages/batches/{id}/results`. Each request in the batch is answered by the same rules as `POST /v1/messages`. An instance keeps its newest batches, up to 1,000 batches and 64 MiB of results in total, and a create whose results would exceed 64 MiB fails with `413 request_too_large`.
 
 ## Privacy
 

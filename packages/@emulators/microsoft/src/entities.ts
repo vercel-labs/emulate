@@ -12,6 +12,8 @@ export interface MicrosoftUser extends Entity {
   tenant_id: string;
   /** User principal name (usually email) */
   preferred_username: string;
+  /** Optional `xms_edov` claim: whether the tenant has verified the domain of the user's email */
+  xms_edov?: boolean;
 }
 
 export interface MicrosoftOAuthClient extends Entity {

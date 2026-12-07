@@ -26,6 +26,8 @@ Framework adapters:
 
 MCP:
   Run 'npx emulate mcp' for stdio tools backed by CLI commands.
+  Supports protocol 2026-07-28 and legacy versions. Stop runs immediately,
+  list runs alongside a pending start, and other commands queue in order.
 
 Networking:
   Built-in and custom listeners bind to 127.0.0.1 by default.
@@ -110,6 +112,13 @@ Resend API coverage:
   Rejected batches create no emails or webhooks. Validated sends record resend.send_attempts in saved state.
   Idempotency replays and malformed requests do not add attempts; rejected sends can be retried with the same key.
 
+Expo Push API coverage:
+  POST /--/api/v2/push/send takes one message or an array, to as a token or an array, gzip and deflate bodies included.
+  POST /--/api/v2/push/getReceipts returns receipts by ticket id. Ticket ids repeat for the same expo.seed.
+  Failure rules in expo.failures inject ticket, receipt, and whole-request errors; a list of faults cycles
+  in a seed-shuffled order. Set EXPO_BASE_URL to the emulator URL before importing expo-server-sdk.
+  Sent messages at GET /_expo/messages; rules, devices, and reset at /_expo/*; inbox at /inbox.
+
 AI API coverage:
   Serves OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent, unary and streamed.
   Rules script text, structured output, tool calls, reasoning, refusals, errors, and stream faults.
@@ -150,7 +159,9 @@ Configuration:
   --generated-secrets-file <path>.
 
 Twilio API coverage:
-  Accounts, API keys, phone numbers, Messaging, Verify, Voice, Conversations, webhooks, simulators, and inspector.
+  Accounts, API keys, phone numbers, available phone number search, Messaging, Verify, Voice, Conversations, webhooks,
+  simulators, and inspector. Search numbers to buy with GET
+  /2010-04-01/Accounts/{AccountSid}/AvailablePhoneNumbers/{CountryCode}/{Local|Mobile|TollFree}.json.
 
 Slack interactivity:
   Configure slack.oauth_apps[].interactivity_url and slack.signing_secret for signed button and modal callbacks.

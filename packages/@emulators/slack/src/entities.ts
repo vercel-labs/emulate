@@ -121,6 +121,7 @@ export interface SlackMessage extends Entity {
   name?: string;
   edited?: { user: string; ts: string };
   thread_ts?: string;
+  parent_user_id?: string;
   reply_count: number;
   reply_users: string[];
   reactions: Array<{ name: string; users: string[]; count: number }>;
@@ -134,6 +135,7 @@ export interface SlackScheduledMessage extends Entity {
   scheduled_message_id: string;
   channel_id: string;
   user: string;
+  team?: string;
   text: string;
   type: "delayed_message";
   subtype: "bot_message";
@@ -153,6 +155,7 @@ export interface SlackScheduledMessage extends Entity {
   client_msg_id?: string;
   reply_broadcast?: boolean;
   thread_ts?: string;
+  parent_user_id?: string;
   post_at: number;
   date_created: number;
 }
