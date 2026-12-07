@@ -721,15 +721,17 @@ export function applyProductFilters(
 ): ShopifyProduct[] {
   if (!filters || filters.length === 0) return [...products];
 
-  const groups = new Map<string, ProductFilterInput[]>();
+  const groups = new Map<string, Map<string, ProductFilterInput>>();
   for (const filter of filters) {
+    // Identical filters inside one group cannot narrow the result further, so keep one instance.
+    const filterKey = JSON.stringify(filter);
     for (const key of filterGroupKeys(filter)) {
-      let list = groups.get(key);
-      if (!list) {
-        list = [];
-        groups.set(key, list);
+      let group = groups.get(key);
+      if (!group) {
+        group = new Map();
+        groups.set(key, group);
       }
-      list.push(filter);
+      if (!group.has(filterKey)) group.set(filterKey, filter);
     }
   }
 
@@ -737,9 +739,14 @@ export function applyProductFilters(
 
   return products.filter((product) => {
     for (const [key, group] of groups) {
-      if (!group.some((f) => matchesFilterGroup(store, product, f, key, pricingSet, metafieldAccess))) {
-        return false;
+      let matched = false;
+      for (const filter of group.values()) {
+        if (matchesFilterGroup(store, product, filter, key, pricingSet, metafieldAccess)) {
+          matched = true;
+          break;
+        }
       }
+      if (!matched) return false;
     }
     return true;
   });

@@ -30,6 +30,7 @@ export interface StorefrontContext extends ExecutionTrackerContext {
   auth: StorefrontAuthResult;
   unimplemented: Set<string>;
   resolverCalls: number;
+  workUnits: number;
 }
 
 export type TaggedNode =

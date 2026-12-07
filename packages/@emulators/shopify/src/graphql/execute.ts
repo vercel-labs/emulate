@@ -26,6 +26,13 @@ import {
 import { getRuntimeSettings } from "../store/collections.js";
 import type { ExecutionTrackerContext } from "./attach-resolvers.js";
 import { extractInContextDirective, selectOperation, type ExtractedInContext } from "./in-context.js";
+import {
+  MAX_LIST_ARGUMENT_LENGTH,
+  scanVariableListSizes,
+  walkAst,
+  type ListMeasure,
+  type ScanBudget,
+} from "./list-limits.js";
 
 const MAX_CACHED_DOCUMENTS = 256;
 const MAX_CACHED_QUERY_BYTES = 65_536;
@@ -122,21 +129,6 @@ function resolveIntArg(
   return null;
 }
 
-function resolveIdsArrayLength(
-  args: readonly ArgumentNode[] | undefined,
-  variables?: Record<string, unknown>,
-): number | null {
-  if (!args) return null;
-  const arg = args.find((a) => a.name.value === "ids");
-  if (!arg) return null;
-  if (arg.value.kind === Kind.LIST) return arg.value.values.length;
-  if (arg.value.kind === Kind.VARIABLE && variables) {
-    const raw = variables[arg.value.name.value];
-    if (Array.isArray(raw)) return raw.length;
-  }
-  return null;
-}
-
 /**
  * Computes expanded depth, field count, and list-weighted execution cost for the selected
  * operation while following fragment spreads via O(AST) memoized DAG DP.
@@ -145,7 +137,8 @@ function checkOperationComplexity(
   schema: GraphQLSchema,
   document: DocumentNode,
   operation: OperationDefinitionNode,
-  variables?: Record<string, unknown>,
+  variables: Record<string, unknown> | undefined,
+  varInfo: Map<string, ListMeasure>,
 ): string | null {
   const fragments = new Map<string, FragmentDefinitionNode>();
   for (const def of document.definitions) {
@@ -167,12 +160,15 @@ function checkOperationComplexity(
   const fieldCap = MAX_EXPANDED_FIELDS + 1;
   const costCap = MAX_EXPANDED_COST + 1;
   const depthCap = MAX_EXPANDED_DEPTH + 1;
+  const budget: ScanBudget = { visited: 0 };
+  let listError: string | null = null;
 
   function fieldMultiplier(
     parentType: GraphQLNamedType | undefined,
     fieldNode: FieldNode,
     fieldReturnType: ReturnType<typeof getNullableType> | undefined,
     hasConnectionArgs: boolean,
+    resultLength: number | null,
   ): number {
     if (!fieldNode.selectionSet) return 1;
     if (hasConnectionArgs) {
@@ -183,9 +179,7 @@ function checkOperationComplexity(
       if (parentType && parentType.name.endsWith("Connection")) {
         return 1;
       }
-      const idsLen = resolveIdsArrayLength(fieldNode.arguments, variables);
-      if (idsLen !== null) return Math.max(1, Math.min(idsLen, MAX_CARDINALITY));
-      return 5;
+      return resultLength !== null ? Math.max(1, Math.min(resultLength, MAX_LIST_ARGUMENT_LENGTH)) : 5;
     }
     return 1;
   }
@@ -214,17 +208,36 @@ function checkOperationComplexity(
         const childNamedType = fieldDef ? getNamedType(fieldDef.type) : undefined;
         const hasConnectionArgs = Boolean(fieldDef?.args.some((a) => a.name === "first" || a.name === "last"));
 
+        let argWeight = 0;
+        let resultLength: number | null = null;
+        if (fieldDef) {
+          for (const arg of sel.arguments ?? []) {
+            const argDef = fieldDef.args.find((a) => a.name === arg.name.value);
+            if (!argDef) continue;
+            const measure = walkAst(argDef.type, arg.value, varInfo, budget);
+            if (measure.error) {
+              listError = measure.error;
+              return { maxDepth: depthCap, expandedFields: fieldCap, expandedCost: costCap };
+            }
+            argWeight = clampAdd(argWeight, measure.weight, costCap);
+            if (arg.name.value === "ids" || arg.name.value === "identifiers") {
+              resultLength = measure.length;
+            }
+          }
+        }
+
         let child: SelectionStats = { maxDepth: 0, expandedFields: 0, expandedCost: 0 };
         if (sel.selectionSet) {
           child = analyzeSelectionSet(sel.selectionSet, childNamedType);
+          if (listError) return { maxDepth: depthCap, expandedFields: fieldCap, expandedCost: costCap };
         }
 
-        const mult = fieldMultiplier(parentType, sel, unwrapped, hasConnectionArgs);
+        const mult = fieldMultiplier(parentType, sel, unwrapped, hasConnectionArgs, resultLength);
         const depth = Math.min(depthCap, 1 + child.maxDepth);
         if (depth > maxDepth) maxDepth = depth;
         expandedFields = clampAdd(expandedFields, clampAdd(1, child.expandedFields, fieldCap), fieldCap);
         const weighted = clampMul(mult, child.expandedCost, costCap);
-        expandedCost = clampAdd(expandedCost, clampAdd(1, weighted, costCap), costCap);
+        expandedCost = clampAdd(expandedCost, clampAdd(1 + argWeight, weighted, costCap), costCap);
       } else if (sel.kind === Kind.INLINE_FRAGMENT) {
         const targetType = sel.typeCondition ? schema.getType(sel.typeCondition.name.value) : parentType;
         const child = analyzeSelectionSet(sel.selectionSet, targetType);
@@ -257,6 +270,9 @@ function checkOperationComplexity(
 
   const stats = analyzeSelectionSet(operation.selectionSet, rootType);
 
+  if (listError) {
+    return listError;
+  }
   if (stats.maxDepth > MAX_EXPANDED_DEPTH) {
     return `Expanded query depth exceeds maximum allowed depth of ${MAX_EXPANDED_DEPTH}.`;
   }
@@ -358,7 +374,19 @@ export async function executeShopifyGraphQL<TContext extends GraphQLExecutionCon
     };
   }
 
-  const complexityErr = checkOperationComplexity(schema, document, operation, payload.variables);
+  const variableScan = scanVariableListSizes(schema, operation, payload.variables);
+  if (variableScan.error) {
+    return {
+      errors: [
+        {
+          message: variableScan.error,
+          extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
+        },
+      ],
+    };
+  }
+
+  const complexityErr = checkOperationComplexity(schema, document, operation, payload.variables, variableScan.varInfo);
   if (complexityErr) {
     return {
       errors: [

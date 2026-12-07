@@ -1,13 +1,8 @@
-import {
-  getSitemapPage,
-  getSitemapPagesCount,
-  getStorefrontMetafield,
-  getVisibleStorefrontArticles,
-} from "../../domain/content.js";
+import { getSitemapPage, getSitemapPagesCount, getVisibleStorefrontArticles } from "../../domain/content.js";
 import { formatGid } from "../../domain/ids.js";
 import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
 import { getCountryMeta, getCurrencyMeta, getLanguageMeta } from "../../domain/shop.js";
-import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
+import { chargeWork, type FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import { getShopifyStore } from "../../store/collections.js";
 import type {
   ShopifyArticle,
@@ -21,7 +16,14 @@ import type {
   ShopifyShop,
 } from "../../store/entities.js";
 import { tagArticle, tagBlog, tagMenuItem, tagMetafield, type StorefrontContext } from "../context.js";
-import { articleKeysetOrder, mediaToImageRecord, resolveStoreUrl, sortArticles } from "./shared.js";
+import {
+  articleKeysetOrder,
+  mediaToImageRecord,
+  resolveMetafield,
+  resolveMetafieldList,
+  resolveStoreUrl,
+  sortArticles,
+} from "./shared.js";
 
 function formatPolicy(policy: ShopifyPolicyRecord | undefined, baseUrl: string) {
   if (!policy) return null;
@@ -71,6 +73,27 @@ function truncateText(text: string, truncateAt?: number | null): string {
   if (!truncateAt || truncateAt <= 0 || text.length <= truncateAt) return text;
   if (truncateAt <= 3) return text.slice(0, truncateAt);
   return `${text.slice(0, truncateAt - 3)}...`;
+}
+
+/** Rows a sitemap page reads for one resource type. */
+function sitemapScanRows(ctx: StorefrontContext, type: string): number {
+  const ss = getShopifyStore(ctx.store);
+  switch (type) {
+    case "PRODUCT":
+      return ss.products.all().length;
+    case "COLLECTION":
+      return ss.collections.all().length;
+    case "PAGE":
+      return ss.pages.all().length;
+    case "BLOG":
+      return ss.blogs.all().length;
+    case "ARTICLE":
+      return ss.articles.all().length;
+    case "METAOBJECT":
+      return ss.metaobjects.all().length;
+    default:
+      return 0;
+  }
 }
 
 export const contentResolvers: FieldResolverMap<StorefrontContext> = {
@@ -125,7 +148,7 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       formatPolicy(node.entity.policies.contactInformation, ctx.baseUrl),
     subscriptionPolicy: () => null,
     metafield: (node: { entity: ShopifyShop }, args: { namespace?: string | null; key: string }, ctx) => {
-      const mf = getStorefrontMetafield(ctx.store, formatGid("Shop", node.entity.id), "SHOP", args.namespace, args.key);
+      const mf = resolveMetafield(ctx, formatGid("Shop", node.entity.id), "SHOP", args.namespace, args.key);
       return mf ? tagMetafield(mf, "SHOP") : null;
     },
     metafields: (
@@ -134,10 +157,9 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const gid = formatGid("Shop", node.entity.id);
-      return args.identifiers.map((ident) => {
-        const mf = getStorefrontMetafield(ctx.store, gid, "SHOP", ident.namespace, ident.key);
-        return mf ? tagMetafield(mf, "SHOP") : null;
-      });
+      return resolveMetafieldList(ctx, gid, "SHOP", args.identifiers).map((mf) =>
+        mf ? tagMetafield(mf, "SHOP") : null,
+      );
     },
   },
 
@@ -199,7 +221,7 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       description: node.entity.seo_description,
     }),
     metafield: (node: { entity: ShopifyPage }, args: { namespace?: string | null; key: string }, ctx) => {
-      const mf = getStorefrontMetafield(ctx.store, formatGid("Page", node.entity.id), "PAGE", args.namespace, args.key);
+      const mf = resolveMetafield(ctx, formatGid("Page", node.entity.id), "PAGE", args.namespace, args.key);
       return mf ? tagMetafield(mf, "PAGE") : null;
     },
     metafields: (
@@ -208,10 +230,9 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const gid = formatGid("Page", node.entity.id);
-      return args.identifiers.map((ident) => {
-        const mf = getStorefrontMetafield(ctx.store, gid, "PAGE", ident.namespace, ident.key);
-        return mf ? tagMetafield(mf, "PAGE") : null;
-      });
+      return resolveMetafieldList(ctx, gid, "PAGE", args.identifiers).map((mf) =>
+        mf ? tagMetafield(mf, "PAGE") : null,
+      );
     },
   },
 
@@ -257,7 +278,7 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       });
     },
     metafield: (node: { entity: ShopifyBlog }, args: { namespace?: string | null; key: string }, ctx) => {
-      const mf = getStorefrontMetafield(ctx.store, formatGid("Blog", node.entity.id), "BLOG", args.namespace, args.key);
+      const mf = resolveMetafield(ctx, formatGid("Blog", node.entity.id), "BLOG", args.namespace, args.key);
       return mf ? tagMetafield(mf, "BLOG") : null;
     },
     metafields: (
@@ -266,10 +287,9 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const gid = formatGid("Blog", node.entity.id);
-      return args.identifiers.map((ident) => {
-        const mf = getStorefrontMetafield(ctx.store, gid, "BLOG", ident.namespace, ident.key);
-        return mf ? tagMetafield(mf, "BLOG") : null;
-      });
+      return resolveMetafieldList(ctx, gid, "BLOG", args.identifiers).map((mf) =>
+        mf ? tagMetafield(mf, "BLOG") : null,
+      );
     },
   },
 
@@ -312,13 +332,7 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null },
     }),
     metafield: (node: { entity: ShopifyArticle }, args: { namespace?: string | null; key: string }, ctx) => {
-      const mf = getStorefrontMetafield(
-        ctx.store,
-        formatGid("Article", node.entity.id),
-        "ARTICLE",
-        args.namespace,
-        args.key,
-      );
+      const mf = resolveMetafield(ctx, formatGid("Article", node.entity.id), "ARTICLE", args.namespace, args.key);
       return mf ? tagMetafield(mf, "ARTICLE") : null;
     },
     metafields: (
@@ -327,19 +341,19 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const gid = formatGid("Article", node.entity.id);
-      return args.identifiers.map((ident) => {
-        const mf = getStorefrontMetafield(ctx.store, gid, "ARTICLE", ident.namespace, ident.key);
-        return mf ? tagMetafield(mf, "ARTICLE") : null;
-      });
+      return resolveMetafieldList(ctx, gid, "ARTICLE", args.identifiers).map((mf) =>
+        mf ? tagMetafield(mf, "ARTICLE") : null,
+      );
     },
   },
 
   Sitemap: {
-    pagesCount: (src: { type: string }, _args, ctx) => ({
-      count: getSitemapPagesCount(ctx.store, src.type),
-      precision: "EXACT",
-    }),
+    pagesCount: (src: { type: string }, _args, ctx) => {
+      chargeWork(ctx, sitemapScanRows(ctx, src.type));
+      return { count: getSitemapPagesCount(ctx.store, src.type), precision: "EXACT" };
+    },
     resources: (src: { type: string }, args: { page: number }, ctx) => {
+      chargeWork(ctx, sitemapScanRows(ctx, src.type));
       const page = getSitemapPage(ctx.store, src.type, args.page);
       return {
         hasNextPage: page.hasNextPage,

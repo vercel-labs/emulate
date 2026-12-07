@@ -19,9 +19,22 @@ export interface ExecutionTrackerContext {
   auth: StorefrontAuthResult;
   unimplemented: Set<string>;
   resolverCalls: number;
+  workUnits: number;
 }
 
 const MAX_RUNTIME_RESOLVER_CALLS = 15_000;
+
+export const MAX_RUNTIME_WORK_UNITS = 2_000_000;
+
+export function chargeWork(ctx: ExecutionTrackerContext, units: number): void {
+  if (!Number.isFinite(units) || units <= 0) return;
+  ctx.workUnits += Math.ceil(units);
+  if (ctx.workUnits > MAX_RUNTIME_WORK_UNITS) {
+    throw new GraphQLError(`Query execution exceeded maximum work budget of ${MAX_RUNTIME_WORK_UNITS}.`, {
+      extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
+    });
+  }
+}
 
 function chargeResolverCall(context: ExecutionTrackerContext): void {
   context.resolverCalls += 1;

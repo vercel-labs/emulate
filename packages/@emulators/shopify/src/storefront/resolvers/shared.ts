@@ -1,3 +1,4 @@
+import { GraphQLError } from "graphql";
 import { checkStorefrontFieldAccess } from "../../auth/storefront.js";
 import { compareTimestamps, timestampSortKey } from "../../domain/clock.js";
 import { formatGid } from "../../domain/ids.js";
@@ -5,8 +6,10 @@ import { compareTextOrderTuples, type KeysetOrderValues, type OrderTuple } from 
 import type { ComputedFilter, MetafieldFilterAccess } from "../../domain/search.js";
 import { getRuntimeSettings, getShopifyStore } from "../../store/collections.js";
 import type { ShopifyArticle, ShopifyMedia, ShopifyMetafield } from "../../store/entities.js";
-import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
+import { chargeWork, type FieldResolverMap } from "../../graphql/attach-resolvers.js";
+import { MAX_LIST_ARGUMENT_LENGTH } from "../../graphql/list-limits.js";
 import { tagMedia, type StorefrontContext } from "../context.js";
+import { requestMetafieldDefs, requestMetafields } from "../request-cache.js";
 
 /**
  * Metafield filters read the same metafields the Product and ProductVariant fields expose, so they
@@ -18,6 +21,48 @@ export function metafieldFilterAccess(ctx: StorefrontContext): MetafieldFilterAc
     product: checkStorefrontFieldAccess(ctx.auth, ctx.store, "Product.metafields") === null,
     variant: checkStorefrontFieldAccess(ctx.auth, ctx.store, "ProductVariant.metafields") === null,
   };
+}
+
+/**
+ * Resolves one metafield through the per-request maps. The document complexity check runs first,
+ * so the list-length guard only backstops callers that bypass the transport.
+ */
+export function resolveMetafield(
+  ctx: StorefrontContext,
+  ownerGid: string,
+  ownerType: string,
+  namespace: string | null | undefined,
+  key: string,
+): ShopifyMetafield | null {
+  const nk = `${namespace ?? "custom"}.${key}`;
+  const def = requestMetafieldDefs(ctx, ownerType).get(nk);
+  if (def && def.storefront_access !== "PUBLIC_READ") return null;
+  return requestMetafields(ctx, ownerGid).get(nk) ?? null;
+}
+
+export function resolveMetafieldList(
+  ctx: StorefrontContext,
+  ownerGid: string,
+  ownerType: string,
+  identifiers: readonly { namespace?: string | null; key: string }[],
+): Array<ShopifyMetafield | null> {
+  if (identifiers.length === 0) return [];
+  if (identifiers.length > MAX_LIST_ARGUMENT_LENGTH) {
+    throw new GraphQLError(
+      `The input array size of ${identifiers.length} is greater than the maximum allowed of ${MAX_LIST_ARGUMENT_LENGTH}.`,
+      { extensions: { code: "MAX_COMPLEXITY_EXCEEDED" } },
+    );
+  }
+  chargeWork(ctx, identifiers.length);
+
+  const defs = requestMetafieldDefs(ctx, ownerType);
+  const metafields = requestMetafields(ctx, ownerGid);
+  return identifiers.map((ident) => {
+    const nk = `${ident.namespace ?? "custom"}.${ident.key}`;
+    const def = defs.get(nk);
+    if (def && def.storefront_access !== "PUBLIC_READ") return null;
+    return metafields.get(nk) ?? null;
+  });
 }
 
 export function resolveStoreUrl(baseUrl: string, pathOrUrl: string): string {

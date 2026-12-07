@@ -1,7 +1,6 @@
 import {
   getCollectionsForProduct,
   getProductCompareAtPriceRange,
-  getProductMatrix,
   getProductMedia,
   getProductPriceRange,
   getProductTotalInventory,
@@ -11,13 +10,12 @@ import {
   isVariantAvailableForSale,
   isVariantTracked,
 } from "../../domain/catalog.js";
-import { getStorefrontMetafield } from "../../domain/content.js";
 import { formatGid } from "../../domain/ids.js";
 import { moneyV2 } from "../../domain/money.js";
 import { compareTextOrderTuples, paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
 import { getShop, resolveVariantPricingSet } from "../../domain/shop.js";
 import type { SelectedOptionInput } from "../../domain/variant-matrix.js";
-import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
+import { chargeWork, type FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import { getShopifyStore } from "../../store/collections.js";
 import type {
   ShopifyProduct,
@@ -36,7 +34,8 @@ import {
   type StorefrontContext,
   type VariantPricingOverride,
 } from "../context.js";
-import { mediaToImageRecord, resolveStoreUrl } from "./shared.js";
+import { requestMatrix, requestVariantPricing } from "../request-cache.js";
+import { mediaToImageRecord, resolveMetafield, resolveMetafieldList, resolveStoreUrl } from "./shared.js";
 
 function truncateText(text: string, truncateAt?: number | null): string {
   if (!truncateAt || truncateAt <= 0 || text.length <= truncateAt) return text;
@@ -56,10 +55,7 @@ interface TaggedVariant {
  */
 function resolveTaggedVariantPrice(node: TaggedVariant, ctx: StorefrontContext): VariantPricingOverride {
   if (node.pricingOverride) return node.pricingOverride;
-  const shop = getShop(ctx.store);
-  const siblings = getProductVariants(ctx.store, node.entity.product_id);
-  const { prices } = resolveVariantPricingSet(siblings, ctx.locale, shop.currency);
-  return prices.get(node.entity.id)!;
+  return requestVariantPricing(ctx, node.entity.product_id).get(String(node.entity.id))!;
 }
 
 export const productResolvers: FieldResolverMap<StorefrontContext> = {
@@ -124,15 +120,15 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       };
     },
     options: (node: { entity: ShopifyProduct }, args: { first?: number | null }, ctx) => {
-      const matrix = getProductMatrix(ctx.store, node.entity.id);
+      const matrix = requestMatrix(ctx, node.entity.id);
       const hasFirst = args.first !== undefined && args.first !== null;
       const opts = hasFirst ? matrix.options.slice(0, Math.max(0, args.first!)) : matrix.options;
       return opts.map(tagOption);
     },
     encodedVariantExistence: (node: { entity: ShopifyProduct }, _args, ctx) =>
-      getProductMatrix(ctx.store, node.entity.id).encodedVariantExistence,
+      requestMatrix(ctx, node.entity.id).encodedVariantExistence,
     encodedVariantAvailability: (node: { entity: ShopifyProduct }, _args, ctx) =>
-      getProductMatrix(ctx.store, node.entity.id).encodedVariantAvailability,
+      requestMatrix(ctx, node.entity.id).encodedVariantAvailability,
     variantsCount: (node: { entity: ShopifyProduct }, _args, ctx) => ({
       count: getProductVariants(ctx.store, node.entity.id).length,
       precision: "EXACT",
@@ -190,7 +186,8 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       },
       ctx,
     ) => {
-      const matrix = getProductMatrix(ctx.store, node.entity.id);
+      const matrix = requestMatrix(ctx, node.entity.id);
+      chargeWork(ctx, matrix.variants.length * (1 + (args.selectedOptions?.length ?? 0)));
       const variant = matrix.selectedOrFirstAvailableVariant(args.selectedOptions, {
         ignoreUnknownOptions: args.ignoreUnknownOptions,
         caseInsensitiveMatch: args.caseInsensitiveMatch,
@@ -206,7 +203,8 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       },
       ctx,
     ) => {
-      const matrix = getProductMatrix(ctx.store, node.entity.id);
+      const matrix = requestMatrix(ctx, node.entity.id);
+      chargeWork(ctx, matrix.variants.length * (1 + args.selectedOptions.length));
       const variant = matrix.variantBySelectedOptions(args.selectedOptions, {
         ignoreUnknownOptions: args.ignoreUnknownOptions,
         caseInsensitiveMatch: args.caseInsensitiveMatch,
@@ -222,7 +220,8 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       },
       ctx,
     ) => {
-      const matrix = getProductMatrix(ctx.store, node.entity.id);
+      const matrix = requestMatrix(ctx, node.entity.id);
+      chargeWork(ctx, matrix.variants.length * (1 + (args.selectedOptions?.length ?? 0)));
       return matrix
         .adjacentVariants(args.selectedOptions, {
           ignoreUnknownOptions: args.ignoreUnknownOptions,
@@ -245,13 +244,7 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null },
     }),
     metafield: (node: { entity: ShopifyProduct }, args: { namespace?: string | null; key: string }, ctx) => {
-      const mf = getStorefrontMetafield(
-        ctx.store,
-        formatGid("Product", node.entity.id),
-        "PRODUCT",
-        args.namespace,
-        args.key,
-      );
+      const mf = resolveMetafield(ctx, formatGid("Product", node.entity.id), "PRODUCT", args.namespace, args.key);
       return mf ? tagMetafield(mf, "PRODUCT") : null;
     },
     metafields: (
@@ -260,10 +253,9 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const gid = formatGid("Product", node.entity.id);
-      return args.identifiers.map((ident) => {
-        const mf = getStorefrontMetafield(ctx.store, gid, "PRODUCT", ident.namespace, ident.key);
-        return mf ? tagMetafield(mf, "PRODUCT") : null;
-      });
+      return resolveMetafieldList(ctx, gid, "PRODUCT", args.identifiers).map((mf) =>
+        mf ? tagMetafield(mf, "PRODUCT") : null,
+      );
     },
   },
 
@@ -271,11 +263,11 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
     id: (node: { entity: ShopifyProductOption }) => formatGid("ProductOption", node.entity.id),
     name: (node: { entity: ShopifyProductOption }) => node.entity.name,
     values: (node: { entity: ShopifyProductOption }, _args, ctx) => {
-      const matrix = getProductMatrix(ctx.store, node.entity.product_id);
+      const matrix = requestMatrix(ctx, node.entity.product_id);
       return (matrix.optionValuesByOptionId.get(node.entity.id) ?? []).map((v) => v.name);
     },
     optionValues: (node: { entity: ShopifyProductOption }, _args, ctx) => {
-      const matrix = getProductMatrix(ctx.store, node.entity.product_id);
+      const matrix = requestMatrix(ctx, node.entity.product_id);
       return (matrix.optionValuesByOptionId.get(node.entity.id) ?? []).map(tagOptionValue);
     },
   },
@@ -295,7 +287,7 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       };
     },
     firstSelectableVariant: (node: { entity: ShopifyProductOptionValue }, _args, ctx) => {
-      const matrix = getProductMatrix(ctx.store, node.entity.product_id);
+      const matrix = requestMatrix(ctx, node.entity.product_id);
       const variant = matrix.firstSelectableVariantForValue(node.entity.id);
       return variant ? tagVariant(variant) : null;
     },
@@ -337,7 +329,7 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       return resolved.compareAtMinor !== null ? moneyV2(resolved.compareAtMinor, resolved.currency) : null;
     },
     selectedOptions: (node: { entity: ShopifyVariant }, _args, ctx) =>
-      getProductMatrix(ctx.store, node.entity.product_id).selectedOptionsForVariant(node.entity),
+      requestMatrix(ctx, node.entity.product_id).selectedOptionsForVariant(node.entity),
     image: (node: { entity: ShopifyVariant }, _args, ctx) => {
       const ss = getShopifyStore(ctx.store);
       if (node.entity.image_media_id) {
@@ -387,8 +379,8 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
     unitPriceMeasurement: () => null,
     shopPayInstallmentsPricing: () => null,
     metafield: (node: { entity: ShopifyVariant }, args: { namespace?: string | null; key: string }, ctx) => {
-      const mf = getStorefrontMetafield(
-        ctx.store,
+      const mf = resolveMetafield(
+        ctx,
         formatGid("ProductVariant", node.entity.id),
         "PRODUCTVARIANT",
         args.namespace,
@@ -402,10 +394,9 @@ export const productResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const gid = formatGid("ProductVariant", node.entity.id);
-      return args.identifiers.map((ident) => {
-        const mf = getStorefrontMetafield(ctx.store, gid, "PRODUCTVARIANT", ident.namespace, ident.key);
-        return mf ? tagMetafield(mf, "PRODUCTVARIANT") : null;
-      });
+      return resolveMetafieldList(ctx, gid, "PRODUCTVARIANT", args.identifiers).map((mf) =>
+        mf ? tagMetafield(mf, "PRODUCTVARIANT") : null,
+      );
     },
   },
 };

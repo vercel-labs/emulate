@@ -420,9 +420,16 @@ export function computeCartPricing(store: Store, cart: ShopifyCart): ComputedCar
   // converted into the cart currency. Without a configured rate a fixed discount cannot be
   // applied safely, because raw minor units across currencies are not comparable.
   const shopRates = shop.exchange_rates ?? {};
+  // A cart without discount codes never reads the discount table.
+  const discountRecords = cart.discount_codes.length > 0 ? ss.discounts.all() : [];
+  const discountByCode = new Map<string, (typeof discountRecords)[number]>();
+  for (const record of discountRecords) {
+    const key = record.code.toLowerCase();
+    if (!discountByCode.has(key)) discountByCode.set(key, record);
+  }
   const discountStatuses: ComputedCartDiscountCode[] = cart.discount_codes.map((code) => {
     const normalized = code.trim();
-    const record = ss.discounts.all().find((d) => d.code.toLowerCase() === normalized.toLowerCase()) ?? null;
+    const record = discountByCode.get(normalized.toLowerCase()) ?? null;
     const status: ComputedCartDiscountCode = { code: normalized, applicable: false, discount: record, amountMinor: 0 };
     if (!record || !isDiscountActive(store, record) || subtotalMinor <= 0) return status;
 
@@ -815,7 +822,6 @@ export function cartLinesRemove(store: Store, cartGid: string, lineIds: readonly
     };
   }
 
-  const existingUuids = new Set(cart.lines.map((l) => l.line_uuid));
   if (lineIds.length > MAX_CART_LINE_INPUTS) {
     return {
       cart,
@@ -825,6 +831,7 @@ export function cartLinesRemove(store: Store, cartGid: string, lineIds: readonly
       warnings: [],
     };
   }
+  const existingUuids = new Set(cart.lines.map((l) => l.line_uuid));
   const removeUuids = new Set<string>();
   const userErrors: CartUserErrorResult[] = [];
   const warnings: CartWarningResult[] = [];

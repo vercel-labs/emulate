@@ -84,6 +84,7 @@ export function encodeVariantCombinations(tuples: readonly (readonly number[])[]
 
 export interface VariantMatrix {
   options: ShopifyProductOption[];
+  variants: ShopifyVariant[];
   optionValuesByOptionId: Map<number, ShopifyProductOptionValue[]>;
   selectedOptionsForVariant(variant: ShopifyVariant): Array<{ name: string; value: string }>;
   encodedVariantExistence: string | null;
@@ -342,6 +343,7 @@ export function buildVariantMatrix(
 
   return {
     options,
+    variants,
     optionValuesByOptionId,
     selectedOptionsForVariant,
     encodedVariantExistence,

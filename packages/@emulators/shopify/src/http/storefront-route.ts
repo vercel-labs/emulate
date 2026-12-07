@@ -176,6 +176,7 @@ export function storefrontRoutes({ app, store, baseUrl }: RouteContext): void {
         auth,
         unimplemented: new Set<string>(),
         resolverCalls: 0,
+        workUnits: 0,
       }),
     });
 

@@ -34,7 +34,7 @@ import {
   type ProductFilterInput,
 } from "../../domain/search.js";
 import { getShop } from "../../domain/shop.js";
-import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
+import { chargeWork, type FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import { getShopifyStore } from "../../store/collections.js";
 import type { ShopifyMedia } from "../../store/entities.js";
 import {
@@ -95,16 +95,23 @@ function getMediaOwnerIndex(ctx: StorefrontContext): Map<number, MediaOwner[]> {
     }
   };
 
-  for (const media of ss.media.all()) {
+  const mediaRows = ss.media.all();
+  const optionValueRows = ss.productOptionValues.all();
+  const articleRows = ss.articles.all();
+  const collectionRows = ss.collections.all();
+
+  chargeWork(ctx, mediaRows.length + optionValueRows.length + articleRows.length + collectionRows.length);
+
+  for (const media of mediaRows) {
     if (media.product_id !== null) addOwner(media.id, { type: "Product", id: media.product_id });
   }
-  for (const optionValue of ss.productOptionValues.all()) {
+  for (const optionValue of optionValueRows) {
     addOwner(optionValue.swatch?.image_media_id, { type: "Product", id: optionValue.product_id });
   }
-  for (const article of ss.articles.all()) {
+  for (const article of articleRows) {
     addOwner(article.image_media_id, { type: "Article", id: article.id });
   }
-  for (const collection of ss.collections.all()) {
+  for (const collection of collectionRows) {
     addOwner(collection.image_media_id, { type: "Collection", id: collection.id });
   }
 
@@ -282,6 +289,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
           extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
         });
       }
+      chargeWork(ctx, args.ids.length);
       return args.ids.map((id) => lookupNodeByGid(ctx, id));
     },
 
@@ -321,6 +329,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const visible = getVisibleStorefrontProducts(ctx.store);
+      chargeWork(ctx, visible.length);
       const queried = filterProductsByQuery(ctx.store, visible, args.query, ctx.locale, { mode: "products" });
       if (preservesIncomingProductOrder(args.sortKey)) {
         queried.sort((a, b) => a.id - b.id);
@@ -357,26 +366,25 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
         }
       }
       if (!target || !isProductVisibleOnStorefront(ctx.store, target)) return [];
+      chargeWork(ctx, getVisibleStorefrontProducts(ctx.store).length);
       return getProductRecommendations(ctx.store, target, args.intent).map(tagProduct);
     },
 
     productTags: (_src, args: { first: number }, ctx) => {
-      const tags = Array.from(new Set(getVisibleStorefrontProducts(ctx.store).flatMap((p) => p.tags))).sort((a, b) =>
-        a.localeCompare(b),
-      );
+      const visibleProducts = getVisibleStorefrontProducts(ctx.store);
+      chargeWork(ctx, visibleProducts.length);
+      const tags = Array.from(new Set(visibleProducts.flatMap((p) => p.tags))).sort((a, b) => a.localeCompare(b));
       return paginateKeyset(tags, { first: args.first }, (tag) => tag, {
         order: { valuesOf: (tag) => [tag], compareValues: compareTextOrderTuples, direction: "asc" },
       });
     },
 
     productTypes: (_src, args: { first: number }, ctx) => {
-      const types = Array.from(
-        new Set(
-          getVisibleStorefrontProducts(ctx.store)
-            .map((p) => p.product_type)
-            .filter(Boolean),
-        ),
-      ).sort((a, b) => a.localeCompare(b));
+      const visibleProducts = getVisibleStorefrontProducts(ctx.store);
+      chargeWork(ctx, visibleProducts.length);
+      const types = Array.from(new Set(visibleProducts.map((p) => p.product_type).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b),
+      );
       return paginateKeyset(types, { first: args.first }, (t) => t, {
         order: { valuesOf: (type) => [type], compareValues: compareTextOrderTuples, direction: "asc" },
       });
@@ -418,6 +426,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       let cols = getVisibleStorefrontCollections(ctx.store);
+      chargeWork(ctx, cols.length);
       if (args.query?.trim()) {
         const q = args.query.trim().toLowerCase();
         cols = cols.filter(
@@ -494,6 +503,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       let pages = getShopifyStore(ctx.store).pages.all();
+      chargeWork(ctx, pages.length);
       if (args.query?.trim()) {
         const q = args.query.trim().toLowerCase();
         pages = pages.filter((p) => p.title.toLowerCase().includes(q) || p.handle.toLowerCase().includes(q));
@@ -548,6 +558,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       let blogs = getShopifyStore(ctx.store).blogs.all();
+      chargeWork(ctx, blogs.length);
       if (args.query?.trim()) {
         const q = args.query.trim().toLowerCase();
         blogs = blogs.filter((b) => b.title.toLowerCase().includes(q) || b.handle.toLowerCase().includes(q));
@@ -580,6 +591,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       let articles = getVisibleStorefrontArticles(ctx.store);
+      chargeWork(ctx, articles.length);
       if (args.query?.trim()) {
         const q = args.query.trim().toLowerCase();
         articles = articles.filter((a) => a.title.toLowerCase().includes(q) || a.content.toLowerCase().includes(q));
@@ -624,6 +636,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const list = [...getStorefrontMetaobjects(ctx.store, args.type)];
+      chargeWork(ctx, list.length);
       const byUpdatedAt = args.sortKey === "updated_at";
       if (byUpdatedAt) {
         list.sort((a, b) => compareTimestamps(a.updated_at_override, b.updated_at_override) || a.id - b.id);
@@ -667,7 +680,8 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
           productFilters: [],
         };
       }
-      const allowedTypes = requestedTypes.filter((t) => {
+      const dedupedTypes = Array.from(new Set(requestedTypes));
+      const allowedTypes = dedupedTypes.filter((t) => {
         const resource = t === "PRODUCT" ? "Product" : t === "PAGE" ? "Page" : "Article";
         return checkStorefrontResourceAccess(ctx.auth, ctx.store, resource) === null;
       });
@@ -676,6 +690,14 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
           extensions: { code: "ACCESS_DENIED" },
         });
       }
+      const store = getShopifyStore(ctx.store);
+      let scanCost = 0;
+      if (allowedTypes.includes("PRODUCT")) {
+        scanCost += getVisibleStorefrontProducts(ctx.store).length * (1 + (args.productFilters?.length ?? 0));
+      }
+      if (allowedTypes.includes("PAGE")) scanCost += store.pages.all().length;
+      if (allowedTypes.includes("ARTICLE")) scanCost += getVisibleStorefrontArticles(ctx.store).length;
+      chargeWork(ctx, scanCost);
       const { items, productFilters } = runSearch(
         ctx.store,
         { ...args, types: allowedTypes },
@@ -750,7 +772,8 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
       if (requestedTypes.length === 0) {
         return { products: [], collections: [], pages: [], articles: [], queries: [] };
       }
-      const allowedTypes = requestedTypes.filter((t) => {
+      const dedupedTypes = Array.from(new Set(requestedTypes));
+      const allowedTypes = dedupedTypes.filter((t) => {
         const resource =
           t === "PRODUCT" || t === "QUERY"
             ? "Product"
@@ -766,7 +789,19 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
           extensions: { code: "ACCESS_DENIED" },
         });
       }
-      const res = runPredictiveSearch(ctx.store, { ...args, types: allowedTypes }, ctx.locale);
+      const searchableFields = args.searchableFields
+        ? Array.from(new Set(args.searchableFields))
+        : args.searchableFields;
+      const store = getShopifyStore(ctx.store);
+      let scanCost = 0;
+      if (allowedTypes.includes("PRODUCT") || (allowedTypes.includes("QUERY") && args.query.trim())) {
+        scanCost += getVisibleStorefrontProducts(ctx.store).length;
+      }
+      if (allowedTypes.includes("COLLECTION")) scanCost += getVisibleStorefrontCollections(ctx.store).length;
+      if (allowedTypes.includes("PAGE")) scanCost += store.pages.all().length;
+      if (allowedTypes.includes("ARTICLE")) scanCost += getVisibleStorefrontArticles(ctx.store).length;
+      chargeWork(ctx, scanCost);
+      const res = runPredictiveSearch(ctx.store, { ...args, types: allowedTypes, searchableFields }, ctx.locale);
       return {
         products: res.products.map(tagProduct),
         collections: res.collections.map(tagCollection),
@@ -791,6 +826,7 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
           },
         }));
       if (args.reverse) locs.reverse();
+      chargeWork(ctx, locs.length);
       return paginateKeyset(locs, args, (l) => l.id);
     },
 

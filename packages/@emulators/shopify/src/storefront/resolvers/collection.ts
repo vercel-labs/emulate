@@ -1,5 +1,4 @@
 import { getCollectionProducts } from "../../domain/catalog.js";
-import { getStorefrontMetafield } from "../../domain/content.js";
 import { formatGid } from "../../domain/ids.js";
 import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
 import {
@@ -10,11 +9,18 @@ import {
   sortProducts,
   type ProductFilterInput,
 } from "../../domain/search.js";
-import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
+import { chargeWork, type FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import { getShopifyStore } from "../../store/collections.js";
 import type { ShopifyCollection } from "../../store/entities.js";
 import { tagMetafield, tagProduct, type StorefrontContext } from "../context.js";
-import { formatFilter, mediaToImageRecord, metafieldFilterAccess, resolveStoreUrl } from "./shared.js";
+import {
+  formatFilter,
+  mediaToImageRecord,
+  metafieldFilterAccess,
+  resolveMetafield,
+  resolveMetafieldList,
+  resolveStoreUrl,
+} from "./shared.js";
 
 function truncateText(text: string, truncateAt?: number | null): string {
   if (!truncateAt || truncateAt <= 0 || text.length <= truncateAt) return text;
@@ -63,7 +69,17 @@ export const collectionResolvers: FieldResolverMap<StorefrontContext> = {
       },
       ctx,
     ) => {
+      const ss = getShopifyStore(ctx.store);
+      const rules = node.entity.rules ?? [];
+      // Rule-based collections scan the catalog once per rule; manual ones read their join rows.
+      const preScan =
+        rules.length > 0
+          ? ss.products.all().length * (1 + rules.length)
+          : ss.collectionProducts.findBy("collection_id", node.entity.id).length;
+      chargeWork(ctx, preScan);
+
       const baseProducts = getCollectionProducts(ctx.store, node.entity);
+      chargeWork(ctx, baseProducts.length * (1 + (args.filters?.length ?? 0)));
       const facets = computeProductFacets(ctx.store, baseProducts, ctx.locale);
       const filtered = applyProductFilters(
         ctx.store,
@@ -105,13 +121,7 @@ export const collectionResolvers: FieldResolverMap<StorefrontContext> = {
       };
     },
     metafield: (node: { entity: ShopifyCollection }, args: { namespace?: string | null; key: string }, ctx) => {
-      const mf = getStorefrontMetafield(
-        ctx.store,
-        formatGid("Collection", node.entity.id),
-        "COLLECTION",
-        args.namespace,
-        args.key,
-      );
+      const mf = resolveMetafield(ctx, formatGid("Collection", node.entity.id), "COLLECTION", args.namespace, args.key);
       return mf ? tagMetafield(mf, "COLLECTION") : null;
     },
     metafields: (
@@ -120,10 +130,9 @@ export const collectionResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const gid = formatGid("Collection", node.entity.id);
-      return args.identifiers.map((ident) => {
-        const mf = getStorefrontMetafield(ctx.store, gid, "COLLECTION", ident.namespace, ident.key);
-        return mf ? tagMetafield(mf, "COLLECTION") : null;
-      });
+      return resolveMetafieldList(ctx, gid, "COLLECTION", args.identifiers).map((mf) =>
+        mf ? tagMetafield(mf, "COLLECTION") : null,
+      );
     },
   },
 };

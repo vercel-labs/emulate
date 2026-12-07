@@ -1,12 +1,12 @@
-import { computeCartPricing, type ComputedCartLinePricing } from "../../domain/cart.js";
-import { getStorefrontMetafield } from "../../domain/content.js";
+import type { ComputedCartLinePricing } from "../../domain/cart.js";
 import { formatCartGid, formatCartLineGid } from "../../domain/ids.js";
 import { moneyV2 } from "../../domain/money.js";
 import { paginateKeyset, type ConnectionArgs } from "../../domain/pagination.js";
 import type { FieldResolverMap } from "../../graphql/attach-resolvers.js";
 import type { ShopifyCart } from "../../store/entities.js";
 import { tagMetafield, tagVariant, type StorefrontContext } from "../context.js";
-import { resolveStoreUrl } from "./shared.js";
+import { requestCartPricing } from "../request-cache.js";
+import { resolveMetafield, resolveMetafieldList, resolveStoreUrl } from "./shared.js";
 
 interface TaggedCartLine {
   __kind: "CartLine";
@@ -25,8 +25,7 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
         ctx.baseUrl,
         `/cart/c/${encodeURIComponent(node.entity.token)}?key=${encodeURIComponent(node.entity.key)}`,
       ),
-    totalQuantity: (node: { entity: ShopifyCart }, _args, ctx) =>
-      computeCartPricing(ctx.store, node.entity).totalQuantity,
+    totalQuantity: (node: { entity: ShopifyCart }, _args, ctx) => requestCartPricing(ctx, node.entity).totalQuantity,
     attributes: (node: { entity: ShopifyCart }) => node.entity.attributes,
     attribute: (node: { entity: ShopifyCart }, args: { key: string }) =>
       node.entity.attributes.find((a) => a.key === args.key) ?? null,
@@ -40,12 +39,12 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
       purchasingCompany: null,
     }),
     discountCodes: (node: { entity: ShopifyCart }, _args, ctx) =>
-      computeCartPricing(ctx.store, node.entity).discountCodes.map((d) => ({
+      requestCartPricing(ctx, node.entity).discountCodes.map((d) => ({
         code: d.code,
         applicable: d.applicable,
       })),
     discountAllocations: (node: { entity: ShopifyCart }, _args, ctx) => {
-      const pricing = computeCartPricing(ctx.store, node.entity);
+      const pricing = requestCartPricing(ctx, node.entity);
       return pricing.discountCodes
         .filter((d) => d.applicable && d.amountMinor > 0)
         .map((d) => ({
@@ -64,7 +63,7 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
       pageInfo: { hasNextPage: false, hasPreviousPage: false, startCursor: null, endCursor: null },
     }),
     cost: (node: { entity: ShopifyCart }, _args, ctx) => {
-      const pricing = computeCartPricing(ctx.store, node.entity);
+      const pricing = requestCartPricing(ctx, node.entity);
       const zero = moneyV2(0, pricing.currency);
       return {
         subtotalAmount: moneyV2(pricing.subtotalMinor, pricing.currency),
@@ -80,7 +79,7 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
       };
     },
     estimatedCost: (node: { entity: ShopifyCart }, _args, ctx) => {
-      const pricing = computeCartPricing(ctx.store, node.entity);
+      const pricing = requestCartPricing(ctx, node.entity);
       const zero = moneyV2(0, pricing.currency);
       return {
         subtotalAmount: moneyV2(pricing.subtotalMinor, pricing.currency),
@@ -92,7 +91,7 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
       };
     },
     lines: (node: { entity: ShopifyCart }, args: ConnectionArgs & { reverse?: boolean | null }, ctx) => {
-      const pricing = computeCartPricing(ctx.store, node.entity);
+      const pricing = requestCartPricing(ctx, node.entity);
       const tagged: TaggedCartLine[] = pricing.lines.map((priced) => ({
         __kind: "CartLine",
         cart: node.entity,
@@ -103,7 +102,7 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
     },
     metafield: (node: { entity: ShopifyCart }, args: { namespace?: string | null; key: string }, ctx) => {
       const gid = formatCartGid(node.entity.token, node.entity.key);
-      const mf = getStorefrontMetafield(ctx.store, gid, "CART", args.namespace, args.key);
+      const mf = resolveMetafield(ctx, gid, "CART", args.namespace, args.key);
       return mf ? tagMetafield(mf, "CART") : null;
     },
     metafields: (
@@ -112,10 +111,9 @@ export const cartResolvers: FieldResolverMap<StorefrontContext> = {
       ctx,
     ) => {
       const gid = formatCartGid(node.entity.token, node.entity.key);
-      return args.identifiers.map((ident) => {
-        const mf = getStorefrontMetafield(ctx.store, gid, "CART", ident.namespace, ident.key);
-        return mf ? tagMetafield(mf, "CART") : null;
-      });
+      return resolveMetafieldList(ctx, gid, "CART", args.identifiers).map((mf) =>
+        mf ? tagMetafield(mf, "CART") : null,
+      );
     },
   },
 

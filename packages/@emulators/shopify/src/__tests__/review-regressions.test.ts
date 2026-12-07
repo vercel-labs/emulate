@@ -1925,10 +1925,9 @@ describe("review thread regressions", () => {
       }`,
       { variables: { lines: overLimit } },
     );
-    expect(created.json.errors).toBeUndefined();
-    expect(created.json.data.cartCreate.cart).toBeNull();
-    expect(created.json.data.cartCreate.userErrors).toHaveLength(1);
-    expect(created.json.data.cartCreate.userErrors[0].code).toBe("INVALID");
+    expect(created.json.data).toBeUndefined();
+    expect(created.json.errors[0].extensions.code).toBe("MAX_COMPLEXITY_EXCEEDED");
+    expect(created.json.errors[0].message).toContain("251");
 
     const seeded = await gql(
       app,
@@ -1953,10 +1952,13 @@ describe("review thread regressions", () => {
       }`,
       { variables: { cartId, lines: overLimit } },
     );
-    expect(added.json.errors).toBeUndefined();
-    expect(added.json.data.cartLinesAdd.userErrors).toHaveLength(1);
-    expect(added.json.data.cartLinesAdd.userErrors[0].code).toBe("INVALID");
-    expect(added.json.data.cartLinesAdd.cart.lines.nodes.map((n: any) => n.quantity)).toEqual([1]);
+    expect(added.json.data).toBeUndefined();
+    expect(added.json.errors[0].extensions.code).toBe("MAX_COMPLEXITY_EXCEEDED");
+
+    const reread = await gql(app, `query ($id: ID!) { cart(id: $id) { lines(first: 10) { nodes { quantity } } } }`, {
+      variables: { id: cartId },
+    });
+    expect(reread.json.data.cart.lines.nodes.map((n: any) => n.quantity)).toEqual([1]);
   });
 
   it("merges repeated cart lines by variant, canonical attributes, and selling plan while preserving order", async () => {
@@ -2361,8 +2363,8 @@ describe("review thread regressions", () => {
       }`,
       { variables: { id: variantId, codes: codes(251) } },
     );
-    expect(createOver.json.data.cartCreate.cart).toBeNull();
-    expect(createOver.json.data.cartCreate.userErrors[0].code).toBe("INVALID");
+    expect(createOver.json.data).toBeUndefined();
+    expect(createOver.json.errors[0].extensions.code).toBe("MAX_COMPLEXITY_EXCEEDED");
 
     const createAtCap = await gql(
       app,
@@ -2388,8 +2390,12 @@ describe("review thread regressions", () => {
       }`,
       { variables: { cartId, codes: codes(251) } },
     );
-    expect(updateOver.json.data.cartDiscountCodesUpdate.userErrors[0].code).toBe("INVALID");
-    expect(updateOver.json.data.cartDiscountCodesUpdate.cart.discountCodes).toEqual([{ code: "SAVE10" }]);
+    expect(updateOver.json.data).toBeUndefined();
+    expect(updateOver.json.errors[0].extensions.code).toBe("MAX_COMPLEXITY_EXCEEDED");
+    const reread = await gql(app, `query ($id: ID!) { cart(id: $id) { discountCodes { code } } }`, {
+      variables: { id: cartId },
+    });
+    expect(reread.json.data.cart.discountCodes).toEqual([{ code: "SAVE10" }]);
 
     const updateAtCap = await gql(
       app,
