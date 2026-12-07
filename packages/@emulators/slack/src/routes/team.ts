@@ -43,6 +43,9 @@ export function teamRoutes(ctx: RouteContext): void {
         id: bot.bot_id,
         name: bot.name,
         deleted: bot.deleted,
+        updated: Math.floor(Date.parse(bot.updated_at) / 1000),
+        app_id: bot.app_id,
+        user_id: bot.user_id,
         icons: bot.icons,
       },
     });
