@@ -1,6 +1,6 @@
 # @emulators/webauthn
 
-A virtual WebAuthn authenticator for local development and tests. It produces real ES256 registration and assertion responses that `@simplewebauthn/server` verifies, with no browser, hardware key, or network involved.
+A local WebAuthn relying party and virtual authenticator for development and tests. The service issues registration and authentication options, verifies attestation and assertion responses, and stores passkeys in memory. The authenticator produces real ES256 registration and assertion responses that `@simplewebauthn/server` verifies, with no browser, hardware key, or network involved.
 
 Part of [emulate](https://github.com/vercel-labs/emulate), local drop-in replacement services for CI and no-network sandboxes.
 
@@ -10,7 +10,64 @@ Part of [emulate](https://github.com/vercel-labs/emulate), local drop-in replace
 npm install @emulators/webauthn
 ```
 
-## Usage
+## WebAuthn service
+
+```bash
+npx emulate start --service webauthn --port 4016
+```
+
+A single selected service otherwise uses the base port, normally 4000. In an all-services run, `webauthn` listens on port 4016.
+
+| Method   | Path                     | Body                                          | Response                                   |
+| -------- | ------------------------ | --------------------------------------------- | ------------------------------------------ |
+| `POST`   | `/register/options`      | `{ "username": "ada" }`                       | `PublicKeyCredentialCreationOptionsJSON`   |
+| `POST`   | `/register/verify`       | `RegistrationResponseJSON`                    | `Passkey`                                  |
+| `POST`   | `/authenticate/options`  | `{ "username": "ada" }` or `{}`               | `PublicKeyCredentialRequestOptionsJSON`    |
+| `POST`   | `/authenticate/verify`   | `AuthenticationResponseJSON`                  | `Passkey`                                  |
+| `GET`    | `/credentials`           | none                                          | `{ "credentials": Passkey[] }`             |
+| `DELETE` | `/credentials/:id`       | none                                          | `204`                                      |
+
+Credential payloads use the W3C WebAuthn JSON shapes with no extra envelope. A username scopes authentication to that user's passkeys; `{}` requests a discoverable credential for usernameless sign-in.
+
+The service is a reference relying party, not an identity provider. It issues no tokens, cookies, or sessions, and it does not manage user accounts. An application keeps its own session.
+
+```bash
+curl -s -X POST http://localhost:4016/register/options \
+  -H 'content-type: application/json' \
+  -d '{"username":"ada"}'
+
+curl -s http://localhost:4016/credentials
+```
+
+Errors use one envelope:
+
+```json
+{ "error": { "code": "<code_name>", "message": "<message>" } }
+```
+
+| Code                   | When                                                                                           |
+| ---------------------- | ---------------------------------------------------------------------------------------------- |
+| `invalid_request`      | The body is missing a field or is not a valid WebAuthn JSON payload.                            |
+| `challenge_not_found`  | Verification arrives without a pending challenge, or the challenge expired or was already used.  |
+| `origin_not_allowed`   | The origin is not `https:` or a `localhost` origin, does not belong to `rp_id`, or the response is cross-origin. |
+| `rp_id_mismatch`       | The authenticator data was signed for a different relying party ID.                             |
+| `credential_not_found` | No stored passkey matches the user or the request.                                              |
+| `verification_failed`  | The signature, challenge, user handle, or signature counter does not verify.                    |
+
+Challenges expire after five minutes and are single use.
+
+### Seed config
+
+```yaml
+webauthn:
+  rp_id: localhost
+```
+
+`rp_id` sets the relying party ID and defaults to the hostname of the advertised `baseUrl`, usually `localhost`. It rejects IP literals such as `127.0.0.1`. Origins must use `https:`, or `http://localhost` with any `*.localhost` subdomain, and their hostname must equal `rp_id` or be a subdomain of it. The check is structural, so an app on `http://localhost:3000` works against the emulator on `http://localhost:4016` with no configuration. The block also accepts the usual `port` and `baseUrl` overrides, and any other key fails startup with its path.
+
+Always use `http://localhost:<port>`, never `127.0.0.1`: W3C WebAuthn requires a domain relying party ID.
+
+## Virtual authenticator
 
 ```ts
 import { createVirtualAuthenticator } from "@emulators/webauthn";

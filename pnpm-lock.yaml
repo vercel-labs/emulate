@@ -1174,6 +1174,9 @@ importers:
 
   packages/@emulators/webauthn:
     dependencies:
+      '@emulators/core':
+        specifier: workspace:*
+        version: link:../core
       '@simplewebauthn/server':
         specifier: 14.1.0
         version: 14.1.0
@@ -1254,6 +1257,9 @@ importers:
       '@emulators/vercel':
         specifier: workspace:*
         version: link:../@emulators/vercel
+      '@emulators/webauthn':
+        specifier: workspace:*
+        version: link:../@emulators/webauthn
       rolldown:
         specifier: 1.2.16
         version: 1.2.16

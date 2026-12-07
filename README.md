@@ -34,6 +34,7 @@ All services listen on IPv4 loopback (`127.0.0.1`) by default. No config file ne
 - **Linear** on `http://localhost:4012`
 - **Twilio** on `http://localhost:4013`
 - **AI** on `http://localhost:4014`
+- **WebAuthn** on `http://localhost:4016`
 
 Stripe webhooks configured with a secret include a `Stripe-Signature` header signed over the timestamp and raw request body.
 
@@ -42,6 +43,8 @@ Slack event callbacks use `X-Slack-Request-Timestamp` and `X-Slack-Signature` wh
 Resend `POST /emails` and `POST /emails/batch` support 24-hour `Idempotency-Key` replay, returning the original email IDs without duplicate emails or webhooks. Optional `resend.allowlist` restrictions let tests reject recipients while `resend.send_attempts` records accepted and rejected sends.
 
 The AI service answers OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent requests with deterministic, rule-driven replies, so apps using the `openai` SDK, the Anthropic SDK, `@google/genai`, the Vercel AI SDK, or an OpenAI-compatible gateway can be tested offline without keys. It covers text, streaming, structured output, tool loops, reasoning, refusals, stored responses, errors, disconnects, and stalls. The OpenAI Images API (also used by xAI) returns real, deterministic image files for generations and edits, scripted by `task: image` rules. OpenAI speech, transcription, and Chat Completions audio, plus ElevenLabs speech and transcription, return real audio files and timed transcripts. OpenAI, xAI, and Veo (Gemini API and Vertex AI) video jobs run through an explicit, poll-driven state machine and serve real H.264 MP4s. Decision models (OpenAI, Gemini, TypeSafe Jev, OpenRouter, and Perplexity) answer typed questions with deterministic probabilities. The AI SDK's default Vercel AI Gateway provider works for every modality, and Chat Completions image output (`message.images`) works as AI Gateway and OpenRouter return it.
+
+The WebAuthn service is a standalone reference relying party for passkey registration and sign-in. It stores passkeys in memory, verifies real ES256 and RS256 assertions, and leaves sessions and tokens to your app. `@emulators/webauthn` also exports a virtual authenticator, so tests drive the full flow without a browser or hardware key.
 
 ## Custom emulators
 
@@ -258,7 +261,7 @@ afterAll(() => Promise.all([github.close(), vercel.close()]))
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `service` | *(required)* | Service name: `'vercel'`, `'github'`, `'google'`, `'slack'`, `'apple'`, `'microsoft'`, `'okta'`, `'aws'`, `'resend'`, `'stripe'`, `'mongoatlas'`, `'clerk'`, `'linear'`, `'twilio'`, or `'ai'` |
+| `service` | *(required)* | Service name: `'vercel'`, `'github'`, `'google'`, `'slack'`, `'apple'`, `'microsoft'`, `'okta'`, `'aws'`, `'resend'`, `'stripe'`, `'mongoatlas'`, `'clerk'`, `'linear'`, `'twilio'`, `'ai'`, or `'webauthn'` |
 | `port` | `4000` | Port for the HTTP server |
 | `hostname` | `127.0.0.1` | Listening address for built-in and custom emulators |
 | `seed` | none | Inline seed data (same shape as YAML config) |
@@ -685,6 +688,9 @@ ai:
         message: Injected rate limit. Retry this request.
         headers:
           retry-after: "1"
+
+webauthn:
+  rp_id: localhost
 ```
 
 GitHub organization `members` are optional. Each entry references a seeded user by `login`; `role` defaults to `member`, while `admin` creates an organization administrator. Unknown users are ignored. Seeded memberships use the synthetic `members` team and grant private organization repository access.
@@ -1537,6 +1543,89 @@ Paths with no route return the native 404 naming the supported paths: Gemini, em
 
 Accepted and ignored, with no effect on replies: OpenRouter `reasoning` fields and unknown optional fields. Reply text is sent as written with no templating.
 
+## WebAuthn
+
+A standalone reference relying party for passkey registration and sign-in. It issues registration and authentication options, verifies attestation and assertion responses, and stores passkeys in memory. It is not an identity provider: it issues no tokens, cookies, or sessions, and it does not manage user accounts, so the application keeps its own session.
+
+### Base URL
+
+```bash
+npx emulate start --service webauthn --port 4016
+```
+
+A single selected service otherwise uses the base port, normally 4000. In an all-services run, `webauthn` listens on port 4016. Use `http://localhost:<port>`, never `127.0.0.1`: W3C WebAuthn requires a domain relying party ID, and the emulator rejects IP literals.
+
+### Routes
+
+- `POST /register/options` - `{ "username": "ada" }` returns `PublicKeyCredentialCreationOptionsJSON`
+- `POST /register/verify` - a `RegistrationResponseJSON` returns a `Passkey`
+- `POST /authenticate/options` - `{ "username": "ada" }` for a scoped sign-in, or `{}` for a discoverable credential, returns `PublicKeyCredentialRequestOptionsJSON`
+- `POST /authenticate/verify` - an `AuthenticationResponseJSON` returns a `Passkey`
+- `GET /credentials` - stored passkeys as `{ "credentials": Passkey[] }`
+- `DELETE /credentials/:id` - removes one passkey and returns `204`
+
+Credential payloads use the W3C WebAuthn JSON shapes with no extra envelope.
+
+### Registration and sign-in
+
+The virtual authenticator drives the flow in tests, and a browser frontend makes the same two calls per flow:
+
+```typescript
+import { createVirtualAuthenticator } from '@emulators/webauthn'
+
+const emulator = 'http://localhost:4016'
+const authenticator = createVirtualAuthenticator('http://localhost:3000')
+
+const post = (path: string, body: unknown) =>
+  fetch(`${emulator}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }).then((response) => response.json())
+
+const registrationOptions = await post('/register/options', { username: 'ada' })
+const registration = await authenticator.create(registrationOptions)
+const passkey = await post('/register/verify', registration)
+
+const authenticationOptions = await post('/authenticate/options', { username: 'ada' })
+const assertion = await authenticator.get(authenticationOptions)
+const signedIn = await post('/authenticate/verify', assertion)
+```
+
+Each `Passkey` carries `id`, `username`, `transports`, `device_type`, `backed_up`, `sign_count`, `created_at`, and `last_used_at`, so an application maps it straight into its own user record:
+
+```typescript
+const session = {
+  username: passkey.username,
+  credentialId: passkey.id,
+  transports: passkey.transports,
+  label: passkey.backed_up ? 'Synced passkey' : 'Device-bound passkey',
+  deviceType: passkey.device_type,
+  signCount: passkey.sign_count,
+  createdAt: passkey.created_at,
+  lastUsedAt: passkey.last_used_at,
+}
+```
+
+The authenticator's origin is the application's origin, not the emulator's. The emulator checks it against `rp_id`, so an app on `http://localhost:3000` works against the emulator on `http://localhost:4016`.
+
+### Seed config
+
+```yaml
+webauthn:
+  rp_id: localhost
+```
+
+`rp_id` sets the relying party ID and defaults to the hostname of the advertised `baseUrl`, usually `localhost`. It rejects IP literals. Origins must use `https:`, or `http://localhost` with any `*.localhost` subdomain, and their hostname must equal `rp_id` or be a subdomain of it. Because the check is structural, an external app on `http://localhost:3000` works unconfigured. The block also accepts the usual `port` and `baseUrl` overrides, and any other key fails startup with its path.
+
+### Virtual authenticator
+
+`createVirtualAuthenticator(origin, kind = "passkey")` is exported from `@emulators/webauthn`. `"passkey"` emulates Touch ID, Face ID, Android biometrics, and synced passkeys, with an always-zero signature counter. `"security-key"` emulates a USB hardware key, with a counter that increments on every assertion. `create(options)` returns a `RegistrationResponseJSON`, and `get(options, credentialId?)` returns an `AuthenticationResponseJSON`. Private keys stay client-side; only public keys and signatures are sent.
+
+### Errors
+
+Every error uses `{ "error": { "code": "<code_name>", "message": "<message>" } }`. Codes are `invalid_request`, `challenge_not_found`, `origin_not_allowed`, `rp_id_mismatch`, `credential_not_found`, and `verification_failed`. Challenges expire after five minutes and are single use, so request fresh options before retrying a failed verification.
+
 ## Apple Sign In
 
 Sign in with Apple emulation with authorization code flow, PKCE support, RS256 ID tokens, and OIDC discovery.
@@ -1926,6 +2015,7 @@ packages/
     linear/         # Linear GraphQL API, OAuth, webhooks
     twilio/         # Twilio Messaging, Verify, Voice, webhooks
     ai/             # OpenAI Responses, Chat Completions, and Anthropic Messages
+    webauthn/       # WebAuthn relying party and virtual authenticator
     apple/          # Apple Sign In / OIDC
     microsoft/      # Microsoft Entra ID OAuth 2.0 / OIDC + Graph /me
     aws/            # AWS S3, SQS, IAM, STS
