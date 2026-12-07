@@ -51,6 +51,7 @@ const routeScopes: Record<string, string[]> = {
     "calendar.events.freebusy",
   ),
   "GET /gmail/v1/users/:userId/messages": gmailRead,
+  "GET /gmail/v1/users/:userId/profile": gmailRead,
   "GET /gmail/v1/users/:userId/messages/:id": gmailRead,
   "GET /gmail/v1/users/:userId/messages/:messageId/attachments/:id": gmailBody,
   "POST /gmail/v1/users/:userId/messages": gmailInsert,

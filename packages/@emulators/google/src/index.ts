@@ -17,6 +17,7 @@ import { historyRoutes } from "./routes/history.js";
 import { labelRoutes } from "./routes/labels.js";
 import { messageRoutes } from "./routes/messages.js";
 import { oauthRoutes } from "./routes/oauth.js";
+import { profileRoutes } from "./routes/profile.js";
 import { settingsRoutes } from "./routes/settings.js";
 import { threadRoutes } from "./routes/threads.js";
 import { getGoogleStore } from "./store.js";
@@ -503,6 +504,7 @@ export const googlePlugin: ServicePlugin = {
     calendarRoutes(ctx);
     driveRoutes(ctx);
     messageRoutes(ctx);
+    profileRoutes(ctx);
     draftRoutes(ctx);
     historyRoutes(ctx);
     threadRoutes(ctx);
