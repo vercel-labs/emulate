@@ -23,6 +23,7 @@ import * as microsoft from "@emulators/microsoft";
 import * as mongoatlas from "@emulators/mongoatlas";
 import * as okta from "@emulators/okta";
 import * as resend from "@emulators/resend";
+import * as shopify from "@emulators/shopify";
 import * as slack from "@emulators/slack";
 import * as stripe from "@emulators/stripe";
 import * as twilio from "@emulators/twilio";
@@ -69,6 +70,7 @@ const emulators: Record<string, AdapterEmulatorModule> = {
   mongoatlas,
   okta,
   resend,
+  shopify,
   slack,
   stripe,
   twilio,

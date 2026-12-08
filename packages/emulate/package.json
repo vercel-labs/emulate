@@ -71,6 +71,7 @@
     "@emulators/google": "workspace:*",
     "@emulators/mongoatlas": "workspace:*",
     "@emulators/slack": "workspace:*",
+    "@emulators/shopify": "workspace:*",
     "@emulators/vercel": "workspace:*",
     "@emulators/resend": "workspace:*",
     "@emulators/stripe": "workspace:*",

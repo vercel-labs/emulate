@@ -346,6 +346,24 @@
         "Limits"
       ]
     },
+    "/docs/shopify": {
+      "title": "Shopify Storefront API | emulate",
+      "description": "Local drop-in replacement services for CI and no-network sandboxes. Fully stateful, production-fidelity API emulation.",
+      "ogImage": "/og/shopify",
+      "ogTitle": "Shopify Storefront API | emulate",
+      "headings": [
+        "Start",
+        "URL Mapping",
+        "SDKs and HTTPS",
+        "Auth",
+        "GraphQL Coverage",
+        "Variant Matrix and Cart Behavior",
+        "Seed Config",
+        "Images and next/image",
+        "Inspector",
+        "Current Limits"
+      ]
+    },
     "/docs/authentication": {
       "title": "Authentication | emulate",
       "description": "Local drop-in replacement services for CI and no-network sandboxes. Fully stateful, production-fidelity API emulation.",

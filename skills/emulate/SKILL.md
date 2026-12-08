@@ -35,6 +35,7 @@ All services listen on IPv4 loopback (`127.0.0.1`) by default:
 | AI        | 4014        |
 | Expo      | 4015        |
 | WebAuthn  | 4016        |
+| Shopify   | 4017        |
 
 ## CLI
 

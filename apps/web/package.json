@@ -31,6 +31,7 @@
     "@emulators/mongoatlas": "workspace:*",
     "@emulators/okta": "workspace:*",
     "@emulators/resend": "workspace:*",
+    "@emulators/shopify": "workspace:*",
     "@emulators/slack": "workspace:*",
     "@emulators/stripe": "workspace:*",
     "@emulators/twilio": "workspace:*",

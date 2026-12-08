@@ -43,6 +43,7 @@ const SERVICE_NAME_LIST = [
   "ai",
   "expo",
   "webauthn",
+  "shopify",
 ] as const;
 export type ServiceName = (typeof SERVICE_NAME_LIST)[number];
 export const SERVICE_NAMES: readonly ServiceName[] = SERVICE_NAME_LIST;
@@ -705,6 +706,60 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
     initConfig: {
       webauthn: {
         rp_id: "localhost",
+      },
+    },
+  },
+
+  shopify: {
+    label: "Shopify Storefront GraphQL API emulator",
+    endpoints:
+      "Storefront GraphQL (/api/:version/graphql.json), @inContext localization, products, variants, encoded variant matrix, collections, filters, search, predictiveSearch, cart mutations, local checkout UI, menus, pages, blogs, articles, sitemap, metafields, metaobjects, PNG placeholder CDN, inspector",
+    async load() {
+      const mod = await import("@emulators/shopify");
+      return { plugin: mod.shopifyPlugin, seedFromConfig: mod.seedFromConfig };
+    },
+    defaultFallback() {
+      return { login: "shopify_storefront", id: 1, scopes: [] };
+    },
+    initConfig: {
+      shopify: {
+        shop: {
+          name: "My Local Store",
+          currency: "USD",
+        },
+        products: [
+          {
+            title: "Classic Hoodie",
+            handle: "classic-hoodie",
+            vendor: "Acme",
+            product_type: "Apparel",
+            tags: ["hoodie", "apparel"],
+            options: [
+              { name: "Color", values: ["Black", "Gray"] },
+              { name: "Size", values: ["S", "M", "L"] },
+            ],
+            price: "68.00",
+            inventory_quantity: 10,
+          },
+          {
+            title: "Everyday Cap",
+            handle: "everyday-cap",
+            vendor: "Acme",
+            product_type: "Accessories",
+            tags: ["hat", "accessories"],
+            price: "28.00",
+            inventory_quantity: 15,
+          },
+        ],
+        collections: [
+          {
+            title: "All Products",
+            handle: "all",
+            product_handles: ["classic-hoodie", "everyday-cap"],
+          },
+        ],
+        discounts: [{ code: "SAVE10", kind: "PERCENTAGE", value: 10 }],
+        storefront_tokens: [{ token: "shptka_emulate_public", kind: "sf_public" }],
       },
     },
   },
