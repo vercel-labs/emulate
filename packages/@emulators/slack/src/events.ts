@@ -47,7 +47,19 @@ function appSubscriptions(store: Store): Array<{ app: SlackOAuthApp; subscriptio
  * recorded too, so an unchanged configuration is settled once instead of repeating its address lookup on every
  * event the workspace emits. A changed URL, event list, secret, or allowlist produces a new revision.
  */
-const reconciledRevisions = new WeakMap<Store, Map<string, string>>();
+const reconciledRevisions = new WeakMap<Store, { generation: number; revisions: Map<string, string> }>();
+
+function storeReconciledRevisions(store: Store, create = false): Map<string, string> | undefined {
+  const entry = reconciledRevisions.get(store);
+  if (entry && entry.generation === store.generation) return entry.revisions;
+  if (!create) {
+    if (entry) reconciledRevisions.delete(store);
+    return undefined;
+  }
+  const revisions = new Map<string, string>();
+  reconciledRevisions.set(store, { generation: store.generation, revisions });
+  return revisions;
+}
 
 function appSubscriptionRevision(subscription: SlackEventSubscription, allowedOrigins: readonly string[]): string {
   return JSON.stringify([
@@ -59,21 +71,16 @@ function appSubscriptionRevision(subscription: SlackEventSubscription, allowedOr
 }
 
 function appRevisionSettled(store: Store, repo: string, revision: string): boolean {
-  return reconciledRevisions.get(store)?.get(repo) === revision;
+  return storeReconciledRevisions(store)?.get(repo) === revision;
 }
 
 function markAppRevisionSettled(store: Store, repo: string, revision: string): void {
-  let revisions = reconciledRevisions.get(store);
-  if (!revisions) {
-    revisions = new Map();
-    reconciledRevisions.set(store, revisions);
-  }
-  revisions.set(repo, revision);
+  storeReconciledRevisions(store, true)!.set(repo, revision);
 }
 
 /** A configuration that was removed settles nothing, so restoring the same revision reconciles it again. */
 function clearAppRevision(store: Store, repo: string): void {
-  reconciledRevisions.get(store)?.delete(repo);
+  storeReconciledRevisions(store)?.delete(repo);
 }
 
 /** Removes the app's dispatcher subscriptions, so a receiver that is no longer usable stops receiving events. */
@@ -88,6 +95,12 @@ function pruneAppSubscriptions(store: Store, webhooks: WebhookDispatcher, config
     if (configuredRepos.has(existing.repo)) continue;
     webhooks.unregister(existing.id);
     clearAppRevision(store, existing.repo);
+  }
+  const revisions = storeReconciledRevisions(store);
+  if (revisions) {
+    for (const repo of revisions.keys()) {
+      if (!configuredRepos.has(repo)) revisions.delete(repo);
+    }
   }
 }
 
@@ -227,9 +240,7 @@ async function syncAppSubscription(
   const normalized = { ...subscription, request_url: requestUrl };
   if (appRevisionSettled(store, repo, appSubscriptionRevision(normalized, allowedOrigins))) return;
 
-  await queueAppSync(repo, () =>
-    reconcileAppSubscription(store, webhooks, repo, normalized, allowedOrigins, egress),
-  );
+  await queueAppSync(repo, () => reconcileAppSubscription(store, webhooks, repo, normalized, allowedOrigins, egress));
 }
 
 /** Keeps the dispatcher's app subscriptions in sync with seeded and control-route config. */
