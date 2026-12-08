@@ -46,7 +46,7 @@ import {
 import { canonicalScope, findAccessToken, type MicrosoftAccessToken } from "../tokens.js";
 
 type MicrosoftMs = ReturnType<typeof getMicrosoftStore>;
-type GraphErrorStatus = 400 | 401 | 403 | 404 | 410 | 413;
+type GraphErrorStatus = 400 | 401 | 403 | 404 | 410 | 413 | 422;
 
 type MailOperation = "read" | "write" | "send";
 
@@ -85,6 +85,15 @@ function invalidDeltaToken(c: Context, message: string) {
 
 function syncStateNotFound(c: Context, message: string) {
   return graphError(c, 410, "SyncStateNotFound", message);
+}
+
+/**
+ * A delta round too large for the retention budget cannot be paged, and a new
+ * sync would produce the same round, so this is reported as an unprocessable
+ * request rather than as expired sync state.
+ */
+function deltaRoundTooLarge(c: Context, message: string) {
+  return graphError(c, 422, "DeltaRoundTooLarge", message);
 }
 
 class RequestBodyTooLargeError extends Error {}
@@ -495,13 +504,24 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       }
 
       if (!snapshot) {
-        snapshot = createDeltaSnapshot(ms, store, folder, {
+        const created = createDeltaSnapshot(ms, store, folder, {
           mailbox: user.oid,
           cursor,
           highWater: currentDeltaSeq(store),
           initial: !rawToken,
           filter,
+          filterKey: binding.filter,
+          pageSize: top,
         });
+        if (!created) {
+          return deltaRoundTooLarge(
+            c,
+            "This delta round holds more changes than the emulator retains for one mailbox, so it cannot be paged. " +
+              "Narrow the round with a $filter, or page through the folder with " +
+              "GET /v1.0/me/mailFolders/{folderId}/messages, then start a new sync.",
+          );
+        }
+        snapshot = created;
         offset = 0;
       }
 
@@ -512,6 +532,7 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       };
 
       const nextOffset = offset + top;
+
       const common = {
         version: 2 as const,
         mailbox: user.oid,

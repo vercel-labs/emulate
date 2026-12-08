@@ -4,11 +4,22 @@ import { Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulat
 import { microsoftPlugin, seedFromConfig, getMicrosoftStore } from "../index.js";
 import {
   MAX_ATTACHMENT_BYTES,
+  MAX_DELTA_SNAPSHOTS,
+  MAX_DELTA_SNAPSHOTS_PER_MAILBOX,
+  MAX_DELTA_SNAPSHOT_ENTRIES,
+  MAX_DELTA_SNAPSHOT_ENTRIES_PER_MAILBOX,
+  MAX_DELTA_SNAPSHOT_BYTES,
+  MAX_DELTA_SNAPSHOT_BYTES_PER_MAILBOX,
   MAX_TOMBSTONES,
   currentDeltaSeq,
+  deltaSnapshotStats,
   encodeDeltaToken,
+  estimateDeltaSnapshotBytes,
+  findDeltaSnapshot,
+  listDeltaSnapshots,
   previewBody,
   recordTombstone,
+  retainDeltaSnapshot,
 } from "../mail.js";
 
 const base = "http://localhost:4000";
@@ -351,6 +362,334 @@ describe("Microsoft Graph mail", () => {
     expect(changedNext.body.value as unknown[]).toHaveLength(1);
     const changedSettled = await getJson(app, changedNext.body["@odata.deltaLink"] as string, token);
     expect(changedSettled.body.value).toEqual([]);
+  });
+
+  it("does not retain delta snapshots when the whole round fits on the first page", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+
+    for (const subject of ["One", "Two"]) {
+      const res = await sendMail(app, token, {
+        subject,
+        body: { contentType: "text", content: subject },
+        toRecipients: selfRecipient(),
+      });
+      expect(res.status).toBe(202);
+    }
+
+    const first = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta", token);
+    expect(first.res.status).toBe(200);
+    expect(first.body.value as unknown[]).toHaveLength(2);
+    expect(first.body["@odata.nextLink"]).toBeUndefined();
+    expect(first.body["@odata.deltaLink"]).toBeDefined();
+    expect(listDeltaSnapshots(store)).toHaveLength(0);
+    expect(deltaSnapshotStats(store)).toEqual({ count: 0, entries: 0, bytes: 0 });
+
+    const wider = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta?$top=50", token);
+    expect(wider.res.status).toBe(200);
+    expect(wider.body["@odata.nextLink"]).toBeUndefined();
+    expect(deltaSnapshotStats(store).count).toBe(0);
+  });
+
+  it("reuses an active snapshot for an identical paginated round", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+
+    for (const subject of ["One", "Two", "Three"]) {
+      const res = await sendMail(app, token, {
+        subject,
+        body: { contentType: "text", content: subject },
+        toRecipients: selfRecipient(),
+      });
+      expect(res.status).toBe(202);
+    }
+
+    const first = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta?$top=2", token);
+    expect(first.res.status).toBe(200);
+    expect(first.body["@odata.nextLink"]).toBeDefined();
+    const afterFirst = deltaSnapshotStats(store);
+    expect(afterFirst.count).toBe(1);
+    const snapshotId = listDeltaSnapshots(store)[0].id;
+
+    const repeated = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta?$top=2", token);
+    expect(repeated.res.status).toBe(200);
+    expect(repeated.body["@odata.nextLink"]).toBeDefined();
+    expect(deltaSnapshotStats(store)).toEqual(afterFirst);
+    expect(listDeltaSnapshots(store)[0].id).toBe(snapshotId);
+
+    const secondPage = await getJson(app, repeated.body["@odata.nextLink"] as string, token);
+    expect(secondPage.res.status).toBe(200);
+    expect(secondPage.body.value as unknown[]).toHaveLength(1);
+    expect(secondPage.body["@odata.deltaLink"]).toBeDefined();
+  });
+
+  it("bounds retained snapshots per mailbox and rejects evicted continuations", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const nextLinks: string[] = [];
+
+    const seed = await sendMail(app, token, {
+      subject: "Seed",
+      body: { contentType: "text", content: "Seed" },
+      toRecipients: selfRecipient(),
+    });
+    expect(seed.status).toBe(202);
+
+    for (let index = 0; index < MAX_DELTA_SNAPSHOTS_PER_MAILBOX + 2; index += 1) {
+      const sent = await sendMail(app, token, {
+        subject: `Round ${index}`,
+        body: { contentType: "text", content: `Round ${index}` },
+        toRecipients: selfRecipient(),
+      });
+      expect(sent.status).toBe(202);
+
+      const page = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta?$top=1", token);
+      expect(page.res.status).toBe(200);
+      const nextLink = page.body["@odata.nextLink"] as string | undefined;
+      expect(nextLink).toBeDefined();
+      nextLinks.push(nextLink!);
+    }
+
+    const stats = deltaSnapshotStats(store);
+    expect(stats.count).toBeLessThanOrEqual(MAX_DELTA_SNAPSHOTS_PER_MAILBOX);
+    expect(stats.count).toBeLessThanOrEqual(MAX_DELTA_SNAPSHOTS);
+    expect(stats.entries).toBeLessThanOrEqual(MAX_DELTA_SNAPSHOT_ENTRIES_PER_MAILBOX);
+    expect(stats.entries).toBeLessThanOrEqual(MAX_DELTA_SNAPSHOT_ENTRIES);
+
+    const evicted = await getJson(app, nextLinks[0], token);
+    expect(evicted.res.status).toBe(410);
+    expect((evicted.body.error as Record<string, unknown>).code).toBe("SyncStateNotFound");
+
+    const active = await getJson(app, nextLinks[nextLinks.length - 1], token);
+    expect(active.res.status).toBe(200);
+    expect(active.body.value as unknown[]).toHaveLength(1);
+    expect(active.body["@odata.nextLink"]).toBeDefined();
+  });
+
+  it("reports an oversized initial round as an actionable capacity error, not an evicted continuation", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const total = MAX_DELTA_SNAPSHOT_ENTRIES_PER_MAILBOX + 1;
+
+    for (let index = 0; index < total; index += 1) {
+      const sent = await sendMail(app, token, {
+        subject: `Bulk ${index}`,
+        body: { contentType: "text", content: `Bulk ${index}` },
+        toRecipients: selfRecipient(),
+      });
+      expect(sent.status).toBe(202);
+    }
+
+    // The page size does not change the size of the round, so every attempt
+    // reports the limit itself.
+    for (const top of ["1000", "100"]) {
+      const page = await getJson(app, `/v1.0/me/mailFolders/inbox/messages/delta?$top=${top}`, token);
+      expect(page.res.status).toBe(422);
+      const error = page.body.error as Record<string, unknown>;
+      expect(error.code).toBe("DeltaRoundTooLarge");
+      expect(String(error.message)).toContain("$filter");
+      expect(String(error.message)).toContain("/messages");
+      expect(listDeltaSnapshots(store)).toHaveLength(0);
+    }
+  });
+
+  it("evicts least recently used snapshots to stay inside the global count budget", () => {
+    const retained: NonNullable<ReturnType<typeof retainDeltaSnapshot>>[] = [];
+    const rounds = MAX_DELTA_SNAPSHOTS + MAX_DELTA_SNAPSHOTS_PER_MAILBOX;
+    for (let index = 0; index < rounds; index += 1) {
+      const snapshot = retainDeltaSnapshot(store, {
+        mailbox: `mailbox-${index}`,
+        folder: "inbox",
+        high_water: index + 1,
+        cursor: 0,
+        filter: "",
+        initial: true,
+        entries: Array.from({ length: 20 }, (_, entry) => ({
+          kind: "message" as const,
+          graph_id: `message-${index}-${entry}`,
+          seq: entry + 1,
+        })),
+      });
+      expect(snapshot).not.toBeNull();
+      if (snapshot) retained.push(snapshot);
+    }
+
+    const stats = deltaSnapshotStats(store);
+    expect(stats.count).toBe(MAX_DELTA_SNAPSHOTS);
+    expect(stats.entries).toBeLessThanOrEqual(MAX_DELTA_SNAPSHOT_ENTRIES);
+    expect(findDeltaSnapshot(store, retained[0].id)).toBeUndefined();
+    expect(findDeltaSnapshot(store, retained[retained.length - 1].id)).toBeDefined();
+  });
+
+  it("evicts snapshots when the global entry budget is reached", () => {
+    const entryCount = 900;
+    const capacity = Math.floor(MAX_DELTA_SNAPSHOT_ENTRIES / entryCount);
+    expect(capacity).toBeGreaterThan(0);
+
+    for (let index = 0; index < capacity + 2; index += 1) {
+      const snapshot = retainDeltaSnapshot(store, {
+        mailbox: `mailbox-${index}`,
+        folder: "inbox",
+        high_water: index + 1,
+        cursor: 0,
+        filter: "",
+        initial: true,
+        entries: Array.from({ length: entryCount }, (_, entry) => ({
+          kind: "message" as const,
+          graph_id: `message-${index}-${entry}`,
+          seq: entry + 1,
+        })),
+      });
+      expect(snapshot).not.toBeNull();
+    }
+
+    const stats = deltaSnapshotStats(store);
+    expect(stats.count).toBe(capacity);
+    expect(stats.entries).toBeLessThanOrEqual(MAX_DELTA_SNAPSHOT_ENTRIES);
+  });
+
+  it("evicts the incoming mailbox's own least recently used snapshot before a foreign one", () => {
+    const fillers = [0, 1, 2, 3, 4, 5, 6].map((index) => {
+      const snapshot = retainDeltaSnapshot(store, {
+        mailbox: `mailbox-${index}`,
+        folder: "inbox",
+        high_water: index + 1,
+        cursor: 0,
+        filter: "",
+        initial: true,
+        entries: [{ kind: "message", graph_id: `message-${index}`, seq: 1 }],
+      });
+      expect(snapshot).not.toBeNull();
+      return snapshot!;
+    });
+
+    const incomingMailbox = "mailbox-incoming";
+    const firstIncoming = retainDeltaSnapshot(store, {
+      mailbox: incomingMailbox,
+      folder: "inbox",
+      high_water: 100,
+      cursor: 0,
+      filter: "",
+      initial: true,
+      entries: [{ kind: "message", graph_id: "incoming-1", seq: 1 }],
+    });
+    expect(firstIncoming).not.toBeNull();
+
+    // Touch every snapshot in the same turn, so ordering cannot rely on the clock.
+    findDeltaSnapshot(store, fillers[6].id);
+    findDeltaSnapshot(store, fillers[0].id);
+    findDeltaSnapshot(store, firstIncoming!.id);
+
+    // A fresh round for the incoming mailbox refills its budget.
+    for (let index = 0; index < MAX_DELTA_SNAPSHOTS_PER_MAILBOX; index += 1) {
+      const snapshot = retainDeltaSnapshot(store, {
+        mailbox: incomingMailbox,
+        folder: "inbox",
+        high_water: 200 + index,
+        cursor: 0,
+        filter: "",
+        initial: true,
+        entries: [{ kind: "message", graph_id: `incoming-${index + 2}`, seq: 1 }],
+      });
+      expect(snapshot).not.toBeNull();
+    }
+
+    // The global budget is not exceeded, so the touched foreign snapshot survives.
+    expect(findDeltaSnapshot(store, fillers[6].id)).toBeDefined();
+    // The oldest snapshot in the incoming mailbox is not the one just touched.
+    expect(findDeltaSnapshot(store, firstIncoming!.id)).toBeUndefined();
+  });
+
+  it("charges the retained filter and UTF-8 lengths against the mailbox byte cap", () => {
+    // Small identifiers keep the entry cap slack, so the byte cap is the binding
+    // limit and the estimate alone decides admission.
+    const entryCount = 500;
+    const entries = Array.from({ length: entryCount }, (_, entry) => ({
+      kind: "message" as const,
+      graph_id: `m${entry % 10}`,
+      seq: entry + 1,
+    }));
+    const draft = { mailbox: "", folder: "inbox", high_water: 1, cursor: 0, initial: true, entries };
+    const bare = estimateDeltaSnapshotBytes({ ...draft, filter: "" });
+    // Spend the remaining margin on a retained filter. Its last character is two
+    // UTF-16 code units and four UTF-8 bytes, so the charge follows byte length.
+    const margin = MAX_DELTA_SNAPSHOT_BYTES_PER_MAILBOX - bare;
+    expect(margin).toBeGreaterThan(4);
+    const filter = "a".repeat(margin - 2) + String.fromCodePoint(0x1f600);
+    expect(filter.length).toBe(margin);
+    expect(Buffer.byteLength(filter, "utf8")).toBe(margin + 2);
+
+    const filtered = estimateDeltaSnapshotBytes({ ...draft, filter });
+    expect(filtered).toBeGreaterThan(MAX_DELTA_SNAPSHOT_BYTES_PER_MAILBOX);
+    expect(filtered).toBe(bare + Buffer.byteLength(filter, "utf8"));
+
+    // A round that fits is retained, and a filtered round that does not is refused.
+    const retained = retainDeltaSnapshot(store, { ...draft, filter: "" });
+    expect(retained).not.toBeNull();
+    expect(deltaSnapshotStats(store).bytes).toBe(bare);
+    expect(retainDeltaSnapshot(store, { ...draft, filter })).toBeNull();
+    expect(deltaSnapshotStats(store).count).toBe(1);
+
+    // A filter of the same code-unit length that stays inside the byte cap fits,
+    // so the cap is enforced by the measurement rather than by a fixed rule.
+    const asciiFilter = "a".repeat(filter.length);
+    expect(Buffer.byteLength(asciiFilter, "utf8")).toBe(filter.length);
+    const fits = retainDeltaSnapshot(store, { ...draft, filter: asciiFilter });
+    expect(fits).not.toBeNull();
+  });
+
+  it("charges UTF-8 lengths against the global byte cap", () => {
+    const entryCount = 1000;
+    const graphIdLength = 100;
+    const filter = `subject eq '${"x".repeat(497)}'` + String.fromCodePoint(0x1f600);
+    const entries = (prefix: string) =>
+      Array.from({ length: entryCount }, (_, entry) => ({
+        kind: "message" as const,
+        graph_id: `${prefix}-${String(entry).padStart(graphIdLength - 3, "0")}`,
+        seq: entry + 1,
+      }));
+
+    const perSnapshot = estimateDeltaSnapshotBytes({
+      mailbox: "mailbox-0",
+      folder: "inbox",
+      filter,
+      entries: entries("0"),
+    });
+    // Each round fits the mailbox cap on its own, so the global cap is the binding limit.
+    expect(perSnapshot).toBeLessThan(MAX_DELTA_SNAPSHOT_BYTES_PER_MAILBOX);
+    const capacity = Math.floor(MAX_DELTA_SNAPSHOT_BYTES / perSnapshot);
+    expect(capacity).toBeGreaterThan(0);
+    expect(capacity + 1).toBeLessThanOrEqual(MAX_DELTA_SNAPSHOTS);
+
+    const retained: NonNullable<ReturnType<typeof retainDeltaSnapshot>>[] = [];
+    for (let index = 0; index < capacity; index += 1) {
+      const snapshot = retainDeltaSnapshot(store, {
+        mailbox: `mailbox-${index}`,
+        folder: "inbox",
+        high_water: index + 1,
+        cursor: 0,
+        filter,
+        initial: true,
+        entries: entries(String(index)),
+      });
+      expect(snapshot).not.toBeNull();
+      if (snapshot) retained.push(snapshot);
+    }
+    expect(deltaSnapshotStats(store).bytes).toBeLessThanOrEqual(MAX_DELTA_SNAPSHOT_BYTES);
+
+    // A new mailbox's round is admitted by evicting the least recently used
+    // snapshots until the global byte budget fits again.
+    const overflow = retainDeltaSnapshot(store, {
+      mailbox: "mailbox-overflow",
+      folder: "inbox",
+      high_water: 10_000,
+      cursor: 0,
+      filter,
+      initial: true,
+      entries: entries("overflow"),
+    });
+    expect(overflow).not.toBeNull();
+    const stats = deltaSnapshotStats(store);
+    expect(stats.bytes).toBeLessThanOrEqual(MAX_DELTA_SNAPSHOT_BYTES);
+    expect(stats.count).toBeLessThan(capacity + 1);
+    expect(findDeltaSnapshot(store, retained[0].id)).toBeUndefined();
+    expect(findDeltaSnapshot(store, overflow!.id)).toBeDefined();
   });
 
   it("returns changeKey, rotates it on mutations, and exposes a raw MIME message", async () => {

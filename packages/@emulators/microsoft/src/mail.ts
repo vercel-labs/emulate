@@ -11,11 +11,28 @@ import type { MicrosoftStore } from "./store.js";
 
 const DELTA_SECRET_KEY = "microsoft.mail.deltaSecret";
 const DELTA_SEQ_KEY = "microsoft.mail.deltaSeq";
+const SNAPSHOT_ACCESS_KEY = "microsoft.mail.deltaSnapshotAccess";
 const TOMBSTONE_KEY = "microsoft.mail.tombstones";
 const EVICTED_KEY = "microsoft.mail.evictedTombstones";
 const SNAPSHOT_KEY = "microsoft.mail.deltaSnapshots";
 export const MAX_TOMBSTONES = 5000;
 const DELTA_SNAPSHOT_TTL_MS = 15 * 60 * 1000;
+
+/**
+ * Retained delta snapshots keep one frozen copy of a delta round so continuation
+ * pages stay stable while the mailbox changes. They are bounded per mailbox and
+ * globally, in both count and estimated size, so repeated initial reads cannot
+ * accumulate full-folder copies without limit.
+ */
+export const MAX_DELTA_SNAPSHOTS = 32;
+export const MAX_DELTA_SNAPSHOTS_PER_MAILBOX = 8;
+export const MAX_DELTA_SNAPSHOT_ENTRIES = 8000;
+export const MAX_DELTA_SNAPSHOT_ENTRIES_PER_MAILBOX = 2000;
+export const MAX_DELTA_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+export const MAX_DELTA_SNAPSHOT_BYTES_PER_MAILBOX = 512 * 1024;
+/** Estimated per-entry cost: object overhead plus the identifier the snapshot stores. */
+export const DELTA_SNAPSHOT_ENTRY_OVERHEAD_BYTES = 128;
+export const DELTA_SNAPSHOT_BASE_BYTES = 256;
 
 /** Cap on the whole request body, so a streaming upload can never buffer without bound. */
 export const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024;
@@ -479,9 +496,31 @@ export interface DeltaSnapshot {
   mailbox: string;
   folder: string;
   created_at: number;
+  /** Wall-clock time the snapshot was last resolved; informational only. */
+  last_used_at: number;
+  /**
+   * Monotonic access counter, the authority for least-recently-used ordering. Two
+   * accesses in the same millisecond still get distinct, increasing values, so
+   * eviction order never depends on insertion or map order.
+   */
+  access_seq?: number;
   /** Delta sequence the round was frozen at */
   high_water: number;
+  /** Delta cursor the round was collected from, 0 for an initial read */
+  cursor: number;
+  /** Normalized `$filter` the round was frozen with */
+  filter: string;
+  /** Whether the round was an initial full-folder read */
+  initial: boolean;
   entries: DeltaSnapshotEntry[];
+}
+
+export type DeltaSnapshotDraft = Omit<DeltaSnapshot, "id" | "created_at" | "last_used_at" | "access_seq">;
+
+export interface DeltaSnapshotStats {
+  count: number;
+  entries: number;
+  bytes: number;
 }
 
 export type DeltaChange =
@@ -574,28 +613,201 @@ export function decodeDeltaToken(store: Store, raw: string): DeltaToken | null {
 function deltaSnapshots(store: Store): Map<string, DeltaSnapshot> {
   const cutoff = Date.now() - DELTA_SNAPSHOT_TTL_MS;
   const stored = store.getData<Map<string, DeltaSnapshot>>(SNAPSHOT_KEY) ?? new Map<string, DeltaSnapshot>();
-  let pruned = false;
+  let changed = false;
   for (const [id, snapshot] of stored) {
     if (snapshot.created_at < cutoff) {
       stored.delete(id);
-      pruned = true;
+      changed = true;
     }
   }
-  if (pruned || store.getData(SNAPSHOT_KEY) === undefined) store.setData(SNAPSHOT_KEY, stored);
+
+  // Give snapshots restored without an access counter a deterministic order, oldest first.
+  if ([...stored.values()].some((snapshot) => typeof snapshot.access_seq !== "number")) {
+    const ordered = [...stored.values()].sort(
+      (left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id),
+    );
+    let next = nextSnapshotAccessSeq(store);
+    for (const snapshot of ordered) {
+      if (typeof snapshot.access_seq !== "number") snapshot.access_seq = next++;
+    }
+    store.setData(SNAPSHOT_ACCESS_KEY, next);
+    changed = true;
+  }
+
+  if (changed || store.getData(SNAPSHOT_KEY) === undefined) store.setData(SNAPSHOT_KEY, stored);
   return stored;
 }
 
-export function saveDeltaSnapshot(store: Store, snapshot: Omit<DeltaSnapshot, "id" | "created_at">): DeltaSnapshot {
+/** Issues the next access counter value for least-recently-used ordering. */
+function nextSnapshotAccessSeq(store: Store): number {
+  const next = (store.getData<number>(SNAPSHOT_ACCESS_KEY) ?? 0) + 1;
+  store.setData(SNAPSHOT_ACCESS_KEY, next);
+  return next;
+}
+
+/** Marks a snapshot as the most recently used one. */
+function touchDeltaSnapshot(store: Store, snapshot: DeltaSnapshot): void {
+  snapshot.access_seq = nextSnapshotAccessSeq(store);
+  snapshot.last_used_at = Date.now();
+}
+
+/** UTF-8 byte length of a retained string, the unit the snapshot budgets are measured in. */
+function utf8Bytes(value: string | undefined): number {
+  return value ? Buffer.byteLength(value, "utf8") : 0;
+}
+
+/**
+ * Rough retained cost of one snapshot: fixed overhead, every retained
+ * variable-length field, and each entry with its identifier. Strings are charged
+ * in UTF-8 bytes, and the normalized `$filter` text is charged in full.
+ */
+export function estimateDeltaSnapshotBytes(
+  snapshot: Pick<DeltaSnapshot, "mailbox" | "folder" | "filter" | "entries">,
+): number {
+  let bytes = DELTA_SNAPSHOT_BASE_BYTES;
+  bytes += utf8Bytes(snapshot.mailbox);
+  bytes += utf8Bytes(snapshot.folder);
+  bytes += utf8Bytes(snapshot.filter);
+  for (const entry of snapshot.entries) {
+    bytes += DELTA_SNAPSHOT_ENTRY_OVERHEAD_BYTES + utf8Bytes(entry.graph_id);
+  }
+  return bytes;
+}
+
+/** Snapshots that can still be referenced by a continuation token. */
+export function listDeltaSnapshots(store: Store): DeltaSnapshot[] {
+  return [...deltaSnapshots(store).values()];
+}
+
+export function deltaSnapshotStats(store: Store): DeltaSnapshotStats {
+  const stats: DeltaSnapshotStats = { count: 0, entries: 0, bytes: 0 };
+  for (const snapshot of deltaSnapshots(store).values()) {
+    stats.count += 1;
+    stats.entries += snapshot.entries.length;
+    stats.bytes += estimateDeltaSnapshotBytes(snapshot);
+  }
+  return stats;
+}
+
+/**
+ * Stores a snapshot only when it fits the retained budget. Expired snapshots are
+ * pruned first. Eviction then proceeds in two phases: while the snapshot's own
+ * mailbox is over a mailbox limit, only that mailbox's least recently used
+ * snapshots are evicted; once inside every mailbox limit, the global least
+ * recently used snapshots are evicted while a global limit is exceeded. A
+ * snapshot that cannot fit on its own is not retained.
+ */
+export function retainDeltaSnapshot(store: Store, draft: DeltaSnapshotDraft): DeltaSnapshot | null {
   const snapshots = deltaSnapshots(store);
-  const stored: DeltaSnapshot = { ...snapshot, id: randomUUID(), created_at: Date.now() };
-  snapshots.set(stored.id, stored);
+  const now = Date.now();
+  const snapshot: DeltaSnapshot = {
+    ...draft,
+    id: randomUUID(),
+    created_at: now,
+    last_used_at: now,
+    access_seq: nextSnapshotAccessSeq(store),
+  };
+  const entries = snapshot.entries.length;
+  const bytes = estimateDeltaSnapshotBytes(snapshot);
+
+  // A snapshot that exceeds a limit on its own never fits, so refuse it before
+  // evicting anything that could still serve a continuation.
+  if (entries > MAX_DELTA_SNAPSHOT_ENTRIES_PER_MAILBOX || bytes > MAX_DELTA_SNAPSHOT_BYTES_PER_MAILBOX) return null;
+  if (entries > MAX_DELTA_SNAPSHOT_ENTRIES || bytes > MAX_DELTA_SNAPSHOT_BYTES) return null;
+
+  const measured = [...snapshots.values()].map((candidate) => ({
+    candidate,
+    bytes: estimateDeltaSnapshotBytes(candidate),
+    sameMailbox: candidate.mailbox === snapshot.mailbox,
+  }));
+
+  let globalCount = measured.length + 1;
+  let globalEntries = measured.reduce((total, item) => total + item.candidate.entries.length, entries);
+  let globalBytes = measured.reduce((total, item) => total + item.bytes, bytes);
+  let mailboxCount = measured.reduce((total, item) => total + (item.sameMailbox ? 1 : 0), 1);
+  let mailboxEntries = measured.reduce(
+    (total, item) => total + (item.sameMailbox ? item.candidate.entries.length : 0),
+    entries,
+  );
+  let mailboxBytes = measured.reduce((total, item) => total + (item.sameMailbox ? item.bytes : 0), bytes);
+
+  const mailboxOverLimit = (): boolean =>
+    mailboxCount > MAX_DELTA_SNAPSHOTS_PER_MAILBOX ||
+    mailboxEntries > MAX_DELTA_SNAPSHOT_ENTRIES_PER_MAILBOX ||
+    mailboxBytes > MAX_DELTA_SNAPSHOT_BYTES_PER_MAILBOX;
+  const globalOverLimit = (): boolean =>
+    globalCount > MAX_DELTA_SNAPSHOTS ||
+    globalEntries > MAX_DELTA_SNAPSHOT_ENTRIES ||
+    globalBytes > MAX_DELTA_SNAPSHOT_BYTES;
+
+  // Ordering is the monotonic access counter, so two accesses in the same
+  // millisecond still evict in the order they happened.
+  const byAccess = (left: (typeof measured)[number], right: (typeof measured)[number]): number =>
+    (left.candidate.access_seq ?? 0) - (right.candidate.access_seq ?? 0);
+  const mailboxCandidates = measured.filter((item) => item.sameMailbox).sort(byAccess);
+  const globalCandidates = [...measured].sort(byAccess);
+
+  const evict = (item: (typeof measured)[number]): void => {
+    if (!snapshots.delete(item.candidate.id)) return;
+    globalCount -= 1;
+    globalEntries -= item.candidate.entries.length;
+    globalBytes -= item.bytes;
+    if (item.sameMailbox) {
+      mailboxCount -= 1;
+      mailboxEntries -= item.candidate.entries.length;
+      mailboxBytes -= item.bytes;
+    }
+  };
+
+  // Phase 1: reclaim only the incoming mailbox's budget while it is exceeded.
+  for (const item of mailboxCandidates) {
+    if (!mailboxOverLimit()) break;
+    evict(item);
+  }
+
+  // Phase 2: reclaim the global budget while it is exceeded.
+  for (const item of globalCandidates) {
+    if (!globalOverLimit()) break;
+    evict(item);
+  }
+
+  if (mailboxOverLimit() || globalOverLimit()) return null;
+
+  snapshots.set(snapshot.id, snapshot);
   store.setData(SNAPSHOT_KEY, snapshots);
-  return stored;
+  return snapshot;
 }
 
 export function findDeltaSnapshot(store: Store, id: string): DeltaSnapshot | undefined {
   if (!id) return undefined;
-  return deltaSnapshots(store).get(id);
+  const snapshots = deltaSnapshots(store);
+  const snapshot = snapshots.get(id);
+  if (!snapshot) return undefined;
+  touchDeltaSnapshot(store, snapshot);
+  store.setData(SNAPSHOT_KEY, snapshots);
+  return snapshot;
+}
+
+interface DeltaSnapshotKey {
+  mailbox: string;
+  folder: string;
+  cursor: number;
+  highWater: number;
+  initial: boolean;
+  filter: string;
+}
+
+/** Reuses a retained round frozen from the same mailbox, folder, cursor, and filter. */
+function findReusableDeltaSnapshot(store: Store, key: DeltaSnapshotKey): DeltaSnapshot | undefined {
+  const snapshots = deltaSnapshots(store);
+  let reusable: DeltaSnapshot | undefined;
+  for (const snapshot of snapshots.values()) {
+    if (snapshot.mailbox !== key.mailbox || snapshot.folder !== key.folder) continue;
+    if (snapshot.cursor !== key.cursor || snapshot.high_water !== key.highWater) continue;
+    if (snapshot.initial !== key.initial || snapshot.filter !== key.filter) continue;
+    if (!reusable || (snapshot.access_seq ?? 0) > (reusable.access_seq ?? 0)) reusable = snapshot;
+  }
+  return reusable;
 }
 
 export function listTombstones(store: Store): MailTombstone[] {
@@ -671,18 +883,19 @@ export interface DeltaSnapshotOptions {
   highWater: number;
   initial: boolean;
   filter: MailFilter | null;
+  /** Normalized `$filter` text, used to match a retained round with the same query binding. */
+  filterKey: string;
+  /** Page size of the request; a round that fits on one page is never retained. */
+  pageSize: number;
 }
 
-/**
- * Freezes one delta round into an immutable snapshot. Paging later reads this snapshot,
- * so a message deleted mid-pagination cannot shift the remaining pages.
- */
-export function createDeltaSnapshot(
+/** Collects the entries one delta round freezes, in the order pages are served. */
+function collectDeltaSnapshotEntries(
   ms: MicrosoftStore,
   store: Store,
   folder: MicrosoftMailFolder,
   options: DeltaSnapshotOptions,
-): DeltaSnapshot {
+): DeltaSnapshotEntry[] {
   const entries: DeltaSnapshotEntry[] = [];
 
   if (options.initial) {
@@ -701,12 +914,54 @@ export function createDeltaSnapshot(
     }
   }
 
-  return saveDeltaSnapshot(store, {
+  return entries;
+}
+
+/**
+ * Freezes one delta round. Paging later reads the frozen entries, so a message
+ * deleted mid-pagination cannot shift the remaining pages. A round that fits on
+ * the first page is served from memory and never retained, because no
+ * continuation token will reference it. A round that needs further pages is
+ * retained, and returns null when it cannot fit the retention budget.
+ */
+export function createDeltaSnapshot(
+  ms: MicrosoftStore,
+  store: Store,
+  folder: MicrosoftMailFolder,
+  options: DeltaSnapshotOptions,
+): DeltaSnapshot | null {
+  const reusable = findReusableDeltaSnapshot(store, {
+    mailbox: options.mailbox,
+    folder: folder.folder_id,
+    cursor: options.cursor,
+    highWater: options.highWater,
+    initial: options.initial,
+    filter: options.filterKey,
+  });
+  if (reusable) {
+    if (reusable.entries.length > options.pageSize) {
+      touchDeltaSnapshot(store, reusable);
+      store.setData(SNAPSHOT_KEY, deltaSnapshots(store));
+    }
+    return reusable;
+  }
+
+  const now = Date.now();
+  const draft: DeltaSnapshotDraft = {
     mailbox: options.mailbox,
     folder: folder.folder_id,
     high_water: options.highWater,
-    entries,
-  });
+    cursor: options.cursor,
+    filter: options.filterKey,
+    initial: options.initial,
+    entries: collectDeltaSnapshotEntries(ms, store, folder, options),
+  };
+
+  if (draft.entries.length <= options.pageSize) {
+    return { ...draft, id: "", created_at: now, last_used_at: now };
+  }
+
+  return retainDeltaSnapshot(store, draft);
 }
 
 /** Renders one frozen snapshot entry, marking messages that left the folder as removed. */
