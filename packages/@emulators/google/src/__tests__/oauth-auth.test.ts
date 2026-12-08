@@ -312,6 +312,17 @@ describe("Google method scope requirements", () => {
     expect((await request("/gmail/v1/users/me/profile", drive.access_token)).status).toBe(403);
   });
 
+  it("accepts a gmail.compose-only token for the mailbox profile", async () => {
+    const { grant, request } = fixture(true);
+    const compose = await grant(scope("gmail.compose"));
+    const response = await request("/gmail/v1/users/me/profile", compose.access_token);
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { emailAddress: string }).emailAddress).toBe("alice@example.com");
+
+    const unrelated = await grant(scope("drive.readonly"));
+    expect((await request("/gmail/v1/users/me/profile", unrelated.access_token)).status).toBe(403);
+  });
+
   it("separates label and settings permissions from mailbox writes", async () => {
     const { grant, request } = fixture(true);
     const labels = await grant(scope("gmail.labels"));
