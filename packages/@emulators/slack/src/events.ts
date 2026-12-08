@@ -42,6 +42,55 @@ function appSubscriptions(store: Store): Array<{ app: SlackOAuthApp; subscriptio
     .flatMap((app) => (app.app_id && app.event_subscriptions ? [{ app, subscription: app.event_subscriptions }] : []));
 }
 
+/**
+ * The configuration revision each app was last reconciled at. A rejected endpoint and an empty event list are
+ * recorded too, so an unchanged configuration is settled once instead of repeating its address lookup on every
+ * event the workspace emits. A changed URL, event list, secret, or allowlist produces a new revision.
+ */
+const reconciledRevisions = new WeakMap<Store, Map<string, string>>();
+
+function appSubscriptionRevision(subscription: SlackEventSubscription, allowedOrigins: readonly string[]): string {
+  return JSON.stringify([
+    subscription.request_url,
+    subscription.bot_events ?? null,
+    subscription.signing_secret ?? null,
+    allowedOrigins,
+  ]);
+}
+
+function appRevisionSettled(store: Store, repo: string, revision: string): boolean {
+  return reconciledRevisions.get(store)?.get(repo) === revision;
+}
+
+function markAppRevisionSettled(store: Store, repo: string, revision: string): void {
+  let revisions = reconciledRevisions.get(store);
+  if (!revisions) {
+    revisions = new Map();
+    reconciledRevisions.set(store, revisions);
+  }
+  revisions.set(repo, revision);
+}
+
+/** A configuration that was removed settles nothing, so restoring the same revision reconciles it again. */
+function clearAppRevision(store: Store, repo: string): void {
+  reconciledRevisions.get(store)?.delete(repo);
+}
+
+/** Removes the app's dispatcher subscriptions, so a receiver that is no longer usable stops receiving events. */
+function unregisterAppSubscriptions(webhooks: WebhookDispatcher, repo: string): void {
+  for (const subscription of webhooks.getSubscriptions("slack", repo)) webhooks.unregister(subscription.id);
+}
+
+/** Drops the subscriptions of apps whose configuration is gone. It reads stored state only, so no lookup runs. */
+function pruneAppSubscriptions(store: Store, webhooks: WebhookDispatcher, configuredRepos: Set<string>): void {
+  for (const existing of webhooks.getSubscriptions("slack")) {
+    if (!existing.repo?.startsWith(SLACK_APP_SUBSCRIPTION_REPO_PREFIX)) continue;
+    if (configuredRepos.has(existing.repo)) continue;
+    webhooks.unregister(existing.id);
+    clearAppRevision(store, existing.repo);
+  }
+}
+
 /** Reads one app's current subscription, applying the same request URL checks the registration uses. */
 function desiredAppSubscription(
   store: Store,
@@ -93,19 +142,42 @@ async function reconcileAppSubscription(
 
   const desired = desiredAppSubscription(store, appId, allowedOrigins);
   // A previous sync already retired this snapshot, or the app no longer has a usable subscription.
-  if (!desired || desired.request_url !== snapshot.request_url) return;
+  if (!desired) {
+    clearAppRevision(store, repo);
+    return;
+  }
+  if (desired.request_url !== snapshot.request_url) return;
+
+  const revision = appSubscriptionRevision(desired, allowedOrigins);
+  // This revision was already settled, as a registered receiver, an empty event list, or a refused endpoint,
+  // so neither subscription updates nor DNS lookups repeat until the configuration changes.
+  if (appRevisionSettled(store, repo, revision)) return;
 
   const events = normalizeSlackBotEvents(desired.bot_events) ?? [];
   const secret = desired.signing_secret?.trim() || undefined;
+  // An explicit empty event list subscribes to nothing, so no receiver stays active and no lookup is needed.
+  if (events.length === 0) {
+    unregisterAppSubscriptions(webhooks, repo);
+    markAppRevisionSettled(store, repo, revision);
+    return;
+  }
+
   const current = webhooks.getSubscriptions("slack", repo);
   const existing = current.find((item) => item.active && item.url === desired.request_url);
   if (existing) {
     webhooks.updateSubscription(existing.id, { events, secret, egress });
+    markAppRevisionSettled(store, repo, revision);
     return;
   }
 
-  // A name that answers with a blocked address is left unregistered, the same way every delivery refuses it.
-  if (await webhooks.findBlockedAddress(new URL(desired.request_url), egress)) return;
+  // A name that answers with a blocked address is left unregistered, the same way every delivery refuses it. The
+  // receiver that was active for the previous configuration is removed with it, so a rejected replacement cannot
+  // leave an endpoint running that the app no longer configures.
+  if (await webhooks.findBlockedAddress(new URL(desired.request_url), egress)) {
+    unregisterAppSubscriptions(webhooks, repo);
+    markAppRevisionSettled(store, repo, revision);
+    return;
+  }
 
   // The lookup suspended this reconciliation; only register if the desired revision did not change meanwhile.
   const settled = desiredAppSubscription(store, appId, allowedOrigins);
@@ -127,6 +199,37 @@ async function reconcileAppSubscription(
     repo,
     egress,
   });
+  markAppRevisionSettled(store, repo, appSubscriptionRevision(settled, allowedOrigins));
+}
+
+/**
+ * Settles one app's configuration: an endpoint that cannot be used or an empty event list removes its
+ * subscriptions without a lookup, and an unchanged revision is not looked up again.
+ */
+async function syncAppSubscription(
+  store: Store,
+  webhooks: WebhookDispatcher,
+  appId: string,
+  subscription: SlackEventSubscription,
+  allowedOrigins: readonly string[],
+  egress: WebhookEgressPolicy,
+): Promise<void> {
+  const repo = appSubscriptionRepo(appId);
+  const rawRevision = appSubscriptionRevision(subscription, allowedOrigins);
+  const requestUrl = parseSlackRequestUrl(subscription.request_url, allowedOrigins);
+  const events = normalizeSlackBotEvents(subscription.bot_events) ?? [];
+  if (!requestUrl || events.length === 0) {
+    if (appRevisionSettled(store, repo, rawRevision)) return;
+    unregisterAppSubscriptions(webhooks, repo);
+    markAppRevisionSettled(store, repo, rawRevision);
+    return;
+  }
+  const normalized = { ...subscription, request_url: requestUrl };
+  if (appRevisionSettled(store, repo, appSubscriptionRevision(normalized, allowedOrigins))) return;
+
+  await queueAppSync(repo, () =>
+    reconcileAppSubscription(store, webhooks, repo, normalized, allowedOrigins, egress),
+  );
 }
 
 /** Keeps the dispatcher's app subscriptions in sync with seeded and control-route config. */
@@ -134,21 +237,14 @@ export async function syncSlackEventSubscriptions(store: Store, webhooks: Webhoo
   const allowedOrigins = slackAllowedEventOrigins(store);
   // Each registered subscription carries the address policy its deliveries are checked against.
   const egress = slackEventEgressPolicy(allowedOrigins);
-  const desired = new Map<string, SlackEventSubscription>();
-  for (const { app, subscription } of appSubscriptions(store)) {
-    const requestUrl = parseSlackRequestUrl(subscription.request_url, allowedOrigins);
-    if (!app.app_id || !requestUrl) continue;
-    desired.set(appSubscriptionRepo(app.app_id), { ...subscription, request_url: requestUrl });
-  }
+  const apps = appSubscriptions(store);
+  const configuredRepos = new Set(apps.flatMap(({ app }) => (app.app_id ? [appSubscriptionRepo(app.app_id)] : [])));
 
-  for (const existing of webhooks.getSubscriptions("slack")) {
-    if (!existing.repo?.startsWith(SLACK_APP_SUBSCRIPTION_REPO_PREFIX)) continue;
-    if (!desired.has(existing.repo)) webhooks.unregister(existing.id);
-  }
+  pruneAppSubscriptions(store, webhooks, configuredRepos);
 
   await Promise.all(
-    [...desired].map(([repo, snapshot]) =>
-      queueAppSync(repo, () => reconcileAppSubscription(store, webhooks, repo, snapshot, allowedOrigins, egress)),
+    apps.map(({ app, subscription }) =>
+      app.app_id ? syncAppSubscription(store, webhooks, app.app_id, subscription, allowedOrigins, egress) : undefined,
     ),
   );
 }
@@ -160,9 +256,17 @@ export async function dispatchSlackEvent(
   event: Record<string, unknown>,
   recipient?: SlackInstallation,
 ) {
-  await syncSlackEventSubscriptions(store, webhooks);
-
   const ss = getSlackStore(store);
+  const allowedOrigins = slackAllowedEventOrigins(store);
+  // Each registered subscription carries the address policy its deliveries are checked against.
+  const egress = slackEventEgressPolicy(allowedOrigins);
+  // A removed configuration stops receiving events even before the next control-route sync, and this reads
+  // stored state only, so it costs no address lookup.
+  pruneAppSubscriptions(
+    store,
+    webhooks,
+    new Set(appSubscriptions(store).flatMap(({ app }) => (app.app_id ? [appSubscriptionRepo(app.app_id)] : []))),
+  );
   const installations = recipient ? [recipient] : ss.installations.findBy("team_id", teamId);
   const normalizedEvent: Record<string, unknown> = {
     event_ts: event.type === "message" && typeof event.ts === "string" ? event.ts : generateTs(),
@@ -187,15 +291,28 @@ export async function dispatchSlackEvent(
 
     if (!installation) continue;
     const app = ss.oauthApps.findOneBy("app_id", installation.app_id);
-    if (!app?.event_subscriptions) continue;
+    const subscription = app?.event_subscriptions;
+    if (!app?.app_id || !subscription) continue;
+
+    // Dispatch reconciles only an app that can receive this event. A configuration with no subscribed events
+    // retires its subscriptions without a lookup, and an app subscribed to other events is left untouched, so
+    // neither repeats address validation on events it never receives.
+    const subscribedEvents = normalizeSlackBotEvents(subscription.bot_events) ?? [];
+    if (subscribedEvents.length === 0) {
+      unregisterAppSubscriptions(webhooks, appSubscriptionRepo(app.app_id));
+      continue;
+    }
+    if (!subscribedEvents.includes("*") && !subscribedEvents.includes(appEventName)) continue;
+
     const appEvent = slackInstallationEvent(store, installation, normalizedEvent, channel);
     if (!appEvent) continue;
+    await syncAppSubscription(store, webhooks, app.app_id, subscription, allowedOrigins, egress);
     await webhooks.dispatch(
       appEventName,
       undefined,
       buildSlackEventEnvelope(store, teamId, appEvent, installation),
       "slack",
-      appSubscriptionRepo(installation.app_id),
+      appSubscriptionRepo(app.app_id),
       { redirect: "manual" },
     );
   }

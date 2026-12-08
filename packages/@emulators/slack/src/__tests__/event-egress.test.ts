@@ -3,6 +3,7 @@ import type { WebhookAddressResolver, WebhookTransport, WebhookTransportRequest 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getSlackStore, seedFromConfig } from "../index.js";
 import { syncSlackEventSubscriptions } from "../events.js";
+import { slackEventEgressPolicy } from "../helpers.js";
 import {
   authHeaders,
   createSlackTestApp,
@@ -51,6 +52,18 @@ function captureTransport() {
     return { status: 200, ok: true };
   };
   return { requests, transport };
+}
+
+/** Records every hostname the dispatcher resolves, so a test can count the lookups a sequence of events causes. */
+function countingResolver(answers: Record<string, string[]>) {
+  const calls: string[] = [];
+  const resolver: WebhookAddressResolver = async (hostname) => {
+    calls.push(hostname);
+    const addresses = answers[hostname];
+    if (!addresses) return testSlackAddresses(hostname);
+    return addresses.map((address) => ({ address, family: isIP(address) === 6 ? 6 : 4 }));
+  };
+  return { calls, resolver };
 }
 
 /**
@@ -166,13 +179,16 @@ describe("Slack app event egress", () => {
     seedEventApp(setup, { request_url: "https://rebind.example/slack", bot_events: ["message.channels"] });
     const general = getSlackStore(setup.store).channels.findOneBy("name", "general")!;
     await post(setup, "api/conversations.invite", { channel: general.channel_id, users: botUserId });
+    // A dispatch reconciles the subscription of an app that subscribes to the emitted event.
+    await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: "first delivery" });
     expect(setup.webhooks.getSubscriptions("slack")).toHaveLength(1);
+    expect(capture.requests).toHaveLength(1);
 
     // The same name now answers with a loopback address, so the next attempt resolves and refuses it.
     rebound = true;
     await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: "rebound delivery" });
 
-    expect(capture.requests).toEqual([]);
+    expect(capture.requests).toHaveLength(1);
     const delivery = setup.webhooks.getDeliveries().at(-1)!;
     expect(delivery).toMatchObject({ status_code: null, success: false });
 
@@ -182,7 +198,7 @@ describe("Slack app event egress", () => {
       success: false,
       status_code: null,
     });
-    expect(capture.requests).toEqual([]);
+    expect(capture.requests).toHaveLength(1);
   });
 
   it("connects to the validated address for public, loopback, and allowlisted receivers", async () => {
@@ -291,5 +307,153 @@ describe("Slack app event egress", () => {
       expect(await setRequestUrl(setup, blocked)).toEqual({ ok: false, error: "invalid_request_url" });
     }
     expect(await setRequestUrl(setup, "https://receiver.internal/slack")).toMatchObject({ ok: true });
+  });
+
+  it("parses dotted and hex IPv4-mapped addresses the same way", () => {
+    const policy = slackEventEgressPolicy();
+    const publicUrl = new URL("https://events.example/slack");
+    const localUrl = new URL("http://localhost:3000/slack");
+    const namedLocalUrl = new URL("http://receiver.localhost.:3000/slack");
+
+    for (const loopback of ["::ffff:127.0.0.1", "::ffff:7f00:1"]) {
+      expect(policy.allowsAddress(publicUrl, loopback)).toBe(false);
+      expect(policy.allowsAddress(localUrl, loopback)).toBe(true);
+      expect(policy.allowsAddress(namedLocalUrl, loopback)).toBe(true);
+    }
+    for (const blocked of ["::ffff:10.0.0.1", "::ffff:a00:1", "::ffff:169.254.169.254", "::ffff:a9fe:a9fe"]) {
+      expect(policy.allowsAddress(publicUrl, blocked)).toBe(false);
+      expect(policy.allowsAddress(localUrl, blocked)).toBe(false);
+      expect(policy.allowsAddress(namedLocalUrl, blocked)).toBe(false);
+    }
+    for (const publicAddress of ["::ffff:8.8.8.8", "::ffff:808:808"]) {
+      expect(policy.allowsAddress(publicUrl, publicAddress)).toBe(true);
+    }
+  });
+
+  it("refuses a public name that answers with an IPv4-mapped loopback address in either spelling", async () => {
+    const capture = captureTransport();
+    const setup = createSlackTestApp(base, {
+      resolver: resolverFor({
+        "local-alias.example": ["::ffff:127.0.0.1"],
+        "local-alias-hex.example": ["::ffff:7f00:1"],
+        "metadata-v6.example": ["::ffff:169.254.169.254"],
+        "private-v6.example": ["::ffff:10.0.0.1"],
+        localhost: ["::ffff:127.0.0.1"],
+        "receiver.localhost.": ["::ffff:7f00:1"],
+      }),
+      transport: capture.transport,
+    });
+    seedEventApp(setup);
+
+    for (const blocked of [
+      "https://local-alias.example/slack",
+      "https://local-alias-hex.example/slack",
+      "https://metadata-v6.example/slack",
+      "https://private-v6.example/slack",
+    ]) {
+      expect(await setRequestUrl(setup, blocked)).toEqual({ ok: false, error: "invalid_request_url" });
+    }
+    expect(setup.webhooks.getSubscriptions("slack")).toEqual([]);
+
+    const general = getSlackStore(setup.store).channels.findOneBy("name", "general")!;
+    await post(setup, "api/conversations.invite", { channel: general.channel_id, users: botUserId });
+
+    for (const receiver of [
+      { requestUrl: "http://localhost:4321/slack", address: "::ffff:127.0.0.1" },
+      { requestUrl: "http://receiver.localhost.:4321/slack", address: "::ffff:7f00:1" },
+    ]) {
+      expect(await setRequestUrl(setup, receiver.requestUrl)).toMatchObject({ ok: true });
+      await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: "mapped loopback" });
+      expect(capture.requests.at(-1)).toMatchObject({ address: { address: receiver.address, family: 6 } });
+    }
+  });
+
+  it("retires the previous receiver when the replacement resolves to a blocked address", async () => {
+    const capture = captureTransport();
+    let replacementBlocked = false;
+    const setup = createSlackTestApp(base, {
+      resolver: async (hostname) =>
+        hostname === "replacement.example" && replacementBlocked
+          ? [{ address: "169.254.169.254", family: 4 }]
+          : testSlackAddresses(hostname),
+      transport: capture.transport,
+    });
+    seedEventApp(setup, { request_url: "https://events.example/slack", bot_events: ["message.channels"] });
+    const ss = getSlackStore(setup.store);
+    const general = ss.channels.findOneBy("name", "general")!;
+    await post(setup, "api/conversations.invite", { channel: general.channel_id, users: botUserId });
+    await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: "before the move" });
+    expect(capture.requests.map((request) => request.url.toString())).toEqual(["https://events.example/slack"]);
+    expect(setup.webhooks.getSubscriptions("slack", `slack-app:${appId}`)).toHaveLength(1);
+
+    replacementBlocked = true;
+    const app = ss.oauthApps.findOneBy("app_id", appId)!;
+    ss.oauthApps.update(app.id, {
+      event_subscriptions: { request_url: "https://replacement.example/slack", bot_events: ["message.channels"] },
+    });
+    await syncSlackEventSubscriptions(setup.store, setup.webhooks);
+
+    // The rejected replacement removes the receiver that was active for the previous configuration.
+    expect(setup.webhooks.getSubscriptions("slack", `slack-app:${appId}`)).toEqual([]);
+    await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: "after the move" });
+    expect(capture.requests).toHaveLength(1);
+    expect(setup.webhooks.getDeliveries()).toHaveLength(1);
+  });
+
+  it("does not repeat the address lookup for a rejected configuration", async () => {
+    const counted = countingResolver({ "blocked.example": ["169.254.169.254"] });
+    const setup = createSlackTestApp(base, { resolver: counted.resolver });
+    seedEventApp(setup, { request_url: "https://blocked.example/slack", bot_events: ["message.channels"] });
+    const ss = getSlackStore(setup.store);
+    const general = ss.channels.findOneBy("name", "general")!;
+    await post(setup, "api/conversations.invite", { channel: general.channel_id, users: botUserId });
+    expect(counted.calls).toEqual([]);
+
+    for (const text of ["first", "second", "third"]) {
+      await post(setup, "api/chat.postMessage", { channel: general.channel_id, text });
+    }
+    expect(counted.calls).toEqual(["blocked.example"]);
+
+    const app = ss.oauthApps.findOneBy("app_id", appId)!;
+    ss.oauthApps.update(app.id, {
+      event_subscriptions: { request_url: "https://blocked.example/v2", bot_events: ["message.channels"] },
+    });
+    await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: "after the change" });
+    expect(counted.calls).toEqual(["blocked.example", "blocked.example"]);
+  });
+
+  it("does not look up addresses for an app that is not subscribed to the emitted event", async () => {
+    const counted = countingResolver({ "events.example": ["203.0.113.10"] });
+    const capture = captureTransport();
+    const setup = createSlackTestApp(base, { resolver: counted.resolver, transport: capture.transport });
+    seedEventApp(setup, { request_url: "https://events.example/slack", bot_events: ["app_mention"] });
+    const ss = getSlackStore(setup.store);
+    const general = ss.channels.findOneBy("name", "general")!;
+    await post(setup, "api/conversations.invite", { channel: general.channel_id, users: botUserId });
+    await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: "no mention" });
+
+    expect(counted.calls).toEqual([]);
+    expect(setup.webhooks.getSubscriptions("slack")).toEqual([]);
+
+    await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: `<@${botUserId}> hello` });
+    // The first lookup validates the newly subscribed receiver, the second one delivers to it.
+    expect(counted.calls).toEqual(["events.example", "events.example"]);
+    expect(capture.requests).toHaveLength(1);
+  });
+
+  it("does not look up addresses for an app with no subscribed events", async () => {
+    const counted = countingResolver({ "events.example": ["203.0.113.10"] });
+    const capture = captureTransport();
+    const setup = createSlackTestApp(base, { resolver: counted.resolver, transport: capture.transport });
+    seedEventApp(setup, { request_url: "https://events.example/slack", bot_events: [] });
+    const general = getSlackStore(setup.store).channels.findOneBy("name", "general")!;
+    await post(setup, "api/conversations.invite", { channel: general.channel_id, users: botUserId });
+    for (const text of ["first", "second"]) {
+      await post(setup, "api/chat.postMessage", { channel: general.channel_id, text });
+    }
+
+    expect(counted.calls).toEqual([]);
+    expect(capture.requests).toEqual([]);
+    expect(setup.webhooks.getSubscriptions("slack")).toEqual([]);
   });
 });

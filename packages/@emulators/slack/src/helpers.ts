@@ -383,9 +383,21 @@ function isBlockedSlackIpv4(host: string): boolean {
   return a >= 224;
 }
 
+/**
+ * Parses an IPv6 literal into its eight groups. A trailing dotted IPv4 suffix (`::ffff:127.0.0.1`) counts as the
+ * last two groups, the same as the hexadecimal form (`::ffff:7f00:1`), so both spellings reach one comparison.
+ */
 function slackIpv6Groups(host: string): number[] | undefined {
   const [head = "", tail] = host.split("::");
-  const parse = (part: string) => (part ? part.split(":").map((group) => Number.parseInt(group, 16) || 0) : []);
+  const parse = (part: string) =>
+    part
+      ? part.split(":").flatMap((group) => {
+          const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(group);
+          if (!ipv4) return [Number.parseInt(group, 16) || 0];
+          const [a, b, c, d] = ipv4.slice(1).map((octet) => Number.parseInt(octet, 10));
+          return [(a! << 8) | b!, (c! << 8) | d!];
+        })
+      : [];
   if (tail === undefined) {
     const groups = parse(head);
     return groups.length === 8 ? groups : undefined;
@@ -398,15 +410,6 @@ function slackIpv6Groups(host: string): number[] | undefined {
 }
 
 function isBlockedSlackIpv6(host: string): boolean {
-  // IPv4-mapped addresses hide the cloud metadata address behind an IPv6 host, in dotted or hex form.
-  const mapped = /^::ffff:(?:(\d{1,3}(?:\.\d{1,3}){3})|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(host);
-  if (mapped) {
-    if (mapped[1]) return isBlockedSlackIpv4(mapped[1]);
-    const high = Number.parseInt(mapped[2]!, 16);
-    const low = Number.parseInt(mapped[3]!, 16);
-    return isBlockedSlackIpv4([high >> 8, high & 0xff, low >> 8, low & 0xff].join("."));
-  }
-
   const groups = slackIpv6Groups(host);
   if (!groups) return false;
   // Unspecified, in any written form.
