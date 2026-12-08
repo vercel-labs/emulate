@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Context, Store, WebhookDispatcher } from "@emulators/core";
+import type { Context, Store, WebhookDispatcher, WebhookEgressPolicy } from "@emulators/core";
 import { isSlackConnectChannel } from "./connect.js";
 import type { SlackChannel, SlackEventSubscription, SlackInstallation, SlackOAuthApp } from "./entities.js";
 import {
@@ -8,6 +8,7 @@ import {
   parseSlackRequestUrl,
   SLACK_APP_SUBSCRIPTION_REPO_PREFIX,
   slackAllowedEventOrigins,
+  slackEventEgressPolicy,
   slackMessageSubscriptionName,
 } from "./helpers.js";
 import { getSlackStore } from "./store.js";
@@ -41,9 +42,98 @@ function appSubscriptions(store: Store): Array<{ app: SlackOAuthApp; subscriptio
     .flatMap((app) => (app.app_id && app.event_subscriptions ? [{ app, subscription: app.event_subscriptions }] : []));
 }
 
+/** Reads one app's current subscription, applying the same request URL checks the registration uses. */
+function desiredAppSubscription(
+  store: Store,
+  appId: string,
+  allowedOrigins: readonly string[],
+): SlackEventSubscription | undefined {
+  const app = getSlackStore(store).oauthApps.findOneBy("app_id", appId);
+  const subscription = app?.event_subscriptions;
+  if (!app?.app_id || !subscription) return undefined;
+  const requestUrl = parseSlackRequestUrl(subscription.request_url, allowedOrigins);
+  return requestUrl ? { ...subscription, request_url: requestUrl } : undefined;
+}
+
+/**
+ * Serializes reconciliation per app. Two syncs for the same app never run together, so a parallel first sync
+ * updates the subscription the previous one registered instead of adding a second active one.
+ */
+const appSyncQueues = new Map<string, Promise<void>>();
+
+function queueAppSync(repo: string, task: () => Promise<void>): Promise<void> {
+  const previous = appSyncQueues.get(repo) ?? Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  appSyncQueues.set(repo, tail);
+  void tail.then(() => {
+    if (appSyncQueues.get(repo) === tail) appSyncQueues.delete(repo);
+  });
+  return run;
+}
+
+/**
+ * Reconciles one app's dispatcher subscription. The desired revision is read again after the DNS lookup, so a
+ * concurrent delete or replacement retires this snapshot instead of registering an endpoint that is no longer
+ * configured. The reads and the registration stay in one synchronous block inside the per-app queue, which
+ * makes the comparison atomic with the write.
+ */
+async function reconcileAppSubscription(
+  store: Store,
+  webhooks: WebhookDispatcher,
+  repo: string,
+  snapshot: SlackEventSubscription,
+  allowedOrigins: readonly string[],
+  egress: WebhookEgressPolicy,
+): Promise<void> {
+  const appId = repo.slice(SLACK_APP_SUBSCRIPTION_REPO_PREFIX.length);
+
+  const desired = desiredAppSubscription(store, appId, allowedOrigins);
+  // A previous sync already retired this snapshot, or the app no longer has a usable subscription.
+  if (!desired || desired.request_url !== snapshot.request_url) return;
+
+  const events = normalizeSlackBotEvents(desired.bot_events) ?? [];
+  const secret = desired.signing_secret?.trim() || undefined;
+  const current = webhooks.getSubscriptions("slack", repo);
+  const existing = current.find((item) => item.active && item.url === desired.request_url);
+  if (existing) {
+    webhooks.updateSubscription(existing.id, { events, secret, egress });
+    return;
+  }
+
+  // A name that answers with a blocked address is left unregistered, the same way every delivery refuses it.
+  if (await webhooks.findBlockedAddress(new URL(desired.request_url), egress)) return;
+
+  // The lookup suspended this reconciliation; only register if the desired revision did not change meanwhile.
+  const settled = desiredAppSubscription(store, appId, allowedOrigins);
+  if (!settled || settled.request_url !== desired.request_url) return;
+
+  // A new request URL retires the old subscription instead of rewriting it, so retries of recorded
+  // deliveries cannot be redirected to an endpoint that was configured afterwards.
+  const settledEvents = normalizeSlackBotEvents(settled.bot_events) ?? [];
+  const settledSecret = settled.signing_secret?.trim() || undefined;
+  for (const stale of webhooks.getSubscriptions("slack", repo)) {
+    webhooks.updateSubscription(stale.id, { active: false });
+  }
+  webhooks.register({
+    url: settled.request_url,
+    events: settledEvents,
+    active: true,
+    ...(settledSecret ? { secret: settledSecret } : {}),
+    owner: "slack",
+    repo,
+    egress,
+  });
+}
+
 /** Keeps the dispatcher's app subscriptions in sync with seeded and control-route config. */
-export function syncSlackEventSubscriptions(store: Store, webhooks: WebhookDispatcher): void {
+export async function syncSlackEventSubscriptions(store: Store, webhooks: WebhookDispatcher): Promise<void> {
   const allowedOrigins = slackAllowedEventOrigins(store);
+  // Each registered subscription carries the address policy its deliveries are checked against.
+  const egress = slackEventEgressPolicy(allowedOrigins);
   const desired = new Map<string, SlackEventSubscription>();
   for (const { app, subscription } of appSubscriptions(store)) {
     const requestUrl = parseSlackRequestUrl(subscription.request_url, allowedOrigins);
@@ -56,28 +146,11 @@ export function syncSlackEventSubscriptions(store: Store, webhooks: WebhookDispa
     if (!desired.has(existing.repo)) webhooks.unregister(existing.id);
   }
 
-  for (const [repo, subscription] of desired) {
-    const events = normalizeSlackBotEvents(subscription.bot_events) ?? [];
-    const secret = subscription.signing_secret?.trim() || undefined;
-    const current = webhooks.getSubscriptions("slack", repo);
-    const existing = current.find((item) => item.active && item.url === subscription.request_url);
-    if (existing) {
-      webhooks.updateSubscription(existing.id, { events, secret });
-      continue;
-    }
-
-    // A new request URL retires the old subscription instead of rewriting it, so retries of recorded
-    // deliveries cannot be redirected to an endpoint that was configured afterwards.
-    for (const stale of current) webhooks.updateSubscription(stale.id, { active: false });
-    webhooks.register({
-      url: subscription.request_url,
-      events,
-      active: true,
-      ...(secret ? { secret } : {}),
-      owner: "slack",
-      repo,
-    });
-  }
+  await Promise.all(
+    [...desired].map(([repo, snapshot]) =>
+      queueAppSync(repo, () => reconcileAppSubscription(store, webhooks, repo, snapshot, allowedOrigins, egress)),
+    ),
+  );
 }
 
 export async function dispatchSlackEvent(
@@ -87,7 +160,7 @@ export async function dispatchSlackEvent(
   event: Record<string, unknown>,
   recipient?: SlackInstallation,
 ) {
-  syncSlackEventSubscriptions(store, webhooks);
+  await syncSlackEventSubscriptions(store, webhooks);
 
   const ss = getSlackStore(store);
   const installations = recipient ? [recipient] : ss.installations.findBy("team_id", teamId);
@@ -160,7 +233,8 @@ function slackInstallationEvent(
 
   if (!isConversationScopedEvent(type) && !(channel && isSlackPrivateConversation(channel))) return event;
   if (!channel || !slackChannelHasBot(channel, installation)) return undefined;
-  return event;
+  // A message the bot can read can still share a file into conversations the bot cannot.
+  return redactSlackMessageFiles(event, slackVisibleConversationIds(store, installation));
 }
 
 type SlackFileSharing = {
@@ -225,10 +299,15 @@ function slackFileConversationIds(file: SlackFileSharing): string[] {
   return [...ids];
 }
 
+const SLACK_FILE_SHARE_FIELDS = ["channels", "groups", "ims", "shares"] as const;
+const SLACK_FILE_SHARE_ID_FIELDS = ["channels", "groups", "ims"] as const;
+
+/** The message a nested payload holds: the changed message, the replaced one, or the item a pin names. */
+const SLACK_NESTED_MESSAGE_FIELDS = ["message", "previous_message", "item"] as const;
+const SLACK_NESTED_MESSAGE_DEPTH = 3;
+
 /** A file reaches an app with only the conversations its bot can see. */
 function redactSlackFile(event: Record<string, unknown>, visible: Set<string>): Record<string, unknown> {
-  const filterIds = (value: unknown) =>
-    Array.isArray(value) ? value.filter((id) => typeof id === "string" && visible.has(id)) : value;
   if (!event.file || typeof event.file !== "object" || Array.isArray(event.file)) return event;
   const file = event.file as Record<string, unknown>;
 
@@ -236,12 +315,62 @@ function redactSlackFile(event: Record<string, unknown>, visible: Set<string>): 
     ...event,
     file: {
       ...file,
-      channels: filterIds(file.channels),
-      groups: filterIds(file.groups),
-      ims: filterIds(file.ims),
+      channels: filterSlackFileShareIds(file.channels, visible),
+      groups: filterSlackFileShareIds(file.groups, visible),
+      ims: filterSlackFileShareIds(file.ims, visible),
       shares: filterSlackFileShares(file.shares, visible),
     },
   };
+}
+
+function filterSlackFileShareIds(value: unknown, visible: Set<string>): unknown {
+  return Array.isArray(value) ? value.filter((id) => typeof id === "string" && visible.has(id)) : value;
+}
+
+/** The same scoping for a file embedded in a message, which keeps whichever share fields the payload carries. */
+function redactSlackNestedFile(file: Record<string, unknown>, visible: Set<string>): Record<string, unknown> {
+  const redacted: Record<string, unknown> = { ...file };
+  for (const field of SLACK_FILE_SHARE_ID_FIELDS) {
+    if (Array.isArray(redacted[field])) redacted[field] = filterSlackFileShareIds(redacted[field], visible);
+  }
+  if (redacted.shares !== undefined) redacted.shares = filterSlackFileShares(redacted.shares, visible);
+  return redacted;
+}
+
+function isSlackRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** A file object carries an id and at least one share field, which leaves other `files` data untouched. */
+function isSlackFileShare(value: unknown): value is Record<string, unknown> {
+  return (
+    isSlackRecord(value) && typeof value.id === "string" && SLACK_FILE_SHARE_FIELDS.some((field) => field in value)
+  );
+}
+
+/**
+ * A message event can carry file shares at the top of the event, on the message it changed, on the message it
+ * replaced, and on the item a pin names. Each share is scoped to the conversations the app's bot can see before
+ * the envelope leaves the emulator.
+ */
+function redactSlackMessageFiles(
+  message: Record<string, unknown>,
+  visible: Set<string>,
+  depth = 0,
+): Record<string, unknown> {
+  const redacted: Record<string, unknown> = { ...message };
+  if (Array.isArray(message.files)) {
+    redacted.files = message.files.map((file) =>
+      isSlackFileShare(file) ? redactSlackNestedFile(file, visible) : file,
+    );
+  }
+  if (isSlackFileShare(message.file)) redacted.file = redactSlackNestedFile(message.file, visible);
+  if (depth >= SLACK_NESTED_MESSAGE_DEPTH) return redacted;
+  for (const field of SLACK_NESTED_MESSAGE_FIELDS) {
+    const nested = message[field];
+    if (isSlackRecord(nested)) redacted[field] = redactSlackMessageFiles(nested, visible, depth + 1);
+  }
+  return redacted;
 }
 
 function slackVisibleConversationIds(store: Store, installation: SlackInstallation): Set<string> {

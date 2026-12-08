@@ -8,6 +8,7 @@ import {
   parseSlackBody,
   slackAllowedEventOrigins,
   slackError,
+  slackEventEgressPolicy,
   slackOk,
 } from "../helpers.js";
 import { getSlackStore } from "../store.js";
@@ -75,17 +76,24 @@ export function eventSubscriptionRoutes({ app, store, webhooks }: RouteContext):
     );
     if (!subscription) return slackError(c, "invalid_request_url");
 
+    // A hostname that answers with a blocked address is refused here, the same way each delivery refuses it.
+    const blocked = await webhooks.findBlockedAddress(
+      new URL(subscription.request_url),
+      slackEventEgressPolicy(slackAllowedEventOrigins(store)),
+    );
+    if (blocked) return slackError(c, "invalid_request_url");
+
     ss().oauthApps.update(managed.target.id, { event_subscriptions: subscription });
-    syncSlackEventSubscriptions(store, webhooks);
+    await syncSlackEventSubscriptions(store, webhooks);
     return slackOk(c, { event_subscriptions: formatSlackEventSubscription(subscription) });
   });
 
-  app.delete("/_slack/apps/:appId/event-subscriptions", (c) => {
+  app.delete("/_slack/apps/:appId/event-subscriptions", async (c) => {
     const managed = manage(c, c.req.param("appId"));
     if (managed instanceof Response) return managed;
 
     ss().oauthApps.update(managed.target.id, { event_subscriptions: undefined });
-    syncSlackEventSubscriptions(store, webhooks);
+    await syncSlackEventSubscriptions(store, webhooks);
     return slackOk(c, {});
   });
 }
