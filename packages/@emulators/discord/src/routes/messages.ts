@@ -60,7 +60,8 @@ export function messageRoutes(ctx: RouteContext): void {
 
     const body = await parseJsonBody(c);
     const content = bodyString(body, "content");
-    if (!content && !Array.isArray(body.embeds)) return discordError(c, "Cannot send an empty message", 400, 50006);
+    const embeds = bodyEmbeds(body);
+    if (!content && embeds.length === 0) return discordError(c, "Cannot send an empty message", 400, 50006);
 
     const author = getAuthedUser(c, ctx) ?? ds().users.all()[0];
     const message = ds().messages.insert({
@@ -74,6 +75,7 @@ export function messageRoutes(ctx: RouteContext): void {
       tts: bodyBoolean(body, "tts", false),
       mention_everyone: bodyBoolean(body, "mention_everyone", false),
       mention_roles: bodyStringArray(body, "mention_roles"),
+      embeds,
       type: 0,
       pinned: false,
     });
@@ -92,6 +94,7 @@ export function messageRoutes(ctx: RouteContext): void {
     const body = await parseJsonBody(c);
     const updated = ds().messages.update(message.id, {
       content: bodyString(body, "content", message.content),
+      embeds: Array.isArray(body.embeds) ? bodyEmbeds(body) : message.embeds,
       edited_timestamp: new Date().toISOString(),
     })!;
     return c.json(formatMessage(updated, ctx));
@@ -106,4 +109,11 @@ export function messageRoutes(ctx: RouteContext): void {
     ds().messages.delete(message.id);
     return discordNoContent(c);
   });
+}
+
+function bodyEmbeds(body: Record<string, unknown>): Record<string, unknown>[] {
+  if (!Array.isArray(body.embeds)) return [];
+  return body.embeds.filter(
+    (embed): embed is Record<string, unknown> => typeof embed === "object" && embed !== null && !Array.isArray(embed),
+  );
 }

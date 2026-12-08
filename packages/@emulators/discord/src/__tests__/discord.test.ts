@@ -121,6 +121,21 @@ describe("Discord auth and users", () => {
     const res = await app.request(`${base}/api/v10/guilds`);
     expect(res.status).toBe(401);
   });
+
+  it("lists the current user's guilds", async () => {
+    const res = await app.request(`${base}/api/v10/users/@me/guilds`, { headers: bearerHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any[];
+    expect(body.map((g) => g.id)).toEqual([guildId]);
+  });
+
+  it("keeps bot tokens with the instance that seeded them", async () => {
+    const first = createTestApp();
+    const second = createTestApp();
+    seedFromConfig(first.store, base, { applications: [{ id: "900000000000000001", bot_token: "first-only-token" }] });
+    expect(first.tokenMap.has("first-only-token")).toBe(true);
+    expect(second.tokenMap.has("first-only-token")).toBe(false);
+  });
 });
 
 describe("Discord guilds", () => {
@@ -232,6 +247,32 @@ describe("Discord channels and messages", () => {
     const body = (await res.json()) as any;
     expect(body.content).toBe("hello discord");
     expect(body.id).toBeDefined();
+  });
+
+  it("stores embeds on an embed-only message", async () => {
+    const embed = { title: "Deploy", description: "Shipped" };
+    const res = await app.request(`${base}/api/v10/channels/${channelId}/messages`, {
+      method: "POST",
+      headers: botHeaders(),
+      body: JSON.stringify({ embeds: [embed] }),
+    });
+    expect(res.status).toBe(200);
+    const created = (await res.json()) as any;
+    expect(created.embeds).toEqual([embed]);
+
+    const fetched = await app.request(`${base}/api/v10/channels/${channelId}/messages/${created.id}`, {
+      headers: botHeaders(),
+    });
+    expect(((await fetched.json()) as any).embeds).toEqual([embed]);
+  });
+
+  it("rejects a message with an empty embeds array", async () => {
+    const res = await app.request(`${base}/api/v10/channels/${channelId}/messages`, {
+      method: "POST",
+      headers: botHeaders(),
+      body: JSON.stringify({ embeds: [] }),
+    });
+    expect(res.status).toBe(400);
   });
 
   it("lists messages newest first", async () => {

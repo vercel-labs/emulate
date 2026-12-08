@@ -76,6 +76,7 @@ export interface DiscordMessage extends Entity {
   tts: boolean;
   mention_everyone: boolean;
   mention_roles: string[];
+  embeds?: Record<string, unknown>[];
   type: number;
   pinned: boolean;
 }

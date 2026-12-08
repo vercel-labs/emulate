@@ -40,9 +40,9 @@ const SERVICE_NAME_LIST = [
   "clerk",
   "linear",
   "twilio",
-  "discord",
   "ai",
   "expo",
+  "discord",
 ] as const;
 export type ServiceName = (typeof SERVICE_NAME_LIST)[number];
 export const SERVICE_NAMES: readonly ServiceName[] = SERVICE_NAME_LIST;

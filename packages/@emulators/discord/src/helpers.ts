@@ -193,6 +193,7 @@ export function formatMessage(message: DiscordMessage, ctx: RouteContext) {
     tts: message.tts,
     mention_everyone: message.mention_everyone,
     mention_roles: message.mention_roles,
+    embeds: message.embeds ?? [],
     type: message.type,
     pinned: message.pinned,
   };

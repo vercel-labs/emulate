@@ -16,14 +16,14 @@ Slash commands, interactions, webhooks, and Gateway WebSocket support are planne
 npx emulate start --service discord
 ```
 
-When all services run together, Discord is available at `http://localhost:4012`.
+When all services run together, Discord is available at `http://localhost:4016`.
 
 ## Auth
 
 Use bot tokens for REST calls:
 
 ```bash
-curl http://localhost:4012/api/v10/users/@me \
+curl http://localhost:4016/api/v10/users/@me \
   -H "Authorization: Bot discord-bot-token"
 ```
 

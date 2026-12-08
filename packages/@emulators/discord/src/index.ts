@@ -153,10 +153,11 @@ function seedDefaults(store: Store, _baseUrl: string): void {
   });
 }
 
-// Captured during plugin.register so seedFromConfig can install bot tokens
-// without requiring a tokenMap parameter on the LoadedService.seedFromConfig
-// signature shared across emulators.
-let registeredTokenMap: TokenMap | undefined;
+// Captured per store during plugin.register so seedFromConfig can install bot
+// tokens without requiring a tokenMap parameter on the
+// LoadedService.seedFromConfig signature shared across emulators. Keyed by store
+// so several Discord instances never share one token map.
+const registeredTokenMaps = new WeakMap<Store, TokenMap>();
 
 export function seedFromConfig(
   store: Store,
@@ -164,7 +165,7 @@ export function seedFromConfig(
   config: DiscordSeedConfig,
   _webhooks?: WebhookDispatcher,
 ): void {
-  const tokenMap = registeredTokenMap;
+  const tokenMap = registeredTokenMaps.get(store);
   const ds = getDiscordStore(store);
 
   if (config.users) {
@@ -306,7 +307,8 @@ function channelType(
 export const discordPlugin: ServicePlugin = {
   name: "discord",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
-    registeredTokenMap = tokenMap;
+    if (tokenMap) registeredTokenMaps.set(store, tokenMap);
+    else registeredTokenMaps.delete(store);
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
     installDiscordToken(tokenMap, "discord_bot_token", DEFAULT_BOT_USER_ID, 2);
     usersRoutes(ctx);
