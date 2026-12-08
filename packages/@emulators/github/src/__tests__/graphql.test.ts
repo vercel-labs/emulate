@@ -5200,4 +5200,129 @@ describe("POST /graphql regressions", () => {
     expect(invalidPullState.body.data).toBeNull();
     expect(invalidPullState.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
   });
+
+  it("resolves hundreds of aliased commit actors through one user index build", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const commit = gh.commits.findBy("repo_id", repo.id).find((row) => row.sha === head)!;
+
+    // A large noreply address makes the per-alias lowercasing in the old scan path expensive, while the suffix still
+    // names octocat. Extra users make each repeated full table scan more expensive too.
+    const largeEmail = `${"7".repeat(64 * 1024)}+octocat@users.noreply.github.com`;
+    gh.commits.update(commit.id, { author_email: largeEmail, committer_email: largeEmail });
+    const template = gh.users.findOneBy("login", "octocat")!;
+    const {
+      id: _id,
+      created_at: _createdAt,
+      updated_at: _updatedAt,
+      node_id: _nodeId,
+      ...userFields
+    } = template as typeof template & Record<string, unknown>;
+    for (let index = 0; index < 250; index += 1) {
+      gh.users.insert({
+        ...userFields,
+        login: `actor${index}`,
+        node_id: "",
+        email: `actor${index}@example.com`,
+      } as never);
+    }
+
+    const restCommit = (await (await rest(app, `/repos/octocat/hello-world/commits/${head}`)).json()) as {
+      author: { login: string } | null;
+    };
+    expect(restCommit.author?.login).toBe("octocat");
+
+    const aliasCount = 500;
+    const aliases = Array.from({ length: aliasCount }, (_, index) => {
+      const fieldName = index % 2 === 0 ? "author" : "committer";
+      return `alias${index}: ${fieldName} { user { login } }`;
+    }).join(" ");
+    const query = `
+      query ManyCommitActors($id: ID!) {
+        node(id: $id) {
+          ... on Commit { ${aliases} }
+        }
+      }
+    `;
+
+    const allUsers = gh.users.all.bind(gh.users);
+    let scans = 0;
+    const spy = vi.spyOn(gh.users, "all").mockImplementation(() => {
+      scans += 1;
+      return allUsers();
+    });
+    const response = await graphql(
+      app,
+      query,
+      { id: nodeIdOf("Commit", commit.id) },
+      { operationName: "ManyCommitActors" },
+    );
+    spy.mockRestore();
+    expectNoErrors(response);
+
+    const resolved = (response.body.data as Record<string, any>).node;
+    for (let index = 0; index < aliasCount; index += 1) {
+      expect(resolved[`alias${index}`].user.login).toBe(restCommit.author?.login);
+    }
+    // Every alias shares the request-scoped index, so the user table is scanned once.
+    expect(scans).toBe(1);
+  });
+
+  it("rebuilds the commit user index for each serial mutation step", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const at = new Date(0).toISOString();
+    const commit = gh.commits.insert({
+      repo_id: repo.id,
+      sha: "identity-new-user",
+      node_id: "",
+      message: "Identity new user",
+      author_name: "New User",
+      author_email: "new-user@example.com",
+      author_date: at,
+      committer_name: "New User",
+      committer_email: "new-user@example.com",
+      committer_date: at,
+      tree_sha: "identity-tree",
+      parent_shas: [],
+      user_id: null,
+    });
+    const context: any = {
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser: { login: "octocat", id: 1, scopes: ["repo", "user"] },
+      actor: null,
+      variables: {},
+      cost: 0,
+      mutationStep: 0,
+    };
+    const commitFields = (githubSchema.types.Commit as ObjectTypeDefinition).fields;
+    const actorFields = (githubSchema.types.GitActor as ObjectTypeDefinition).fields;
+    const parent = { entity: commit, repository: repo };
+    const actor = (await commitFields.author!.resolve!(parent, {}, context)) as Record<string, unknown>;
+    expect(await actorFields.user!.resolve!(actor, {}, context)).toBeNull();
+
+    const template = { ...gh.users.findOneBy("login", "octocat")! } as Record<string, unknown>;
+    delete template.id;
+    delete template.created_at;
+    delete template.updated_at;
+    delete template.node_id;
+    gh.users.insert({
+      ...template,
+      login: "new-user",
+      node_id: "",
+      email: "new-user@example.com",
+    } as never);
+
+    // A new user is invisible to the index built earlier in the same mutation step.
+    expect(await actorFields.user!.resolve!(actor, {}, context)).toBeNull();
+
+    // The next serial mutation step rebuilds the index, so its payload sees the new user.
+    context.mutationStep = 1;
+    const rebuilt = (await actorFields.user!.resolve!(actor, {}, context)) as Record<string, any>;
+    expect(rebuilt.login).toBe("new-user");
+  });
 });

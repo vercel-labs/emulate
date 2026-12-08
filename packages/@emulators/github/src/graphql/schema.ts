@@ -25,14 +25,7 @@ import type {
   GitHubUser,
 } from "../entities.js";
 import { canAccessRepo, canAccessRepoWithPermission } from "../route-helpers.js";
-import {
-  blobBytes,
-  findCommitBySha,
-  flattenTree,
-  resolveBranchToCommit,
-  resolveCommitUser,
-  resolveRefToCommit,
-} from "../git-helpers.js";
+import { blobBytes, findCommitBySha, flattenTree, resolveBranchToCommit, resolveRefToCommit } from "../git-helpers.js";
 import { generateNodeId } from "../helpers.js";
 import {
   blobNode,
@@ -239,16 +232,8 @@ function findTree(gh: GitHubStore, repo: GitHubRepo, sha: string) {
   return gh.trees.findBy("repo_id", repo.id).find((tree) => tree.sha === sha);
 }
 
-function gitActor(name: string, email: string, date: string, login: string | null) {
-  return { __typename: "GitActor", name, email, date, login };
-}
-
-/**
- * The login of the user a commit email belongs to, resolved with the same email and login lookup the REST commit
- * formatter uses, so `author.user` and `committer.user` name the same user the REST `author` and `committer` do.
- */
-function commitUserLogin(gh: GitHubStore, email: string): string | null {
-  return resolveCommitUser(gh, email)?.login ?? null;
+function gitActor(name: string, email: string, date: string) {
+  return { __typename: "GitActor", name, email, date };
 }
 
 function repoUrl(ctx: { baseUrl: string }, repo: GitHubRepo): string {
@@ -276,6 +261,28 @@ type ReadablePullRequestCursor = {
 };
 
 /**
+ * One user together with its position in the user table scan order. Commit identity resolution returns the first
+ * matching row in that order, so an index entry keeps the earliest match for a key.
+ */
+type CommitUserEntry = { user: GitHubUser; order: number };
+
+/** A node in the reversed login trie used to match `<id>+<login>@users.noreply.github.com` addresses. */
+type CommitUserLoginNode = {
+  children: Map<string, CommitUserLoginNode>;
+  first: CommitUserEntry | null;
+};
+
+/**
+ * A request-scoped index over the user table for commit identity lookups. `byEmail` maps every lowercased address a
+ * user matches directly to the earliest matching row, and `noreplyLogins` is a reversed trie over `+<login>` so a
+ * noreply address is matched from its tail without a regular expression or a scan of the user table.
+ */
+type CommitUserIndex = {
+  byEmail: Map<string, CommitUserEntry>;
+  noreplyLogins: CommitUserLoginNode;
+};
+
+/**
  * Request-scoped caches for node identity, pull request commit graphs, and filtered child connections. Repeating an
  * id, reusing a pull request's commit list, walking history a second pull request already walked, or repeating a
  * connection filter costs no extra resolver work.
@@ -290,6 +297,9 @@ type NodeLookupCache = {
   readablePullRequestRepos: Map<number, boolean>;
   pullRequestCommitNodes: Map<number, Array<Record<string, unknown>>>;
   filteredLists: Map<string, Array<Record<string, unknown>>>;
+  lookups: Map<string, unknown>;
+  commitUserIndexes: Map<number, CommitUserIndex>;
+  commitUserEmails: Map<number, Map<string, GitHubUser | null>>;
 };
 
 const nodeLookupCaches = new WeakMap<ExecutionContext, NodeLookupCache>();
@@ -307,9 +317,101 @@ function nodeLookups(ctx: ExecutionContext): NodeLookupCache {
     readablePullRequestRepos: new Map(),
     pullRequestCommitNodes: new Map(),
     filteredLists: new Map(),
+    lookups: new Map(),
+    commitUserIndexes: new Map(),
+    commitUserEmails: new Map(),
   };
   nodeLookupCaches.set(ctx, created);
   return created;
+}
+
+/** The cache scope for the current root mutation field, matching the filtered connection caches. */
+function lookupStep(ctx: ExecutionContext): number {
+  return ctx.mutationStep ?? 0;
+}
+
+/** Records the earliest row seen for one lowercased key. The caller walks the user table in order. */
+function recordCommitUser(map: Map<string, CommitUserEntry>, key: string, entry: CommitUserEntry): void {
+  if (!map.has(key)) map.set(key, entry);
+}
+
+/**
+ * Builds the commit identity index once for the current mutation step. Every lowercased email and login form the REST
+ * commit formatter matches is registered, plus each login in the reversed noreply trie, so later lookups touch only
+ * the index. The user table scan is charged once against the request's resolver work.
+ */
+function commitUserIndex(ctx: ExecutionContext): CommitUserIndex {
+  const cache = nodeLookups(ctx);
+  const step = lookupStep(ctx);
+  const existing = cache.commitUserIndexes.get(step);
+  if (existing) return existing;
+
+  const users = ctx.gh.users.all();
+  chargeResolverWork(ctx, users.length);
+  const index: CommitUserIndex = { byEmail: new Map(), noreplyLogins: { children: new Map(), first: null } };
+  users.forEach((user, order) => {
+    const entry: CommitUserEntry = { user, order };
+    const storedEmail = user.email;
+    if (storedEmail !== null && storedEmail !== undefined) {
+      recordCommitUser(index.byEmail, storedEmail.toLowerCase(), entry);
+    }
+    const login = user.login.toLowerCase();
+    recordCommitUser(index.byEmail, `${login}@localhost`, entry);
+    recordCommitUser(index.byEmail, `${login}@users.noreply.github.com`, entry);
+
+    let node = index.noreplyLogins;
+    const suffix = `+${login}`;
+    for (let position = suffix.length - 1; position >= 0; position -= 1) {
+      const character = suffix[position]!;
+      let next = node.children.get(character);
+      if (!next) {
+        next = { children: new Map(), first: null };
+        node.children.set(character, next);
+      }
+      node = next;
+    }
+    if (!node.first) node.first = entry;
+  });
+
+  cache.commitUserIndexes.set(step, index);
+  return index;
+}
+
+/**
+ * The user a commit email belongs to, with the same match rules and scan order as `resolveCommitUser`. The address is
+ * lowercased once per distinct email in the current mutation step, then matched against the shared index, so hundreds
+ * of aliased commit actors reuse one index and one result per email.
+ */
+function commitUserForEmail(ctx: ExecutionContext, email: string): GitHubUser | null {
+  const cache = nodeLookups(ctx);
+  const step = lookupStep(ctx);
+  let resolved = cache.commitUserEmails.get(step);
+  if (!resolved) {
+    resolved = new Map();
+    cache.commitUserEmails.set(step, resolved);
+  }
+  const cached = resolved.get(email);
+  if (cached !== undefined) return cached;
+
+  const index = commitUserIndex(ctx);
+  const normalized = email.toLowerCase();
+  let best = index.byEmail.get(normalized);
+
+  // Walk the tail of a noreply address through the reversed `+<login>` trie. This is linear in the address length and
+  // avoids a regular expression over attacker controlled input.
+  const noreplyDomain = "@users.noreply.github.com";
+  if (normalized.endsWith(noreplyDomain)) {
+    const head = normalized.slice(0, normalized.length - noreplyDomain.length);
+    let node: CommitUserLoginNode | undefined = index.noreplyLogins;
+    for (let position = head.length - 1; position >= 0 && node; position -= 1) {
+      node = node.children.get(head[position]!);
+      if (node?.first && (!best || node.first.order < best.order)) best = node.first;
+    }
+  }
+
+  const user = best?.user ?? null;
+  resolved.set(email, user);
+  return user;
 }
 
 /** A request cache key for one filtered child connection, short because the filter holds at most an enum's values. */
@@ -338,12 +440,25 @@ function filteredNodes(
 }
 
 /**
+ * One request value cached under the current mutation step. Repeated aliases reuse the first result, while a later
+ * serial mutation builds a fresh value. The first call runs `build`, which charges the store scan it performs.
+ */
+function cachedLookup<T>(ctx: ExecutionContext, key: string, build: () => T): T {
+  const cache = nodeLookups(ctx);
+  const scopedKey = `${lookupStep(ctx)}:${key}`;
+  if (cache.lookups.has(scopedKey)) return cache.lookups.get(scopedKey) as T;
+  const value = build();
+  cache.lookups.set(scopedKey, value);
+  return value;
+}
+
+/**
  * Looks up one commit by sha inside a repository through the sha index, so a walk touches only the commits it visits
  * instead of indexing every commit stored in the repository. Results are cached for the rest of the request.
  */
 function commitBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubCommit | undefined {
   const cache = nodeLookups(ctx);
-  const key = `${repoId}:${sha}`;
+  const key = `${ctx.mutationStep ?? 0}:${repoId}:${sha}`;
   if (cache.commits.has(key)) return cache.commits.get(key);
   let commit: GitHubCommit | undefined;
   for (const candidate of ctx.gh.commits.iterateBy("sha", sha)) {
@@ -413,16 +528,20 @@ function pullRequestCommitIds(ctx: ExecutionContext, pr: GitHubPullRequest): Set
   return ids;
 }
 
-function reviewDecisionOf(gh: GitHubStore, pr: GitHubPullRequest): "APPROVED" | "CHANGES_REQUESTED" | null {
-  const latest = new Map<number, string>();
-  for (const review of gh.reviews.findBy("repo_id", pr.repo_id).filter((r) => r.pull_number === pr.number)) {
-    if (review.state === "COMMENTED" || review.state === "PENDING") continue;
-    latest.set(review.user_id, review.state);
-  }
-  const states = [...latest.values()];
-  if (states.includes("CHANGES_REQUESTED")) return "CHANGES_REQUESTED";
-  if (states.includes("APPROVED")) return "APPROVED";
-  return null;
+function reviewDecisionOf(ctx: ExecutionContext, pr: GitHubPullRequest): "APPROVED" | "CHANGES_REQUESTED" | null {
+  return cachedLookup(ctx, `reviewDecision:${pr.id}`, () => {
+    const scoped = ctx.gh.reviews.findBy("repo_id", pr.repo_id);
+    chargeResolverWork(ctx, scoped.length);
+    const latest = new Map<number, string>();
+    for (const review of scoped.filter((r) => r.pull_number === pr.number)) {
+      if (review.state === "COMMENTED" || review.state === "PENDING") continue;
+      latest.set(review.user_id, review.state);
+    }
+    const states = [...latest.values()];
+    if (states.includes("CHANGES_REQUESTED")) return "CHANGES_REQUESTED";
+    if (states.includes("APPROVED")) return "APPROVED";
+    return null;
+  });
 }
 
 function issueLabels(gh: GitHubStore, issue: GitHubIssue) {
@@ -432,25 +551,31 @@ function issueLabels(gh: GitHubStore, issue: GitHubIssue) {
     .map(labelNode);
 }
 
-function issueComments(gh: GitHubStore, repo: GitHubRepo, issueNumber: number): GitHubComment[] {
-  return gh.comments
-    .findBy("repo_id", repo.id)
-    .filter(
-      (comment) =>
-        comment.comment_type === "issue" && comment.issue_number === issueNumber && comment.pull_number === null,
-    )
-    .sort((left, right) => left.id - right.id);
+function issueComments(ctx: ExecutionContext, repo: GitHubRepo, issueNumber: number): GitHubComment[] {
+  return cachedLookup(ctx, `issueComments:${repo.id}:${issueNumber}`, () => {
+    const scoped = ctx.gh.comments.findBy("repo_id", repo.id);
+    chargeResolverWork(ctx, scoped.length);
+    return scoped
+      .filter(
+        (comment) =>
+          comment.comment_type === "issue" && comment.issue_number === issueNumber && comment.pull_number === null,
+      )
+      .sort((left, right) => left.id - right.id);
+  });
 }
 
-function pullRequestComments(gh: GitHubStore, pr: GitHubPullRequest): GitHubComment[] {
-  return gh.comments
-    .findBy("repo_id", pr.repo_id)
-    .filter(
-      (comment) =>
-        comment.comment_type === "issue" &&
-        (comment.pull_number === pr.number || (comment.issue_number === pr.number && comment.pull_number === null)),
-    )
-    .sort((left, right) => left.id - right.id);
+function pullRequestComments(ctx: ExecutionContext, pr: GitHubPullRequest): GitHubComment[] {
+  return cachedLookup(ctx, `pullRequestComments:${pr.id}`, () => {
+    const scoped = ctx.gh.comments.findBy("repo_id", pr.repo_id);
+    chargeResolverWork(ctx, scoped.length);
+    return scoped
+      .filter(
+        (comment) =>
+          comment.comment_type === "issue" &&
+          (comment.pull_number === pr.number || (comment.issue_number === pr.number && comment.pull_number === null)),
+      )
+      .sort((left, right) => left.id - right.id);
+  });
 }
 
 function pullRequestCommitNodes(ctx: ExecutionContext, pr: GitHubPullRequest): Array<Record<string, unknown>> {
@@ -557,9 +682,13 @@ function pullRequestForCommit(ctx: ExecutionContext, commit: GitHubCommit): GitH
 /**
  * Resolves the issue a comment hangs off, so a comment lookup can tell an issue conversation from a pull request one.
  */
-function parentIssueOfComment(gh: GitHubStore, comment: GitHubComment) {
+function parentIssueOfComment(ctx: ExecutionContext, comment: GitHubComment) {
   if (comment.issue_number === null) return null;
-  return gh.issues.findBy("repo_id", comment.repo_id).find((issue) => issue.number === comment.issue_number) ?? null;
+  return cachedLookup(ctx, `parentIssueOfComment:${comment.id}`, () => {
+    const scoped = ctx.gh.issues.findBy("repo_id", comment.repo_id);
+    chargeResolverWork(ctx, scoped.length);
+    return scoped.find((issue) => issue.number === comment.issue_number) ?? null;
+  });
 }
 
 function nodeById(ctx: ExecutionContext, id: string) {
@@ -630,7 +759,7 @@ function resolveNodeById(ctx: ExecutionContext, type: string, numericId: number)
       // own permissions, so an IssueComment id may only resolve a comment whose parent is an issue or a pull request.
       const comment = gh.comments.get(numericId);
       if (!comment || comment.comment_type !== "issue") return null;
-      const parent = parentIssueOfComment(gh, comment);
+      const parent = parentIssueOfComment(ctx, comment);
       if (!parent) return null;
       // A pull request conversation needs `pull_requests`, not `issues`, even though it is stored as an issue comment.
       const permissions = comment.pull_number !== null || parent.is_pull_request ? ["pull_requests"] : ["issues"];
@@ -741,10 +870,14 @@ const types: Record<string, TypeDefinition> = {
         "RepositoryConnection!",
         (parent, args, ctx) => {
           const user = parent.entity as GitHubUser;
-          const repos = visibleRepos(
-            ctx,
-            ctx.gh.repos.findBy("owner_id", user.id).filter((repo) => repo.owner_type === "User"),
-          );
+          const repos = cachedLookup(ctx, `userRepositories:${user.id}`, () => {
+            const scoped = ctx.gh.repos.findBy("owner_id", user.id);
+            chargeResolverWork(ctx, scoped.length);
+            return visibleRepos(
+              ctx,
+              scoped.filter((repo) => repo.owner_type === "User"),
+            );
+          });
           return buildConnection(
             "RepositoryConnection",
             "RepositoryEdge",
@@ -758,15 +891,18 @@ const types: Record<string, TypeDefinition> = {
         "OrganizationConnection!",
         (parent, args, ctx) => {
           const user = parent.entity as GitHubUser;
-          const orgIds = new Set(
-            ctx.gh.teamMembers
-              .findBy("user_id", user.id)
-              .map((membership) => ctx.gh.teams.get(membership.team_id)?.org_id)
-              .filter((orgId): orgId is number => typeof orgId === "number"),
-          );
-          const orgs = [...orgIds]
-            .map((orgId) => ctx.gh.orgs.get(orgId))
-            .filter((org): org is NonNullable<typeof org> => Boolean(org));
+          const orgs = cachedLookup(ctx, `userOrganizations:${user.id}`, () => {
+            const memberships = ctx.gh.teamMembers.findBy("user_id", user.id);
+            chargeResolverWork(ctx, memberships.length);
+            const orgIds = new Set(
+              memberships
+                .map((membership) => ctx.gh.teams.get(membership.team_id)?.org_id)
+                .filter((orgId): orgId is number => typeof orgId === "number"),
+            );
+            return [...orgIds]
+              .map((orgId) => ctx.gh.orgs.get(orgId))
+              .filter((org): org is NonNullable<typeof org> => Boolean(org));
+          });
           return buildConnection(
             "OrganizationConnection",
             "OrganizationEdge",
@@ -810,10 +946,14 @@ const types: Record<string, TypeDefinition> = {
         "RepositoryConnection!",
         (parent, args, ctx) => {
           const org = parent.entity as { id: number };
-          const repos = visibleRepos(
-            ctx,
-            ctx.gh.repos.findBy("owner_id", org.id).filter((repo) => repo.owner_type === "Organization"),
-          );
+          const repos = cachedLookup(ctx, `orgRepositories:${org.id}`, () => {
+            const scoped = ctx.gh.repos.findBy("owner_id", org.id);
+            chargeResolverWork(ctx, scoped.length);
+            return visibleRepos(
+              ctx,
+              scoped.filter((repo) => repo.owner_type === "Organization"),
+            );
+          });
           return buildConnection(
             "RepositoryConnection",
             "RepositoryEdge",
@@ -841,7 +981,11 @@ const types: Record<string, TypeDefinition> = {
       isArchived: field("Boolean!", (parent) => (parent.entity as GitHubRepo).archived),
       isEmpty: field("Boolean!", (parent, _args, ctx) => {
         const repo = parent.entity as GitHubRepo;
-        return ctx.gh.branches.findBy("repo_id", repo.id).length === 0;
+        return cachedLookup(ctx, `repoIsEmpty:${repo.id}`, () => {
+          const branches = ctx.gh.branches.findBy("repo_id", repo.id);
+          chargeResolverWork(ctx, branches.length);
+          return branches.length === 0;
+        });
       }),
       stargazerCount: field("Int!", (parent) => (parent.entity as GitHubRepo).stargazers_count),
       forkCount: field("Int!", (parent) => (parent.entity as GitHubRepo).forks_count),
@@ -868,7 +1012,10 @@ const types: Record<string, TypeDefinition> = {
       defaultBranchRef: field("Ref", (parent, _args, ctx) => {
         const repo = parent.entity as GitHubRepo;
         if (!canReadContents(ctx, repo)) return null;
-        const ref = persistedBranchRef(ctx.gh, repo, repo.default_branch);
+        const ref = cachedLookup(ctx, `defaultBranchRef:${repo.id}`, () => {
+          chargeResolverWork(ctx, 1);
+          return persistedBranchRef(ctx.gh, repo, repo.default_branch);
+        });
         return ref ? refNode(ref, repo) : null;
       }),
       ref: field(
@@ -876,7 +1023,11 @@ const types: Record<string, TypeDefinition> = {
         (parent, args, ctx) => {
           const repo = parent.entity as GitHubRepo;
           if (!canReadContents(ctx, repo)) return null;
-          const ref = resolveRefForName(ctx.gh, repo, asString(args.qualifiedName, "qualifiedName"));
+          const qualifiedName = asString(args.qualifiedName, "qualifiedName");
+          const ref = cachedLookup(ctx, `repoRef:${repo.id}:${qualifiedName}`, () => {
+            chargeResolverWork(ctx, 1);
+            return resolveRefForName(ctx.gh, repo, qualifiedName);
+          });
           return ref ? refNode(ref, repo) : null;
         },
         { qualifiedName: { type: "String!" } },
@@ -886,7 +1037,11 @@ const types: Record<string, TypeDefinition> = {
         (parent, args, ctx) => {
           const repo = parent.entity as GitHubRepo;
           if (!canReadContents(ctx, repo)) return null;
-          return resolveObjectExpression(ctx.gh, repo, asString(args.expression, "expression"));
+          const expression = asString(args.expression, "expression");
+          return cachedLookup(ctx, `repoObject:${repo.id}:${expression}`, () => {
+            chargeResolverWork(ctx, 1);
+            return resolveObjectExpression(ctx.gh, repo, expression);
+          });
         },
         { expression: { type: "String!" } },
       ),
@@ -897,9 +1052,11 @@ const types: Record<string, TypeDefinition> = {
           const number = asNumber(args.number, "number");
           if (number === undefined) return null;
           if (!canReadRepoResource(ctx, repo, ["issues"])) return null;
-          const issue = ctx.gh.issues
-            .findBy("repo_id", repo.id)
-            .find((candidate) => candidate.number === number && !candidate.is_pull_request);
+          const issue = cachedLookup(ctx, `repoIssue:${repo.id}:${number}`, () => {
+            const scoped = ctx.gh.issues.findBy("repo_id", repo.id);
+            chargeResolverWork(ctx, scoped.length);
+            return scoped.find((candidate) => candidate.number === number && !candidate.is_pull_request);
+          });
           return issue ? issueNode(issue, repo) : null;
         },
         { number: { type: "Int!" } },
@@ -933,7 +1090,11 @@ const types: Record<string, TypeDefinition> = {
           const number = asNumber(args.number, "number");
           if (number === undefined) return null;
           if (!canReadRepoResource(ctx, repo, ["pull_requests"])) return null;
-          const pr = ctx.gh.pullRequests.findBy("repo_id", repo.id).find((candidate) => candidate.number === number);
+          const pr = cachedLookup(ctx, `repoPullRequest:${repo.id}:${number}`, () => {
+            const scoped = ctx.gh.pullRequests.findBy("repo_id", repo.id);
+            chargeResolverWork(ctx, scoped.length);
+            return scoped.find((candidate) => candidate.number === number);
+          });
           return pr ? pullRequestNode(pr, repo) : null;
         },
         { number: { type: "Int!" } },
@@ -969,7 +1130,11 @@ const types: Record<string, TypeDefinition> = {
           if (!canReadRepoResource(ctx, repo, ["issues", "pull_requests"])) {
             return buildConnection("LabelConnection", "LabelEdge", [], connectionArgs(args));
           }
-          const labels = ctx.gh.labels.findBy("repo_id", repo.id).sort((left, right) => left.id - right.id);
+          const labels = cachedLookup(ctx, `repoLabels:${repo.id}`, () => {
+            const scoped = ctx.gh.labels.findBy("repo_id", repo.id);
+            chargeResolverWork(ctx, scoped.length);
+            return scoped.sort((left, right) => left.id - right.id);
+          });
           return buildConnection("LabelConnection", "LabelEdge", labels.map(labelNode), connectionArgs(args));
         },
         { ...paginationArgs, orderBy: { type: "LabelOrder" } },
@@ -981,11 +1146,12 @@ const types: Record<string, TypeDefinition> = {
           if (!canReadContents(ctx, repo)) {
             return buildConnection("ReleaseConnection", "ReleaseEdge", [], connectionArgs(args));
           }
-          const releases = sortedByDate(
-            ctx.gh.releases.findBy("repo_id", repo.id),
-            (release) => release.created_at,
-            orderDirection(args),
-          );
+          const direction = orderDirection(args);
+          const releases = cachedLookup(ctx, `repoReleases:${repo.id}:${direction}`, () => {
+            const scoped = ctx.gh.releases.findBy("repo_id", repo.id);
+            chargeResolverWork(ctx, scoped.length);
+            return sortedByDate(scoped, (release) => release.created_at, direction);
+          });
           return buildConnection("ReleaseConnection", "ReleaseEdge", releases.map(releaseNode), connectionArgs(args));
         },
         { ...paginationArgs, orderBy: { type: "ReleaseOrder" } },
@@ -1033,24 +1199,13 @@ const types: Record<string, TypeDefinition> = {
       messageBody: field("String", (parent) => bodyOf((parent.entity as GitHubCommit).message)),
       committedDate: field("DateTime!", (parent) => (parent.entity as GitHubCommit).committer_date),
       authoredDate: field("DateTime!", (parent) => (parent.entity as GitHubCommit).author_date),
-      author: field("GitActor", (parent, _args, ctx) => {
+      author: field("GitActor", (parent) => {
         const commit = parent.entity as GitHubCommit;
-        // Resolve the login the way the REST commit formatter does, so `author.user` is not always null.
-        return gitActor(
-          commit.author_name,
-          commit.author_email,
-          commit.author_date,
-          commitUserLogin(ctx.gh, commit.author_email),
-        );
+        return gitActor(commit.author_name, commit.author_email, commit.author_date);
       }),
-      committer: field("GitActor", (parent, _args, ctx) => {
+      committer: field("GitActor", (parent) => {
         const commit = parent.entity as GitHubCommit;
-        return gitActor(
-          commit.committer_name,
-          commit.committer_email,
-          commit.committer_date,
-          commitUserLogin(ctx.gh, commit.committer_email),
-        );
+        return gitActor(commit.committer_name, commit.committer_email, commit.committer_date);
       }),
       url: field("URI!", (parent, _args, ctx) => {
         const repo = readableCommitRepo(ctx, parent);
@@ -1061,7 +1216,10 @@ const types: Record<string, TypeDefinition> = {
         const commit = parent.entity as GitHubCommit;
         const repo = parent.repository as GitHubRepo;
         if (!canReadContents(ctx, repo)) return null;
-        const tree = findTree(ctx.gh, repo, commit.tree_sha);
+        const tree = cachedLookup(ctx, `commitTree:${repo.id}:${commit.tree_sha}`, () => {
+          chargeResolverWork(ctx, 1);
+          return findTree(ctx.gh, repo, commit.tree_sha);
+        });
         return tree ? treeNode(tree, repo) : null;
       }),
       parents: field(
@@ -1099,9 +1257,10 @@ const types: Record<string, TypeDefinition> = {
       email: field("String"),
       date: field("DateTime"),
       user: field("User", (parent, _args, ctx) => {
-        const login = parent.login as string | null;
-        if (!login) return null;
-        const user = ctx.gh.users.findOneBy("login", login);
+        // Resolve the identity only when the selection asks for it, so `author { name email }` never scans users.
+        const email = parent.email;
+        if (typeof email !== "string") return null;
+        const user = commitUserForEmail(ctx, email);
         return user ? userNode(user) : null;
       }),
     },
@@ -1233,7 +1392,7 @@ const types: Record<string, TypeDefinition> = {
         (parent, args, ctx) => {
           const issue = parent.entity as GitHubIssue;
           const repo = parent.repository as GitHubRepo;
-          const nodes = issueComments(ctx.gh, repo, issue.number).map(commentNode);
+          const nodes = issueComments(ctx, repo, issue.number).map(commentNode);
           return buildConnection("IssueCommentConnection", "IssueCommentEdge", nodes, connectionArgs(args));
         },
         paginationArgs,
@@ -1268,7 +1427,7 @@ const types: Record<string, TypeDefinition> = {
         return mergeable ? "MERGEABLE" : "CONFLICTING";
       }),
       reviewDecision: field("PullRequestReviewDecision", (parent, _args, ctx) =>
-        reviewDecisionOf(ctx.gh, parent.entity as GitHubPullRequest),
+        reviewDecisionOf(ctx, parent.entity as GitHubPullRequest),
       ),
       headRefName: field("String!", (parent) => (parent.entity as GitHubPullRequest).head_ref),
       baseRefName: field("String!", (parent) => (parent.entity as GitHubPullRequest).base_ref),
@@ -1294,7 +1453,7 @@ const types: Record<string, TypeDefinition> = {
       mergeCommit: field("Commit", (parent, _args, ctx) => {
         const pr = parent.entity as GitHubPullRequest;
         if (!pr.merge_commit_sha) return null;
-        const commit = findCommitBySha(ctx.gh, pr.repo_id, pr.merge_commit_sha);
+        const commit = commitBySha(ctx, pr.repo_id, pr.merge_commit_sha);
         return commit ? commitNode(commit, parent.repository as GitHubRepo) : null;
       }),
       repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
@@ -1344,7 +1503,7 @@ const types: Record<string, TypeDefinition> = {
         "IssueCommentConnection!",
         (parent, args, ctx) => {
           const pr = parent.entity as GitHubPullRequest;
-          const nodes = pullRequestComments(ctx.gh, pr).map(commentNode);
+          const nodes = pullRequestComments(ctx, pr).map(commentNode);
           return buildConnection("IssueCommentConnection", "IssueCommentEdge", nodes, connectionArgs(args));
         },
         paginationArgs,
