@@ -13,6 +13,8 @@ import type { AuthUser, TokenMap } from "@emulators/core";
 import { getGitHubStore, githubPlugin, seedFromConfig } from "../index.js";
 import { githubSchema } from "../graphql/schema.js";
 import type { ObjectTypeDefinition } from "../graphql/executor.js";
+import { MAX_RESPONSE_BYTES, RESPONSE_ENVELOPE_BYTES } from "../graphql/executor.js";
+import { MAX_CLIENT_MUTATION_ID_BYTES } from "../graphql/mutations.js";
 
 const base = "http://localhost:4000";
 
@@ -120,6 +122,12 @@ async function createPullRequest(app: Hono) {
     body: JSON.stringify({ title: "Feature work", head: "feature", base: "main", body: "Implements the feature" }),
   });
   return (await res.json()) as { number: number };
+}
+
+/** Aliased selections that echo one scalar field enough times to pass the response size budget. */
+function aliasSelections(fieldName: string, valueBytes: number): string {
+  const count = Math.ceil(MAX_RESPONSE_BYTES / valueBytes) + 1;
+  return Array.from({ length: count }, (_, index) => `alias${index}: ${fieldName}`).join(" ");
 }
 
 function expectNoErrors(response: GraphQLResponse) {
@@ -1170,6 +1178,20 @@ describe("POST /graphql hardening", () => {
     );
   }
 
+  async function helloWorldRepositoryId(): Promise<string> {
+    const response = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            id
+          }
+        }
+      `,
+    );
+    return (response.body.data as Record<string, any>).repository.id as string;
+  }
+
   it("rejects direct and indirect fragment cycles before execution", async () => {
     const indirect = await graphql(
       app,
@@ -1343,6 +1365,379 @@ describe("POST /graphql hardening", () => {
 
     expect(response.body.data).toBeNull();
     expect(response.body.errors?.[0]?.type).toBe("MAX_NODE_LIMIT_EXCEEDED");
+  });
+
+  it("rejects a clientMutationId longer than the input limit", async () => {
+    const repositoryId = await helloWorldRepositoryId();
+    const atLimit = "m".repeat(MAX_CLIENT_MUTATION_ID_BYTES);
+
+    const accepted = await graphql(
+      app,
+      `
+        mutation Create($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            clientMutationId
+          }
+        }
+      `,
+      { input: { repositoryId, title: "Bounded id", clientMutationId: atLimit } },
+    );
+    expectNoErrors(accepted);
+    expect((accepted.body.data as Record<string, any>).createIssue.clientMutationId).toBe(atLimit);
+
+    const rejected = await graphql(
+      app,
+      `
+        mutation Create($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            clientMutationId
+          }
+        }
+      `,
+      { input: { repositoryId, title: "Oversized id", clientMutationId: `${atLimit}m` } },
+    );
+    expect(rejected.status).toBe(200);
+    expect(rejected.body.data).toBeNull();
+    expect(rejected.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(rejected.body.errors?.[0]?.message).toBe(
+      `The clientMutationId exceeds the maximum allowed length of ${MAX_CLIENT_MUTATION_ID_BYTES} bytes.`,
+    );
+  });
+
+  it("stops aliased scalar fields once the response size budget is exceeded", async () => {
+    const body = "x".repeat(64 * 1024);
+    const issue = await createIssueRest(app, "Large body", { body });
+    const selections = aliasSelections("body", body.length);
+
+    const response = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { issue(number: ${issue.number}) { ${selections} } } }`,
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.type).toBe("MAX_RESPONSE_SIZE_EXCEEDED");
+    expect(response.body.errors?.[0]?.message).toBe(
+      `Response size exceeds the maximum allowed budget of ${MAX_RESPONSE_BYTES} bytes.`,
+    );
+  });
+
+  it("applies the response size budget to mutation payloads", async () => {
+    const body = "y".repeat(64 * 1024);
+    const issue = await createIssueRest(app, "Large mutation body", { body });
+    const issueQuery = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { issue(number: ${issue.number}) { id } } }`,
+    );
+    const issueId = (issueQuery.body.data as Record<string, any>).repository.issue.id as string;
+    const selections = aliasSelections("body", body.length);
+
+    const response = await graphql(
+      app,
+      `
+        mutation Close($input: CloseIssueInput!) {
+          closeIssue(input: $input) {
+            issue {
+              ${selections}
+            }
+          }
+        }
+      `,
+      { input: { issueId } },
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.type).toBe("MAX_RESPONSE_SIZE_EXCEEDED");
+  });
+
+  it("rejects a non-string clientMutationId and measures the limit in bytes", async () => {
+    const repositoryId = await helloWorldRepositoryId();
+
+    const nonString = await graphql(
+      app,
+      `
+        mutation Create($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            clientMutationId
+          }
+        }
+      `,
+      { input: { repositoryId, title: "Number id", clientMutationId: 7 } },
+    );
+    expect(nonString.status).toBe(200);
+    expect(nonString.body.data).toBeNull();
+    expect(nonString.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(nonString.body.errors?.[0]?.message).toBe("The clientMutationId must be a string.");
+
+    const counts = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            issues {
+              totalCount
+            }
+          }
+        }
+      `,
+    );
+    expect((counts.body.data as Record<string, any>).repository.issues.totalCount).toBe(0);
+
+    const multibyte = "\u00e9".repeat(MAX_CLIENT_MUTATION_ID_BYTES / 2);
+    expect(Buffer.byteLength(multibyte, "utf8")).toBe(MAX_CLIENT_MUTATION_ID_BYTES);
+
+    const accepted = await graphql(
+      app,
+      `
+        mutation Create($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            clientMutationId
+          }
+        }
+      `,
+      { input: { repositoryId, title: "Multibyte id", clientMutationId: multibyte } },
+    );
+    expectNoErrors(accepted);
+    expect((accepted.body.data as Record<string, any>).createIssue.clientMutationId).toBe(multibyte);
+
+    const rejected = await graphql(
+      app,
+      `
+        mutation Create($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            clientMutationId
+          }
+        }
+      `,
+      { input: { repositoryId, title: "Multibyte id over limit", clientMutationId: `${multibyte}\u00e9` } },
+    );
+    expect(rejected.body.data).toBeNull();
+    expect(rejected.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(rejected.body.errors?.[0]?.message).toBe(
+      `The clientMutationId exceeds the maximum allowed length of ${MAX_CLIENT_MUTATION_ID_BYTES} bytes.`,
+    );
+
+    const enumLiteral = await graphql(
+      app,
+      `mutation { createIssue(input: { repositoryId: "${repositoryId}", title: "Enum id", clientMutationId: FOO }) { clientMutationId } }`,
+    );
+    expect(enumLiteral.body.data).toBeNull();
+    expect(enumLiteral.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(enumLiteral.body.errors?.[0]?.message).toBe("The clientMutationId must be a string.");
+  });
+
+  it("rejects an enum clientMutationId inside an input variable default", async () => {
+    const repositoryId = await helloWorldRepositoryId();
+    const response = await graphql(
+      app,
+      `
+        mutation Create($input: CreateIssueInput = { repositoryId: "${repositoryId}", title: "Default input", clientMutationId: FOO }) {
+          createIssue(input: $input) {
+            clientMutationId
+          }
+        }
+      `,
+    );
+    expect(response.status).toBe(200);
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(response.body.errors?.[0]?.message).toBe("The clientMutationId must be a string.");
+
+    const counts = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            issues {
+              totalCount
+            }
+          }
+        }
+      `,
+    );
+    expect((counts.body.data as Record<string, any>).repository.issues.totalCount).toBe(0);
+  });
+
+  it("rejects an enum clientMutationId from a string variable default", async () => {
+    const repositoryId = await helloWorldRepositoryId();
+    const rejected = await graphql(
+      app,
+      `
+        mutation Create($id: String = FOO) {
+          createIssue(input: { repositoryId: "${repositoryId}", title: "Enum default", clientMutationId: $id }) {
+            clientMutationId
+          }
+        }
+      `,
+    );
+    expect(rejected.status).toBe(200);
+    expect(rejected.body.data).toBeNull();
+    expect(rejected.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(rejected.body.errors?.[0]?.message).toBe("The clientMutationId must be a string.");
+
+    const counts = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            issues {
+              totalCount
+            }
+          }
+        }
+      `,
+    );
+    expect((counts.body.data as Record<string, any>).repository.issues.totalCount).toBe(0);
+
+    const accepted = await graphql(
+      app,
+      `
+        mutation Create($id: String = "quoted") {
+          createIssue(input: { repositoryId: "${repositoryId}", title: "Quoted default", clientMutationId: $id }) {
+            clientMutationId
+          }
+        }
+      `,
+    );
+    expectNoErrors(accepted);
+    expect((accepted.body.data as Record<string, any>).createIssue.clientMutationId).toBe("quoted");
+  });
+
+  it("bounds, deduplicates, and truncates validation diagnostics", async () => {
+    const selections = Array.from({ length: 200 }, (_, index) => `alias${index}: missing${index}`).join(" ");
+    const many = await graphql(app, `{ viewer { ${selections} } }`);
+    expect(many.status).toBe(200);
+    expect(many.body.data).toBeNull();
+    expect(many.body.errors).toHaveLength(50);
+
+    const repeated = await graphql(
+      app,
+      `
+        {
+          viewer {
+            a: nope
+            b: nope
+            c: nope
+          }
+        }
+      `,
+    );
+    expect(repeated.body.errors).toHaveLength(1);
+
+    const longName = "n".repeat(4096);
+    const long = await graphql(app, `{ viewer { ${longName} } }`);
+    const message = long.body.errors?.[0]?.message ?? "";
+    expect(message).toContain(`"${"n".repeat(128)}..."`);
+    expect(message.length).toBeLessThan(200);
+
+    const fragments = Array.from({ length: 60 }, (_, index) => `fragment C${index} on User { ...C${index} }`).join(
+      "\n",
+    );
+    const cycles = await graphql(
+      app,
+      `
+        {
+          viewer {
+            login
+          }
+        }
+        ${fragments}
+      `,
+    );
+    expect(cycles.body.data).toBeNull();
+    expect(cycles.body.errors).toHaveLength(50);
+    expect(cycles.body.errors?.[0]?.message).toBe(`Cannot spread fragment "C0" within itself.`);
+
+    const variables = Array.from({ length: 60 }, (_, index) => `$v${index}`).join(", ");
+    const undeclared = await graphql(app, `{ nodes(ids: [${variables}]) { __typename } }`);
+    expect(undeclared.body.data).toBeNull();
+    expect(undeclared.body.errors).toHaveLength(50);
+    expect(undeclared.body.errors?.[0]?.message).toBe(`Variable "$v0" is not defined.`);
+
+    const longVariable = "v".repeat(4096);
+    const truncatedVariable = await graphql(app, `{ nodes(ids: [$${longVariable}]) { __typename } }`);
+    const variableMessage = truncatedVariable.body.errors?.[0]?.message ?? "";
+    expect(variableMessage).toContain(`"$${"v".repeat(128)}..."`);
+    expect(variableMessage.length).toBeLessThan(200);
+  });
+
+  it("charges the exact JSON envelope size", () => {
+    expect(JSON.stringify({ data: 0 }).length - 1).toBe(RESPONSE_ENVELOPE_BYTES);
+  });
+
+  it("rejects a single scalar larger than the response budget without growing the response", async () => {
+    const body = "z".repeat(MAX_RESPONSE_BYTES + 4096);
+    const issue = await createIssueRest(app, "Oversized body", { body });
+
+    const response = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { issue(number: ${issue.number}) { body } } }`,
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.type).toBe("MAX_RESPONSE_SIZE_EXCEEDED");
+    expect(JSON.stringify(response.body).length).toBeLessThan(1024);
+  });
+
+  it("resolves multi-alias selections through fragments in queries and mutations", async () => {
+    await createIssueRest(app, "Alias source", { body: "Alias body" });
+    const repositoryId = await helloWorldRepositoryId();
+
+    const query = await graphql(
+      app,
+      `
+        query Aliases {
+          repository(owner: "octocat", name: "hello-world") {
+            issue(number: 1) {
+              ...IssueBody
+              ... on Issue {
+                second: body
+              }
+            }
+          }
+        }
+        fragment IssueBody on Issue {
+          first: body
+          titleText: title
+        }
+      `,
+    );
+    expectNoErrors(query);
+    expect(query.body.data).toEqual({
+      repository: { issue: { first: "Alias body", titleText: "Alias source", second: "Alias body" } },
+    });
+
+    const mutation = await graphql(
+      app,
+      `
+        mutation AliasedCreate($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            echoed: clientMutationId
+            repeated: clientMutationId
+            issue {
+              heading: title
+              text: body
+            }
+          }
+        }
+      `,
+      {
+        input: {
+          repositoryId,
+          title: "Aliased mutation",
+          body: "Mutation body",
+          clientMutationId: "aliased",
+        },
+      },
+    );
+    expectNoErrors(mutation);
+    expect((mutation.body.data as Record<string, any>).createIssue).toEqual({
+      echoed: "aliased",
+      repeated: "aliased",
+      issue: { heading: "Aliased mutation", text: "Mutation body" },
+    });
   });
 
   it("applies installation permissions to private issues and contents", async () => {

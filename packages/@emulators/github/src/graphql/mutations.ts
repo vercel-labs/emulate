@@ -17,6 +17,7 @@ import {
 } from "../git-helpers.js";
 import { formatRepo, formatUser, generateNodeId, getNextIssueNumber, timestamp } from "../helpers.js";
 import { commentNode, commitNode, decodeNodeId, encodeCursor, issueNode, refNode, findRepo } from "./nodes.js";
+import { truncatedIdentifier } from "./parser.js";
 
 interface TreeEntry {
   mode: string;
@@ -40,7 +41,7 @@ function planTree(entries: Map<string, TreeEntry>): PendingTree {
     for (const part of parts.slice(0, -1)) {
       if (current.files.has(part)) {
         throw new GraphQLExecutionError(
-          `File "${path}" conflicts with an existing file at "${part}".`,
+          `File "${truncatedIdentifier(path)}" conflicts with an existing file at "${truncatedIdentifier(part)}".`,
           "UNPROCESSABLE",
         );
       }
@@ -53,7 +54,10 @@ function planTree(entries: Map<string, TreeEntry>): PendingTree {
     }
     const name = parts.at(-1)!;
     if (current.dirs.has(name)) {
-      throw new GraphQLExecutionError(`File "${path}" conflicts with an existing directory.`, "UNPROCESSABLE");
+      throw new GraphQLExecutionError(
+        `File "${truncatedIdentifier(path)}" conflicts with an existing directory.`,
+        "UNPROCESSABLE",
+      );
     }
     current.files.set(name, entry);
   }
@@ -105,6 +109,28 @@ function optionalString(source: Record<string, unknown>, key: string): string | 
   return typeof value === "string" ? value : null;
 }
 
+/** Maximum accepted length of a mutation's `clientMutationId`, in bytes. */
+export const MAX_CLIENT_MUTATION_ID_BYTES = 1024;
+
+/** Reads and bounds `clientMutationId`, which every mutation echoes back into the response. */
+function clientMutationIdOf(input: Record<string, unknown>, ctx: ExecutionContext): string | null {
+  if (ctx.invalidClientMutationIdEnum) {
+    throw new GraphQLExecutionError("The clientMutationId must be a string.", "INVALID_ARGUMENT");
+  }
+  const value = input["clientMutationId"];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new GraphQLExecutionError("The clientMutationId must be a string.", "INVALID_ARGUMENT");
+  }
+  if (Buffer.byteLength(value, "utf8") > MAX_CLIENT_MUTATION_ID_BYTES) {
+    throw new GraphQLExecutionError(
+      `The clientMutationId exceeds the maximum allowed length of ${MAX_CLIENT_MUTATION_ID_BYTES} bytes.`,
+      "INVALID_ARGUMENT",
+    );
+  }
+  return value;
+}
+
 function optionalObject(source: Record<string, unknown>, key: string): Record<string, unknown> | null {
   const value = source[key];
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -149,20 +175,20 @@ function safeRelativePath(raw: unknown): string {
   }
   if (raw.includes("\0") || raw.startsWith("/")) {
     throw new GraphQLExecutionError(
-      `Invalid file path "${raw}": paths must be relative and must not start with "/".`,
+      `Invalid file path "${truncatedIdentifier(raw)}": paths must be relative and must not start with "/".`,
       "UNPROCESSABLE",
     );
   }
   const segments = raw.split("/");
   if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
     throw new GraphQLExecutionError(
-      `Invalid file path "${raw}": paths must not contain "." or ".." segments.`,
+      `Invalid file path "${truncatedIdentifier(raw)}": paths must not contain "." or ".." segments.`,
       "UNPROCESSABLE",
     );
   }
   if (segments.some((segment) => segment.toLowerCase() === ".git")) {
     throw new GraphQLExecutionError(
-      `Invalid file path "${raw}": paths must not contain a ".git" segment.`,
+      `Invalid file path "${truncatedIdentifier(raw)}": paths must not contain a ".git" segment.`,
       "UNPROCESSABLE",
     );
   }
@@ -171,7 +197,10 @@ function safeRelativePath(raw: unknown): string {
 
 function decodeBase64Contents(contents: unknown, path: string): Buffer {
   if (typeof contents !== "string") {
-    throw new GraphQLExecutionError(`File contents for "${path}" must be a Base64 encoded string.`, "UNPROCESSABLE");
+    throw new GraphQLExecutionError(
+      `File contents for "${truncatedIdentifier(path)}" must be a Base64 encoded string.`,
+      "UNPROCESSABLE",
+    );
   }
   const normalized = contents.replace(/\s/g, "");
   if (
@@ -180,11 +209,17 @@ function decodeBase64Contents(contents: unknown, path: string): Buffer {
     normalized.slice(0, -2).includes("=") ||
     (normalized.includes("=") && normalized.length % 4 !== 0)
   ) {
-    throw new GraphQLExecutionError(`File contents for "${path}" are not valid Base64 encoded data.`, "UNPROCESSABLE");
+    throw new GraphQLExecutionError(
+      `File contents for "${truncatedIdentifier(path)}" are not valid Base64 encoded data.`,
+      "UNPROCESSABLE",
+    );
   }
   const buffer = Buffer.from(normalized, "base64");
   if (buffer.toString("base64").replace(/=+$/, "") !== normalized.replace(/=+$/, "")) {
-    throw new GraphQLExecutionError(`File contents for "${path}" are not valid Base64 encoded data.`, "UNPROCESSABLE");
+    throw new GraphQLExecutionError(
+      `File contents for "${truncatedIdentifier(path)}" are not valid Base64 encoded data.`,
+      "UNPROCESSABLE",
+    );
   }
   return buffer;
 }
@@ -192,6 +227,7 @@ function decodeBase64Contents(contents: unknown, path: string): Buffer {
 async function createCommitOnBranch(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
   const input = requireInput(args, "input");
   const actor = requireActor(ctx);
+  const mutationId = clientMutationIdOf(input, ctx);
 
   const branchInput = optionalObject(input, "branch");
   if (!branchInput) {
@@ -204,9 +240,9 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
   // Access denied has to look exactly like a repository that does not exist, so the message is built only from the
   // caller's input and never from the stored repository, whose full name may be private.
   const notFoundMessage = nameWithOwner
-    ? `Could not resolve to a Repository with the name "${nameWithOwner}".`
+    ? `Could not resolve to a Repository with the name "${truncatedIdentifier(nameWithOwner)}".`
     : repositoryId
-      ? `Could not resolve to a Repository with the global id '${repositoryId}'.`
+      ? `Could not resolve to a Repository with the global id '${truncatedIdentifier(repositoryId)}'.`
       : null;
 
   let repo: GitHubRepo | undefined;
@@ -243,7 +279,10 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
 
   const head = resolveBranchToCommit(ctx.gh, repo, branchName);
   if (!head) {
-    throw new GraphQLExecutionError(`Could not resolve to a Branch named "${branchName}".`, "NOT_FOUND");
+    throw new GraphQLExecutionError(
+      `Could not resolve to a Branch named "${truncatedIdentifier(branchName)}".`,
+      "NOT_FOUND",
+    );
   }
 
   const expectedHeadOid = requireString(input, "expectedHeadOid", "expectedHeadOid");
@@ -255,7 +294,7 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
   }
   if (expectedHeadOid.toLowerCase() !== head.sha.toLowerCase()) {
     throw new GraphQLExecutionError(
-      `Branch ${branchName} is at ${head.sha} but expected ${expectedHeadOid}.`,
+      `Branch ${truncatedIdentifier(branchName)} is at ${head.sha} but expected ${expectedHeadOid}.`,
       "STALE_DATA",
     );
   }
@@ -309,7 +348,7 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
     const path = safeRelativePath((deletion as Record<string, unknown>).path);
     if (seenPaths.has(path)) {
       throw new GraphQLExecutionError(
-        `File path "${path}" appears more than once in the file changes.`,
+        `File path "${truncatedIdentifier(path)}" appears more than once in the file changes.`,
         "UNPROCESSABLE",
       );
     }
@@ -327,7 +366,7 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
     const path = safeRelativePath(record.path);
     if (seenPaths.has(path)) {
       throw new GraphQLExecutionError(
-        `File path "${path}" appears more than once in the file changes.`,
+        `File path "${truncatedIdentifier(path)}" appears more than once in the file changes.`,
         "UNPROCESSABLE",
       );
     }
@@ -423,7 +462,7 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
 
   return {
     __typename: "CreateCommitOnBranchPayload",
-    clientMutationId: optionalString(input, "clientMutationId"),
+    clientMutationId: mutationId,
     commit: commitNode(saved, repo),
     ref: updatedRef ? refNode(updatedRef, repo) : null,
   };
@@ -431,20 +470,27 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
 
 function addComment(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
   const input = requireInput(args, "input");
+  const mutationId = clientMutationIdOf(input, ctx);
   const subjectId = requireString(input, "subjectId", "AddCommentInput.subjectId");
   const body = requireString(input, "body", "AddCommentInput.body");
 
   const decoded = decodeNodeId(subjectId);
   if (!decoded)
-    throw new GraphQLExecutionError(`Could not resolve to a node with the global id of "${subjectId}".`, "NOT_FOUND");
+    throw new GraphQLExecutionError(
+      `Could not resolve to a node with the global id of "${truncatedIdentifier(subjectId)}".`,
+      "NOT_FOUND",
+    );
 
   if (decoded.type === "Issue") {
     const issue = ctx.gh.issues.get(decoded.numericId);
     const repo = issue ? ctx.gh.repos.get(issue.repo_id) : null;
     if (!issue || !repo) {
-      throw new GraphQLExecutionError(`Could not resolve to a node with the global id of "${subjectId}".`, "NOT_FOUND");
+      throw new GraphQLExecutionError(
+        `Could not resolve to a node with the global id of "${truncatedIdentifier(subjectId)}".`,
+        "NOT_FOUND",
+      );
     }
-    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${subjectId}"`);
+    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(subjectId)}"`);
     const comment = ctx.gh.comments.insert({
       node_id: "",
       repo_id: repo.id,
@@ -466,7 +512,7 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     ctx.gh.issues.update(issue.id, { comments: issue.comments + 1 });
     return {
       __typename: "AddCommentPayload",
-      clientMutationId: optionalString(input, "clientMutationId"),
+      clientMutationId: mutationId,
       subjectId,
       commentEdge: {
         __typename: "IssueCommentEdge",
@@ -480,9 +526,12 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     const pr = ctx.gh.pullRequests.get(decoded.numericId);
     const repo = pr ? ctx.gh.repos.get(pr.repo_id) : null;
     if (!pr || !repo) {
-      throw new GraphQLExecutionError(`Could not resolve to a node with the global id of "${subjectId}".`, "NOT_FOUND");
+      throw new GraphQLExecutionError(
+        `Could not resolve to a node with the global id of "${truncatedIdentifier(subjectId)}".`,
+        "NOT_FOUND",
+      );
     }
-    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${subjectId}"`);
+    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(subjectId)}"`);
     const comment = ctx.gh.comments.insert({
       node_id: "",
       repo_id: repo.id,
@@ -506,7 +555,7 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     if (issueRow) ctx.gh.issues.update(issueRow.id, { comments: issueRow.comments + 1 });
     return {
       __typename: "AddCommentPayload",
-      clientMutationId: optionalString(input, "clientMutationId"),
+      clientMutationId: mutationId,
       subjectId,
       commentEdge: {
         __typename: "IssueCommentEdge",
@@ -528,12 +577,22 @@ function repositoryFromNodeId(ctx: ExecutionContext, id: string, description: st
 
 function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
   const input = requireInput(args, "input");
+  const mutationId = clientMutationIdOf(input, ctx);
   const repositoryId = requireString(input, "repositoryId", "CreateIssueInput.repositoryId");
   const title = requireString(input, "title", "CreateIssueInput.title");
   const body = optionalString(input, "body");
 
-  const repo = repositoryFromNodeId(ctx, repositoryId, `Repository with the global id '${repositoryId}'`);
-  const actor = assertCanWrite(ctx, repo, "issues", `Repository with the global id '${repositoryId}'`);
+  const repo = repositoryFromNodeId(
+    ctx,
+    repositoryId,
+    `Repository with the global id '${truncatedIdentifier(repositoryId)}'`,
+  );
+  const actor = assertCanWrite(
+    ctx,
+    repo,
+    "issues",
+    `Repository with the global id '${truncatedIdentifier(repositoryId)}'`,
+  );
 
   const issue = ctx.gh.issues.insert({
     node_id: "",
@@ -559,7 +618,7 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
 
   return {
     __typename: "CreateIssuePayload",
-    clientMutationId: optionalString(input, "clientMutationId"),
+    clientMutationId: mutationId,
     issue: issueNode(issue, repo),
   };
 }
@@ -567,14 +626,18 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
 function setIssueState(state: "open" | "closed") {
   return (_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) => {
     const input = requireInput(args, "input");
+    const mutationId = clientMutationIdOf(input, ctx);
     const issueId = requireString(input, "issueId", "issueId");
     const decoded = decodeNodeId(issueId);
     const issue = decoded?.type === "Issue" ? ctx.gh.issues.get(decoded.numericId) : null;
     const repo = issue ? ctx.gh.repos.get(issue.repo_id) : null;
     if (!issue || !repo) {
-      throw new GraphQLExecutionError(`Could not resolve to a node with the global id of "${issueId}".`, "NOT_FOUND");
+      throw new GraphQLExecutionError(
+        `Could not resolve to a node with the global id of "${truncatedIdentifier(issueId)}".`,
+        "NOT_FOUND",
+      );
     }
-    assertCanWrite(ctx, repo, "issues", `node with the global id of "${issueId}"`);
+    assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(issueId)}"`);
 
     const now = timestamp();
     const updated = ctx.gh.issues.update(issue.id, {
@@ -590,7 +653,7 @@ function setIssueState(state: "open" | "closed") {
 
     return {
       __typename: state === "closed" ? "CloseIssuePayload" : "ReopenIssuePayload",
-      clientMutationId: optionalString(input, "clientMutationId"),
+      clientMutationId: mutationId,
       issue: issueNode(updated, repo),
     };
   };

@@ -6,9 +6,10 @@ import type {
   Schema,
   TypeDefinition,
 } from "./executor.js";
-import { GraphQLExecutionError } from "./executor.js";
+import { GraphQLExecutionError, remainingResponseBytes, responseBudgetExceeded } from "./executor.js";
 import type { GitHubStore } from "../store.js";
 import type {
+  GitHubBlob,
   GitHubComment,
   GitHubCommit,
   GitHubCommit as CommitEntity,
@@ -778,7 +779,11 @@ const types: Record<string, TypeDefinition> = {
       text: field("String", (parent, _args, ctx) => {
         const repo = parent.repository as GitHubRepo;
         if (!canReadContents(ctx, repo)) return null;
-        return blobBytes(parent.entity).toString("utf8");
+        const blob = parent.entity as GitHubBlob;
+        // Check the stored size first, so a large blob is never decoded past the response budget.
+        const size = typeof blob.size === "number" ? blob.size : Buffer.byteLength(blob.content, "utf8");
+        if (size > remainingResponseBytes(ctx)) throw responseBudgetExceeded();
+        return blobBytes(blob).toString("utf8");
       }),
       url: field(
         "URI!",

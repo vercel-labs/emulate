@@ -8,8 +8,15 @@ import type {
   OperationDefinitionNode,
   SelectionNode,
   ValueNode,
+  VariableDefinitionNode,
 } from "./ast.js";
-import { describeFragmentCycle, findFragmentCycles, measureOperation } from "./parser.js";
+import {
+  describeFragmentCycle,
+  findFragmentCycles,
+  MAX_DOCUMENT_VALIDATION_ERRORS,
+  measureOperation,
+  truncatedIdentifier,
+} from "./parser.js";
 
 export interface ExecutionContext {
   gh: GitHubStore;
@@ -24,10 +31,24 @@ export interface ExecutionContext {
   cost: number;
   /** Objects resolved so far in this request, used to enforce {@link MAX_RESOLVED_NODES}. */
   resolvedNodes?: number;
+  /** Serialized response bytes emitted so far in this request, used to enforce {@link MAX_RESPONSE_BYTES}. */
+  responseBytes?: number;
+  /** Variable definitions of the operation being executed, used to inspect variable defaults. */
+  variableDefinitions?: VariableDefinitionNode[];
+  /** Variables exactly as the client sent them, before defaults were applied. */
+  rawVariables?: Record<string, unknown>;
+  /** True when the field currently resolving passed `clientMutationId` as an enum literal. */
+  invalidClientMutationIdEnum?: boolean;
 }
 
 /** Maximum number of objects a single GraphQL request may resolve. */
 export const MAX_RESOLVED_NODES = 5000;
+
+/** Maximum serialized size of a single GraphQL response, in bytes. */
+export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+/** Maximum total bytes of validation diagnostics collected for a single operation. */
+export const MAX_VALIDATION_ERROR_BYTES = 16 * 1024;
 
 export type Resolver = (parent: any, args: Record<string, unknown>, ctx: ExecutionContext) => unknown;
 
@@ -145,6 +166,57 @@ function coerceArguments(args: ArgumentNode[], variables: Record<string, unknown
   const result = emptyRecord();
   for (const arg of args) result[arg.name] = coerceValue(arg.value, variables);
   return result;
+}
+
+/** The default value node of a variable the client did not provide, or null when it was provided or has no default. */
+function unprovidedVariableDefault(
+  name: string,
+  variableDefinitions: VariableDefinitionNode[],
+  rawVariables: Record<string, unknown>,
+): ValueNode | null {
+  if (Object.hasOwn(rawVariables, name) && rawVariables[name] !== undefined) return null;
+  let definition: VariableDefinitionNode | undefined;
+  for (const candidate of variableDefinitions) {
+    if (candidate.name === name) definition = candidate;
+  }
+  return definition?.defaultValue ?? null;
+}
+
+/** The `clientMutationId` value node of an `input` object literal, or null for any other input shape. */
+function clientMutationIdNodeOf(input: ValueNode): ValueNode | null {
+  if (input.kind !== "object") return null;
+  let value: ValueNode | null = null;
+  for (const entry of input.fields) {
+    if (entry.name === "clientMutationId") value = entry.value;
+  }
+  return value;
+}
+
+/**
+ * True when a mutation's `input.clientMutationId` is written as an enum literal, either inline or through the default
+ * value of a variable the client did not send. The executor coerces enum literals to plain strings, so this is the only
+ * point where the distinction is still visible.
+ */
+function hasEnumClientMutationId(
+  fieldArguments: ArgumentNode[],
+  variableDefinitions: VariableDefinitionNode[],
+  rawVariables: Record<string, unknown>,
+): boolean {
+  let inputArgument: ArgumentNode | undefined;
+  for (const argument of fieldArguments) {
+    if (argument.name === "input") inputArgument = argument;
+  }
+  if (!inputArgument) return false;
+
+  const input = inputArgument.value;
+  const inputObject =
+    input.kind === "variable" ? unprovidedVariableDefault(input.name, variableDefinitions, rawVariables) : input;
+  const clientMutationId = inputObject ? clientMutationIdNodeOf(inputObject) : null;
+  if (!clientMutationId) return false;
+  if (clientMutationId.kind === "enum") return true;
+  if (clientMutationId.kind !== "variable") return false;
+  const fallback = unprovidedVariableDefault(clientMutationId.name, variableDefinitions, rawVariables);
+  return fallback?.kind === "enum";
 }
 
 /** Collects the names of every variable referenced by an operation, including through fragments. */
@@ -272,16 +344,43 @@ export interface ValidationError {
   message: string;
 }
 
+interface ErrorCollector {
+  errors: ValidationError[];
+  add(message: string): void;
+}
+
+/**
+ * Collects validation messages in one place, so a document that repeats the same mistake cannot multiply the error
+ * list: duplicates are dropped and collection stops at the count and byte caps.
+ */
+function createErrorCollector(): ErrorCollector {
+  const errors: ValidationError[] = [];
+  const seen = new Set<string>();
+  let bytes = 0;
+  return {
+    errors,
+    add(message: string): void {
+      if (errors.length >= MAX_DOCUMENT_VALIDATION_ERRORS || seen.has(message)) return;
+      const size = Buffer.byteLength(message, "utf8");
+      if (bytes + size > MAX_VALIDATION_ERROR_BYTES) return;
+      seen.add(message);
+      bytes += size;
+      errors.push({ message });
+    },
+  };
+}
+
 /** Validates an operation against the schema: known types, fields, arguments, and selection shapes. */
 export function validateOperation(
   schema: Schema,
   document: DocumentNode,
   operation: OperationDefinitionNode,
 ): ValidationError[] {
-  const errors: ValidationError[] = [];
+  const collector = createErrorCollector();
+  const errors = collector.errors;
 
   for (const cycle of findFragmentCycles(document)) {
-    errors.push({ message: describeFragmentCycle(cycle) });
+    collector.add(describeFragmentCycle(cycle));
   }
 
   const fieldsFor = (typeName: string): Record<string, FieldDefinition> | null => {
@@ -296,14 +395,16 @@ export function validateOperation(
     const provided = new Set(field.arguments.map((arg) => arg.name));
     for (const arg of field.arguments) {
       if (!definition.args || !Object.hasOwn(definition.args, arg.name)) {
-        errors.push({ message: `Unknown argument "${arg.name}" on field "${typeName}.${field.name}".` });
+        collector.add(
+          `Unknown argument "${truncatedIdentifier(arg.name)}" on field "${truncatedIdentifier(typeName)}.${truncatedIdentifier(field.name)}".`,
+        );
       }
     }
     for (const [name, argDefinition] of Object.entries(definition.args ?? {})) {
       if (!provided.has(name) && isNonNull(argDefinition.type) && argDefinition.defaultValue === undefined) {
-        errors.push({
-          message: `Field "${field.name}" argument "${name}" of type "${argDefinition.type}" is required, but it was not provided.`,
-        });
+        collector.add(
+          `Field "${truncatedIdentifier(field.name)}" argument "${truncatedIdentifier(name)}" of type "${argDefinition.type}" is required, but it was not provided.`,
+        );
       }
     }
   };
@@ -316,7 +417,7 @@ export function validateOperation(
         if (selection.typeCondition) {
           const conditionDefinition = typeDefinition(schema, selection.typeCondition);
           if (!conditionDefinition) {
-            errors.push({ message: `Unknown type "${selection.typeCondition}".` });
+            collector.add(`Unknown type "${truncatedIdentifier(selection.typeCondition)}".`);
             continue;
           }
           if (!typeConditionMatches(schema, selection.typeCondition, typeName)) {
@@ -334,13 +435,13 @@ export function validateOperation(
       if (selection.kind === "spread") {
         const fragment = document.fragments.get(selection.name);
         if (!fragment) {
-          errors.push({ message: `Unknown fragment "${selection.name}".` });
+          collector.add(`Unknown fragment "${truncatedIdentifier(selection.name)}".`);
           continue;
         }
         if (visitedFragments.has(selection.name)) continue;
         const conditionDefinition = typeDefinition(schema, fragment.typeCondition);
         if (!conditionDefinition) {
-          errors.push({ message: `Unknown type "${fragment.typeCondition}".` });
+          collector.add(`Unknown type "${truncatedIdentifier(fragment.typeCondition)}".`);
           continue;
         }
         visitedFragments.add(selection.name);
@@ -351,23 +452,25 @@ export function validateOperation(
 
       if (!fields) {
         if (selection.name !== "__typename") {
-          errors.push({ message: `Field "${selection.name}" doesn't exist on type "${typeName}".` });
+          collector.add(
+            `Field "${truncatedIdentifier(selection.name)}" doesn't exist on type "${truncatedIdentifier(typeName)}".`,
+          );
         }
         continue;
       }
 
       if (selection.name === "__typename") {
         if (selection.selectionSet) {
-          errors.push({
-            message: `Field "__typename" must not have a selection since type "String!" has no subfields.`,
-          });
+          collector.add(`Field "__typename" must not have a selection since type "String!" has no subfields.`);
         }
         continue;
       }
 
       const definition = Object.hasOwn(fields, selection.name) ? fields[selection.name] : undefined;
       if (!definition) {
-        errors.push({ message: `Field "${selection.name}" doesn't exist on type "${typeName}".` });
+        collector.add(
+          `Field "${truncatedIdentifier(selection.name)}" doesn't exist on type "${truncatedIdentifier(typeName)}".`,
+        );
         continue;
       }
 
@@ -376,15 +479,15 @@ export function validateOperation(
       const fieldType = namedTypeOf(definition.type);
       const isLeaf = SCALAR_TYPES.has(fieldType) || !Object.hasOwn(schema.types, fieldType);
       if (isLeaf && selection.selectionSet) {
-        errors.push({
-          message: `Field "${selection.name}" must not have a selection since type "${fieldType}" has no subfields.`,
-        });
+        collector.add(
+          `Field "${truncatedIdentifier(selection.name)}" must not have a selection since type "${fieldType}" has no subfields.`,
+        );
         continue;
       }
       if (!isLeaf && !selection.selectionSet) {
-        errors.push({
-          message: `Field "${selection.name}" of type "${fieldType}" must have a selection of subfields. Did you mean "${selection.name} { ... }"?`,
-        });
+        collector.add(
+          `Field "${truncatedIdentifier(selection.name)}" of type "${fieldType}" must have a selection of subfields. Did you mean "${truncatedIdentifier(selection.name)} { ... }"?`,
+        );
         continue;
       }
       if (selection.selectionSet) walkSelections(fieldType, selection.selectionSet, visitedFragments);
@@ -411,6 +514,83 @@ function accountResolvedNode(ctx: ExecutionContext, path: Array<string | number>
   }
 }
 
+/** Bytes reserved for the JSON envelope that wraps every response: `{"data":` and the closing `}`. */
+export const RESPONSE_ENVELOPE_BYTES = 9;
+
+/** Bytes still available in this request's response budget. */
+export function remainingResponseBytes(ctx: ExecutionContext): number {
+  return Math.max(0, MAX_RESPONSE_BYTES - (ctx.responseBytes ?? 0));
+}
+
+/** The error raised once a request would emit more response bytes than the budget allows. */
+export function responseBudgetExceeded(path?: Array<string | number>): GraphQLExecutionError {
+  return new GraphQLExecutionError(
+    `Response size exceeds the maximum allowed budget of ${MAX_RESPONSE_BYTES} bytes.`,
+    "MAX_RESPONSE_SIZE_EXCEEDED",
+    path,
+  );
+}
+
+/** Charges serialized output against the response budget, aborting once the limit is reached. */
+function chargeResponseBytes(ctx: ExecutionContext, bytes: number, path: Array<string | number>): void {
+  ctx.responseBytes = (ctx.responseBytes ?? 0) + bytes;
+  if (ctx.responseBytes > MAX_RESPONSE_BYTES) throw responseBudgetExceeded(path);
+}
+
+/**
+ * JSON-escaped byte length of a string literal, including its quotes. The scan stops as soon as the length passes
+ * `limit`, and it never allocates the escaped string, so an oversized value costs only the bytes it would emit.
+ */
+function jsonStringByteLength(value: string, limit: number): number {
+  let bytes = 2;
+  for (let index = 0; index < value.length; index += 1) {
+    if (bytes > limit) return limit + 1;
+    const code = value.charCodeAt(index);
+    if (code === 0x22 || code === 0x5c) {
+      bytes += 2;
+    } else if (code < 0x20) {
+      bytes += code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d ? 2 : 6;
+    } else if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 6;
+      }
+    } else {
+      // A BMP character above 0x7ff takes three bytes; a lone low surrogate is escaped as six.
+      bytes += code >= 0xdc00 && code <= 0xdfff ? 6 : 3;
+    }
+  }
+  return bytes > limit ? limit + 1 : bytes;
+}
+
+/** Byte length of a non-string resolved value once it is serialized into the JSON response. */
+function serializedByteLength(value: unknown): number {
+  if (value === null || value === undefined) return 4;
+  if (typeof value === "number" || typeof value === "boolean") return `${value}`.length;
+  if (typeof value === "bigint") return value.toString().length;
+  const text = JSON.stringify(value);
+  return text === undefined ? 0 : Buffer.byteLength(text, "utf8");
+}
+
+/** Charges one resolved leaf value, sizing strings without building their escaped form. */
+function chargeResponseValue(ctx: ExecutionContext, value: unknown, path: Array<string | number>): void {
+  if (typeof value !== "string") {
+    chargeResponseBytes(ctx, serializedByteLength(value), path);
+    return;
+  }
+  const remaining = remainingResponseBytes(ctx);
+  // Both bounds hold for any string, so an oversized value is rejected before it is scanned or escaped.
+  if (value.length + 2 > remaining) throw responseBudgetExceeded(path);
+  chargeResponseBytes(ctx, jsonStringByteLength(value, remaining), path);
+}
+
 async function completeValue(
   schema: Schema,
   value: unknown,
@@ -419,17 +599,25 @@ async function completeValue(
   document: DocumentNode,
   path: Array<string | number>,
 ): Promise<unknown> {
-  if (value === null || value === undefined) return null;
+  if (value === null || value === undefined) {
+    chargeResponseBytes(ctx, 4, path);
+    return null;
+  }
 
   if (Array.isArray(value)) {
+    chargeResponseBytes(ctx, 2, path);
     const results: unknown[] = [];
     for (let index = 0; index < value.length; index += 1) {
+      if (index > 0) chargeResponseBytes(ctx, 1, [...path, index]);
       results.push(await completeValue(schema, value[index], selectionSet, ctx, document, [...path, index]));
     }
     return results;
   }
 
-  if (!selectionSet) return value;
+  if (!selectionSet) {
+    chargeResponseValue(ctx, value, path);
+    return value;
+  }
 
   if (typeof value !== "object") {
     throw new GraphQLExecutionError(`Expected an object for "${path.join(".")}"`, "INTERNAL", path);
@@ -453,6 +641,7 @@ async function executeSelectionSet(
   path: Array<string | number>,
 ): Promise<Record<string, unknown>> {
   accountResolvedNode(ctx, path);
+  chargeResponseBytes(ctx, 2, path);
   const fields = collectFields(schema, typeName, selections, document, ctx);
   const result = emptyRecord();
 
@@ -466,11 +655,14 @@ async function executeSelectionSet(
             return definition && definition.kind === "object" ? definition.fields : null;
           })();
 
-  for (const { node, responseKey } of fields) {
+  for (const [index, { node, responseKey }] of fields.entries()) {
     const fieldPath = [...path, responseKey];
+    // Every response key, including each alias, takes its quoted name, its colon, and any separating comma.
+    chargeResponseBytes(ctx, Buffer.byteLength(responseKey, "utf8") + 3 + (index > 0 ? 1 : 0), fieldPath);
 
     if (node.name === "__typename") {
       result[responseKey] = typeName;
+      chargeResponseValue(ctx, typeName, fieldPath);
       continue;
     }
 
@@ -497,12 +689,22 @@ async function executeSelectionSet(
       }
     }
 
+    ctx.invalidClientMutationIdEnum = hasEnumClientMutationId(
+      node.arguments,
+      ctx.variableDefinitions ?? [],
+      ctx.rawVariables ?? {},
+    );
+
     let value: unknown;
-    if (definition.resolve) {
-      value = await definition.resolve(parent, args, ctx);
-    } else {
-      const property = definition.property ?? node.name;
-      value = parent === null || parent === undefined ? undefined : (parent as Record<string, unknown>)[property];
+    try {
+      if (definition.resolve) {
+        value = await definition.resolve(parent, args, ctx);
+      } else {
+        const property = definition.property ?? node.name;
+        value = parent === null || parent === undefined ? undefined : (parent as Record<string, unknown>)[property];
+      }
+    } finally {
+      ctx.invalidClientMutationIdEnum = undefined;
     }
 
     try {
@@ -522,7 +724,7 @@ function resolveVariables(
   provided: Record<string, unknown>,
 ): { variables: Record<string, unknown>; errors: ValidationError[] } {
   const variables = emptyRecord();
-  const errors: ValidationError[] = [];
+  const collector = createErrorCollector();
   const declared = new Set(operation.variableDefinitions.map((definition) => definition.name));
 
   for (const definition of operation.variableDefinitions) {
@@ -531,9 +733,9 @@ function resolveVariables(
       if (definition.defaultValue) {
         variables[definition.name] = coerceValue(definition.defaultValue, emptyRecord());
       } else if (isNonNull(definition.type)) {
-        errors.push({
-          message: `Variable "$${definition.name}" of required type "${definition.type}" was not provided.`,
-        });
+        collector.add(
+          `Variable "$${truncatedIdentifier(definition.name)}" of required type "${truncatedIdentifier(definition.type)}" was not provided.`,
+        );
       }
       continue;
     }
@@ -542,16 +744,17 @@ function resolveVariables(
 
   for (const name of collectVariableNames(document, operation)) {
     if (declared.has(name)) continue;
-    errors.push({ message: `Variable "$${name}" is not defined.` });
+    collector.add(`Variable "$${truncatedIdentifier(name)}" is not defined.`);
   }
 
-  return { variables, errors };
+  return { variables, errors: collector.errors };
 }
 
 export function selectOperation(document: DocumentNode, operationName: string | undefined): OperationDefinitionNode {
   if (operationName) {
     const match = document.operations.find((operation) => operation.name === operationName);
-    if (!match) throw new GraphQLExecutionError(`Unknown operation named "${operationName}".`, "UNKNOWN");
+    if (!match)
+      throw new GraphQLExecutionError(`Unknown operation named "${truncatedIdentifier(operationName)}".`, "UNKNOWN");
     return match;
   }
   if (document.operations.length > 1) {
@@ -578,17 +781,22 @@ export async function execute({ schema, document, ctx, operationName }: ExecuteO
     return { data: null, errors: [toErrorPayload(error)] };
   }
 
-  const { variables, errors: variableErrors } = resolveVariables(document, operation, ctx.variables);
+  const rawVariables = ctx.variables;
+  const { variables, errors: variableErrors } = resolveVariables(document, operation, rawVariables);
   if (variableErrors.length > 0) return { data: null, errors: variableErrors };
 
   ctx.variables = variables;
+  ctx.rawVariables = rawVariables;
+  ctx.variableDefinitions = operation.variableDefinitions;
   ctx.cost = measureOperation(document, operation).fieldCount;
   ctx.resolvedNodes = 0;
+  ctx.responseBytes = 0;
 
   const validationErrors = validateOperation(schema, document, operation);
   if (validationErrors.length > 0) return { data: null, errors: validationErrors };
 
   try {
+    chargeResponseBytes(ctx, RESPONSE_ENVELOPE_BYTES, []);
     const data = await executeSelectionSet(
       schema,
       {},

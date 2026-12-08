@@ -516,7 +516,15 @@ class Parser {
 function describeToken(token: Token): string {
   if (token.kind === "eof") return "end of input";
   if (token.kind === "string") return "a string";
-  return `"${token.value}"`;
+  return `"${truncatedIdentifier(token.value)}"`;
+}
+
+/** Maximum number of characters of a caller-supplied identifier echoed back in an error message. */
+export const MAX_ERROR_IDENTIFIER_LENGTH = 128;
+
+/** Truncates a caller-supplied identifier so a single diagnostic cannot echo an unbounded value. */
+export function truncatedIdentifier(value: string): string {
+  return value.length > MAX_ERROR_IDENTIFIER_LENGTH ? `${value.slice(0, MAX_ERROR_IDENTIFIER_LENGTH)}...` : value;
 }
 
 export function parseDocument(source: string): DocumentNode {
@@ -544,8 +552,17 @@ function fragmentNamesSpreadBy(selections: SelectionNode[]): string[] {
   return names;
 }
 
-/** Finds every fragment spread cycle, including cycles that only close through nested fields. */
-export function findFragmentCycles(document: DocumentNode): FragmentCycle[] {
+/** Maximum number of fragment names shown for one cycle before the rest are summarized. */
+const MAX_CYCLE_PATH_NAMES = 8;
+
+/**
+ * Finds fragment spread cycles, stopping after `maxCycles` so a document with many cycles cannot multiply the
+ * diagnostics it produces.
+ */
+export function findFragmentCycles(
+  document: DocumentNode,
+  maxCycles = MAX_DOCUMENT_VALIDATION_ERRORS,
+): FragmentCycle[] {
   const cycles: FragmentCycle[] = [];
   const signatures = new Set<string>();
   const stack: string[] = [];
@@ -553,6 +570,7 @@ export function findFragmentCycles(document: DocumentNode): FragmentCycle[] {
   const visited = new Set<string>();
 
   const visit = (name: string) => {
+    if (cycles.length >= maxCycles) return;
     if (onStack.has(name)) {
       const path = [...stack.slice(stack.indexOf(name)), name];
       const signature = [...new Set(path)].sort().join("->");
@@ -573,7 +591,10 @@ export function findFragmentCycles(document: DocumentNode): FragmentCycle[] {
     visited.add(name);
   };
 
-  for (const name of document.fragments.keys()) visit(name);
+  for (const name of document.fragments.keys()) {
+    if (cycles.length >= maxCycles) break;
+    visit(name);
+  }
   return cycles;
 }
 
@@ -581,8 +602,10 @@ export function findFragmentCycles(document: DocumentNode): FragmentCycle[] {
 export function describeFragmentCycle(cycle: FragmentCycle): string {
   const [first, ...rest] = cycle.path;
   const via = rest.slice(0, -1);
-  if (via.length === 0) return `Cannot spread fragment "${first}" within itself.`;
-  return `Cannot spread fragment "${first}" within itself via ${via.map((name) => `"${name}"`).join(", ")}.`;
+  if (via.length === 0) return `Cannot spread fragment "${truncatedIdentifier(first!)}" within itself.`;
+  const shown = via.slice(0, MAX_CYCLE_PATH_NAMES).map((name) => `"${truncatedIdentifier(name)}"`);
+  if (via.length > MAX_CYCLE_PATH_NAMES) shown.push(`and ${via.length - MAX_CYCLE_PATH_NAMES} more`);
+  return `Cannot spread fragment "${truncatedIdentifier(first!)}" within itself via ${shown.join(", ")}.`;
 }
 
 /**
@@ -667,7 +690,7 @@ export function validateFragmentSpreads(
     if (errors.length >= limit) return false;
     if (reported.has(name)) return true;
     reported.add(name);
-    errors.push({ message: `Unknown fragment "${name}".` });
+    errors.push({ message: `Unknown fragment "${truncatedIdentifier(name)}".` });
     return true;
   };
 
