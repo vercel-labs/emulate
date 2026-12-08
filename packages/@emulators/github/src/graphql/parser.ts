@@ -545,9 +545,16 @@ export interface FragmentCycle {
 
 function fragmentNamesSpreadBy(selections: SelectionNode[]): string[] {
   const names: string[] = [];
-  for (const selection of selections) {
+  const stack: Array<{ nodes: SelectionNode[]; index: number }> = [{ nodes: selections, index: 0 }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.index >= frame.nodes.length) {
+      stack.pop();
+      continue;
+    }
+    const selection = frame.nodes[frame.index++]!;
     if (selection.kind === "spread") names.push(selection.name);
-    else if (selection.selectionSet) names.push(...fragmentNamesSpreadBy(selection.selectionSet));
+    else if (selection.selectionSet) stack.push({ nodes: selection.selectionSet, index: 0 });
   }
   return names;
 }
@@ -569,31 +576,50 @@ export function findFragmentCycles(
   const onStack = new Set<string>();
   const visited = new Set<string>();
 
-  const visit = (name: string) => {
+  const record = (name: string) => {
     if (cycles.length >= maxCycles) return;
-    if (onStack.has(name)) {
-      const path = [...stack.slice(stack.indexOf(name)), name];
-      const signature = [...new Set(path)].sort().join("->");
-      if (!signatures.has(signature)) {
-        signatures.add(signature);
-        cycles.push({ path });
-      }
-      return;
-    }
-    if (visited.has(name)) return;
-    const fragment = document.fragments.get(name);
-    if (!fragment) return;
-    onStack.add(name);
-    stack.push(name);
-    for (const next of fragmentNamesSpreadBy(fragment.selectionSet)) visit(next);
-    stack.pop();
-    onStack.delete(name);
-    visited.add(name);
+    const path = [...stack.slice(stack.indexOf(name)), name];
+    const signature = [...new Set(path)].sort().join("->");
+    if (signatures.has(signature)) return;
+    signatures.add(signature);
+    cycles.push({ path });
   };
 
-  for (const name of document.fragments.keys()) {
+  // An explicit stack keeps a chain of thousands of fragment spreads from overflowing the call stack.
+  for (const root of document.fragments.keys()) {
     if (cycles.length >= maxCycles) break;
-    visit(name);
+    if (visited.has(root)) continue;
+    const rootFragment = document.fragments.get(root);
+    if (!rootFragment) continue;
+
+    const frames: Array<{ name: string; spreads: string[]; index: number }> = [];
+    const enter = (name: string, fragment: FragmentDefinitionNode) => {
+      onStack.add(name);
+      stack.push(name);
+      frames.push({ name, spreads: fragmentNamesSpreadBy(fragment.selectionSet), index: 0 });
+    };
+
+    enter(root, rootFragment);
+    while (frames.length > 0) {
+      if (cycles.length >= maxCycles) break;
+      const frame = frames[frames.length - 1]!;
+      if (frame.index >= frame.spreads.length) {
+        frames.pop();
+        stack.pop();
+        onStack.delete(frame.name);
+        visited.add(frame.name);
+        continue;
+      }
+      const next = frame.spreads[frame.index++]!;
+      if (onStack.has(next)) {
+        record(next);
+        continue;
+      }
+      if (visited.has(next)) continue;
+      const fragment = document.fragments.get(next);
+      if (!fragment) continue;
+      enter(next, fragment);
+    }
   }
   return cycles;
 }
@@ -612,7 +638,8 @@ export function describeFragmentCycle(cycle: FragmentCycle): string {
  * Measures the nesting depth and field count of an operation. Fragment spreads are expanded so that a document cannot
  * hide cost behind shared fragments; the measurement of each fragment is memoized, so a document whose fragment DAG
  * expands exponentially is still measured in time linear in the number of fragments. When `maxFieldCount` is given the
- * walk stops as soon as the expanded field count passes it.
+ * walk stops as soon as the expanded field count passes it. Every traversal uses an explicit stack, so a long chain of
+ * spread-only fragments cannot overflow the JavaScript call stack.
  */
 export function measureOperation(
   document: DocumentNode,
@@ -620,46 +647,88 @@ export function measureOperation(
   maxFieldCount = Number.POSITIVE_INFINITY,
 ): QueryMetrics {
   const fragmentMetrics = new Map<string, QueryMetrics>();
-  const measuring = new Set<string>();
 
-  const metricsOfFragment = (name: string): QueryMetrics => {
-    const memoized = fragmentMetrics.get(name);
-    if (memoized) return memoized;
-    const fragment = document.fragments.get(name);
-    if (!fragment || measuring.has(name)) return EMPTY_METRICS;
-    measuring.add(name);
-    const metrics = measureSelections(fragment.selectionSet);
-    measuring.delete(name);
-    fragmentMetrics.set(name, metrics);
-    return metrics;
-  };
+  const metricsForSpread = (name: string): QueryMetrics => fragmentMetrics.get(name) ?? EMPTY_METRICS;
 
   const measureSelections = (selections: SelectionNode[]): QueryMetrics => {
-    let fieldCount = 0;
-    let depth = 0;
-    for (const selection of selections) {
+    interface Frame {
+      selections: SelectionNode[];
+      index: number;
+      fieldCount: number;
+      depth: number;
+      /** How the finished frame's metrics merge into its parent. */
+      childOf: "root" | "field" | "inline";
+    }
+
+    const frames: Frame[] = [{ selections, index: 0, fieldCount: 0, depth: 0, childOf: "root" }];
+    for (;;) {
+      const frame = frames[frames.length - 1]!;
+      if (frame.index >= frame.selections.length) {
+        frames.pop();
+        const result: QueryMetrics = { depth: frame.depth, fieldCount: frame.fieldCount };
+        if (frames.length === 0) return result;
+        const parent = frames[frames.length - 1]!;
+        parent.fieldCount += result.fieldCount;
+        parent.depth = Math.max(parent.depth, frame.childOf === "field" ? result.depth + 1 : result.depth);
+        if (parent.fieldCount > maxFieldCount) return { depth: parent.depth, fieldCount: maxFieldCount + 1 };
+        continue;
+      }
+
+      const selection = frame.selections[frame.index++]!;
       if (selection.kind === "field") {
-        fieldCount += 1;
+        frame.fieldCount += 1;
         if (selection.selectionSet) {
-          const nested = measureSelections(selection.selectionSet);
-          fieldCount += nested.fieldCount;
-          depth = Math.max(depth, nested.depth + 1);
+          frames.push({ selections: selection.selectionSet, index: 0, fieldCount: 0, depth: 0, childOf: "field" });
         } else {
-          depth = Math.max(depth, 1);
+          frame.depth = Math.max(frame.depth, 1);
         }
       } else if (selection.kind === "inline") {
-        const nested = measureSelections(selection.selectionSet);
-        fieldCount += nested.fieldCount;
-        depth = Math.max(depth, nested.depth);
+        frames.push({ selections: selection.selectionSet, index: 0, fieldCount: 0, depth: 0, childOf: "inline" });
       } else {
-        const nested = metricsOfFragment(selection.name);
-        fieldCount += nested.fieldCount;
-        depth = Math.max(depth, nested.depth);
+        const nested = metricsForSpread(selection.name);
+        frame.fieldCount += nested.fieldCount;
+        frame.depth = Math.max(frame.depth, nested.depth);
       }
-      if (fieldCount > maxFieldCount) return { depth, fieldCount: maxFieldCount + 1 };
+      if (frame.fieldCount > maxFieldCount) return { depth: frame.depth, fieldCount: maxFieldCount + 1 };
     }
-    return { depth, fieldCount };
   };
+
+  // Measure fragments in dependency order so every spread can read a memoized metric instead of recursing.
+  const state = new Map<string, "visiting" | "measured">();
+  const order: string[] = [];
+  for (const root of document.fragments.keys()) {
+    if (state.has(root)) continue;
+    const rootFragment = document.fragments.get(root);
+    if (!rootFragment) continue;
+
+    const frames: Array<{ name: string; spreads: string[]; index: number }> = [];
+    const enter = (name: string, fragment: FragmentDefinitionNode) => {
+      state.set(name, "visiting");
+      frames.push({ name, spreads: fragmentNamesSpreadBy(fragment.selectionSet), index: 0 });
+    };
+
+    enter(root, rootFragment);
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1]!;
+      if (frame.index >= frame.spreads.length) {
+        frames.pop();
+        state.set(frame.name, "measured");
+        order.push(frame.name);
+        continue;
+      }
+      const next = frame.spreads[frame.index++]!;
+      if (state.has(next)) continue;
+      const fragment = document.fragments.get(next);
+      if (!fragment) continue;
+      enter(next, fragment);
+    }
+  }
+
+  for (const name of order) {
+    const fragment = document.fragments.get(name);
+    if (!fragment) continue;
+    fragmentMetrics.set(name, measureSelections(fragment.selectionSet));
+  }
 
   return measureSelections(operation.selectionSet);
 }
@@ -695,12 +764,19 @@ export function validateFragmentSpreads(
   };
 
   const inspect = (selections: SelectionNode[]): boolean => {
-    for (const selection of selections) {
+    const stack: Array<{ nodes: SelectionNode[]; index: number }> = [{ nodes: selections, index: 0 }];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]!;
+      if (frame.index >= frame.nodes.length) {
+        stack.pop();
+        continue;
+      }
+      const selection = frame.nodes[frame.index++]!;
       if (selection.kind === "spread") {
         if (!document.fragments.has(selection.name) && !report(selection.name)) return false;
         continue;
       }
-      if (selection.selectionSet && !inspect(selection.selectionSet)) return false;
+      if (selection.selectionSet) stack.push({ nodes: selection.selectionSet, index: 0 });
     }
     return true;
   };

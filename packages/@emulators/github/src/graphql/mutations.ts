@@ -587,6 +587,9 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
     repositoryId,
     `Repository with the global id '${truncatedIdentifier(repositoryId)}'`,
   );
+  if (repo.has_issues === false) {
+    throw new GraphQLExecutionError("Issues are disabled for this repository", "NOT_FOUND");
+  }
   const actor = assertCanWrite(
     ctx,
     repo,
@@ -623,6 +626,29 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
   };
 }
 
+/**
+ * Maps the GraphQL `IssueClosedStateReason` input onto the stored reason. Returns undefined when the input omits a
+ * reason, so closing an already closed issue preserves the reason REST would keep.
+ */
+function closedStateReason(input: Record<string, unknown>): "completed" | "not_planned" | undefined {
+  const raw = input.stateReason;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    throw new GraphQLExecutionError(`Argument "stateReason" must be a string.`, "INVALID_ARGUMENT");
+  }
+  switch (raw.toUpperCase()) {
+    case "COMPLETED":
+      return "completed";
+    case "NOT_PLANNED":
+      return "not_planned";
+    default:
+      throw new GraphQLExecutionError(
+        `Argument "stateReason" must be COMPLETED or NOT_PLANNED, but it was "${raw}".`,
+        "INVALID_ARGUMENT",
+      );
+  }
+}
+
 function setIssueState(state: "open" | "closed") {
   return (_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) => {
     const input = requireInput(args, "input");
@@ -639,11 +665,14 @@ function setIssueState(state: "open" | "closed") {
     }
     assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(issueId)}"`);
 
-    const now = timestamp();
+    // Closing an issue that is already closed keeps its original closed time and reason, as REST does.
+    const alreadyClosed = issue.state === "closed";
+    const requestedReason = state === "closed" ? closedStateReason(input) : undefined;
+    const closedReason = requestedReason ?? (alreadyClosed ? issue.state_reason : "completed");
     const updated = ctx.gh.issues.update(issue.id, {
       state,
-      state_reason: state === "closed" ? "completed" : "reopened",
-      closed_at: state === "closed" ? now : null,
+      state_reason: state === "closed" ? closedReason : "reopened",
+      closed_at: state === "closed" ? (alreadyClosed ? issue.closed_at : timestamp()) : null,
     }) as GitHubIssue;
 
     if (state !== issue.state) {

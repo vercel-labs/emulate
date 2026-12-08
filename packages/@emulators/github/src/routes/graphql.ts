@@ -18,6 +18,8 @@ export const MAX_GRAPHQL_BODY_BYTES = 1024 * 1024;
 export const MAX_GRAPHQL_DEPTH = 12;
 /** Maximum number of selected fields in a single operation, which is also its reported cost. */
 export const MAX_GRAPHQL_FIELDS = 2000;
+/** Maximum number of fragment definitions a single document may declare. */
+export const MAX_GRAPHQL_FRAGMENTS = 100;
 
 class RequestBodyTooLarge extends Error {}
 
@@ -126,6 +128,13 @@ export function graphqlRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
         );
       }
       throw error;
+    }
+
+    if (document.fragments.size > MAX_GRAPHQL_FRAGMENTS) {
+      return errorResponse(
+        c,
+        `Query defines ${document.fragments.size} fragments, which exceeds the maximum allowed fragment count of ${MAX_GRAPHQL_FRAGMENTS}.`,
+      );
     }
 
     const cycles = findFragmentCycles(document);

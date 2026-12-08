@@ -144,7 +144,13 @@ function resolveObjectExpression(gh: GitHubStore, repo: GitHubRepo, expression: 
 
   const commit = resolveRefToCommit(gh, repo, refPart || undefined);
   if (!commit) return null;
-  if (!path) return commitNode(commit, repo);
+  if (separator === -1) return commitNode(commit, repo);
+
+  // `main:` names the commit's root tree, the way `git rev-parse main:` does, not the commit itself.
+  if (!path) {
+    const root = findTree(gh, repo, commit.tree_sha);
+    return root ? treeNode(root, repo) : null;
+  }
 
   if (path.endsWith("/")) {
     const flat = flattenTree(gh, repo.id, commit.tree_sha);
@@ -190,8 +196,9 @@ function walkCommitsToBase(gh: GitHubStore, repoId: number, headSha: string, bas
     seen.add(current);
     const commit = gh.commits.findBy("repo_id", repoId).find((candidate) => candidate.sha === current);
     if (!commit) break;
-    out.push(commit);
+    // The base commit is the boundary of the pull request, not part of it, so stop before listing it.
     if (current === baseSha) break;
+    out.push(commit);
     current = commit.parent_shas[0];
   }
   return out.reverse();
@@ -247,7 +254,8 @@ function pullRequestReviews(gh: GitHubStore, pr: GitHubPullRequest) {
 function pullRequestCommits(gh: GitHubStore, pr: GitHubPullRequest) {
   const headRepo = gh.repos.get(pr.head_repo_id);
   if (!headRepo) return [];
-  return walkCommitsToBase(gh, headRepo.id, pr.head_sha, pr.base_sha);
+  // Commits live in the head repository, which is a fork for cross-repository pull requests.
+  return walkCommitsToBase(gh, headRepo.id, pr.head_sha, pr.base_sha).map((commit) => ({ commit, repo: headRepo }));
 }
 
 /**
@@ -320,6 +328,12 @@ function nodeById(gh: GitHubStore, authUser: Parameters<typeof canAccessRepo>[1]
     case "PullRequestReview": {
       const review = gh.reviews.get(numericId);
       return review && repoOf(review.repo_id, ["pull_requests"]) ? reviewNode(review) : null;
+    }
+    case "PullRequestCommit": {
+      // Pull request commits are hydrated through Relay, so resolve them from the repository that owns the commit.
+      const commit = gh.commits.get(numericId);
+      const repo = commit ? repoOf(commit.repo_id, ["pull_requests"]) : null;
+      return commit && repo ? pullRequestCommitNode(commit, repo) : null;
     }
     case "Commit": {
       const commit = gh.commits.get(numericId);
@@ -783,7 +797,9 @@ const types: Record<string, TypeDefinition> = {
         // Check the stored size first, so a large blob is never decoded past the response budget.
         const size = typeof blob.size === "number" ? blob.size : Buffer.byteLength(blob.content, "utf8");
         if (size > remainingResponseBytes(ctx)) throw responseBudgetExceeded();
-        return blobBytes(blob).toString("utf8");
+        const bytes = blobBytes(blob);
+        // GitHub returns null for binary blobs instead of a lossy UTF-8 decoding.
+        return bytes.includes(0) ? null : bytes.toString("utf8");
       }),
       url: field(
         "URI!",
@@ -840,8 +856,11 @@ const types: Record<string, TypeDefinition> = {
       body: field("String!", (parent) => (parent.entity as GitHubIssue).body ?? ""),
       state: field("IssueState!", (parent) => (parent.entity as GitHubIssue).state.toUpperCase()),
       stateReason: field("IssueStateReason", (parent) => {
-        const reason = (parent.entity as GitHubIssue).state_reason;
-        return reason ? reason.toUpperCase() : null;
+        const issue = parent.entity as GitHubIssue;
+        const reason = issue.state_reason;
+        if (reason) return reason.toUpperCase();
+        // GitHub reports a closed issue without an explicit reason as completed.
+        return issue.state === "closed" ? "COMPLETED" : null;
       }),
       isLocked: field("Boolean!", (parent) => (parent.entity as GitHubIssue).locked),
       url: field("URI!", (parent, _args, ctx) => {
@@ -896,7 +915,11 @@ const types: Record<string, TypeDefinition> = {
       number: field("Int!", (parent) => (parent.entity as GitHubPullRequest).number),
       title: field("String!", (parent) => (parent.entity as GitHubPullRequest).title),
       body: field("String!", (parent) => (parent.entity as GitHubPullRequest).body ?? ""),
-      state: field("PullRequestState!", (parent) => (parent.entity as GitHubPullRequest).state.toUpperCase()),
+      state: field("PullRequestState!", (parent) => {
+        const pr = parent.entity as GitHubPullRequest;
+        if (pr.merged || pr.merged_at !== null) return "MERGED";
+        return pr.state === "closed" ? "CLOSED" : "OPEN";
+      }),
       isDraft: field("Boolean!", (parent) => (parent.entity as GitHubPullRequest).draft),
       isLocked: field("Boolean!", (parent) => (parent.entity as GitHubPullRequest).locked),
       merged: field("Boolean!", (parent) => (parent.entity as GitHubPullRequest).merged),
@@ -986,8 +1009,9 @@ const types: Record<string, TypeDefinition> = {
         "PullRequestCommitConnection!",
         (parent, args, ctx) => {
           const pr = parent.entity as GitHubPullRequest;
-          const repo = parent.repository as GitHubRepo;
-          const nodes = pullRequestCommits(ctx.gh, pr).map((commit) => pullRequestCommitNode(commit, repo));
+          const nodes = pullRequestCommits(ctx.gh, pr).map(({ commit, repo: commitRepo }) =>
+            pullRequestCommitNode(commit, commitRepo),
+          );
           return buildConnection("PullRequestCommitConnection", "PullRequestCommitEdge", nodes, connectionArgs(args));
         },
         paginationArgs,

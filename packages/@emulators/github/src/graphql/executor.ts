@@ -239,23 +239,30 @@ function collectVariableNames(document: DocumentNode, operation: OperationDefini
   };
 
   const visitSelections = (selections: SelectionNode[]): void => {
-    for (const selection of selections) {
+    const stack: Array<{ nodes: SelectionNode[]; index: number }> = [{ nodes: selections, index: 0 }];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]!;
+      if (frame.index >= frame.nodes.length) {
+        stack.pop();
+        continue;
+      }
+      const selection = frame.nodes[frame.index++]!;
       if (selection.kind === "field") {
         visitArguments(selection.arguments);
         visitDirectives(selection.directives);
-        if (selection.selectionSet) visitSelections(selection.selectionSet);
+        if (selection.selectionSet) stack.push({ nodes: selection.selectionSet, index: 0 });
         continue;
       }
       if (selection.kind === "inline") {
         visitDirectives(selection.directives);
-        visitSelections(selection.selectionSet);
+        stack.push({ nodes: selection.selectionSet, index: 0 });
         continue;
       }
       visitDirectives(selection.directives);
       if (visitedFragments.has(selection.name)) continue;
       visitedFragments.add(selection.name);
       const fragment = document.fragments.get(selection.name);
-      if (fragment) visitSelections(fragment.selectionSet);
+      if (fragment) stack.push({ nodes: fragment.selectionSet, index: 0 });
     }
   };
 
@@ -304,7 +311,26 @@ function collectFields(
   const byResponseKey = new Map<string, CollectedField>();
 
   const walk = (nodes: SelectionNode[]) => {
-    for (const selection of nodes) {
+    interface Work {
+      nodes?: SelectionNode[];
+      leave?: string;
+      index: number;
+    }
+
+    const stack: Work[] = [{ nodes, index: 0 }];
+    while (stack.length > 0) {
+      const work = stack[stack.length - 1]!;
+      if (work.leave !== undefined) {
+        stack.pop();
+        visitedFragments.delete(work.leave);
+        continue;
+      }
+      const current = work.nodes!;
+      if (work.index >= current.length) {
+        stack.pop();
+        continue;
+      }
+      const selection = current[work.index++]!;
       if (!shouldInclude(selection, ctx)) continue;
 
       if (selection.kind === "field") {
@@ -322,7 +348,7 @@ function collectFields(
 
       if (selection.kind === "inline") {
         if (selection.typeCondition && !typeConditionMatches(schema, selection.typeCondition, parentTypeName)) continue;
-        walk(selection.selectionSet);
+        stack.push({ nodes: selection.selectionSet, index: 0 });
         continue;
       }
 
@@ -331,8 +357,8 @@ function collectFields(
       if (visitedFragments.has(selection.name)) continue;
       if (!typeConditionMatches(schema, fragment.typeCondition, parentTypeName)) continue;
       visitedFragments.add(selection.name);
-      walk(fragment.selectionSet);
-      visitedFragments.delete(selection.name);
+      stack.push({ leave: selection.name, index: 0 });
+      stack.push({ nodes: fragment.selectionSet, index: 0 });
     }
   };
 
@@ -410,9 +436,30 @@ export function validateOperation(
   };
 
   const walkSelections = (typeName: string, selections: SelectionNode[], visitedFragments: Set<string>): void => {
-    const fields = fieldsFor(typeName);
+    interface Work {
+      typeName?: string;
+      selections?: SelectionNode[];
+      leave?: string;
+      index: number;
+    }
 
-    for (const selection of selections) {
+    const stack: Work[] = [{ typeName, selections, index: 0 }];
+    while (stack.length > 0) {
+      const work = stack[stack.length - 1]!;
+      if (work.leave !== undefined) {
+        stack.pop();
+        visitedFragments.delete(work.leave);
+        continue;
+      }
+      const nodes = work.selections!;
+      if (work.index >= nodes.length) {
+        stack.pop();
+        continue;
+      }
+      const currentTypeName = work.typeName!;
+      const fields = fieldsFor(currentTypeName);
+      const selection = nodes[work.index++]!;
+
       if (selection.kind === "inline") {
         if (selection.typeCondition) {
           const conditionDefinition = typeDefinition(schema, selection.typeCondition);
@@ -420,15 +467,11 @@ export function validateOperation(
             collector.add(`Unknown type "${truncatedIdentifier(selection.typeCondition)}".`);
             continue;
           }
-          if (!typeConditionMatches(schema, selection.typeCondition, typeName)) {
-            // The condition may still match a runtime type of an interface or union field.
-            walkSelections(selection.typeCondition, selection.selectionSet, visitedFragments);
-            continue;
-          }
-          walkSelections(selection.typeCondition, selection.selectionSet, visitedFragments);
+          // The condition may still match a runtime type of an interface or union field.
+          stack.push({ typeName: selection.typeCondition, selections: selection.selectionSet, index: 0 });
           continue;
         }
-        walkSelections(typeName, selection.selectionSet, visitedFragments);
+        stack.push({ typeName: currentTypeName, selections: selection.selectionSet, index: 0 });
         continue;
       }
 
@@ -445,15 +488,15 @@ export function validateOperation(
           continue;
         }
         visitedFragments.add(selection.name);
-        walkSelections(fragment.typeCondition, fragment.selectionSet, visitedFragments);
-        visitedFragments.delete(selection.name);
+        stack.push({ leave: selection.name, index: 0 });
+        stack.push({ typeName: fragment.typeCondition, selections: fragment.selectionSet, index: 0 });
         continue;
       }
 
       if (!fields) {
         if (selection.name !== "__typename") {
           collector.add(
-            `Field "${truncatedIdentifier(selection.name)}" doesn't exist on type "${truncatedIdentifier(typeName)}".`,
+            `Field "${truncatedIdentifier(selection.name)}" doesn't exist on type "${truncatedIdentifier(currentTypeName)}".`,
           );
         }
         continue;
@@ -469,12 +512,12 @@ export function validateOperation(
       const definition = Object.hasOwn(fields, selection.name) ? fields[selection.name] : undefined;
       if (!definition) {
         collector.add(
-          `Field "${truncatedIdentifier(selection.name)}" doesn't exist on type "${truncatedIdentifier(typeName)}".`,
+          `Field "${truncatedIdentifier(selection.name)}" doesn't exist on type "${truncatedIdentifier(currentTypeName)}".`,
         );
         continue;
       }
 
-      validateArguments(selection, definition, typeName);
+      validateArguments(selection, definition, currentTypeName);
 
       const fieldType = namedTypeOf(definition.type);
       const isLeaf = SCALAR_TYPES.has(fieldType) || !Object.hasOwn(schema.types, fieldType);
@@ -490,7 +533,7 @@ export function validateOperation(
         );
         continue;
       }
-      if (selection.selectionSet) walkSelections(fieldType, selection.selectionSet, visitedFragments);
+      if (selection.selectionSet) stack.push({ typeName: fieldType, selections: selection.selectionSet, index: 0 });
     }
   };
 

@@ -98,12 +98,41 @@ async function createIssueRest(app: Hono, title: string, extra: Record<string, u
   return (await res.json()) as { number: number; id: number };
 }
 
+async function commitFile(
+  app: Hono,
+  owner: string,
+  repoName: string,
+  branch: string,
+  path: string,
+  content: string,
+  token?: string,
+) {
+  const existing = await rest(app, `/repos/${owner}/${repoName}/contents/${path}?ref=${branch}`, {}, token);
+  const sha = existing.status === 200 ? ((await existing.json()) as { sha: string }).sha : undefined;
+  const response = await rest(
+    app,
+    `/repos/${owner}/${repoName}/contents/${path}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        message: `Update ${path}`,
+        content: Buffer.from(content, "utf8").toString("base64"),
+        ...(sha ? { sha } : {}),
+        branch,
+      }),
+    },
+    token,
+  );
+  expect(response.status).toBe(200);
+}
+
 async function createPullRequestFrom(app: Hono, owner: string, repoName: string, headRef: string) {
   const head = await branchHead(app, owner, repoName, "main");
   await rest(app, `/repos/${owner}/${repoName}/git/refs`, {
     method: "POST",
     body: JSON.stringify({ ref: `refs/heads/${headRef}`, sha: head }),
   });
+  await commitFile(app, owner, repoName, headRef, "README.md", `# ${repoName}\n\n${headRef}\n`);
   const res = await rest(app, `/repos/${owner}/${repoName}/pulls`, {
     method: "POST",
     body: JSON.stringify({ title: `${headRef} work`, head: headRef, base: "main", body: `Implements ${headRef}` }),
@@ -117,6 +146,7 @@ async function createPullRequest(app: Hono) {
     method: "POST",
     body: JSON.stringify({ ref: "refs/heads/feature", sha: head }),
   });
+  await commitFile(app, "octocat", "hello-world", "feature", "README.md", "# hello-world\n\nfeature work\n");
   const res = await rest(app, "/repos/octocat/hello-world/pulls", {
     method: "POST",
     body: JSON.stringify({ title: "Feature work", head: "feature", base: "main", body: "Implements the feature" }),
@@ -324,6 +354,42 @@ describe("POST /graphql queries", () => {
     expect(repository.blob.byteSize).toBeGreaterThan(0);
     expect(repository.blob.isBinary).toBe(false);
     expect(repository.head.messageHeadline).toBe("Initial commit");
+  });
+
+  it("resolves a root tree expression such as main:", async () => {
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const rootTree = `
+      query RootTree($expression: String!) {
+        repository(owner: "octocat", name: "hello-world") {
+          object(expression: $expression) {
+            __typename
+            ... on Tree {
+              oid
+              entries {
+                name
+                type
+              }
+            }
+            ... on Commit {
+              oid
+            }
+          }
+        }
+      }
+    `;
+
+    const branch = await graphql(app, rootTree, { expression: "main:" }, { operationName: "RootTree" });
+    expectNoErrors(branch);
+    const branchTree = (branch.body.data as Record<string, any>).repository.object;
+    expect(branchTree.__typename).toBe("Tree");
+    expect(branchTree.oid).toMatch(/^[0-9a-f]{40}$/);
+    expect(branchTree.entries).toEqual([{ name: "README.md", type: "blob" }]);
+
+    const bySha = await graphql(app, rootTree, { expression: `${head}:` }, { operationName: "RootTree" });
+    expectNoErrors(bySha);
+    const shaTree = (bySha.body.data as Record<string, any>).repository.object;
+    expect(shaTree.__typename).toBe("Tree");
+    expect(shaTree.oid).toBe(branchTree.oid);
   });
 
   it("resolves issues with pagination and state filters", async () => {
@@ -534,6 +600,203 @@ describe("POST /graphql queries", () => {
     expect(pull.commits.nodes[0].commit.oid).toMatch(/^[0-9a-f]{40}$/);
   });
 
+  it("reports MERGED for merged pull requests and CLOSED for closed ones", async () => {
+    const open = await createPullRequestFrom(app, "octocat", "hello-world", "state-open");
+    const closed = await createPullRequestFrom(app, "octocat", "hello-world", "state-closed");
+    const merged = await createPullRequestFrom(app, "octocat", "hello-world", "state-merged");
+
+    const closeResponse = await rest(app, `/repos/octocat/hello-world/pulls/${closed.number}`, {
+      method: "PATCH",
+      body: JSON.stringify({ state: "closed" }),
+    });
+    expect(closeResponse.status).toBe(200);
+    const mergeResponse = await rest(app, `/repos/octocat/hello-world/pulls/${merged.number}/merge`, {
+      method: "PUT",
+      body: JSON.stringify({ merge_method: "merge" }),
+    });
+    expect(mergeResponse.status).toBe(200);
+
+    const stateOf = async (number: number) => {
+      const response = await graphql(
+        app,
+        `
+          query PullState($number: Int!) {
+            repository(owner: "octocat", name: "hello-world") {
+              pullRequest(number: $number) {
+                number
+                state
+                merged
+              }
+            }
+          }
+        `,
+        { number },
+        { operationName: "PullState" },
+      );
+      expectNoErrors(response);
+      return (response.body.data as Record<string, any>).repository.pullRequest;
+    };
+
+    expect(await stateOf(open.number)).toEqual({ number: open.number, state: "OPEN", merged: false });
+    expect(await stateOf(closed.number)).toEqual({ number: closed.number, state: "CLOSED", merged: false });
+    expect(await stateOf(merged.number)).toEqual({ number: merged.number, state: "MERGED", merged: true });
+  });
+
+  it("lists only the pull request's own commits, not the base commit", async () => {
+    const pr = await createPullRequest(app);
+    const response = await graphql(
+      app,
+      `
+        query PullCommits($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) {
+              headRefOid
+              baseRefOid
+              commits(first: 10) {
+                totalCount
+                nodes {
+                  commit {
+                    oid
+                    messageHeadline
+                  }
+                }
+              }
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "PullCommits" },
+    );
+    expectNoErrors(response);
+    const pull = (response.body.data as Record<string, any>).repository.pullRequest;
+    expect(pull.commits.totalCount).toBe(1);
+    expect(pull.commits.nodes).toHaveLength(1);
+    expect(pull.commits.nodes[0].commit.oid).toBe(pull.headRefOid);
+    expect(pull.commits.nodes[0].commit.oid).not.toBe(pull.baseRefOid);
+    expect(pull.commits.nodes[0].commit.messageHeadline).toBe("Update README.md");
+  });
+
+  it("resolves PullRequestCommit nodes by global ID", async () => {
+    const pr = await createPullRequest(app);
+    const connection = await graphql(
+      app,
+      `
+        query PullCommitIds($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) {
+              headRefOid
+              commits(first: 5) {
+                nodes {
+                  id
+                }
+              }
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "PullCommitIds" },
+    );
+    expectNoErrors(connection);
+    const pull = (connection.body.data as Record<string, any>).repository.pullRequest;
+    const commitId = pull.commits.nodes[0].id as string;
+
+    const response = await graphql(
+      app,
+      `
+        query PullCommitNode($id: ID!) {
+          node(id: $id) {
+            __typename
+            id
+            ... on PullRequestCommit {
+              commit {
+                oid
+                messageHeadline
+              }
+            }
+          }
+        }
+      `,
+      { id: commitId },
+      { operationName: "PullCommitNode" },
+    );
+    expectNoErrors(response);
+    const node = (response.body.data as Record<string, any>).node;
+    expect(node.__typename).toBe("PullRequestCommit");
+    expect(node.id).toBe(commitId);
+    expect(node.commit.oid).toBe(pull.headRefOid);
+    expect(node.commit.messageHeadline).toBe("Update README.md");
+  });
+
+  it("attributes fork pull request commits to the head repository", async () => {
+    const forkResponse = await rest(
+      app,
+      "/repos/octocat/hello-world/forks",
+      { method: "POST", body: JSON.stringify({ name: "hello-world" }) },
+      "outsider-token",
+    );
+    expect(forkResponse.status).toBe(202);
+
+    const forkHead = await branchHead(app, "outsider", "hello-world", "main");
+    const refResponse = await rest(
+      app,
+      "/repos/outsider/hello-world/git/refs",
+      { method: "POST", body: JSON.stringify({ ref: "refs/heads/fork-work", sha: forkHead }) },
+      "outsider-token",
+    );
+    expect(refResponse.status).toBe(201);
+    await commitFile(app, "outsider", "hello-world", "fork-work", "README.md", "# fork work\n", "outsider-token");
+
+    const created = await rest(app, "/repos/octocat/hello-world/pulls", {
+      method: "POST",
+      body: JSON.stringify({ title: "Fork work", head: "outsider:fork-work", base: "main" }),
+    });
+    expect(created.status).toBe(201);
+    const pr = (await created.json()) as { number: number };
+
+    const response = await graphql(
+      app,
+      `
+        query ForkCommits($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) {
+              headRefOid
+              commits(first: 10) {
+                totalCount
+                nodes {
+                  commit {
+                    oid
+                    messageHeadline
+                    tree {
+                      entries {
+                        name
+                      }
+                    }
+                    parents(first: 5) {
+                      totalCount
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "ForkCommits" },
+    );
+    expectNoErrors(response);
+    const pull = (response.body.data as Record<string, any>).repository.pullRequest;
+    expect(pull.commits.totalCount).toBe(2);
+    const workCommit = pull.commits.nodes.find(
+      (node: { commit: { messageHeadline: string } }) => node.commit.messageHeadline === "Update README.md",
+    );
+    expect(workCommit.commit.oid).toBe(pull.headRefOid);
+    expect(workCommit.commit.tree.entries).toEqual([{ name: "README.md" }]);
+    expect(workCommit.commit.parents.totalCount).toBe(1);
+  });
+
   it("filters pull requests by every requested state", async () => {
     const open = await createPullRequestFrom(app, "octocat", "hello-world", "open-work");
     const closed = await createPullRequestFrom(app, "octocat", "hello-world", "closed-work");
@@ -687,6 +950,49 @@ describe("POST /graphql queries", () => {
     expect(repository.blob.oid).toMatch(/^[0-9a-f]{40}$/);
     expect(repository.blob.text).toContain("# hello-world");
     expect(repository.blob.byteSize).toBeGreaterThan(0);
+  });
+
+  it("returns null text for binary blobs", async () => {
+    const bytes = Buffer.from([0x00, 0x01, 0x02, 0xff, 0x00]);
+    const committed = await rest(app, "/repos/octocat/hello-world/contents/assets/binary.bin", {
+      method: "PUT",
+      body: JSON.stringify({
+        message: "Add binary asset",
+        content: bytes.toString("base64"),
+        branch: "main",
+      }),
+    });
+    expect(committed.status).toBe(201);
+
+    const response = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            binary: object(expression: "main:assets/binary.bin") {
+              ... on Blob {
+                isBinary
+                text
+                byteSize
+              }
+            }
+            text: object(expression: "main:README.md") {
+              ... on Blob {
+                isBinary
+                text
+              }
+            }
+          }
+        }
+      `,
+    );
+    expectNoErrors(response);
+    const repository = (response.body.data as Record<string, any>).repository;
+    expect(repository.binary.isBinary).toBe(true);
+    expect(repository.binary.text).toBeNull();
+    expect(repository.binary.byteSize).toBe(bytes.length);
+    expect(repository.text.isBinary).toBe(false);
+    expect(repository.text.text).toContain("# hello-world");
   });
 
   it("reports rate limit details", async () => {
@@ -1145,6 +1451,139 @@ describe("POST /graphql mutations", () => {
     const comments = (await restComments.json()) as Array<{ body: string }>;
     expect(comments.map((comment) => comment.body)).toEqual(["First comment"]);
   });
+
+  it("honors closeIssue stateReason and keeps the original closed time", async () => {
+    const issue = await createIssueRest(app, "State reason issue");
+    const idQuery = await graphql(
+      app,
+      `
+        query IssueId($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            issue(number: $number) {
+              id
+            }
+          }
+        }
+      `,
+      { number: issue.number },
+      { operationName: "IssueId" },
+    );
+    expectNoErrors(idQuery);
+    const issueId = (idQuery.body.data as Record<string, any>).repository.issue.id as string;
+
+    const close = (stateReason?: string) =>
+      graphql(
+        app,
+        `
+          mutation Close($input: CloseIssueInput!) {
+            closeIssue(input: $input) {
+              issue {
+                number
+                state
+                stateReason
+                closedAt
+              }
+            }
+          }
+        `,
+        { input: stateReason === undefined ? { issueId } : { issueId, stateReason } },
+        { operationName: "Close" },
+      );
+
+    const notPlanned = await close("NOT_PLANNED");
+    expectNoErrors(notPlanned);
+    const first = (notPlanned.body.data as Record<string, any>).closeIssue.issue;
+    expect(first.state).toBe("CLOSED");
+    expect(first.stateReason).toBe("NOT_PLANNED");
+    expect(first.closedAt).toBeTruthy();
+
+    const restAfterFirst = await rest(app, `/repos/octocat/hello-world/issues/${issue.number}`);
+    const restFirst = (await restAfterFirst.json()) as { state: string; state_reason: string; closed_at: string };
+    expect(restFirst.state).toBe("closed");
+    expect(restFirst.state_reason).toBe("not_planned");
+
+    // Reclosing without a reason keeps the stored reason and the original closed time, as REST does.
+    const reclosed = await close();
+    expectNoErrors(reclosed);
+    const second = (reclosed.body.data as Record<string, any>).closeIssue.issue;
+    expect(second.state).toBe("CLOSED");
+    expect(second.stateReason).toBe("NOT_PLANNED");
+    expect(second.closedAt).toBe(first.closedAt);
+
+    const completed = await close("COMPLETED");
+    expectNoErrors(completed);
+    const third = (completed.body.data as Record<string, any>).closeIssue.issue;
+    expect(third.state).toBe("CLOSED");
+    expect(third.stateReason).toBe("COMPLETED");
+    expect(third.closedAt).toBe(first.closedAt);
+
+    const restAfterReclose = await rest(app, `/repos/octocat/hello-world/issues/${issue.number}`);
+    const restReclosed = (await restAfterReclose.json()) as { state_reason: string; closed_at: string };
+    expect(restReclosed.state_reason).toBe("completed");
+    expect(restReclosed.closed_at).toBe(restFirst.closed_at);
+
+    const reopened = await graphql(
+      app,
+      `
+        mutation Reopen($input: ReopenIssueInput!) {
+          reopenIssue(input: $input) {
+            issue {
+              state
+              stateReason
+              closedAt
+            }
+          }
+        }
+      `,
+      { input: { issueId } },
+      { operationName: "Reopen" },
+    );
+    expectNoErrors(reopened);
+    const reopenedIssue = (reopened.body.data as Record<string, any>).reopenIssue.issue;
+    expect(reopenedIssue.state).toBe("OPEN");
+    expect(reopenedIssue.stateReason).toBe("REOPENED");
+    expect(reopenedIssue.closedAt).toBeNull();
+  });
+
+  it("refuses to create issues when the repository has issues disabled", async () => {
+    const created = createTestApp();
+    app = created.app;
+    const gh = getGitHubStore(created.store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+
+    const repoQuery = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            id
+          }
+        }
+      `,
+    );
+    const repositoryId = (repoQuery.body.data as Record<string, any>).repository.id as string;
+    gh.repos.update(repo.id, { has_issues: false });
+
+    const response = await graphql(
+      app,
+      `
+        mutation NewIssue($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            issue {
+              number
+            }
+          }
+        }
+      `,
+      { input: { repositoryId, title: "Disabled issues" } },
+      { operationName: "NewIssue" },
+    );
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe("Issues are disabled for this repository");
+
+    const listed = await rest(app, "/repos/octocat/hello-world/issues");
+    expect(listed.status).toBe(404);
+  });
 });
 
 describe("POST /graphql hardening", () => {
@@ -1275,6 +1714,54 @@ describe("POST /graphql hardening", () => {
     expect(response.body.data).toBeNull();
     expect(response.body.errors?.[0]?.message).toContain("exceeds the maximum allowed complexity");
     expect(elapsed).toBeLessThan(500);
+  });
+
+  it("returns a GraphQL error instead of a 500 for thousands of chained fragments", async () => {
+    const count = 5000;
+    const fragments = Array.from({ length: count }, (_, index) =>
+      index === count - 1 ? `fragment F${index} on User { login }` : `fragment F${index} on User { ...F${index + 1} }`,
+    ).join("\n");
+
+    const started = Date.now();
+    const response = await graphql(
+      app,
+      `
+        {
+          viewer {
+            ...F0
+          }
+        }
+        ${fragments}
+      `,
+    );
+    const elapsed = Date.now() - started;
+
+    expect(response.status).toBe(200);
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.message).toContain("exceeds the maximum allowed fragment count");
+    expect(elapsed).toBeLessThan(2000);
+  });
+
+  it("expands a long chain of spread-only fragments without overflowing the stack", async () => {
+    const count = 90;
+    const fragments = Array.from({ length: count }, (_, index) =>
+      index === count - 1 ? `fragment F${index} on User { login }` : `fragment F${index} on User { ...F${index + 1} }`,
+    ).join("\n");
+
+    const response = await graphql(
+      app,
+      `
+        {
+          viewer {
+            ...F0
+          }
+        }
+        ${fragments}
+      `,
+    );
+
+    expectNoErrors(response);
+    expect((response.body.data as Record<string, any>).viewer.login).toBe("octocat");
   });
 
   it("validates each fragment definition once through a duplicated DAG", async () => {
