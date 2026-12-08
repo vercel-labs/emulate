@@ -1,0 +1,642 @@
+import type {
+  ArgumentNode,
+  DirectiveNode,
+  DocumentNode,
+  FieldNode,
+  FragmentDefinitionNode,
+  OperationDefinitionNode,
+  SelectionNode,
+  SourceLocation,
+  ValueNode,
+  VariableDefinitionNode,
+} from "./ast.js";
+
+export class GraphQLSyntaxError extends Error {
+  constructor(
+    message: string,
+    public location: SourceLocation,
+  ) {
+    super(message);
+    this.name = "GraphQLSyntaxError";
+  }
+}
+
+/** Maximum nesting of selection sets, value literals, and type wrappers accepted in a single document. */
+export const MAX_PARSER_NESTING_DEPTH = 64;
+
+type TokenKind = "name" | "int" | "float" | "string" | "punct" | "eof";
+
+interface Token {
+  kind: TokenKind;
+  value: string;
+  location: SourceLocation;
+}
+
+const PUNCTUATORS = "!$&():=@[]{|}";
+
+function isNameStart(char: string): boolean {
+  return /[_A-Za-z]/.test(char);
+}
+
+function isNameContinue(char: string): boolean {
+  return /[_0-9A-Za-z]/.test(char);
+}
+
+/** Splits a GraphQL document into tokens, skipping whitespace, commas, and comments. */
+export function tokenize(source: string): Token[] {
+  const tokens: Token[] = [];
+  let index = 0;
+  let line = 1;
+  let lineStart = 0;
+
+  const locate = (): SourceLocation => ({ line, column: index - lineStart + 1 });
+
+  const advanceLine = () => {
+    line += 1;
+    lineStart = index;
+  };
+
+  while (index < source.length) {
+    const char = source[index];
+
+    if (char === "\uFEFF" || char === " " || char === "\t" || char === "\n" || char === "\r" || char === ",") {
+      if (char === "\n") advanceLine();
+      index += 1;
+      continue;
+    }
+
+    if (char === "#") {
+      while (index < source.length && source[index] !== "\n") index += 1;
+      continue;
+    }
+
+    if (char === "." && source.startsWith("...", index)) {
+      const location = locate();
+      index += 3;
+      tokens.push({ kind: "punct", value: "...", location });
+      continue;
+    }
+
+    if (PUNCTUATORS.includes(char)) {
+      const location = locate();
+      index += 1;
+      tokens.push({ kind: "punct", value: char, location });
+      continue;
+    }
+
+    if (isNameStart(char)) {
+      const location = locate();
+      const start = index;
+      while (index < source.length && isNameContinue(source[index])) index += 1;
+      tokens.push({ kind: "name", value: source.slice(start, index), location });
+      continue;
+    }
+
+    if (char === "-" || (char >= "0" && char <= "9")) {
+      const location = locate();
+      const start = index;
+      if (source[index] === "-") index += 1;
+      while (index < source.length && source[index] >= "0" && source[index] <= "9") index += 1;
+      let kind: TokenKind = "int";
+      if (source[index] === ".") {
+        kind = "float";
+        index += 1;
+        while (index < source.length && source[index] >= "0" && source[index] <= "9") index += 1;
+      }
+      if (source[index] === "e" || source[index] === "E") {
+        kind = "float";
+        index += 1;
+        if (source[index] === "+" || source[index] === "-") index += 1;
+        while (index < source.length && source[index] >= "0" && source[index] <= "9") index += 1;
+      }
+      tokens.push({ kind, value: source.slice(start, index), location });
+      continue;
+    }
+
+    if (char === '"') {
+      const location = locate();
+      if (source.startsWith('"""', index)) {
+        index += 3;
+        let raw = "";
+        while (index < source.length && !source.startsWith('"""', index)) {
+          if (source[index] === "\\" && source.startsWith('\\"""', index)) {
+            raw += '"""';
+            index += 4;
+            continue;
+          }
+          if (source[index] === "\n") {
+            raw += "\n";
+            index += 1;
+            advanceLine();
+            continue;
+          }
+          raw += source[index];
+          index += 1;
+        }
+        if (index >= source.length) throw new GraphQLSyntaxError("Unterminated block string", location);
+        index += 3;
+        tokens.push({ kind: "string", value: dedentBlockString(raw), location });
+        continue;
+      }
+
+      index += 1;
+      let value = "";
+      let terminated = false;
+      while (index < source.length) {
+        const current = source[index];
+        if (current === '"') {
+          index += 1;
+          terminated = true;
+          break;
+        }
+        if (current === "\n" || current === "\r") break;
+        if (current === "\\") {
+          const escape = source[index + 1];
+          index += 2;
+          switch (escape) {
+            case '"':
+              value += '"';
+              break;
+            case "\\":
+              value += "\\";
+              break;
+            case "/":
+              value += "/";
+              break;
+            case "b":
+              value += "\b";
+              break;
+            case "f":
+              value += "\f";
+              break;
+            case "n":
+              value += "\n";
+              break;
+            case "r":
+              value += "\r";
+              break;
+            case "t":
+              value += "\t";
+              break;
+            case "u": {
+              const hex = source.slice(index, index + 4);
+              if (!/^[0-9A-Fa-f]{4}$/.test(hex)) throw new GraphQLSyntaxError("Invalid Unicode escape", locate());
+              value += String.fromCharCode(parseInt(hex, 16));
+              index += 4;
+              break;
+            }
+            default:
+              throw new GraphQLSyntaxError(`Invalid escape sequence \\${escape ?? ""}`, locate());
+          }
+          continue;
+        }
+        value += current;
+        index += 1;
+      }
+      if (!terminated) throw new GraphQLSyntaxError("Unterminated string", location);
+      tokens.push({ kind: "string", value, location });
+      continue;
+    }
+
+    throw new GraphQLSyntaxError(`Unexpected character "${char}"`, locate());
+  }
+
+  tokens.push({ kind: "eof", value: "", location: { line, column: index - lineStart + 1 } });
+  return tokens;
+}
+
+/** Applies the block string indentation rules from the GraphQL specification. */
+function dedentBlockString(raw: string): string {
+  const lines = raw.split("\n");
+  let commonIndent: number | null = null;
+  for (const line of lines.slice(1)) {
+    const indent = line.match(/^[ \t]*/)?.[0].length ?? 0;
+    if (indent === line.length) continue;
+    if (commonIndent === null || indent < commonIndent) commonIndent = indent;
+  }
+  const dedented =
+    commonIndent === null
+      ? lines
+      : lines.map((line, position) => (position === 0 ? line : line.slice(Math.min(commonIndent, line.length))));
+  while (dedented.length > 0 && dedented[0].trim() === "") dedented.shift();
+  while (dedented.length > 0 && dedented[dedented.length - 1].trim() === "") dedented.pop();
+  return dedented.join("\n");
+}
+
+class Parser {
+  private position = 0;
+  private nesting = 0;
+
+  constructor(private readonly tokens: Token[]) {}
+
+  /** Tracks nesting so a pathologically nested document cannot exhaust the stack. */
+  private enter(location: SourceLocation, what: string): void {
+    this.nesting += 1;
+    if (this.nesting > MAX_PARSER_NESTING_DEPTH) {
+      throw new GraphQLSyntaxError(
+        `The document nests ${what} deeper than the maximum allowed nesting depth of ${MAX_PARSER_NESTING_DEPTH}.`,
+        location,
+      );
+    }
+  }
+
+  private exit(): void {
+    this.nesting -= 1;
+  }
+
+  private peek(): Token {
+    return this.tokens[this.position]!;
+  }
+
+  private next(): Token {
+    const token = this.peek();
+    if (token.kind !== "eof") this.position += 1;
+    return token;
+  }
+
+  private atPunct(value: string): boolean {
+    const token = this.peek();
+    return token.kind === "punct" && token.value === value;
+  }
+
+  private atName(value: string): boolean {
+    const token = this.peek();
+    return token.kind === "name" && token.value === value;
+  }
+
+  private expectPunct(value: string): Token {
+    const token = this.peek();
+    if (token.kind !== "punct" || token.value !== value) {
+      throw new GraphQLSyntaxError(`Expected "${value}", found ${describeToken(token)}`, token.location);
+    }
+    return this.next();
+  }
+
+  private expectName(): Token {
+    const token = this.peek();
+    if (token.kind !== "name") {
+      throw new GraphQLSyntaxError(`Expected a name, found ${describeToken(token)}`, token.location);
+    }
+    return this.next();
+  }
+
+  parseDocument(): DocumentNode {
+    const operations: OperationDefinitionNode[] = [];
+    const fragments = new Map<string, FragmentDefinitionNode>();
+
+    while (this.peek().kind !== "eof") {
+      if (this.atPunct("{")) {
+        operations.push({
+          kind: "operation",
+          operation: "query",
+          name: null,
+          variableDefinitions: [],
+          selectionSet: this.parseSelectionSet(),
+        });
+        continue;
+      }
+
+      const token = this.expectName();
+      if (token.value === "fragment") {
+        const name = this.expectName().value;
+        if (!this.atName("on")) {
+          throw new GraphQLSyntaxError(`Expected "on", found ${describeToken(this.peek())}`, this.peek().location);
+        }
+        this.next();
+        const typeCondition = this.expectName().value;
+        this.parseDirectives();
+        const selectionSet = this.parseSelectionSet();
+        if (fragments.has(name)) {
+          throw new GraphQLSyntaxError(`There can be only one fragment named "${name}"`, token.location);
+        }
+        fragments.set(name, { kind: "fragment", name, typeCondition, selectionSet });
+        continue;
+      }
+
+      if (token.value === "query" || token.value === "mutation" || token.value === "subscription") {
+        const operation = token.value;
+        const nameToken = this.peek().kind === "name" ? this.next() : null;
+        const variableDefinitions = this.atPunct("(") ? this.parseVariableDefinitions() : [];
+        this.parseDirectives();
+        operations.push({
+          kind: "operation",
+          operation,
+          name: nameToken?.value ?? null,
+          variableDefinitions,
+          selectionSet: this.parseSelectionSet(),
+        });
+        continue;
+      }
+
+      throw new GraphQLSyntaxError(`Unexpected ${describeToken(token)}`, token.location);
+    }
+
+    if (operations.length === 0) {
+      throw new GraphQLSyntaxError("A GraphQL document must contain at least one operation", this.peek().location);
+    }
+
+    return { operations, fragments };
+  }
+
+  private parseVariableDefinitions(): VariableDefinitionNode[] {
+    this.expectPunct("(");
+    const definitions: VariableDefinitionNode[] = [];
+    while (!this.atPunct(")")) {
+      this.expectPunct("$");
+      const name = this.expectName().value;
+      this.expectPunct(":");
+      const type = this.parseTypeReference();
+      let defaultValue: ValueNode | null = null;
+      if (this.atPunct("=")) {
+        this.next();
+        defaultValue = this.parseValue(true);
+      }
+      this.parseDirectives();
+      definitions.push({ name, type, defaultValue });
+    }
+    this.expectPunct(")");
+    return definitions;
+  }
+
+  private parseTypeReference(): string {
+    let type: string;
+    if (this.atPunct("[")) {
+      const opening = this.next();
+      this.enter(opening.location, "type wrappers");
+      try {
+        type = `[${this.parseTypeReference()}]`;
+      } finally {
+        this.exit();
+      }
+      this.expectPunct("]");
+    } else {
+      type = this.expectName().value;
+    }
+    if (this.atPunct("!")) {
+      this.next();
+      type += "!";
+    }
+    return type;
+  }
+
+  private parseSelectionSet(): SelectionNode[] {
+    const opening = this.expectPunct("{");
+    this.enter(opening.location, "selection sets");
+    try {
+      const selections: SelectionNode[] = [];
+      while (!this.atPunct("}")) {
+        if (this.peek().kind === "eof") {
+          throw new GraphQLSyntaxError("Unterminated selection set", this.peek().location);
+        }
+        selections.push(this.parseSelection());
+      }
+      this.expectPunct("}");
+      if (selections.length === 0) {
+        throw new GraphQLSyntaxError("A selection set must select at least one field", this.peek().location);
+      }
+      return selections;
+    } finally {
+      this.exit();
+    }
+  }
+
+  private parseSelection(): SelectionNode {
+    if (this.atPunct("...")) {
+      const spread = this.next();
+      if (this.atName("on")) {
+        this.next();
+        const typeCondition = this.expectName().value;
+        const materialized = this.parseDirectives();
+        return { kind: "inline", typeCondition, directives: materialized, selectionSet: this.parseSelectionSet() };
+      }
+      if (this.atPunct("{")) {
+        const directives = this.parseDirectives();
+        return { kind: "inline", typeCondition: null, directives, selectionSet: this.parseSelectionSet() };
+      }
+      const name = this.expectName().value;
+      if (name === "on") {
+        throw new GraphQLSyntaxError('Expected a type condition after "on"', spread.location);
+      }
+      const directives = this.parseDirectives();
+      return { kind: "spread", name, directives };
+    }
+
+    const location = this.peek().location;
+    const first = this.expectName();
+    let alias: string | null = null;
+    let name = first.value;
+    if (this.atPunct(":")) {
+      this.next();
+      alias = first.value;
+      name = this.expectName().value;
+    }
+    const args = this.atPunct("(") ? this.parseArguments() : [];
+    const directives = this.parseDirectives();
+    const selectionSet = this.atPunct("{") ? this.parseSelectionSet() : null;
+    const field: FieldNode = { kind: "field", alias, name, arguments: args, directives, selectionSet, location };
+    return field;
+  }
+
+  private parseArguments(): ArgumentNode[] {
+    this.expectPunct("(");
+    const args: ArgumentNode[] = [];
+    while (!this.atPunct(")")) {
+      const name = this.expectName().value;
+      this.expectPunct(":");
+      args.push({ name, value: this.parseValue(false) });
+    }
+    this.expectPunct(")");
+    return args;
+  }
+
+  private parseDirectives(): DirectiveNode[] {
+    const directives: DirectiveNode[] = [];
+    while (this.atPunct("@")) {
+      this.next();
+      const name = this.expectName().value;
+      const args = this.atPunct("(") ? this.parseArguments() : [];
+      directives.push({ name, arguments: args });
+    }
+    return directives;
+  }
+
+  private parseValue(constant: boolean): ValueNode {
+    const token = this.peek();
+    if (token.kind === "punct") {
+      if (token.value === "$") {
+        if (constant) throw new GraphQLSyntaxError("Variables are not allowed in this position", token.location);
+        this.next();
+        return { kind: "variable", name: this.expectName().value };
+      }
+      if (token.value === "[") {
+        this.next();
+        this.enter(token.location, "list values");
+        try {
+          const values: ValueNode[] = [];
+          while (!this.atPunct("]")) values.push(this.parseValue(constant));
+          this.expectPunct("]");
+          return { kind: "list", values };
+        } finally {
+          this.exit();
+        }
+      }
+      if (token.value === "{") {
+        this.next();
+        this.enter(token.location, "object values");
+        try {
+          const fields: Array<{ name: string; value: ValueNode }> = [];
+          while (!this.atPunct("}")) {
+            const name = this.expectName().value;
+            this.expectPunct(":");
+            fields.push({ name, value: this.parseValue(constant) });
+          }
+          this.expectPunct("}");
+          return { kind: "object", fields };
+        } finally {
+          this.exit();
+        }
+      }
+      throw new GraphQLSyntaxError(`Unexpected ${describeToken(token)}`, token.location);
+    }
+
+    this.next();
+    if (token.kind === "int") return { kind: "int", value: Number.parseInt(token.value, 10) };
+    if (token.kind === "float") return { kind: "float", value: Number.parseFloat(token.value) };
+    if (token.kind === "string") return { kind: "string", value: token.value };
+    if (token.kind === "name") {
+      if (token.value === "true") return { kind: "boolean", value: true };
+      if (token.value === "false") return { kind: "boolean", value: false };
+      if (token.value === "null") return { kind: "null" };
+      return { kind: "enum", value: token.value };
+    }
+    throw new GraphQLSyntaxError(`Unexpected ${describeToken(token)}`, token.location);
+  }
+}
+
+function describeToken(token: Token): string {
+  if (token.kind === "eof") return "end of input";
+  if (token.kind === "string") return "a string";
+  return `"${token.value}"`;
+}
+
+export function parseDocument(source: string): DocumentNode {
+  return new Parser(tokenize(source)).parseDocument();
+}
+
+export interface QueryMetrics {
+  depth: number;
+  fieldCount: number;
+}
+
+const EMPTY_METRICS: QueryMetrics = { depth: 0, fieldCount: 0 };
+
+export interface FragmentCycle {
+  /** Fragment names along the cycle, starting and ending at the same fragment. */
+  path: string[];
+}
+
+function fragmentNamesSpreadBy(selections: SelectionNode[]): string[] {
+  const names: string[] = [];
+  for (const selection of selections) {
+    if (selection.kind === "spread") names.push(selection.name);
+    else if (selection.selectionSet) names.push(...fragmentNamesSpreadBy(selection.selectionSet));
+  }
+  return names;
+}
+
+/** Finds every fragment spread cycle, including cycles that only close through nested fields. */
+export function findFragmentCycles(document: DocumentNode): FragmentCycle[] {
+  const cycles: FragmentCycle[] = [];
+  const signatures = new Set<string>();
+  const stack: string[] = [];
+  const onStack = new Set<string>();
+  const visited = new Set<string>();
+
+  const visit = (name: string) => {
+    if (onStack.has(name)) {
+      const path = [...stack.slice(stack.indexOf(name)), name];
+      const signature = [...new Set(path)].sort().join("->");
+      if (!signatures.has(signature)) {
+        signatures.add(signature);
+        cycles.push({ path });
+      }
+      return;
+    }
+    if (visited.has(name)) return;
+    const fragment = document.fragments.get(name);
+    if (!fragment) return;
+    onStack.add(name);
+    stack.push(name);
+    for (const next of fragmentNamesSpreadBy(fragment.selectionSet)) visit(next);
+    stack.pop();
+    onStack.delete(name);
+    visited.add(name);
+  };
+
+  for (const name of document.fragments.keys()) visit(name);
+  return cycles;
+}
+
+/** A validation message for a fragment cycle, matching the wording of the reference implementation. */
+export function describeFragmentCycle(cycle: FragmentCycle): string {
+  const [first, ...rest] = cycle.path;
+  const via = rest.slice(0, -1);
+  if (via.length === 0) return `Cannot spread fragment "${first}" within itself.`;
+  return `Cannot spread fragment "${first}" within itself via ${via.map((name) => `"${name}"`).join(", ")}.`;
+}
+
+/**
+ * Measures the nesting depth and field count of an operation. Fragment spreads are expanded so that a document cannot
+ * hide cost behind shared fragments; the measurement of each fragment is memoized, so a document whose fragment DAG
+ * expands exponentially is still measured in time linear in the number of fragments. When `maxFieldCount` is given the
+ * walk stops as soon as the expanded field count passes it.
+ */
+export function measureOperation(
+  document: DocumentNode,
+  operation: OperationDefinitionNode,
+  maxFieldCount = Number.POSITIVE_INFINITY,
+): QueryMetrics {
+  const fragmentMetrics = new Map<string, QueryMetrics>();
+  const measuring = new Set<string>();
+
+  const metricsOfFragment = (name: string): QueryMetrics => {
+    const memoized = fragmentMetrics.get(name);
+    if (memoized) return memoized;
+    const fragment = document.fragments.get(name);
+    if (!fragment || measuring.has(name)) return EMPTY_METRICS;
+    measuring.add(name);
+    const metrics = measureSelections(fragment.selectionSet);
+    measuring.delete(name);
+    fragmentMetrics.set(name, metrics);
+    return metrics;
+  };
+
+  const measureSelections = (selections: SelectionNode[]): QueryMetrics => {
+    let fieldCount = 0;
+    let depth = 0;
+    for (const selection of selections) {
+      if (selection.kind === "field") {
+        fieldCount += 1;
+        if (selection.selectionSet) {
+          const nested = measureSelections(selection.selectionSet);
+          fieldCount += nested.fieldCount;
+          depth = Math.max(depth, nested.depth + 1);
+        } else {
+          depth = Math.max(depth, 1);
+        }
+      } else if (selection.kind === "inline") {
+        const nested = measureSelections(selection.selectionSet);
+        fieldCount += nested.fieldCount;
+        depth = Math.max(depth, nested.depth);
+      } else {
+        const nested = metricsOfFragment(selection.name);
+        fieldCount += nested.fieldCount;
+        depth = Math.max(depth, nested.depth);
+      }
+      if (fieldCount > maxFieldCount) return { depth, fieldCount: maxFieldCount + 1 };
+    }
+    return { depth, fieldCount };
+  };
+
+  return measureSelections(operation.selectionSet);
+}
