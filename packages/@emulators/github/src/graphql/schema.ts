@@ -13,6 +13,7 @@ import {
   remainingResponseBytes,
   responseBudgetExceeded,
 } from "./executor.js";
+import type { Collection, Entity } from "@emulators/core";
 import type { GitHubStore } from "../store.js";
 import type {
   GitHubBlob,
@@ -22,10 +23,11 @@ import type {
   GitHubPullRequest,
   GitHubRef,
   GitHubRepo,
+  GitHubTree,
   GitHubUser,
 } from "../entities.js";
 import { canAccessRepo, canAccessRepoWithPermission } from "../route-helpers.js";
-import { blobBytes, findCommitBySha, flattenTree, resolveBranchToCommit, resolveRefToCommit } from "../git-helpers.js";
+import { blobBytes, findCommitBySha, resolveBranchToCommit, resolveRefToCommit } from "../git-helpers.js";
 import { generateNodeId } from "../helpers.js";
 import {
   blobNode,
@@ -195,41 +197,186 @@ function resolveRefForName(gh: GitHubStore, repo: GitHubRepo, qualifiedName: str
   return persistedBranchRef(gh, repo, name);
 }
 
-/** Resolves `branchname:path` the way GitHub's GitObject expression works. */
-function resolveObjectExpression(gh: GitHubStore, repo: GitHubRepo, expression: string) {
+/** A full or abbreviated object OID, the form GitHub accepts wherever a revision names a stored object. */
+function objectOidOf(value: string): string | null {
+  return /^(?:[0-9a-f]{40}|[0-9a-f]{4,39})$/i.test(value) ? value.toLowerCase() : null;
+}
+
+/** Looks up one tree row by exact sha through the sha index, charging each candidate examined. */
+function treeBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubTree | undefined {
+  for (const candidate of ctx.gh.trees.iterateBy("sha", sha)) {
+    chargeResolverWork(ctx, 1);
+    if (candidate.repo_id === repoId) return candidate;
+  }
+  return undefined;
+}
+
+/** Looks up one blob row by exact sha through the sha index, charging each candidate examined. */
+function blobBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubBlob | undefined {
+  for (const candidate of ctx.gh.blobs.iterateBy("sha", sha)) {
+    chargeResolverWork(ctx, 1);
+    if (candidate.repo_id === repoId) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Finds the stored tree or blob named by `oid` in this repository. A full OID uses the collection sha index, so only
+ * the rows stored under that OID are examined. An abbreviated OID scans this repository's rows in insertion order,
+ * and every examined row is charged against the resolver work budget, which bounds how far a prefix scan can run
+ * before the standard limit error is raised. The repository check keeps an OID owned by another repository from
+ * resolving here even when git content makes both repositories store the same object.
+ */
+function objectByOid<T extends Entity & { sha: string; repo_id: number }>(
+  ctx: ExecutionContext,
+  rows: Collection<T>,
+  repoId: number,
+  oid: string,
+): T | undefined {
+  const candidates = oid.length === 40 ? rows.iterateBy("sha", oid) : rows.iterateBy("repo_id", repoId);
+  for (const candidate of candidates) {
+    chargeResolverWork(ctx, 1);
+    if (candidate.repo_id === repoId && candidate.sha.startsWith(oid)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Resolves a path below a tree one component at a time instead of flattening the whole tree. Each tree row and each
+ * entry examined is charged against the resolver work budget, so work follows the requested path rather than the
+ * size of any sibling subtree. A directory names its Tree with or without a trailing slash, so `main:src` and
+ * `main:src/` name the tree its contents live in, while a path to a file stays a Blob. A trailing slash never names
+ * a file. A flat tree, whose entries can carry several slash-separated components, is followed through the entry
+ * that is the longest matching prefix of the remaining path.
+ */
+function treePathObject(ctx: ExecutionContext, repo: GitHubRepo, treeSha: string, path: string) {
+  const trailingSlash = path.endsWith("/");
+  const target = trailingSlash ? path.slice(0, -1) : path;
+  // A bare slash names the root tree, which the caller resolves before asking for a path below it.
+  if (!target) return null;
+  const segments = target.split("/");
+
+  let tree = treeBySha(ctx, repo.id, treeSha);
+  let index = 0;
+  while (tree) {
+    const remainder = segments.slice(index).join("/");
+    let descendSha: string | undefined;
+    let descendIndex = index;
+    for (const entry of tree.tree) {
+      chargeResolverWork(ctx, 1);
+      if (entry.path === remainder) {
+        if (entry.type === "tree") {
+          const directory = treeBySha(ctx, repo.id, entry.sha);
+          return directory ? treeNode(directory, repo) : null;
+        }
+        if (entry.type !== "blob" || trailingSlash) return null;
+        const blob = blobBySha(ctx, repo.id, entry.sha);
+        return blob ? blobNode(blob, repo) : null;
+      }
+      if (entry.type === "tree" && remainder.startsWith(`${entry.path}/`)) {
+        const nextIndex = index + entry.path.split("/").length;
+        if (nextIndex > descendIndex) {
+          descendSha = entry.sha;
+          descendIndex = nextIndex;
+        }
+      }
+    }
+    if (!descendSha) return null;
+    tree = treeBySha(ctx, repo.id, descendSha);
+    index = descendIndex;
+  }
+  return null;
+}
+
+function peelShaToCommit(ctx: ExecutionContext, repoId: number, sha: string): GitHubCommit | undefined {
+  let current = sha;
+  const seen = new Set<string>();
+  while (!seen.has(current)) {
+    seen.add(current);
+    const commit = commitBySha(ctx, repoId, current);
+    if (commit) return commit;
+    let nextSha: string | undefined;
+    for (const tag of ctx.gh.tags.iterateBy("repo_id", repoId)) {
+      chargeResolverWork(ctx, 1);
+      if (tag.sha === current) {
+        nextSha = tag.object_sha;
+        break;
+      }
+    }
+    if (!nextSha) return undefined;
+    current = nextSha;
+  }
+  return undefined;
+}
+
+function resolveNamedRefToCommit(ctx: ExecutionContext, repo: GitHubRepo, refParam?: string): GitHubCommit | undefined {
+  const ref = !refParam || refParam === "HEAD" ? repo.default_branch : refParam;
+  const branchName = ref.startsWith("refs/heads/")
+    ? ref.slice("refs/heads/".length)
+    : ref.startsWith("heads/")
+      ? ref.slice("heads/".length)
+      : ref;
+  if (!ref.startsWith("tags/") && !ref.startsWith("refs/tags/")) {
+    let refSha: string | undefined;
+    for (const r of ctx.gh.refs.iterateBy("repo_id", repo.id)) {
+      chargeResolverWork(ctx, 1);
+      if (r.ref === `refs/heads/${branchName}`) {
+        refSha = r.sha;
+        break;
+      }
+    }
+    if (refSha) return peelShaToCommit(ctx, repo.id, refSha);
+    for (const b of ctx.gh.branches.iterateBy("repo_id", repo.id)) {
+      chargeResolverWork(ctx, 1);
+      if (b.name === branchName) return peelShaToCommit(ctx, repo.id, b.sha);
+    }
+  }
+  const candidates = ref.startsWith("refs/")
+    ? [ref]
+    : ref.startsWith("heads/") || ref.startsWith("tags/")
+      ? [`refs/${ref}`]
+      : [`refs/heads/${ref}`, `refs/tags/${ref}`];
+  for (const candidate of candidates) {
+    for (const r of ctx.gh.refs.iterateBy("repo_id", repo.id)) {
+      chargeResolverWork(ctx, 1);
+      if (r.ref === candidate) return peelShaToCommit(ctx, repo.id, r.sha);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves a rev-parse expression the way GitHub's GitObject expressions work. A branch, tag, HEAD, or commit OID
+ * names a Commit, a tree OID names a Tree, a blob OID names a Blob, and `<revision>:<path>` names the object at that
+ * path. The revision part accepts any object OID, so the tree SHA that `GET /git/trees/{sha}` returns resolves here.
+ */
+function resolveObjectExpression(ctx: ExecutionContext, repo: GitHubRepo, expression: string) {
   const separator = expression.indexOf(":");
   const refPart = separator === -1 ? expression : expression.slice(0, separator);
   const path = separator === -1 ? "" : expression.slice(separator + 1);
 
-  const commit = resolveRefToCommit(gh, repo, refPart || undefined);
-  if (!commit) return null;
-  if (separator === -1) return commitNode(commit, repo);
-
-  // `main:` names the commit's root tree, the way `git rev-parse main:` does, not the commit itself.
-  if (!path) {
-    const root = findTree(gh, repo, commit.tree_sha);
-    return root ? treeNode(root, repo) : null;
+  const oid = objectOidOf(refPart);
+  const commit =
+    resolveNamedRefToCommit(ctx, repo, refPart || undefined) ??
+    (oid ? objectByOid(ctx, ctx.gh.commits, repo.id, oid) : undefined);
+  if (commit) {
+    if (separator === -1) return commitNode(commit, repo);
+    // `main:` names the commit's root tree, the way `git rev-parse main:` does, not the commit itself.
+    if (!path) {
+      const root = treeBySha(ctx, repo.id, commit.tree_sha);
+      return root ? treeNode(root, repo) : null;
+    }
+    return treePathObject(ctx, repo, commit.tree_sha, path);
   }
 
-  const flat = flattenTree(gh, repo.id, commit.tree_sha);
-  // A directory resolves to its Tree with or without the trailing slash, so `main:src` and `main:src/` name the tree
-  // its contents live in, while a path to a file stays a Blob. A trailing slash never names a file.
-  const directory = path.endsWith("/") ? path.slice(0, -1) : path;
-  const directorySha = directory ? flat.dirs.get(directory) : undefined;
-  if (directorySha) {
-    const tree = gh.trees.findBy("repo_id", repo.id).find((candidate) => candidate.sha === directorySha);
-    return tree ? treeNode(tree, repo) : null;
-  }
-  if (path.endsWith("/")) return null;
-
-  const entry = flat.blobs.get(path);
-  if (!entry || entry.type !== "blob") return null;
-  const blob = gh.blobs.findBy("repo_id", repo.id).find((candidate) => candidate.sha === entry.sha);
+  // The revision may also be a tree or blob OID rather than a commit, which git resolves to that object. A path
+  // below a tree OID reads through that tree, and a blob OID only names the blob itself.
+  if (!oid) return null;
+  const tree = objectByOid(ctx, ctx.gh.trees, repo.id, oid);
+  if (tree) return separator === -1 || !path ? treeNode(tree, repo) : treePathObject(ctx, repo, tree.sha, path);
+  if (separator !== -1) return null;
+  const blob = objectByOid(ctx, ctx.gh.blobs, repo.id, oid);
   return blob ? blobNode(blob, repo) : null;
-}
-
-function findTree(gh: GitHubStore, repo: GitHubRepo, sha: string) {
-  return gh.trees.findBy("repo_id", repo.id).find((tree) => tree.sha === sha);
 }
 
 function gitActor(name: string, email: string, date: string) {
@@ -684,14 +831,11 @@ function pullRequestForCommit(ctx: ExecutionContext, commit: GitHubCommit): GitH
  */
 function parentIssueOfComment(ctx: ExecutionContext, comment: GitHubComment) {
   if (comment.issue_number === null) return null;
-  const byNumber = cachedLookup(ctx, `issuesByNumber:${comment.repo_id}`, () => {
-    const map = new Map<number, GitHubIssue>();
-    for (const issue of ctx.gh.issues.findBy("repo_id", comment.repo_id)) {
-      map.set(issue.number, issue);
-    }
-    return map;
+  return cachedLookup(ctx, `parentIssueOfComment:${comment.id}`, () => {
+    const scoped = ctx.gh.issues.findBy("repo_id", comment.repo_id);
+    chargeResolverWork(ctx, scoped.length);
+    return scoped.find((issue) => issue.number === comment.issue_number) ?? null;
   });
-  return byNumber.get(comment.issue_number) ?? null;
 }
 
 function nodeById(ctx: ExecutionContext, id: string) {
@@ -1050,7 +1194,7 @@ const types: Record<string, TypeDefinition> = {
           const expression = asString(args.expression, "expression");
           return cachedLookup(ctx, `repoObject:${repo.id}:${expression}`, () => {
             chargeResolverWork(ctx, 1);
-            return resolveObjectExpression(ctx.gh, repo, expression);
+            return resolveObjectExpression(ctx, repo, expression);
           });
         },
         { expression: { type: "String!" } },
@@ -1226,10 +1370,9 @@ const types: Record<string, TypeDefinition> = {
         const commit = parent.entity as GitHubCommit;
         const repo = parent.repository as GitHubRepo;
         if (!canReadContents(ctx, repo)) return null;
-        const tree = cachedLookup(ctx, `commitTree:${repo.id}:${commit.tree_sha}`, () => {
-          chargeResolverWork(ctx, 1);
-          return findTree(ctx.gh, repo, commit.tree_sha);
-        });
+        const tree = cachedLookup(ctx, `commitTree:${repo.id}:${commit.tree_sha}`, () =>
+          treeBySha(ctx, repo.id, commit.tree_sha),
+        );
         return tree ? treeNode(tree, repo) : null;
       }),
       parents: field(

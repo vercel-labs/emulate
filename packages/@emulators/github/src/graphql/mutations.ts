@@ -1,7 +1,7 @@
 import { ApiError } from "@emulators/core";
 import type { FieldDefinition, ObjectTypeDefinition } from "./executor.js";
-import { GraphQLExecutionError, type ExecutionContext } from "./executor.js";
-import type { GitHubIssue, GitHubRef, GitHubRepo, GitHubUser } from "../entities.js";
+import { chargeResolverWork, GraphQLExecutionError, type ExecutionContext } from "./executor.js";
+import type { GitHubIssue, GitHubIssueEvent, GitHubRef, GitHubRepo, GitHubUser } from "../entities.js";
 import {
   assertBranchUpdateAllowed,
   assertIssueWrite,
@@ -666,6 +666,96 @@ function assertIssuesEnabled(repo: GitHubRepo): void {
   }
 }
 
+/**
+ * Records an issue timeline event exactly as the REST issue routes do, so `GET /repos/{owner}/{repo}/issues/{n}/events`
+ * reports a state change that arrived through GraphQL. The stored row carries the same fields and node id the REST
+ * insertion writes.
+ */
+function insertIssueEvent(
+  gh: ExecutionContext["gh"],
+  repo: GitHubRepo,
+  issueNumber: number,
+  event: string,
+  actorId: number,
+): void {
+  const row = gh.issueEvents.insert({
+    node_id: "",
+    repo_id: repo.id,
+    issue_number: issueNumber,
+    event,
+    actor_id: actorId,
+    commit_id: null,
+    commit_url: null,
+    label_name: null,
+    assignee_id: null,
+    milestone_title: null,
+    rename: null,
+  } as Omit<GitHubIssueEvent, "id" | "created_at" | "updated_at">);
+  gh.issueEvents.update(row.id, { node_id: generateNodeId("IssueEvent", row.id) });
+}
+
+/**
+ * Resolves a GraphQL node id to the row it names when the id decodes to `expectedType` and `resolve` recognizes the
+ * row, and null otherwise. An id the caller cannot resolve names the same kind of missing resource `node(id:)` answers
+ * null for, so callers report it as NOT_FOUND. Each id costs one unit of resolver work, which callers only reach after
+ * their visibility and authorization checks.
+ */
+function resolveNodeIdOf<T>(
+  ctx: ExecutionContext,
+  id: string,
+  expectedType: string,
+  resolve: (numericId: number) => T | null,
+): T | null {
+  chargeResolverWork(ctx, 1);
+  const decoded = decodeNodeId(id);
+  return decoded?.type === expectedType ? resolve(decoded.numericId) : null;
+}
+
+/** Reads one optional node id input, which has to be a string when it is present. */
+function optionalNodeId(source: Record<string, unknown>, key: string, label: string): string | null {
+  const value = source[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new GraphQLExecutionError(`${label} must be a node id.`, "INVALID_ARGUMENT");
+  }
+  return value;
+}
+
+/**
+ * Reads an optional list of node id inputs and resolves each one, preserving input order. The REST issue routes
+ * reject a label or milestone that belongs to another repository and an assignee that names no user, so an
+ * unresolvable id answers NOT_FOUND the way `node(id:)` does instead of silently dropping the relation.
+ */
+function resolveNodeIdList<T>(
+  ctx: ExecutionContext,
+  source: Record<string, unknown>,
+  key: string,
+  label: string,
+  expectedType: string,
+  resolve: (numericId: number) => T | null,
+): T[] {
+  const raw = source[key];
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new GraphQLExecutionError(`${label} must be a list of node ids.`, "INVALID_ARGUMENT");
+  }
+  const values: T[] = [];
+  for (const id of raw) {
+    if (typeof id !== "string") {
+      throw new GraphQLExecutionError(`${label} must be a list of node ids.`, "INVALID_ARGUMENT");
+    }
+    const value = resolveNodeIdOf(ctx, id, expectedType, resolve);
+    if (!value) {
+      throw new GraphQLExecutionError(
+        `Could not resolve to a node with the global id of "${truncatedIdentifier(id)}".`,
+        "NOT_FOUND",
+      );
+    }
+    values.push(value);
+  }
+  return values;
+}
+
 function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
   const input = requireInput(args, "input");
   const mutationId = clientMutationIdOf(input, ctx);
@@ -681,6 +771,38 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
   const actor = assertCanWrite(ctx, repo, "issues", description);
   assertIssuesEnabled(repo);
 
+  // Relations are resolved only after the caller is known to write issues in a visible repository, so a rejected
+  // caller never spends resolver work on label, assignee, or milestone lookups. Labels and milestones have to belong
+  // to this repository, and an assignee has to name a user, which is the validation the REST issue route applies.
+  const labelIds = [
+    ...new Set(
+      resolveNodeIdList(ctx, input, "labelIds", "CreateIssueInput.labelIds", "Label", (id) => {
+        const label = ctx.gh.labels.get(id);
+        return label && label.repo_id === repo.id ? label : null;
+      }).map((label) => label.id),
+    ),
+  ];
+  const assigneeIds = resolveNodeIdList(ctx, input, "assigneeIds", "CreateIssueInput.assigneeIds", "User", (id) => {
+    const user = ctx.gh.users.get(id);
+    return user && user.type === "User" ? user : null;
+  }).map((user) => user.id);
+  // A supplied milestone id is always charged and validated, even when it is an empty string, which `?` would treat
+  // as absent and silently drop the way an omitted id is dropped.
+  const milestoneId = optionalNodeId(input, "milestoneId", "CreateIssueInput.milestoneId");
+  const milestone =
+    milestoneId === null
+      ? null
+      : resolveNodeIdOf(ctx, milestoneId, "Milestone", (id) => {
+          const row = ctx.gh.milestones.get(id);
+          return row && row.repo_id === repo.id ? row : null;
+        });
+  if (milestoneId !== null && !milestone) {
+    throw new GraphQLExecutionError(
+      `Could not resolve to a node with the global id of "${truncatedIdentifier(milestoneId)}".`,
+      "NOT_FOUND",
+    );
+  }
+
   const issue = ctx.gh.issues.insert({
     node_id: "",
     number: getNextIssueNumber(ctx.gh, repo.id),
@@ -692,9 +814,9 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
     locked: false,
     active_lock_reason: null,
     user_id: actor.id,
-    assignee_ids: [],
-    label_ids: [],
-    milestone_id: null,
+    assignee_ids: assigneeIds,
+    label_ids: labelIds,
+    milestone_id: milestone ? milestone.id : null,
     comments: 0,
     closed_at: null,
     closed_by_id: null,
@@ -702,6 +824,8 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
   } as Parameters<typeof ctx.gh.issues.insert>[0]);
   ctx.gh.issues.update(issue.id, { node_id: generateNodeId("Issue", issue.id) });
   ctx.gh.repos.update(repo.id, { open_issues_count: repo.open_issues_count + 1 });
+  // The REST issue route records the same `opened` event in the issue timeline before publishing the webhook.
+  insertIssueEvent(ctx.gh, repo, issue.number, "opened", actor.id);
   // The REST issue route publishes `issues/opened` for the same change, with the same payload.
   void dispatchIssueWebhook(ctx.webhooks, ctx.gh, repo, ctx.gh.issues.get(issue.id)!, "opened", actor, ctx.baseUrl);
 
@@ -740,46 +864,65 @@ function setIssueState(state: "open" | "closed") {
     const input = requireInput(args, "input");
     const mutationId = clientMutationIdOf(input, ctx);
     const issueId = requireString(input, "issueId", "issueId");
+    const description = `node with the global id of "${truncatedIdentifier(issueId)}"`;
     const decoded = decodeNodeId(issueId);
     const issue = decoded?.type === "Issue" ? ctx.gh.issues.get(decoded.numericId) : null;
     const repo = issue ? ctx.gh.repos.get(issue.repo_id) : null;
-    if (!issue || !repo) {
+    // A pull request keeps a backing issue row under the pull request's number, but that row is not an Issue node,
+    // which `node(id:)` refuses. The state mutations refuse it the same way instead of closing the row, decrementing
+    // the repository's open issue count, and leaving the pull request itself open.
+    if (!issue || !repo || issue.is_pull_request) {
       throw new GraphQLExecutionError(
         `Could not resolve to a node with the global id of "${truncatedIdentifier(issueId)}".`,
         "NOT_FOUND",
       );
     }
-    assertRepoVisible(ctx, repo, `node with the global id of "${truncatedIdentifier(issueId)}"`);
-    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(issueId)}"`);
+    assertRepoVisible(ctx, repo, description);
+    const actor = assertCanWrite(ctx, repo, "issues", description);
     assertIssuesEnabled(repo);
 
-    // Closing an issue that is already closed keeps its original closed time and reason, as REST does.
-    const alreadyClosed = issue.state === "closed";
+    // REST PATCH always rewrites the issue row, which refreshes its updated timestamp, so a repeated close or reopen
+    // stamps a new one too. Only a real transition changes the open count, the event timeline, and the webhooks, so a
+    // repeated state keeps those. A repeated close still applies an explicitly requested state reason, the one field
+    // REST writes without a transition.
     const requestedReason = state === "closed" ? closedStateReason(input) : undefined;
-    const closedReason = requestedReason ?? (alreadyClosed ? issue.state_reason : "completed");
-    const updated = ctx.gh.issues.update(issue.id, {
-      state,
-      state_reason: state === "closed" ? closedReason : "reopened",
-      closed_at: state === "closed" ? (alreadyClosed ? issue.closed_at : timestamp()) : null,
-    }) as GitHubIssue;
-
-    if (state !== issue.state) {
-      const delta = state === "closed" ? -1 : 1;
-      ctx.gh.repos.update(repo.id, { open_issues_count: Math.max(0, repo.open_issues_count + delta) });
-      // The REST issue route publishes `issues/closed` or `issues/reopened` for the same transition.
-      void dispatchIssueWebhook(
-        ctx.webhooks,
-        ctx.gh,
-        repo,
-        ctx.gh.issues.get(updated.id)!,
-        state === "closed" ? "closed" : "reopened",
-        actor,
-        ctx.baseUrl,
-      );
+    if (issue.state === state) {
+      const patch: Partial<GitHubIssue> = requestedReason === undefined ? {} : { state_reason: requestedReason };
+      const updated = ctx.gh.issues.update(issue.id, patch) as GitHubIssue;
+      return {
+        __typename: state === "closed" ? "CloseIssuePayload" : "ReopenIssuePayload",
+        clientMutationId: mutationId,
+        issue: issueNode(updated, repo),
+      };
     }
 
+    const closing = state === "closed";
+    // A transition stamps the closer and the closed time when it closes the issue and clears both when it reopens,
+    // matching the REST issue route so the REST view never reports a closer on an open issue.
+    const updated = ctx.gh.issues.update(issue.id, {
+      state,
+      state_reason: closing ? (requestedReason ?? "completed") : "reopened",
+      closed_at: closing ? timestamp() : null,
+      closed_by_id: closing ? actor.id : null,
+    }) as GitHubIssue;
+
+    const delta = closing ? -1 : 1;
+    ctx.gh.repos.update(repo.id, { open_issues_count: Math.max(0, repo.open_issues_count + delta) });
+    // The REST issue route records the same transition in the issue timeline and publishes the same webhook, so
+    // `GET /issues/{n}/events` reports a change written through GraphQL too.
+    insertIssueEvent(ctx.gh, repo, updated.number, closing ? "closed" : "reopened", actor.id);
+    void dispatchIssueWebhook(
+      ctx.webhooks,
+      ctx.gh,
+      repo,
+      ctx.gh.issues.get(updated.id)!,
+      closing ? "closed" : "reopened",
+      actor,
+      ctx.baseUrl,
+    );
+
     return {
-      __typename: state === "closed" ? "CloseIssuePayload" : "ReopenIssuePayload",
+      __typename: closing ? "CloseIssuePayload" : "ReopenIssuePayload",
       clientMutationId: mutationId,
       issue: issueNode(updated, repo),
     };

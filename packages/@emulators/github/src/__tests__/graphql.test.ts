@@ -11,6 +11,7 @@ import {
 } from "@emulators/core";
 import type { AuthUser, TokenMap } from "@emulators/core";
 import { getGitHubStore, githubPlugin, seedFromConfig } from "../index.js";
+import { findOrCreateBlob, findOrCreateTree } from "../git-helpers.js";
 import { githubSchema } from "../graphql/schema.js";
 import type { ObjectTypeDefinition } from "../graphql/executor.js";
 import { MAX_RESOLVER_WORK, MAX_RESPONSE_BYTES, RESPONSE_ENVELOPE_BYTES } from "../graphql/executor.js";
@@ -5324,5 +5325,775 @@ describe("POST /graphql regressions", () => {
     context.mutationStep = 1;
     const rebuilt = (await actorFields.user!.resolve!(actor, {}, context)) as Record<string, any>;
     expect(rebuilt.login).toBe("new-user");
+  });
+});
+
+describe("POST /graphql node and issue REST parity", () => {
+  let app: Hono;
+  let store: Store;
+  let tokenMap: TokenMap;
+  let webhooks: WebhookDispatcher;
+
+  beforeEach(() => {
+    const created = createTestApp();
+    app = created.app;
+    store = created.store;
+    tokenMap = created.tokenMap;
+    webhooks = created.webhooks;
+  });
+
+  const nodeId = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+
+  async function restIssue(number: number) {
+    const response = await rest(app, `/repos/octocat/hello-world/issues/${number}`);
+    expect(response.status).toBe(200);
+    return (await response.json()) as Record<string, any>;
+  }
+
+  async function restEvents(number: number) {
+    const response = await rest(app, `/repos/octocat/hello-world/issues/${number}/events`);
+    expect(response.status).toBe(200);
+    const events = (await response.json()) as Array<{ event: string; actor: { login: string } | null }>;
+    return events.map((event) => event.event);
+  }
+
+  async function createLabel(name: string) {
+    const response = await rest(app, "/repos/octocat/hello-world/labels", {
+      method: "POST",
+      body: JSON.stringify({ name, color: "ff0000" }),
+    });
+    expect(response.status).toBe(201);
+    return (await response.json()) as { id: number; node_id: string; name: string };
+  }
+
+  async function createMilestone(title: string) {
+    const response = await rest(app, "/repos/octocat/hello-world/milestones", {
+      method: "POST",
+      body: JSON.stringify({ title }),
+    });
+    expect(response.status).toBe(201);
+    return (await response.json()) as { id: number; node_id: string; title: string; number: number };
+  }
+
+  const createIssueMutation = `
+    mutation Create($input: CreateIssueInput!) {
+      createIssue(input: $input) {
+        issue {
+          id
+          number
+          state
+          stateReason
+          closedAt
+          labels(first: 10) { nodes { name } }
+          assignees(first: 10) { nodes { login } }
+        }
+      }
+    }
+  `;
+
+  const closeIssueMutation = `
+    mutation Close($input: CloseIssueInput!) {
+      closeIssue(input: $input) {
+        issue { id number state stateReason closedAt updatedAt }
+      }
+    }
+  `;
+
+  const reopenIssueMutation = `
+    mutation Reopen($input: ReopenIssueInput!) {
+      reopenIssue(input: $input) {
+        issue { id number state stateReason closedAt updatedAt }
+      }
+    }
+  `;
+
+  it("resolves an organization id under both emitted prefixes through node(id:) and nodes(ids:)", async () => {
+    const gh = getGitHubStore(store);
+    const org = gh.orgs.findOneBy("login", "acme")!;
+    // The seeded organization stores its id under the `Org` prefix that `Organization.id` reports.
+    expect(org.node_id).toBe(nodeId("Org", org.id));
+
+    const organizationResponse = await graphql(
+      app,
+      `
+        {
+          organization(login: "acme") {
+            id
+            login
+          }
+        }
+      `,
+    );
+    expectNoErrors(organizationResponse);
+    const organization = (organizationResponse.body.data as Record<string, any>).organization;
+    expect(organization.id).toBe(org.node_id);
+
+    const nodeQuery = `
+      query OrgNode($id: ID!) {
+        node(id: $id) {
+          __typename
+          ... on Organization { login }
+        }
+      }
+    `;
+    for (const id of [organization.id as string, nodeId("Organization", org.id)]) {
+      const resolved = await graphql(app, nodeQuery, { id }, { operationName: "OrgNode" });
+      expectNoErrors(resolved);
+      expect((resolved.body.data as Record<string, any>).node).toEqual({ __typename: "Organization", login: "acme" });
+    }
+
+    // nodes(ids:) shares the decoder, so both prefixes resolve there and an unknown org id stays null.
+    const nodesResponse = await graphql(
+      app,
+      `
+        query OrgNodes($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            __typename
+            ... on Organization {
+              login
+            }
+          }
+        }
+      `,
+      { ids: [organization.id, nodeId("Organization", org.id), nodeId("Org", 999999)] },
+      { operationName: "OrgNodes" },
+    );
+    expectNoErrors(nodesResponse);
+    expect((nodesResponse.body.data as Record<string, any>).nodes).toEqual([
+      { __typename: "Organization", login: "acme" },
+      { __typename: "Organization", login: "acme" },
+      null,
+    ]);
+  });
+
+  it("resolves every node id its encoders emit through node(id:) and nodes(ids:)", async () => {
+    const gh = getGitHubStore(store);
+
+    const bug = await createLabel("parity");
+    const milestone = await createMilestone("Parity milestone");
+    const issue = await createIssueRest(app, "Parity issue");
+    const commentResponse = await rest(app, `/repos/octocat/hello-world/issues/${issue.number}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body: "Parity comment" }),
+    });
+    expect(commentResponse.status).toBe(201);
+    await commentResponse.json();
+    const releaseResponse = await rest(app, "/repos/octocat/hello-world/releases", {
+      method: "POST",
+      body: JSON.stringify({ tag_name: "parity-v1", name: "Parity" }),
+    });
+    expect(releaseResponse.status).toBe(201);
+    await releaseResponse.json();
+    const pr = await createPullRequest(app);
+    const reviewResponse = await rest(app, `/repos/octocat/hello-world/pulls/${pr.number}/reviews`, {
+      method: "POST",
+      body: JSON.stringify({ event: "APPROVE", body: "Parity review" }),
+    });
+    expect(reviewResponse.status).toBe(201);
+
+    // A bot the way the webhook helper stores one, so the Bot prefix is covered by the same sweep.
+    const template = { ...gh.users.findOneBy("login", "octocat")! } as Record<string, unknown>;
+    delete template.id;
+    delete template.created_at;
+    delete template.updated_at;
+    delete template.node_id;
+    const bot = gh.users.insert({ ...template, login: "parity[bot]", node_id: "", type: "Bot" } as never);
+    gh.users.update(bot.id, { node_id: nodeId("Bot", bot.id) });
+    expect(bug.node_id).toBe(nodeId("Label", bug.id));
+    expect(milestone.node_id).toBe(nodeId("Milestone", milestone.id));
+
+    const collection = await graphql(
+      app,
+      `
+        {
+          viewer {
+            id
+          }
+          organization(login: "acme") {
+            id
+          }
+          repository(owner: "octocat", name: "hello-world") {
+            id
+            defaultBranchRef {
+              id
+            }
+            commit: object(expression: "main") {
+              __typename
+              id
+            }
+            blob: object(expression: "main:README.md") {
+              __typename
+              id
+            }
+            tree: object(expression: "main:") {
+              __typename
+              id
+            }
+            issues(first: 10) {
+              nodes {
+                id
+                comments(first: 10) {
+                  nodes {
+                    id
+                  }
+                }
+              }
+            }
+            labels(first: 10) {
+              nodes {
+                id
+              }
+            }
+            releases(first: 10) {
+              nodes {
+                id
+              }
+            }
+            pullRequests(first: 10) {
+              nodes {
+                id
+                reviews(first: 10) {
+                  nodes {
+                    id
+                  }
+                }
+                commits(first: 10) {
+                  nodes {
+                    id
+                  }
+                }
+              }
+            }
+          }
+        }
+      `,
+    );
+    expectNoErrors(collection);
+    const data = collection.body.data as Record<string, any>;
+    const ids: Array<[string, string]> = [
+      ["User", data.viewer.id],
+      ["Bot", nodeId("Bot", bot.id)],
+      ["Organization", data.organization.id],
+      ["Repository", data.repository.id],
+      ["Ref", data.repository.defaultBranchRef.id],
+      ["Commit", data.repository.commit.id],
+      ["Blob", data.repository.blob.id],
+      ["Tree", data.repository.tree.id],
+    ];
+    for (const issueNode of data.repository.issues.nodes) {
+      ids.push(["Issue", issueNode.id]);
+      for (const commentNode of issueNode.comments.nodes) ids.push(["IssueComment", commentNode.id]);
+    }
+    for (const labelNode of data.repository.labels.nodes) ids.push(["Label", labelNode.id]);
+    for (const releaseNode of data.repository.releases.nodes) ids.push(["Release", releaseNode.id]);
+    for (const pullNode of data.repository.pullRequests.nodes) {
+      ids.push(["PullRequest", pullNode.id]);
+      for (const reviewNode of pullNode.reviews.nodes) ids.push(["PullRequestReview", reviewNode.id]);
+      for (const commitNode of pullNode.commits.nodes) ids.push(["PullRequestCommit", commitNode.id]);
+    }
+
+    // Every Node type the schema exposes is covered by an id an encoder produced.
+    expect([...new Set(ids.map(([typename]) => typename))].sort()).toEqual([
+      "Blob",
+      "Bot",
+      "Commit",
+      "Issue",
+      "IssueComment",
+      "Label",
+      "Organization",
+      "PullRequest",
+      "PullRequestCommit",
+      "PullRequestReview",
+      "Ref",
+      "Release",
+      "Repository",
+      "Tree",
+      "User",
+    ]);
+
+    const nodeQuery = `query NodeType($id: ID!) { node(id: $id) { __typename } }`;
+    for (const [typename, id] of ids) {
+      const response = await graphql(app, nodeQuery, { id }, { operationName: "NodeType" });
+      expectNoErrors(response);
+      expect((response.body.data as Record<string, any>).node).toEqual({ __typename: typename });
+    }
+
+    const nodesResponse = await graphql(
+      app,
+      `
+        query NodeTypes($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            __typename
+          }
+        }
+      `,
+      { ids: ids.map(([, id]) => id) },
+      { operationName: "NodeTypes" },
+    );
+    expectNoErrors(nodesResponse);
+    expect((nodesResponse.body.data as Record<string, any>).nodes).toEqual(
+      ids.map(([typename]) => ({ __typename: typename })),
+    );
+  });
+
+  it("records the issue timeline events REST reports for GraphQL creates, closes, and reopens", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const openBefore = gh.repos.get(repo.id)!.open_issues_count;
+
+    const created = await graphql(
+      app,
+      createIssueMutation,
+      { input: { repositoryId: nodeId("Repository", repo.id), title: "GraphQL timeline issue", body: "Body" } },
+      { operationName: "Create" },
+    );
+    expectNoErrors(created);
+    const issue = (created.body.data as Record<string, any>).createIssue.issue;
+    expect(await restEvents(issue.number)).toEqual(["opened"]);
+    // The REST view reports the same issue the mutation created.
+    expect(await restIssue(issue.number)).toMatchObject({
+      state: "open",
+      state_reason: null,
+      closed_by: null,
+      closed_at: null,
+    });
+    expect(gh.repos.get(repo.id)!.open_issues_count).toBe(openBefore + 1);
+
+    const closed = await graphql(app, closeIssueMutation, { input: { issueId: issue.id } }, { operationName: "Close" });
+    expectNoErrors(closed);
+    expect(await restEvents(issue.number)).toEqual(["opened", "closed"]);
+    const closedView = await restIssue(issue.number);
+    expect(closedView.state).toBe("closed");
+    expect(closedView.closed_by.login).toBe("octocat");
+    expect(gh.repos.get(repo.id)!.open_issues_count).toBe(openBefore);
+
+    const reopened = await graphql(
+      app,
+      reopenIssueMutation,
+      { input: { issueId: issue.id } },
+      { operationName: "Reopen" },
+    );
+    expectNoErrors(reopened);
+    expect(await restEvents(issue.number)).toEqual(["opened", "closed", "reopened"]);
+    const reopenedView = await restIssue(issue.number);
+    expect(reopenedView.state).toBe("open");
+    expect(reopenedView.state_reason).toBe("reopened");
+    expect(gh.repos.get(repo.id)!.open_issues_count).toBe(openBefore + 1);
+  });
+
+  it("attaches labels, assignees, and a milestone to an issue created through GraphQL", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const bug = await createLabel("bug");
+    const docs = await createLabel("docs");
+    const milestone = await createMilestone("v1");
+    const viewer = await graphql(app, "{ viewer { id } }");
+    expectNoErrors(viewer);
+    const userId = (viewer.body.data as Record<string, any>).viewer.id as string;
+
+    const created = await graphql(
+      app,
+      createIssueMutation,
+      {
+        input: {
+          repositoryId: nodeId("Repository", repo.id),
+          title: "GraphQL relations",
+          labelIds: [bug.node_id, docs.node_id, bug.node_id],
+          assigneeIds: [userId],
+          milestoneId: milestone.node_id,
+        },
+      },
+      { operationName: "Create" },
+    );
+    expectNoErrors(created);
+    const issue = (created.body.data as Record<string, any>).createIssue.issue;
+    expect(issue.labels.nodes).toEqual([{ name: "bug" }, { name: "docs" }]);
+    expect(issue.assignees.nodes).toEqual([{ login: "octocat" }]);
+
+    // REST reports the relations the mutation attached, including the milestone.
+    const restView = await restIssue(issue.number);
+    expect(restView.labels.map((label: { name: string }) => label.name)).toEqual(["bug", "docs"]);
+    expect(restView.assignees.map((assignee: { login: string }) => assignee.login)).toEqual(["octocat"]);
+    expect(restView.milestone).toMatchObject({ number: milestone.number, title: "v1" });
+    // REST creation records only the opened event for the relations, so GraphQL does the same.
+    expect(await restEvents(issue.number)).toEqual(["opened"]);
+
+    // A label or milestone from another repository and an assignee that is not a user cannot be attached, which is
+    // the validation the REST route applies to a label id it does not find in the repository.
+    const otherRepo = gh.repos.findOneBy("full_name", "acme/project")!;
+    const foreignLabel = await createLabel("foreign");
+    gh.labels.update(foreignLabel.id, { repo_id: otherRepo.id });
+    const foreignMilestone = await createMilestone("Foreign milestone");
+    gh.milestones.update(foreignMilestone.id, { repo_id: otherRepo.id });
+    const orgId = nodeId("Org", gh.orgs.findOneBy("login", "acme")!.id);
+
+    const rejections: Array<Record<string, unknown>> = [
+      { labelIds: [foreignLabel.node_id] },
+      { labelIds: [nodeId("Label", 999999)] },
+      { labelIds: ["not-a-node-id"] },
+      { assigneeIds: [orgId] },
+      { assigneeIds: [bug.node_id] },
+      { milestoneId: foreignMilestone.node_id },
+      { milestoneId: nodeId("Milestone", 999999) },
+      // An empty string is a supplied id, so it is validated rather than treated as an omitted milestone.
+      { milestoneId: "" },
+    ];
+    for (const rejection of rejections) {
+      const response = await graphql(
+        app,
+        createIssueMutation,
+        { input: { repositoryId: nodeId("Repository", repo.id), title: "Rejected relations", ...rejection } },
+        { operationName: "Create" },
+      );
+      expect(response.body.data).toBeNull();
+      expect(response.body.errors).toHaveLength(1);
+      expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
+      expect(response.body.errors![0]!.message).toContain("Could not resolve to a node with the global id");
+    }
+
+    // Relations are resolved only after the visibility and write checks, so a refused caller spends no lookups.
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+    const labelLookup = vi.spyOn(gh.labels, "get");
+    const denied = await graphql(
+      app,
+      createIssueMutation,
+      {
+        input: { repositoryId: nodeId("Repository", secret.id), title: "Denied relations", labelIds: [bug.node_id] },
+      },
+      { operationName: "Create", token: "outsider-token" },
+    );
+    labelLookup.mockRestore();
+    expect(denied.body.data).toBeNull();
+    expect(denied.body.errors![0]!.type).toBe("NOT_FOUND");
+    expect(labelLookup).not.toHaveBeenCalled();
+  });
+
+  it("refuses a pull request backing issue row in closeIssue and reopenIssue", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const pr = await createPullRequest(app);
+    const row = gh.issues
+      .findBy("repo_id", repo.id)
+      .find((candidate) => candidate.number === pr.number && candidate.is_pull_request)!;
+    expect(row).toBeTruthy();
+    const backingId = nodeId("Issue", row.id);
+    const openBefore = gh.repos.get(repo.id)!.open_issues_count;
+
+    // node(id:) refuses the row, so the state mutations answer the same way.
+    const nodeResponse = await graphql(
+      app,
+      `
+        query One($id: ID!) {
+          node(id: $id) {
+            __typename
+          }
+        }
+      `,
+      { id: backingId },
+      { operationName: "One" },
+    );
+    expectNoErrors(nodeResponse);
+    expect((nodeResponse.body.data as Record<string, any>).node).toBeNull();
+
+    const closed = await graphql(
+      app,
+      closeIssueMutation,
+      { input: { issueId: backingId } },
+      { operationName: "Close" },
+    );
+    expect(closed.body.data).toBeNull();
+    expect(closed.body.errors).toHaveLength(1);
+    expect(closed.body.errors![0]!.type).toBe("NOT_FOUND");
+    expect(closed.body.errors![0]!.message).toContain("Could not resolve to a node with the global id");
+    expect(gh.issues.get(row.id)!.state).toBe("open");
+    expect(gh.repos.get(repo.id)!.open_issues_count).toBe(openBefore);
+    expect(gh.issueEvents.findBy("repo_id", repo.id).filter((event) => event.issue_number === pr.number)).toEqual([]);
+    const openPr = (await (await rest(app, `/repos/octocat/hello-world/pulls/${pr.number}`)).json()) as {
+      state: string;
+    };
+    expect(openPr.state).toBe("open");
+
+    // A closed pull request still refuses a reopen through its backing row.
+    const restClosed = await rest(app, `/repos/octocat/hello-world/pulls/${pr.number}`, {
+      method: "PATCH",
+      body: JSON.stringify({ state: "closed" }),
+    });
+    expect(restClosed.status).toBe(200);
+    const rowAfterRestClose = gh.issues.get(row.id)!.state;
+    const countAfterRestClose = gh.repos.get(repo.id)!.open_issues_count;
+    const reopened = await graphql(
+      app,
+      reopenIssueMutation,
+      { input: { issueId: backingId } },
+      { operationName: "Reopen" },
+    );
+    expect(reopened.body.data).toBeNull();
+    expect(reopened.body.errors).toHaveLength(1);
+    expect(reopened.body.errors![0]!.type).toBe("NOT_FOUND");
+    expect(gh.issues.get(row.id)!.state).toBe(rowAfterRestClose);
+    expect(gh.repos.get(repo.id)!.open_issues_count).toBe(countAfterRestClose);
+    expect(gh.issueEvents.findBy("repo_id", repo.id).filter((event) => event.issue_number === pr.number)).toEqual([]);
+    const closedPr = (await (await rest(app, `/repos/octocat/hello-world/pulls/${pr.number}`)).json()) as {
+      state: string;
+    };
+    expect(closedPr.state).toBe("closed");
+  });
+
+  it("stamps the closer on closeIssue and clears it on reopenIssue", async () => {
+    const issue = await createIssueRest(app, "Closer issue");
+    const issueId = nodeId("Issue", issue.id);
+
+    const closed = await graphql(app, closeIssueMutation, { input: { issueId } }, { operationName: "Close" });
+    expectNoErrors(closed);
+    const closedView = await restIssue(issue.number);
+    expect(closedView.state).toBe("closed");
+    expect(closedView.closed_by.login).toBe("octocat");
+    expect(closedView.closed_at).not.toBeNull();
+
+    const reopened = await graphql(app, reopenIssueMutation, { input: { issueId } }, { operationName: "Reopen" });
+    expectNoErrors(reopened);
+    const reopenedView = await restIssue(issue.number);
+    expect(reopenedView.state).toBe("open");
+    expect(reopenedView.closed_by).toBeNull();
+    expect(reopenedView.closed_at).toBeNull();
+  });
+
+  it("keeps state, reason, count, and timeline when a state mutation repeats its state", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const issue = await createIssueRest(app, "Repeat state issue");
+    const issueId = nodeId("Issue", issue.id);
+    const openBefore = gh.repos.get(repo.id)!.open_issues_count;
+
+    // Reopening an open issue keeps its state and reason instead of writing a reopened reason and a duplicate event.
+    const repeatedReopen = await graphql(app, reopenIssueMutation, { input: { issueId } }, { operationName: "Reopen" });
+    expectNoErrors(repeatedReopen);
+    expect((repeatedReopen.body.data as Record<string, any>).reopenIssue.issue.stateReason).toBeNull();
+    const openView = await restIssue(issue.number);
+    expect(openView.state).toBe("open");
+    expect(openView.state_reason).toBeNull();
+    expect(gh.repos.get(repo.id)!.open_issues_count).toBe(openBefore);
+    expect(await restEvents(issue.number)).toEqual(["opened"]);
+
+    // REST closes the issue first, then a repeated GraphQL close keeps the original closer, time, and reason.
+    const restClose = await rest(app, `/repos/octocat/hello-world/issues/${issue.number}`, {
+      method: "PATCH",
+      body: JSON.stringify({ state: "closed" }),
+    });
+    expect(restClose.status).toBe(200);
+    const closedBefore = await restIssue(issue.number);
+    const repeatedClose = await graphql(app, closeIssueMutation, { input: { issueId } }, { operationName: "Close" });
+    expectNoErrors(repeatedClose);
+    const closedAfter = await restIssue(issue.number);
+    expect(closedAfter.closed_at).toBe(closedBefore.closed_at);
+    expect(closedAfter.closed_by.login).toBe(closedBefore.closed_by.login);
+    expect(closedAfter.state_reason).toBe("completed");
+    expect(await restEvents(issue.number)).toEqual(["opened", "closed"]);
+
+    // A repeated close still applies an explicitly requested reason, the one field REST writes without a transition.
+    const reasoned = await graphql(
+      app,
+      closeIssueMutation,
+      { input: { issueId, stateReason: "NOT_PLANNED" } },
+      { operationName: "Close" },
+    );
+    expectNoErrors(reasoned);
+    const reasonedView = await restIssue(issue.number);
+    expect(reasonedView.state_reason).toBe("not_planned");
+    expect(reasonedView.closed_at).toBe(closedBefore.closed_at);
+    expect(await restEvents(issue.number)).toEqual(["opened", "closed"]);
+  });
+
+  it("refreshes updatedAt on a repeated state mutation like the REST PATCH route", async () => {
+    const gh = getGitHubStore(store);
+    const issue = await createIssueRest(app, "Repeated state timestamp");
+    const issueId = nodeId("Issue", issue.id);
+    const before = gh.issues.get(issue.id)!.updated_at;
+
+    // Freezing only Date keeps the request on real timers while making the refreshed timestamp exact.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    let repeated: GraphQLResponse;
+    try {
+      vi.setSystemTime(new Date("2031-07-04T12:34:56.789Z"));
+      repeated = await graphql(app, reopenIssueMutation, { input: { issueId } }, { operationName: "Reopen" });
+    } finally {
+      vi.useRealTimers();
+    }
+    expectNoErrors(repeated);
+    const payload = (repeated.body.data as Record<string, any>).reopenIssue.issue;
+    // Reopening an open issue keeps its state and reason but writes the row, so updatedAt advances the way REST PATCH
+    // advances it. The open count and the event timeline still only change on a real transition.
+    expect(payload.state).toBe("OPEN");
+    expect(payload.stateReason).toBeNull();
+    expect(payload.updatedAt).toBe("2031-07-04T12:34:56.789Z");
+    expect(gh.issues.get(issue.id)!.updated_at).toBe("2031-07-04T12:34:56.789Z");
+    expect(gh.issues.get(issue.id)!.updated_at).not.toBe(before);
+    expect(await restEvents(issue.number)).toEqual(["opened"]);
+  });
+
+  it("resolves tree and blob object ids in object(expression:)", async () => {
+    const gh = getGitHubStore(store);
+    // A nested file gives the repository a subtree whose own object id can be listed and resolved.
+    const nested = await rest(app, "/repos/octocat/hello-world/contents/src/index.ts", {
+      method: "PUT",
+      body: JSON.stringify({
+        message: "Add src/index.ts",
+        content: Buffer.from("export const value = 1;\n", "utf8").toString("base64"),
+      }),
+    });
+    expect(nested.status).toBe(201);
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const commit = (await (await rest(app, `/repos/octocat/hello-world/git/commits/${head}`)).json()) as {
+      tree: { sha: string };
+    };
+    const root = (await (await rest(app, `/repos/octocat/hello-world/git/trees/${commit.tree.sha}`)).json()) as {
+      tree: Array<{ path: string; type: string; sha: string }>;
+    };
+    const src = root.tree.find((entry) => entry.path === "src" && entry.type === "tree")!;
+    const readme = root.tree.find((entry) => entry.path === "README.md" && entry.type === "blob")!;
+    expect(src).toBeTruthy();
+    expect(readme).toBeTruthy();
+    const srcListing = (await (await rest(app, `/repos/octocat/hello-world/git/trees/${src.sha}`)).json()) as {
+      tree: Array<{ path: string; type: string; sha: string }>;
+    };
+    const index = srcListing.tree.find((entry) => entry.path === "index.ts" && entry.type === "blob")!;
+    expect(index).toBeTruthy();
+
+    const query = `
+      query ObjectExpression($expression: String!) {
+        repository(owner: "octocat", name: "hello-world") {
+          object(expression: $expression) { __typename oid }
+        }
+      }
+    `;
+    const cases: Array<[string, Record<string, unknown> | null]> = [
+      [commit.tree.sha, { __typename: "Tree", oid: commit.tree.sha }],
+      [`${commit.tree.sha}:`, { __typename: "Tree", oid: commit.tree.sha }],
+      [commit.tree.sha.slice(0, 12), { __typename: "Tree", oid: commit.tree.sha }],
+      [`${commit.tree.sha}:src`, { __typename: "Tree", oid: src.sha }],
+      [`${commit.tree.sha}:src/`, { __typename: "Tree", oid: src.sha }],
+      [`${commit.tree.sha}:src/index.ts`, { __typename: "Blob", oid: index.sha }],
+      [readme.sha, { __typename: "Blob", oid: readme.sha }],
+      [`${readme.sha}:src`, null],
+      ["main", { __typename: "Commit", oid: head }],
+      ["main:src/index.ts", { __typename: "Blob", oid: index.sha }],
+    ];
+    for (const [expression, expected] of cases) {
+      const response = await graphql(app, query, { expression }, { operationName: "ObjectExpression" });
+      expectNoErrors(response);
+      expect((response.body.data as Record<string, any>).repository.object).toEqual(expected);
+    }
+
+    // An object id from another repository never resolves against this one.
+    const otherRepo = gh.repos.findOneBy("full_name", "acme/project")!;
+    const otherTree = gh.trees.findBy("repo_id", otherRepo.id)[0];
+    expect(otherTree).toBeTruthy();
+    const foreign = await graphql(app, query, { expression: otherTree!.sha }, { operationName: "ObjectExpression" });
+    expectNoErrors(foreign);
+    expect((foreign.body.data as Record<string, any>).repository.object).toBeNull();
+
+    // A metadata-only installation reads the repository but not the contents behind an object id.
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+    const secretTree = gh.trees.findBy("repo_id", secret.id)[0]!;
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    tokenMap.set("metadata-token", {
+      login: "octocat[bot]",
+      id: 900,
+      scopes: [],
+      installation: {
+        installationId: 7,
+        appId: 555,
+        accountId: owner.id,
+        accountType: "User" as const,
+        permissions: { metadata: "read" },
+        repositoryIds: [secret.id],
+        repositorySelection: "all" as const,
+      },
+    });
+    const gated = await graphql(
+      app,
+      `
+        query SecretObject($expression: String!) {
+          repository(owner: "octocat", name: "secret") {
+            nameWithOwner
+            object(expression: $expression) {
+              __typename
+              oid
+            }
+          }
+        }
+      `,
+      { expression: secretTree.sha },
+      { operationName: "SecretObject", token: "metadata-token" },
+    );
+    expectNoErrors(gated);
+    expect((gated.body.data as Record<string, any>).repository).toEqual({
+      nameWithOwner: "octocat/secret",
+      object: null,
+    });
+  });
+
+  it("charges object rows and walks only the requested path instead of flattening the tree", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+
+    // A tree persisted on its own, with no commit referencing it, holds a large sibling subtree next to the small
+    // directory the request reads. This is the shape of a tree written through POST /git/trees.
+    const leaf = findOrCreateBlob(gh, repo.id, Buffer.from("leaf\n", "utf8"));
+    const small = findOrCreateTree(gh, repo.id, [
+      { path: "leaf.txt", mode: "100644", type: "blob", sha: leaf.sha, size: leaf.size },
+    ]);
+    const bigEntries = Array.from({ length: 600 }, (_, index) => {
+      const blob = findOrCreateBlob(gh, repo.id, Buffer.from(`file ${index}\n`, "utf8"));
+      return {
+        path: `file-${String(index).padStart(4, "0")}.txt`,
+        mode: "100644",
+        type: "blob" as const,
+        sha: blob.sha,
+        size: blob.size,
+      };
+    });
+    const big = findOrCreateTree(gh, repo.id, bigEntries);
+    const root = findOrCreateTree(gh, repo.id, [
+      { path: "big", mode: "040000", type: "tree", sha: big.sha },
+      { path: "small", mode: "040000", type: "tree", sha: small.sha },
+    ]);
+
+    const objectField = (githubSchema.types.Repository as ObjectTypeDefinition).fields.object!;
+    const contextFor = (resolverWork = 0): any => ({
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser: { login: "octocat", id: 1, scopes: ["repo", "user"] },
+      actor: null,
+      variables: {},
+      cost: 0,
+      resolverWork,
+    });
+    const parent = { entity: repo };
+
+    // Reading a path inside the small directory reads the two root entries, the small tree, and its one entry.
+    // Flattening the tree instead would visit all 600 entries under the sibling subtree.
+    const context = contextFor();
+    const blob = objectField.resolve!(parent, { expression: `${root.sha}:small/leaf.txt` }, context) as any;
+    expect(blob.__typename).toBe("Blob");
+    expect(blob.sha).toBe(leaf.sha);
+    expect(context.resolverWork).toBeGreaterThan(0);
+    expect(context.resolverWork).toBeLessThan(50);
+
+    // An abbreviated OID scans repository rows and charges every row it examines.
+    const abbreviated = contextFor();
+    const tree = objectField.resolve!(parent, { expression: root.sha.slice(0, 12) }, abbreviated) as any;
+    expect(tree.__typename).toBe("Tree");
+    expect(tree.sha).toBe(root.sha);
+    expect(abbreviated.resolverWork).toBeGreaterThan(1);
+
+    // A prefix that matches nothing still charges each scanned row, so a nearly spent budget fails closed instead
+    // of scanning an unbounded collection.
+    const exhausted = contextFor(MAX_RESOLVER_WORK - 1);
+    expect(() => objectField.resolve!(parent, { expression: "abcdef" }, exhausted)).toThrowError(
+      /exceeds the maximum allowed amount/,
+    );
   });
 });

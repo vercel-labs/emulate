@@ -246,6 +246,13 @@ export function ownerNode(gh: GitHubStore, ownerId: number, ownerType: "User" | 
   return user ? userNode(user) : null;
 }
 
+/**
+ * Encoders that write a shorter prefix than the GraphQL type name for the same stored row. Organizations are
+ * seeded with an `Org` node id while the organization node falls back to `Organization`, so both prefixes name an
+ * Organization and `node(id:)` resolves either one.
+ */
+const NODE_TYPE_ALIASES: Record<string, string> = { Org: "Organization" };
+
 /** Decodes a node ID produced by `generateNodeId` back into its type and numeric ID. */
 export function decodeNodeId(id: string): { type: string; numericId: number } | null {
   let decoded: string;
@@ -256,7 +263,8 @@ export function decodeNodeId(id: string): { type: string; numericId: number } | 
   }
   const match = /^0:([A-Za-z]+)(\d+)$/.exec(decoded);
   if (!match) return null;
-  return { type: match[1]!, numericId: Number.parseInt(match[2]!, 10) };
+  const prefix = match[1]!;
+  return { type: NODE_TYPE_ALIASES[prefix] ?? prefix, numericId: Number.parseInt(match[2]!, 10) };
 }
 
 export function findRepo(gh: GitHubStore, owner: string, name: string): GitHubRepo | undefined {
