@@ -684,11 +684,14 @@ function pullRequestForCommit(ctx: ExecutionContext, commit: GitHubCommit): GitH
  */
 function parentIssueOfComment(ctx: ExecutionContext, comment: GitHubComment) {
   if (comment.issue_number === null) return null;
-  return cachedLookup(ctx, `parentIssueOfComment:${comment.id}`, () => {
-    const scoped = ctx.gh.issues.findBy("repo_id", comment.repo_id);
-    chargeResolverWork(ctx, scoped.length);
-    return scoped.find((issue) => issue.number === comment.issue_number) ?? null;
+  const byNumber = cachedLookup(ctx, `issuesByNumber:${comment.repo_id}`, () => {
+    const map = new Map<number, GitHubIssue>();
+    for (const issue of ctx.gh.issues.findBy("repo_id", comment.repo_id)) {
+      map.set(issue.number, issue);
+    }
+    return map;
   });
+  return byNumber.get(comment.issue_number) ?? null;
 }
 
 function nodeById(ctx: ExecutionContext, id: string) {
