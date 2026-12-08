@@ -2,12 +2,18 @@ import type { Context, RouteContext } from "@emulators/core";
 import { authenticateStorefrontRequest } from "../auth/storefront.js";
 import { resolveLocaleContext } from "../domain/shop.js";
 import { executeShopifyGraphQL } from "../graphql/execute.js";
+import {
+  MAX_RESPONSE_BYTES,
+  RESPONSE_BUDGET_MESSAGE,
+  RESPONSE_SERIALIZATION_MESSAGE,
+  UnsupportedResponseValueError,
+  measureJsonBytesWithinBudget,
+} from "../graphql/response-budget.js";
 import { getImplementedStorefrontFields, getStorefrontSchema } from "../storefront/schema.js";
 import { STOREFRONT_SCHEMA_VERSION } from "../storefront/schema.generated.js";
 import { isValidShopifyVersion, resolveServedApiVersion } from "./version.js";
 
 const MAX_BODY_BYTES = 1_048_576;
-const MAX_RESPONSE_BYTES = 5_242_880;
 
 interface ParsedBody {
   query: string;
@@ -177,16 +183,39 @@ export function storefrontRoutes({ app, store, baseUrl }: RouteContext): void {
         unimplemented: new Set<string>(),
         resolverCalls: 0,
         workUnits: 0,
+        responseBytes: 0,
+        responseBudgetExhausted: false,
       }),
     });
 
-    const serialized = JSON.stringify(result);
-    if (Buffer.byteLength(serialized, "utf8") > MAX_RESPONSE_BYTES) {
+    // Measure the formatted result before serializing it. The walk stops at the budget, so an
+    // oversized payload is never materialized as one JSON string.
+    let measured: number | null;
+    try {
+      measured = measureJsonBytesWithinBudget(result, MAX_RESPONSE_BYTES);
+    } catch (error) {
+      if (error instanceof UnsupportedResponseValueError) {
+        return c.json(
+          {
+            errors: [
+              {
+                message: RESPONSE_SERIALIZATION_MESSAGE,
+                extensions: { code: "INTERNAL_SERVER_ERROR" },
+              },
+            ],
+          },
+          500,
+        );
+      }
+      throw error;
+    }
+
+    if (measured === null) {
       return c.json(
         {
           errors: [
             {
-              message: `Response size exceeds maximum allowed budget of ${MAX_RESPONSE_BYTES} bytes.`,
+              message: RESPONSE_BUDGET_MESSAGE,
               extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
             },
           ],
@@ -195,6 +224,7 @@ export function storefrontRoutes({ app, store, baseUrl }: RouteContext): void {
       );
     }
 
+    const serialized = JSON.stringify(result);
     return new Response(serialized, {
       status: 200,
       headers: {
