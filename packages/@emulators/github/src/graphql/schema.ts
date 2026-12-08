@@ -245,6 +245,14 @@ function pullRequestCommits(gh: GitHubStore, pr: GitHubPullRequest) {
   return walkCommitsToBase(gh, headRepo.id, pr.head_sha, pr.base_sha);
 }
 
+/**
+ * Resolves the issue a comment hangs off, so a comment lookup can tell an issue conversation from a pull request one.
+ */
+function parentIssueOfComment(gh: GitHubStore, comment: GitHubComment) {
+  if (comment.issue_number === null) return null;
+  return gh.issues.findBy("repo_id", comment.repo_id).find((issue) => issue.number === comment.issue_number) ?? null;
+}
+
 function nodeById(gh: GitHubStore, authUser: Parameters<typeof canAccessRepo>[1], id: string) {
   const decoded = decodeNodeId(id);
   if (!decoded) return null;
@@ -293,8 +301,16 @@ function nodeById(gh: GitHubStore, authUser: Parameters<typeof canAccessRepo>[1]
       return release && repoOf(release.repo_id, ["contents"]) ? releaseNode(release) : null;
     }
     case "IssueComment": {
+      // Commit comments and pull request review comments share the comment store under their own node types and their
+      // own permissions, so an IssueComment id may only resolve a comment whose parent is an issue or a pull request.
       const comment = gh.comments.get(numericId);
-      return comment && repoOf(comment.repo_id, ["issues"]) ? commentNode(comment) : null;
+      if (!comment || comment.comment_type !== "issue") return null;
+      const parent = parentIssueOfComment(gh, comment);
+      if (!parent) return null;
+      // A pull request conversation needs `pull_requests`, not `issues`, even though it is stored as an issue comment.
+      const permissions = comment.pull_number !== null || parent.is_pull_request ? ["pull_requests"] : ["issues"];
+      const repo = repoOf(comment.repo_id, permissions);
+      return repo ? commentNode(comment) : null;
     }
     case "PullRequestReview": {
       const review = gh.reviews.get(numericId);

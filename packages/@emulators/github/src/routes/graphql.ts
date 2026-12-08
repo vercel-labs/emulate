@@ -9,6 +9,7 @@ import {
   GraphQLSyntaxError,
   measureOperation,
   parseDocument,
+  validateFragmentSpreads,
 } from "../graphql/parser.js";
 
 /** Maximum request body accepted by the endpoint, in bytes. */
@@ -134,6 +135,11 @@ export function graphqlRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
         errors: cycles.map((cycle) => ({ message: describeFragmentCycle(cycle), type: "UNKNOWN" })),
       });
     }
+
+    // Fragment spreads are validated once per definition here, instead of once per call site during execution, so a
+    // document that reuses fragments in a large DAG cannot multiply its validation work or its error list.
+    const spreadErrors = validateFragmentSpreads(document);
+    if (spreadErrors.length > 0) return c.json({ data: null, errors: spreadErrors });
 
     let operation;
     try {

@@ -640,3 +640,53 @@ export function measureOperation(
 
   return measureSelections(operation.selectionSet);
 }
+
+/** Maximum number of validation errors a document may report before the remaining errors are dropped. */
+export const MAX_DOCUMENT_VALIDATION_ERRORS = 50;
+
+export interface DocumentValidationError {
+  message: string;
+}
+
+/**
+ * Validates the fragment spreads of a document in a single pass. Every operation and every fragment definition is
+ * inspected exactly once and a spread is resolved by looking its name up in the document's fragment map, so a document
+ * whose fragments form a duplicated DAG costs time linear in the number of definitions rather than one traversal per
+ * call site. The collected errors are capped at `maxErrors`, so a document with many unresolved spreads cannot grow
+ * the error list without bound.
+ */
+export function validateFragmentSpreads(
+  document: DocumentNode,
+  maxErrors = MAX_DOCUMENT_VALIDATION_ERRORS,
+): DocumentValidationError[] {
+  const errors: DocumentValidationError[] = [];
+  const reported = new Set<string>();
+  const limit = Math.max(0, maxErrors);
+
+  const report = (name: string): boolean => {
+    if (errors.length >= limit) return false;
+    if (reported.has(name)) return true;
+    reported.add(name);
+    errors.push({ message: `Unknown fragment "${name}".` });
+    return true;
+  };
+
+  const inspect = (selections: SelectionNode[]): boolean => {
+    for (const selection of selections) {
+      if (selection.kind === "spread") {
+        if (!document.fragments.has(selection.name) && !report(selection.name)) return false;
+        continue;
+      }
+      if (selection.selectionSet && !inspect(selection.selectionSet)) return false;
+    }
+    return true;
+  };
+
+  for (const operation of document.operations) {
+    if (!inspect(operation.selectionSet)) return errors;
+  }
+  for (const fragment of document.fragments.values()) {
+    if (!inspect(fragment.selectionSet)) return errors;
+  }
+  return errors;
+}

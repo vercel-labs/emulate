@@ -1255,6 +1255,59 @@ describe("POST /graphql hardening", () => {
     expect(elapsed).toBeLessThan(500);
   });
 
+  it("validates each fragment definition once through a duplicated DAG", async () => {
+    const levels = 30;
+    const fragments = Array.from({ length: levels }, (_, index) =>
+      index === levels - 1
+        ? `fragment F${index} on Repository { ...Missing }`
+        : `fragment F${index} on Repository { ...F${index + 1} ...F${index + 1} }`,
+    ).join("\n");
+
+    await graphql(app, "{ viewer { login } }");
+
+    const started = Date.now();
+    const response = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            ...F0
+          }
+        }
+        ${fragments}
+      `,
+    );
+    const elapsed = Date.now() - started;
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors).toEqual([{ message: `Unknown fragment "Missing".` }]);
+    expect(elapsed).toBeLessThan(50);
+  });
+
+  it("caps the number of fragment validation errors it collects", async () => {
+    const fragments = Array.from(
+      { length: 60 },
+      (_, index) => `fragment Provided${index} on Repository { ...Undefined${index} }`,
+    ).join("\n");
+
+    const response = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            ...Provided0
+          }
+        }
+        ${fragments}
+      `,
+    );
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors).toHaveLength(50);
+    expect(response.body.errors?.[0]?.message).toBe(`Unknown fragment "Undefined0".`);
+    expect(response.body.errors?.[49]?.message).toBe(`Unknown fragment "Undefined49".`);
+  });
+
   it("enforces a resolved-node budget across nested connections", async () => {
     for (let index = 0; index < 20; index += 1) {
       await createIssueRest(app, `Budget issue ${index}`);
@@ -1468,6 +1521,96 @@ describe("POST /graphql hardening", () => {
     expect(blobFields.isBinary!.resolve!(blobParent, {}, contextFor(pullsUser))).toBeNull();
     expect(blobFields.byteSize!.resolve!(blobParent, {}, contextFor(contentsUser))).toBeGreaterThan(0);
     expect(blobFields.text!.resolve!(blobParent, {}, contextFor(contentsUser))).toContain("# secret");
+  });
+
+  it("resolves IssueComment nodes only for comments on issues and pull requests", async () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+    const installation = {
+      installationId: 21,
+      appId: 557,
+      accountId: owner.id,
+      accountType: "User" as const,
+      permissions: { metadata: "read", issues: "read" },
+      repositoryIds: [secret.id],
+      repositorySelection: "all" as const,
+    };
+    tokenMap.set("issues-token", { login: "octocat[bot]", id: 910, scopes: [], installation });
+    tokenMap.set("pull-requests-token", {
+      login: "octocat[bot]",
+      id: 911,
+      scopes: [],
+      installation: { ...installation, installationId: 22, permissions: { metadata: "read", pull_requests: "read" } },
+    });
+
+    const nodeId = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+
+    const issueResponse = await rest(app, "/repos/octocat/secret/issues", {
+      method: "POST",
+      body: JSON.stringify({ title: "Comment targets" }),
+    });
+    const issue = (await issueResponse.json()) as { number: number };
+    const issueCommentResponse = await rest(app, `/repos/octocat/secret/issues/${issue.number}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body: "issue conversation" }),
+    });
+    expect(issueCommentResponse.status).toBe(201);
+    const issueComment = (await issueCommentResponse.json()) as { id: number };
+
+    const pr = await createPullRequestFrom(app, "octocat", "secret", "comment-work");
+    const prCommentResponse = await rest(app, `/repos/octocat/secret/issues/${pr.number}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body: "pull request conversation" }),
+    });
+    expect(prCommentResponse.status).toBe(201);
+    const prComment = (await prCommentResponse.json()) as { id: number };
+
+    const reviewCommentResponse = await rest(app, `/repos/octocat/secret/pulls/${pr.number}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body: "review conversation" }),
+    });
+    expect(reviewCommentResponse.status).toBe(201);
+    const reviewComment = (await reviewCommentResponse.json()) as { id: number };
+
+    const commitCommentResponse = await rest(
+      app,
+      `/repos/octocat/secret/commits/${await branchHead(app, "octocat", "secret", "main")}/comments`,
+      { method: "POST", body: JSON.stringify({ body: "commit conversation" }) },
+    );
+    expect(commitCommentResponse.status).toBe(201);
+    const commitComment = (await commitCommentResponse.json()) as { id: number };
+
+    const query = `
+      query Node($id: ID!) {
+        node(id: $id) {
+          __typename
+          ... on IssueComment {
+            body
+          }
+        }
+      }
+    `;
+    const resolveNode = (id: string, token: string) => graphql(app, query, { id }, { token });
+    const bodyOf = (response: GraphQLResponse) => (response.body.data as Record<string, any> | null)?.node?.body;
+
+    // The genuine issue comment stays readable with `issues: read`.
+    const genuine = await resolveNode(nodeId("IssueComment", issueComment.id), "issues-token");
+    expect(bodyOf(genuine)).toBe("issue conversation");
+
+    // Reading an issue comment on a pull request needs `pull_requests`, not `issues`.
+    const prDenied = await resolveNode(nodeId("IssueComment", prComment.id), "issues-token");
+    expect(prDenied.body.data).toEqual({ node: null });
+    const prAllowed = await resolveNode(nodeId("IssueComment", prComment.id), "pull-requests-token");
+    expect(bodyOf(prAllowed)).toBe("pull request conversation");
+
+    // Review comments and commit comments are separate node types with separate permissions.
+    for (const comment of [reviewComment, commitComment]) {
+      const forged = await resolveNode(nodeId("IssueComment", comment.id), "issues-token");
+      expect(forged.body.data).toEqual({ node: null });
+      const forgedWithPullRequests = await resolveNode(nodeId("IssueComment", comment.id), "pull-requests-token");
+      expect(forgedWithPullRequests.body.data).toEqual({ node: null });
+    }
   });
 
   it("hides private repository names when node access is denied", async () => {
