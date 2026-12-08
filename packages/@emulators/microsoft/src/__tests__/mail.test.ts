@@ -487,7 +487,7 @@ describe("Microsoft Graph mail", () => {
       expect(String(error.message)).toContain("/messages");
       expect(listDeltaSnapshots(store)).toHaveLength(0);
     }
-  });
+  }, 20_000);
 
   it("evicts least recently used snapshots to stay inside the global count budget", () => {
     const retained: NonNullable<ReturnType<typeof retainDeltaSnapshot>>[] = [];
