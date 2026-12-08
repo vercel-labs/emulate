@@ -202,20 +202,22 @@ function objectOidOf(value: string): string | null {
   return /^(?:[0-9a-f]{40}|[0-9a-f]{4,39})$/i.test(value) ? value.toLowerCase() : null;
 }
 
-/** Looks up one tree row by exact sha through the sha index, charging each candidate examined. */
+/** Looks up one tree row by exact sha through the sha index, charging only rows owned by this repository. */
 function treeBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubTree | undefined {
   for (const candidate of ctx.gh.trees.iterateBy("sha", sha)) {
+    if (candidate.repo_id !== repoId) continue;
     chargeResolverWork(ctx, 1);
-    if (candidate.repo_id === repoId) return candidate;
+    return candidate;
   }
   return undefined;
 }
 
-/** Looks up one blob row by exact sha through the sha index, charging each candidate examined. */
+/** Looks up one blob row by exact sha through the sha index, charging only rows owned by this repository. */
 function blobBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubBlob | undefined {
   for (const candidate of ctx.gh.blobs.iterateBy("sha", sha)) {
+    if (candidate.repo_id !== repoId) continue;
     chargeResolverWork(ctx, 1);
-    if (candidate.repo_id === repoId) return candidate;
+    return candidate;
   }
   return undefined;
 }
@@ -224,8 +226,8 @@ function blobBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubBl
  * Finds the stored tree or blob named by `oid` in this repository. A full OID uses the collection sha index, so only
  * the rows stored under that OID are examined. An abbreviated OID scans this repository's rows in insertion order,
  * and every examined row is charged against the resolver work budget, which bounds how far a prefix scan can run
- * before the standard limit error is raised. The repository check keeps an OID owned by another repository from
- * resolving here even when git content makes both repositories store the same object.
+ * before the standard limit error is raised. The repository check runs before charging work so objects owned by
+ * another repository neither resolve here nor affect this request's work count.
  */
 function objectByOid<T extends Entity & { sha: string; repo_id: number }>(
   ctx: ExecutionContext,
@@ -235,8 +237,9 @@ function objectByOid<T extends Entity & { sha: string; repo_id: number }>(
 ): T | undefined {
   const candidates = oid.length === 40 ? rows.iterateBy("sha", oid) : rows.iterateBy("repo_id", repoId);
   for (const candidate of candidates) {
+    if (candidate.repo_id !== repoId) continue;
     chargeResolverWork(ctx, 1);
-    if (candidate.repo_id === repoId && candidate.sha.startsWith(oid)) return candidate;
+    if (candidate.sha.startsWith(oid)) return candidate;
   }
   return undefined;
 }
