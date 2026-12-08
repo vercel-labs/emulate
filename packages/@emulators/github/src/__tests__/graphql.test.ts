@@ -13,7 +13,7 @@ import type { AuthUser, TokenMap } from "@emulators/core";
 import { getGitHubStore, githubPlugin, seedFromConfig } from "../index.js";
 import { githubSchema } from "../graphql/schema.js";
 import type { ObjectTypeDefinition } from "../graphql/executor.js";
-import { MAX_RESPONSE_BYTES, RESPONSE_ENVELOPE_BYTES } from "../graphql/executor.js";
+import { MAX_RESOLVER_WORK, MAX_RESPONSE_BYTES, RESPONSE_ENVELOPE_BYTES } from "../graphql/executor.js";
 import { MAX_CLIENT_MUTATION_ID_BYTES } from "../graphql/mutations.js";
 
 const base = "http://localhost:4000";
@@ -788,7 +788,10 @@ describe("POST /graphql queries", () => {
     );
     expectNoErrors(response);
     const pull = (response.body.data as Record<string, any>).repository.pullRequest;
+    // The emulator seeds every fork with its own synthetic root commit, whose id no commit in the base repository
+    // matches, so the pull request lists that root alongside the work commit.
     expect(pull.commits.totalCount).toBe(2);
+    expect(pull.commits.nodes[0].commit.messageHeadline).toBe("Initial commit");
     const workCommit = pull.commits.nodes.find(
       (node: { commit: { messageHeadline: string } }) => node.commit.messageHeadline === "Update README.md",
     );
@@ -2405,6 +2408,808 @@ describe("POST /graphql hardening", () => {
     expect(blobFields.text!.resolve!(blobParent, {}, contextFor(contentsUser))).toContain("# secret");
   });
 
+  it("resolves PullRequestCommit nodes only for commits that belong to a pull request", async () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+    const installation = {
+      installationId: 31,
+      appId: 560,
+      accountId: owner.id,
+      accountType: "User" as const,
+      permissions: { metadata: "read", pull_requests: "read" },
+      repositoryIds: [secret.id],
+      repositorySelection: "all" as const,
+    };
+    tokenMap.set("pull-requests-token", { login: "octocat[bot]", id: 920, scopes: [], installation });
+
+    // A commit on a branch that no pull request includes.
+    const mainHead = await branchHead(app, "octocat", "secret", "main");
+    const unrelatedRef = await rest(app, "/repos/octocat/secret/git/refs", {
+      method: "POST",
+      body: JSON.stringify({ ref: "refs/heads/unrelated", sha: mainHead }),
+    });
+    expect(unrelatedRef.status).toBe(201);
+    await commitFile(app, "octocat", "secret", "unrelated", "README.md", "# unrelated\n");
+    const unrelatedHead = await branchHead(app, "octocat", "secret", "unrelated");
+    const unrelatedCommit = gh.commits.findBy("repo_id", secret.id).find((commit) => commit.sha === unrelatedHead)!;
+
+    const pr = await createPullRequestFrom(app, "octocat", "secret", "private-work");
+
+    const nodeIdOf = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+    const nodeQuery = `
+      query PullCommitNode($id: ID!) {
+        node(id: $id) {
+          __typename
+          ... on PullRequestCommit {
+            commit {
+              oid
+              messageHeadline
+            }
+          }
+        }
+      }
+    `;
+
+    // The unrelated commit belongs to no pull request, so its PullRequestCommit id stays unresolved.
+    const unrelated = await graphql(
+      app,
+      nodeQuery,
+      { id: nodeIdOf("PullRequestCommit", unrelatedCommit.id) },
+      { token: "pull-requests-token" },
+    );
+    expectNoErrors(unrelated);
+    expect(unrelated.body.data).toEqual({ node: null });
+
+    // A commit that belongs to a readable pull request still resolves through the same kind of node id.
+    const listed = await graphql(
+      app,
+      `
+        query PullCommitIds($number: Int!) {
+          repository(owner: "octocat", name: "secret") {
+            pullRequest(number: $number) {
+              headRefOid
+              commits(first: 5) {
+                nodes {
+                  id
+                }
+              }
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "PullCommitIds" },
+    );
+    expectNoErrors(listed);
+    const pull = (listed.body.data as Record<string, any>).repository.pullRequest;
+    const included = await graphql(
+      app,
+      nodeQuery,
+      { id: pull.commits.nodes[0].id as string },
+      { token: "pull-requests-token" },
+    );
+    expectNoErrors(included);
+    const node = (included.body.data as Record<string, any>).node;
+    expect(node.__typename).toBe("PullRequestCommit");
+    expect(node.commit.oid).toBe(pull.headRefOid);
+
+    // The same commit is still out of reach through its Commit node id, which requires contents read. Both the commit
+    // the caller can see through the pull request and the unrelated one answer through the direct Commit type.
+    const includedCommit = gh.commits.findBy("repo_id", secret.id).find((commit) => commit.sha === pull.headRefOid)!;
+    expect(includedCommit.id).not.toBe(unrelatedCommit.id);
+    for (const commit of [unrelatedCommit, includedCommit]) {
+      const asCommit = await graphql(
+        app,
+        nodeQuery,
+        { id: nodeIdOf("Commit", commit.id) },
+        { token: "pull-requests-token" },
+      );
+      expectNoErrors(asCommit);
+      expect(asCommit.body.data).toEqual({ node: null });
+    }
+  });
+
+  it("authorizes PullRequestCommit nodes against the pull request's repository", async () => {
+    const gh = getGitHubStore(store);
+    const octocat = gh.users.findOneBy("login", "octocat")!;
+    const outsider = gh.users.findOneBy("login", "outsider")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+
+    // The outsider collaborates on the private repository and forks it, so both sides of the pull request are private.
+    gh.collaborators.insert({ repo_id: secret.id, user_id: outsider.id, permission: "push" });
+    const forkResponse = await rest(
+      app,
+      "/repos/octocat/secret/forks",
+      { method: "POST", body: JSON.stringify({ name: "secret" }) },
+      "outsider-token",
+    );
+    expect(forkResponse.status).toBe(202);
+    const fork = gh.repos.findOneBy("full_name", "outsider/secret")!;
+    expect(fork.private).toBe(true);
+    expect(fork.forked_from_id).toBe(secret.id);
+
+    const forkMainResponse = await rest(app, "/repos/outsider/secret/branches/main", {}, "outsider-token");
+    const forkMain = ((await forkMainResponse.json()) as { commit: { sha: string } }).commit.sha;
+    const forkRef = await rest(
+      app,
+      "/repos/outsider/secret/git/refs",
+      { method: "POST", body: JSON.stringify({ ref: "refs/heads/fork-work", sha: forkMain }) },
+      "outsider-token",
+    );
+    expect(forkRef.status).toBe(201);
+    await commitFile(app, "outsider", "secret", "fork-work", "README.md", "# fork work\n", "outsider-token");
+
+    const created = await rest(app, "/repos/octocat/secret/pulls", {
+      method: "POST",
+      body: JSON.stringify({ title: "Fork work", head: "outsider:fork-work", base: "main" }),
+    });
+    expect(created.status).toBe(201);
+    const pr = (await created.json()) as { number: number };
+
+    const forkOnly = {
+      installationId: 41,
+      appId: 561,
+      accountId: outsider.id,
+      accountType: "User" as const,
+      permissions: { metadata: "read", pull_requests: "read" },
+      repositoryIds: [fork.id],
+      repositorySelection: "all" as const,
+    };
+    const baseOnly = { ...forkOnly, installationId: 42, accountId: octocat.id, repositoryIds: [secret.id] };
+    tokenMap.set("fork-only-token", { login: "outsider[bot]", id: 941, scopes: [], installation: forkOnly });
+    tokenMap.set("base-only-token", { login: "octocat[bot]", id: 942, scopes: [], installation: baseOnly });
+
+    const forkHeadResponse = await rest(app, "/repos/outsider/secret/branches/fork-work", {}, "outsider-token");
+    const forkHead = ((await forkHeadResponse.json()) as { commit: { sha: string } }).commit.sha;
+    const workCommit = gh.commits.findBy("repo_id", fork.id).find((commit) => commit.sha === forkHead)!;
+    const nodeIdOf = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+    const workCommitId = nodeIdOf("PullRequestCommit", workCommit.id);
+    const nodeQuery = `
+      query PullCommitNode($id: ID!) {
+        node(id: $id) {
+          __typename
+          ... on PullRequestCommit {
+            commit {
+              oid
+            }
+          }
+        }
+      }
+    `;
+
+    // A reader of the private fork alone cannot learn that the fork's commit belongs to a pull request in the private
+    // base repository, even though the commit itself is stored in the fork.
+    const forkReader = await graphql(app, nodeQuery, { id: workCommitId }, { token: "fork-only-token" });
+    expectNoErrors(forkReader);
+    expect(forkReader.body.data).toEqual({ node: null });
+
+    // A reader of the private base repository can list the pull request's commits, and the same ids resolve through
+    // Relay, so both paths agree about which commits the pull request contains.
+    const listed = await graphql(
+      app,
+      `
+        query ForkCommits($number: Int!) {
+          repository(owner: "octocat", name: "secret") {
+            pullRequest(number: $number) {
+              commits(first: 10) {
+                totalCount
+                nodes {
+                  id
+                }
+              }
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { token: "base-only-token", operationName: "ForkCommits" },
+    );
+    expectNoErrors(listed);
+    const commits = (listed.body.data as Record<string, any>).repository.pullRequest.commits;
+    // The fork's synthetic root commit and the work commit, matching the REST commit list for fork pull requests.
+    expect(commits.totalCount).toBe(2);
+    expect(commits.nodes.map((node: { id: string }) => node.id)).toContain(workCommitId);
+
+    const baseReader = await graphql(app, nodeQuery, { id: workCommitId }, { token: "base-only-token" });
+    expectNoErrors(baseReader);
+    const node = (baseReader.body.data as Record<string, any>).node;
+    expect(node.__typename).toBe("PullRequestCommit");
+    expect(node.commit.oid).toBe(forkHead);
+  });
+
+  it("withholds inaccessible head-repository metadata and history from pull request commits", async () => {
+    const gh = getGitHubStore(store);
+    const octocat = gh.users.findOneBy("login", "octocat")!;
+    const outsider = gh.users.findOneBy("login", "outsider")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+
+    // The outsider collaborates on the private repository and forks it, so the head repository stays private.
+    gh.collaborators.insert({ repo_id: secret.id, user_id: outsider.id, permission: "push" });
+    const forkResponse = await rest(
+      app,
+      "/repos/octocat/secret/forks",
+      { method: "POST", body: JSON.stringify({ name: "secret" }) },
+      "outsider-token",
+    );
+    expect(forkResponse.status).toBe(202);
+    const fork = gh.repos.findOneBy("full_name", "outsider/secret")!;
+
+    const forkMainResponse = await rest(app, "/repos/outsider/secret/branches/main", {}, "outsider-token");
+    const forkMain = ((await forkMainResponse.json()) as { commit: { sha: string } }).commit.sha;
+    await rest(
+      app,
+      "/repos/outsider/secret/git/refs",
+      { method: "POST", body: JSON.stringify({ ref: "refs/heads/fork-work", sha: forkMain }) },
+      "outsider-token",
+    );
+    await commitFile(app, "outsider", "secret", "fork-work", "README.md", "# fork work\n", "outsider-token");
+
+    const created = await rest(app, "/repos/octocat/secret/pulls", {
+      method: "POST",
+      body: JSON.stringify({ title: "Fork work", head: "outsider:fork-work", base: "main" }),
+    });
+    expect(created.status).toBe(201);
+    const pr = (await created.json()) as { number: number };
+
+    const forkOnly = {
+      installationId: 41,
+      appId: 561,
+      accountId: outsider.id,
+      accountType: "User" as const,
+      permissions: { metadata: "read", pull_requests: "read" },
+      repositoryIds: [fork.id],
+      repositorySelection: "all" as const,
+    };
+    const baseOnly = { ...forkOnly, installationId: 42, accountId: octocat.id, repositoryIds: [secret.id] };
+    tokenMap.set("fork-only-token", { login: "outsider[bot]", id: 941, scopes: [], installation: forkOnly });
+    tokenMap.set("base-only-token", { login: "octocat[bot]", id: 942, scopes: [], installation: baseOnly });
+
+    const forkHeadResponse = await rest(app, "/repos/outsider/secret/branches/fork-work", {}, "outsider-token");
+    const forkHead = ((await forkHeadResponse.json()) as { commit: { sha: string } }).commit.sha;
+    const workCommit = gh.commits.findBy("repo_id", fork.id).find((commit) => commit.sha === forkHead)!;
+    const workCommitId = Buffer.from(`0:PullRequestCommit${workCommit.id}`).toString("base64").replace(/=+$/, "");
+
+    const commitVisibility = `
+      commit {
+        oid
+        repository { nameWithOwner }
+        url
+        parents(first: 5) { totalCount }
+      }
+    `;
+    const nodeQuery = `
+      query PullCommitVisibility($id: ID!) {
+        node(id: $id) {
+          __typename
+          ... on PullRequestCommit {
+            ${commitVisibility}
+          }
+        }
+      }
+    `;
+
+    // A caller that can read only the private base repository still learns the pull request membership, but the
+    // private head repository's metadata and history stay hidden through the Relay node.
+    const baseReader = await graphql(app, nodeQuery, { id: workCommitId }, { token: "base-only-token" });
+    expectNoErrors(baseReader);
+    const baseNode = (baseReader.body.data as Record<string, any>).node;
+    expect(baseNode.__typename).toBe("PullRequestCommit");
+    expect(baseNode.commit.oid).toBe(forkHead);
+    expect(baseNode.commit.repository).toBeNull();
+    expect(baseNode.commit.url).toBeNull();
+    expect(baseNode.commit.parents.totalCount).toBe(0);
+
+    // The same visibility rules apply to the pull request commit connection.
+    const connectionQuery = `
+      query PullCommitConnectionVisibility($number: Int!) {
+        repository(owner: "octocat", name: "secret") {
+          pullRequest(number: $number) {
+            headRepository { nameWithOwner }
+            commits(first: 10) {
+              totalCount
+              nodes {
+                id
+                ${commitVisibility}
+              }
+            }
+          }
+        }
+      }
+    `;
+    const baseConnection = await graphql(
+      app,
+      connectionQuery,
+      { number: pr.number },
+      {
+        token: "base-only-token",
+        operationName: "PullCommitConnectionVisibility",
+      },
+    );
+    expectNoErrors(baseConnection);
+    const basePull = (baseConnection.body.data as Record<string, any>).repository.pullRequest;
+    expect(basePull.headRepository).toBeNull();
+    expect(basePull.commits.totalCount).toBe(2);
+    expect(basePull.commits.nodes.find((node: Record<string, any>) => node.commit.oid === forkHead)).toBeDefined();
+    for (const commitNode of basePull.commits.nodes) {
+      expect(commitNode.commit.repository).toBeNull();
+      expect(commitNode.commit.url).toBeNull();
+      expect(commitNode.commit.parents.totalCount).toBe(0);
+    }
+
+    // A caller with access to both sides still receives the head repository metadata and history.
+    const fullReader = await graphql(app, nodeQuery, { id: workCommitId }, { token: "outsider-token" });
+    expectNoErrors(fullReader);
+    const fullNode = (fullReader.body.data as Record<string, any>).node;
+    expect(fullNode.commit.repository.nameWithOwner).toBe("outsider/secret");
+    expect(fullNode.commit.url).toBe(`${base}/outsider/secret/commit/${forkHead}`);
+    expect(fullNode.commit.parents.totalCount).toBe(1);
+  });
+
+  it("bounds resolver work for pull request commits behind a large commit bucket and reuses graph results", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const pr = await createPullRequestFrom(app, "octocat", "hello-world", "bounded-work");
+    const pullRequest = gh.pullRequests.findBy("repo_id", repo.id).find((candidate) => candidate.number === pr.number)!;
+
+    // A large bucket of commits in the same repository, none of them reachable from the pull request head.
+    const at = new Date(0).toISOString();
+    for (let index = 0; index < 600; index += 1) {
+      gh.commits.insert({
+        repo_id: repo.id,
+        sha: `unrelated-${String(index).padStart(4, "0")}`,
+        node_id: "",
+        message: `Unrelated commit ${index}`,
+        author_name: "Octocat",
+        author_email: "octocat@example.com",
+        author_date: at,
+        committer_name: "Octocat",
+        committer_email: "octocat@example.com",
+        committer_date: at,
+        tree_sha: "unrelated-tree",
+        parent_shas: index === 0 ? [] : [`unrelated-${String(index - 1).padStart(4, "0")}`],
+        user_id: owner.id,
+      });
+    }
+
+    const commitsField = (githubSchema.types.PullRequest as ObjectTypeDefinition).fields.commits!;
+    const context: any = {
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser: { login: "octocat", id: 1, scopes: ["repo", "user"] },
+      actor: null,
+      variables: {},
+      cost: 0,
+    };
+    const parent = { entity: pullRequest, repository: repo };
+
+    const first = (await commitsField.resolve!(parent, { first: 10 }, context)) as any;
+    expect(first.totalCount).toBe(1);
+    expect(first.nodes[0].sha).toBe(pullRequest.head_sha);
+    // The unrelated rows are never scanned or charged, so the work tracks the reachable history only.
+    expect(context.resolverWork).toBeGreaterThan(0);
+    expect(context.resolverWork).toBeLessThan(50);
+    const firstWork = context.resolverWork;
+
+    const repeated = (await commitsField.resolve!(parent, { first: 10 }, context)) as any;
+    // A repeated connection alias reuses the cached nodes and charges no additional work.
+    expect(repeated.nodes.map((node: Record<string, any>) => node.id)).toEqual(
+      first.nodes.map((node: Record<string, any>) => node.id),
+    );
+    expect(context.resolverWork).toBe(firstWork);
+
+    // A distinct pull request that shares the same head and base reuses the reachability walk, yet its set
+    // difference is still metered, so the second request costs additional work.
+    const shared = gh.pullRequests.insert({
+      node_id: "",
+      number: 900,
+      repo_id: pullRequest.repo_id,
+      title: "Shared head",
+      body: null,
+      state: "open",
+      locked: false,
+      user_id: pullRequest.user_id,
+      assignee_ids: [],
+      label_ids: [],
+      milestone_id: null,
+      head_ref: pullRequest.head_ref,
+      head_sha: pullRequest.head_sha,
+      head_repo_id: pullRequest.head_repo_id,
+      base_ref: pullRequest.base_ref,
+      base_sha: pullRequest.base_sha,
+      base_repo_id: pullRequest.base_repo_id,
+      merged: false,
+      merged_at: null,
+      merged_by_id: null,
+      merge_commit_sha: null,
+      mergeable: null,
+      mergeable_state: "clean",
+      comments: 0,
+      review_comments: 0,
+      commits: 0,
+      additions: 0,
+      deletions: 0,
+      changed_files: 0,
+      draft: false,
+      requested_reviewer_ids: [],
+      requested_team_ids: [],
+      closed_at: null,
+      auto_merge: null,
+    });
+    const sharedResult = (await commitsField.resolve!(
+      { entity: shared, repository: repo },
+      { first: 10 },
+      context,
+    )) as any;
+    expect(sharedResult.totalCount).toBe(1);
+    expect(context.resolverWork).toBeGreaterThan(firstWork);
+    expect(context.resolverWork).toBeLessThan(MAX_RESOLVER_WORK);
+  });
+
+  it("charges pull request candidates lazily inside a large head-repository bucket", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const owner = gh.users.findOneBy("login", "octocat")!;
+
+    // Prepare the pull request branch before seeding the bucket so the real pull request is inserted last.
+    const mainHead = await branchHead(app, "octocat", "hello-world", "main");
+    await rest(app, "/repos/octocat/hello-world/git/refs", {
+      method: "POST",
+      body: JSON.stringify({ ref: "refs/heads/candidate-bucket", sha: mainHead }),
+    });
+    await commitFile(app, "octocat", "hello-world", "candidate-bucket", "README.md", "# candidate work\n");
+    const head = await branchHead(app, "octocat", "hello-world", "candidate-bucket");
+
+    const unrelatedPr = {
+      node_id: "",
+      repo_id: repo.id,
+      title: "Unrelated",
+      body: null,
+      state: "open" as const,
+      locked: false,
+      user_id: owner.id,
+      assignee_ids: [],
+      label_ids: [],
+      milestone_id: null,
+      head_ref: "unrelated",
+      head_repo_id: repo.id,
+      base_ref: "main",
+      base_sha: mainHead,
+      base_repo_id: repo.id,
+      merged: false,
+      merged_at: null,
+      merged_by_id: null,
+      merge_commit_sha: null,
+      mergeable: null,
+      mergeable_state: "clean",
+      comments: 0,
+      review_comments: 0,
+      commits: 0,
+      additions: 0,
+      deletions: 0,
+      changed_files: 0,
+      draft: false,
+      requested_reviewer_ids: [],
+      requested_team_ids: [],
+      closed_at: null,
+      auto_merge: null,
+    };
+    for (let index = 0; index < 300; index += 1) {
+      gh.pullRequests.insert({ ...unrelatedPr, number: 2000 + index, head_sha: `missing-head-${index}` });
+    }
+
+    const created = await rest(app, "/repos/octocat/hello-world/pulls", {
+      method: "POST",
+      body: JSON.stringify({ title: "Candidate work", head: "candidate-bucket", base: "main" }),
+    });
+    expect(created.status).toBe(201);
+
+    const workCommit = gh.commits.findBy("repo_id", repo.id).find((commit) => commit.sha === head)!;
+    const id = Buffer.from(`0:PullRequestCommit${workCommit.id}`).toString("base64").replace(/=+$/, "");
+    const context: any = {
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser: { login: "octocat", id: 1, scopes: ["repo", "user"] },
+      actor: null,
+      variables: {},
+      cost: 0,
+    };
+
+    const resolved = (await githubSchema.query.node!.resolve!(null, { id }, context)) as any;
+    expect(resolved?.__typename).toBe("PullRequestCommit");
+    // Every candidate examined is charged, so scanning the bucket is metered rather than free.
+    expect(context.resolverWork).toBeGreaterThan(300);
+    expect(context.resolverWork).toBeLessThan(MAX_RESOLVER_WORK);
+
+    // Repeating the same Relay lookup reuses the cached membership and charges no additional work.
+    const workAfterFirst = context.resolverWork;
+    const again = (await githubSchema.query.node!.resolve!(null, { id }, context)) as any;
+    expect(again?.__typename).toBe("PullRequestCommit");
+    expect(context.resolverWork).toBe(workAfterFirst);
+  });
+
+  it("lists only the commits a pull request adds over a diverged base", async () => {
+    const root = await branchHead(app, "octocat", "hello-world", "main");
+    const branch = await rest(app, "/repos/octocat/hello-world/git/refs", {
+      method: "POST",
+      body: JSON.stringify({ ref: "refs/heads/diverged", sha: root }),
+    });
+    expect(branch.status).toBe(201);
+    await commitFile(app, "octocat", "hello-world", "diverged", "README.md", "# diverged\n");
+    const divergedHead = await branchHead(app, "octocat", "hello-world", "diverged");
+    // The base branch moves on before the pull request opens, so the recorded base commit is not on the head history.
+    await commitFile(app, "octocat", "hello-world", "main", "README.md", "# main moved on\n");
+
+    const created = await rest(app, "/repos/octocat/hello-world/pulls", {
+      method: "POST",
+      body: JSON.stringify({ title: "Diverged work", head: "diverged", base: "main" }),
+    });
+    expect(created.status).toBe(201);
+    const pr = (await created.json()) as { number: number };
+
+    const response = await graphql(
+      app,
+      `
+        query DivergedCommits($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) {
+              commits(first: 10) {
+                totalCount
+                nodes {
+                  commit {
+                    oid
+                  }
+                }
+              }
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "DivergedCommits" },
+    );
+    expectNoErrors(response);
+    const commits = (response.body.data as Record<string, any>).repository.pullRequest.commits;
+    // Shared history is reachable from the base commit too, so only the commit added on the head branch remains.
+    expect(commits.totalCount).toBe(1);
+    expect(commits.nodes.map((node: { commit: { oid: string } }) => node.commit.oid)).toEqual([divergedHead]);
+  });
+
+  it("includes commits reachable through a merge commit's secondary parent", async () => {
+    const root = await branchHead(app, "octocat", "hello-world", "main");
+    for (const name of ["integration", "feature"]) {
+      const branch = await rest(app, "/repos/octocat/hello-world/git/refs", {
+        method: "POST",
+        body: JSON.stringify({ ref: `refs/heads/${name}`, sha: root }),
+      });
+      expect(branch.status).toBe(201);
+    }
+    await commitFile(app, "octocat", "hello-world", "feature", "README.md", "# feature\n");
+    const featureHead = await branchHead(app, "octocat", "hello-world", "feature");
+
+    const inner = await rest(app, "/repos/octocat/hello-world/pulls", {
+      method: "POST",
+      body: JSON.stringify({ title: "Feature into integration", head: "feature", base: "integration" }),
+    });
+    expect(inner.status).toBe(201);
+    const innerPr = (await inner.json()) as { number: number };
+    const merged = await rest(app, `/repos/octocat/hello-world/pulls/${innerPr.number}/merge`, {
+      method: "PUT",
+      body: JSON.stringify({ merge_method: "merge" }),
+    });
+    expect(merged.status).toBe(200);
+    const mergeCommit = (await merged.json()) as { sha: string };
+    expect(mergeCommit.sha).not.toBe(featureHead);
+
+    // The integration branch tip is a merge commit whose second parent carries the feature commit.
+    const created = await rest(app, "/repos/octocat/hello-world/pulls", {
+      method: "POST",
+      body: JSON.stringify({ title: "Integration into main", head: "integration", base: "main" }),
+    });
+    expect(created.status).toBe(201);
+    const pr = (await created.json()) as { number: number };
+
+    const response = await graphql(
+      app,
+      `
+        query MergeCommits($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) {
+              commits(first: 10) {
+                totalCount
+                nodes {
+                  commit {
+                    oid
+                  }
+                }
+              }
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "MergeCommits" },
+    );
+    expectNoErrors(response);
+    const commits = (response.body.data as Record<string, any>).repository.pullRequest.commits;
+    expect(commits.totalCount).toBe(2);
+    expect(commits.nodes.map((node: { commit: { oid: string } }) => node.commit.oid)).toEqual([
+      featureHead,
+      mergeCommit.sha,
+    ]);
+  });
+
+  it("bounds resolver work for repeated and distinct node ids", async () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+    await createPullRequestFrom(app, "octocat", "secret", "budget-work");
+    tokenMap.set("budget-token", {
+      login: "octocat[bot]",
+      id: 943,
+      scopes: [],
+      installation: {
+        installationId: 43,
+        appId: 562,
+        accountId: owner.id,
+        accountType: "User" as const,
+        permissions: { metadata: "read", pull_requests: "read" },
+        repositoryIds: [secret.id],
+        repositorySelection: "all" as const,
+      },
+    });
+
+    const nodeIdOf = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+    const head = await branchHead(app, "octocat", "secret", "budget-work");
+    const headCommit = gh.commits.findBy("repo_id", secret.id).find((commit) => commit.sha === head)!;
+    const repeatedId = nodeIdOf("PullRequestCommit", headCommit.id);
+    const manyQuery = `
+      query ManyNodes($ids: [ID!]!) {
+        nodes(ids: $ids) {
+          __typename
+        }
+      }
+    `;
+
+    // Repeating one id reuses the membership result, so a long batch stays inside the work budget.
+    const repeatedCount = MAX_RESOLVER_WORK - 500;
+    const repeated = Array.from({ length: repeatedCount }, () => repeatedId);
+    const repeatedResponse = await graphql(
+      app,
+      manyQuery,
+      { ids: repeated },
+      { token: "budget-token", operationName: "ManyNodes" },
+    );
+    expectNoErrors(repeatedResponse);
+    const repeatedNodes = (repeatedResponse.body.data as Record<string, any>).nodes;
+    expect(repeatedNodes).toHaveLength(repeatedCount);
+    expect(new Set(repeatedNodes.map((node: { __typename: string }) => node.__typename))).toEqual(
+      new Set(["PullRequestCommit"]),
+    );
+
+    // Distinct ids cannot share that work, so the same request shape stops once the cumulative budget is spent.
+    const distinct = Array.from({ length: MAX_RESOLVER_WORK + 1 }, (_, index) =>
+      nodeIdOf("PullRequestCommit", 900000 + index),
+    );
+    const distinctResponse = await graphql(
+      app,
+      manyQuery,
+      { ids: distinct },
+      { token: "budget-token", operationName: "ManyNodes" },
+    );
+    expect(distinctResponse.body.data).toBeNull();
+    expect(distinctResponse.body.errors).toHaveLength(1);
+    expect(distinctResponse.body.errors![0]!.type).toBe("MAX_RESOLVER_WORK_EXCEEDED");
+    expect(distinctResponse.body.errors![0]!.message).toBe(
+      `Request spent more than ${MAX_RESOLVER_WORK} resolver work units, which exceeds the maximum allowed amount.`,
+    );
+  });
+
+  it("answers identically for repositories an installation cannot see and missing ones", async () => {
+    const gh = getGitHubStore(store);
+    const octocat = gh.users.findOneBy("login", "octocat")!;
+    const outsider = gh.users.findOneBy("login", "outsider")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+    const secretQuery = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "secret") {
+            id
+          }
+        }
+      `,
+    );
+    const secretId = (secretQuery.body.data as Record<string, any>).repository.id as string;
+
+    gh.repos.update(secret.id, { has_issues: false });
+
+    const hidden = {
+      installationId: 61,
+      appId: 563,
+      accountId: outsider.id,
+      accountType: "User" as const,
+      permissions: { metadata: "read", issues: "write" },
+      repositoryIds: [] as number[],
+      repositorySelection: "selected" as const,
+    };
+    tokenMap.set("hidden-installation", { login: "outsider[bot]", id: 951, scopes: [], installation: hidden });
+    tokenMap.set("read-only-installation", {
+      login: "octocat[bot]",
+      id: 952,
+      scopes: [],
+      installation: {
+        ...hidden,
+        installationId: 62,
+        appId: 564,
+        accountId: octocat.id,
+        permissions: { metadata: "read", issues: "read" },
+        repositoryIds: [secret.id],
+      },
+    });
+    tokenMap.set("issue-writer-installation", {
+      login: "octocat[bot]",
+      id: 953,
+      scopes: [],
+      installation: {
+        ...hidden,
+        installationId: 63,
+        appId: 565,
+        accountId: octocat.id,
+        repositoryIds: [secret.id],
+      },
+    });
+
+    const nodeIdOf = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+    const createIssue = (token: string, repositoryId: string) =>
+      graphql(
+        app,
+        `
+          mutation NewIssue($input: CreateIssueInput!) {
+            createIssue(input: $input) {
+              issue {
+                number
+              }
+            }
+          }
+        `,
+        { input: { repositoryId, title: "Visibility check" } },
+        { token },
+      );
+
+    // An installation outside the private repository's access scope cannot tell it apart from a missing repository.
+    const missingId = nodeIdOf("Repository", 999999);
+    const hiddenResponse = await createIssue("hidden-installation", secretId);
+    const missingResponse = await createIssue("hidden-installation", missingId);
+    for (const [response, id] of [
+      [hiddenResponse, secretId],
+      [missingResponse, missingId],
+    ] as const) {
+      expect(response.body.data).toBeNull();
+      expect(response.body.errors).toHaveLength(1);
+      expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
+      expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the global id '${id}'.`);
+    }
+
+    // An installation that can see the repository keeps the forbidden answer when it lacks issues write permission.
+    const readOnlyResponse = await createIssue("read-only-installation", secretId);
+    expect(readOnlyResponse.body.data).toBeNull();
+    expect(readOnlyResponse.body.errors).toHaveLength(1);
+    expect(readOnlyResponse.body.errors![0]!.type).toBe("FORBIDDEN");
+    expect(readOnlyResponse.body.errors![0]!.message).toBe("Resource not accessible by this credential.");
+
+    // Only a caller that may write issues learns that issues are disabled for the visible repository.
+    const writerResponse = await createIssue("issue-writer-installation", secretId);
+    expect(writerResponse.body.data).toBeNull();
+    expect(writerResponse.body.errors).toHaveLength(1);
+    expect(writerResponse.body.errors![0]!.message).toBe("Issues are disabled for this repository");
+  });
+
   it("resolves IssueComment nodes only for comments on issues and pull requests", async () => {
     const gh = getGitHubStore(store);
     const owner = gh.users.findOneBy("login", "octocat")!;
@@ -2537,6 +3342,143 @@ describe("POST /graphql hardening", () => {
       `Could not resolve to a node with the global id of "${issue.node_id}".`,
     );
     expect(comment.body.errors?.[0]?.message).not.toContain("octocat/secret");
+  });
+
+  it("does not disclose repository state before authorizing issue writes", async () => {
+    const gh = getGitHubStore(store);
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+
+    const secretQuery = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "secret") {
+            id
+          }
+        }
+      `,
+    );
+    const secretId = (secretQuery.body.data as Record<string, any>).repository.id as string;
+
+    const issueResponse = await rest(app, "/repos/octocat/secret/issues", {
+      method: "POST",
+      body: JSON.stringify({ title: "Existing issue" }),
+    });
+    expect(issueResponse.status).toBe(201);
+    const issue = (await issueResponse.json()) as { node_id: string };
+
+    gh.repos.update(secret.id, { has_issues: false });
+
+    const nodeIdOf = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+
+    const createIssue = (repositoryId: string) =>
+      graphql(
+        app,
+        `
+          mutation NewIssue($input: CreateIssueInput!) {
+            createIssue(input: $input) {
+              issue {
+                number
+              }
+            }
+          }
+        `,
+        { input: { repositoryId, title: "Leak check" } },
+        { token: "outsider-token" },
+      );
+
+    // An inaccessible private repository with issues disabled and a nonexistent repository must be indistinguishable.
+    const missingRepositoryId = nodeIdOf("Repository", 999999);
+    const deniedSecret = await createIssue(secretId);
+    const deniedMissing = await createIssue(missingRepositoryId);
+    for (const [response, id] of [
+      [deniedSecret, secretId],
+      [deniedMissing, missingRepositoryId],
+    ] as const) {
+      expect(response.body.data).toBeNull();
+      expect(response.body.errors).toHaveLength(1);
+      expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
+      expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the global id '${id}'.`);
+      expect(response.body.errors![0]!.message).not.toContain("octocat/secret");
+      expect(response.body.errors![0]!.message).not.toContain("Issues are disabled");
+    }
+
+    // Commenting follows the same rule: an inaccessible node and a nonexistent node answer alike.
+    const addComment = (subjectId: string) =>
+      graphql(
+        app,
+        `
+          mutation Comment($input: AddCommentInput!) {
+            addComment(input: $input) {
+              subjectId
+            }
+          }
+        `,
+        { input: { subjectId, body: "Leak check" } },
+        { token: "outsider-token" },
+      );
+    const missingIssueId = nodeIdOf("Issue", 999999);
+    const deniedIssueComment = await addComment(issue.node_id);
+    const deniedMissingComment = await addComment(missingIssueId);
+    for (const [response, id] of [
+      [deniedIssueComment, issue.node_id],
+      [deniedMissingComment, missingIssueId],
+    ] as const) {
+      expect(response.body.data).toBeNull();
+      expect(response.body.errors).toHaveLength(1);
+      expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
+      expect(response.body.errors![0]!.message).toBe(`Could not resolve to a node with the global id of "${id}".`);
+      expect(response.body.errors![0]!.message).not.toContain("octocat/secret");
+    }
+
+    // Commit creation authorizes before branch or archive state is reported, too.
+    gh.repos.update(secret.id, { has_issues: true, archived: true });
+    const head = await branchHead(app, "octocat", "secret", "main");
+    const deniedCommit = await graphql(
+      app,
+      `
+        mutation CreateCommit($input: CreateCommitOnBranchInput!) {
+          createCommitOnBranch(input: $input) {
+            commit {
+              oid
+            }
+          }
+        }
+      `,
+      {
+        input: {
+          branch: { repositoryId: secretId, branchName: "main" },
+          expectedHeadOid: head,
+          message: { headline: "Leak check" },
+          fileChanges: { additions: [] },
+        },
+      },
+      { token: "outsider-token" },
+    );
+    expect(deniedCommit.body.data).toBeNull();
+    expect(deniedCommit.body.errors![0]!.type).toBe("NOT_FOUND");
+    expect(deniedCommit.body.errors![0]!.message).toBe(
+      `Could not resolve to a Repository with the global id '${secretId}'.`,
+    );
+    expect(deniedCommit.body.errors![0]!.message).not.toContain("archived");
+
+    // A caller who can read the repository still gets the disabled-issues error.
+    gh.repos.update(secret.id, { archived: false, has_issues: false });
+    const authorized = await graphql(
+      app,
+      `
+        mutation NewIssue($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            issue {
+              number
+            }
+          }
+        }
+      `,
+      { input: { repositoryId: secretId, title: "Authorized" } },
+    );
+    expect(authorized.body.data).toBeNull();
+    expect(authorized.body.errors![0]!.message).toBe("Issues are disabled for this repository");
   });
 
   it("rejects oversized chunked bodies without buffering them", async () => {

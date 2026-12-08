@@ -31,6 +31,11 @@ export interface ExecutionContext {
   cost: number;
   /** Objects resolved so far in this request, used to enforce {@link MAX_RESOLVED_NODES}. */
   resolvedNodes?: number;
+  /**
+   * Resolver work spent so far in this request, used to enforce {@link MAX_RESOLVER_WORK}. Node identity lookups,
+   * pull request candidates, and commit graph visits each charge against it.
+   */
+  resolverWork?: number;
   /** Serialized response bytes emitted so far in this request, used to enforce {@link MAX_RESPONSE_BYTES}. */
   responseBytes?: number;
   /** Variable definitions of the operation being executed, used to inspect variable defaults. */
@@ -43,6 +48,13 @@ export interface ExecutionContext {
 
 /** Maximum number of objects a single GraphQL request may resolve. */
 export const MAX_RESOLVED_NODES = 5000;
+
+/**
+ * Maximum resolver work a single GraphQL request may spend. One unit is charged per distinct node identity lookup,
+ * per pull request candidate examined, and per commit visited while walking history, so work that a request cache
+ * serves again is never charged twice.
+ */
+export const MAX_RESOLVER_WORK = 5000;
 
 /** Maximum serialized size of a single GraphQL response, in bytes. */
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -557,6 +569,21 @@ function accountResolvedNode(ctx: ExecutionContext, path: Array<string | number>
   }
 }
 
+/**
+ * Charges resolver work against the request budget, aborting once the limit is reached. Charges are cumulative across
+ * the whole request, so a request that repeats expensive lookups still stops at the same limit.
+ */
+export function chargeResolverWork(ctx: ExecutionContext, units: number, path?: Array<string | number>): void {
+  ctx.resolverWork = (ctx.resolverWork ?? 0) + units;
+  if (ctx.resolverWork > MAX_RESOLVER_WORK) {
+    throw new GraphQLExecutionError(
+      `Request spent more than ${MAX_RESOLVER_WORK} resolver work units, which exceeds the maximum allowed amount.`,
+      "MAX_RESOLVER_WORK_EXCEEDED",
+      path,
+    );
+  }
+}
+
 /** Bytes reserved for the JSON envelope that wraps every response: `{"data":` and the closing `}`. */
 export const RESPONSE_ENVELOPE_BYTES = 9;
 
@@ -833,6 +860,7 @@ export async function execute({ schema, document, ctx, operationName }: ExecuteO
   ctx.variableDefinitions = operation.variableDefinitions;
   ctx.cost = measureOperation(document, operation).fieldCount;
   ctx.resolvedNodes = 0;
+  ctx.resolverWork = 0;
   ctx.responseBytes = 0;
 
   const validationErrors = validateOperation(schema, document, operation);

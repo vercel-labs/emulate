@@ -1,4 +1,5 @@
 import type {
+  ExecutionContext,
   FieldArgumentDefinition,
   FieldDefinition,
   ObjectTypeDefinition,
@@ -6,13 +7,17 @@ import type {
   Schema,
   TypeDefinition,
 } from "./executor.js";
-import { GraphQLExecutionError, remainingResponseBytes, responseBudgetExceeded } from "./executor.js";
+import {
+  chargeResolverWork,
+  GraphQLExecutionError,
+  remainingResponseBytes,
+  responseBudgetExceeded,
+} from "./executor.js";
 import type { GitHubStore } from "../store.js";
 import type {
   GitHubBlob,
   GitHubComment,
   GitHubCommit,
-  GitHubCommit as CommitEntity,
   GitHubIssue,
   GitHubPullRequest,
   GitHubRepo,
@@ -116,6 +121,18 @@ function canReadContents(ctx: CallerContext, repo: GitHubRepo): boolean {
   return canReadRepoResource(ctx, repo, ["contents"]);
 }
 
+/**
+ * The repository that stores a Commit node, but only when the caller may read it. A pull request commit is stored in
+ * the head repository, which for a cross-repository pull request is a fork that may be private even when the pull
+ * request is readable, so the same check that hides `PullRequest.headRepository` also guards the commit's own
+ * repository metadata and history.
+ */
+function readableCommitRepo(ctx: CallerContext, parent: Record<string, unknown>): GitHubRepo | null {
+  const repo = parent.repository as GitHubRepo | undefined;
+  if (!repo || !canAccessRepo(ctx.gh, ctx.authUser, repo)) return null;
+  return repo;
+}
+
 function resolveRefForName(gh: GitHubStore, repo: GitHubRepo, qualifiedName: string) {
   const name = qualifiedName.replace(/^refs\/heads\//, "");
   const candidates = [qualifiedName, `refs/heads/${name}`, name];
@@ -188,20 +205,110 @@ function authorNode(gh: GitHubStore, userId: number) {
   return user ? userNode(user) : null;
 }
 
-function walkCommitsToBase(gh: GitHubStore, repoId: number, headSha: string, baseSha: string): CommitEntity[] {
-  const out: CommitEntity[] = [];
-  const seen = new Set<string>();
-  let current: string | undefined = headSha;
-  while (current && !seen.has(current)) {
-    seen.add(current);
-    const commit = gh.commits.findBy("repo_id", repoId).find((candidate) => candidate.sha === current);
-    if (!commit) break;
-    // The base commit is the boundary of the pull request, not part of it, so stop before listing it.
-    if (current === baseSha) break;
-    out.push(commit);
-    current = commit.parent_shas[0];
+/**
+ * Request-scoped caches for node identity and pull request commit graphs. Repeating an id, reusing a pull request's
+ * commit list, or walking history a second pull request already walked costs no extra resolver work.
+ */
+type NodeLookupCache = {
+  nodes: Map<string, Record<string, unknown> | null>;
+  commits: Map<string, GitHubCommit | undefined>;
+  reachableCommits: Map<string, Set<string>>;
+  commitIdsByPullRequest: Map<number, Set<number>>;
+  pullRequestByCommit: Map<number, GitHubPullRequest | null>;
+  pullRequestCommitNodes: Map<number, Array<Record<string, unknown>>>;
+};
+
+const nodeLookupCaches = new WeakMap<ExecutionContext, NodeLookupCache>();
+
+function nodeLookups(ctx: ExecutionContext): NodeLookupCache {
+  const existing = nodeLookupCaches.get(ctx);
+  if (existing) return existing;
+  const created: NodeLookupCache = {
+    nodes: new Map(),
+    commits: new Map(),
+    reachableCommits: new Map(),
+    commitIdsByPullRequest: new Map(),
+    pullRequestByCommit: new Map(),
+    pullRequestCommitNodes: new Map(),
+  };
+  nodeLookupCaches.set(ctx, created);
+  return created;
+}
+
+/**
+ * Looks up one commit by sha inside a repository through the sha index, so a walk touches only the commits it visits
+ * instead of indexing every commit stored in the repository. Results are cached for the rest of the request.
+ */
+function commitBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubCommit | undefined {
+  const cache = nodeLookups(ctx);
+  const key = `${repoId}:${sha}`;
+  if (cache.commits.has(key)) return cache.commits.get(key);
+  let commit: GitHubCommit | undefined;
+  for (const candidate of ctx.gh.commits.iterateBy("sha", sha)) {
+    chargeResolverWork(ctx, 1);
+    if (candidate.repo_id === repoId) {
+      commit = candidate;
+      break;
+    }
   }
-  return out.reverse();
+  cache.commits.set(key, commit);
+  return commit;
+}
+
+/**
+ * Every commit reachable from `sha` through any parent, including `sha` itself. Reachability follows the full commit
+ * graph, so a commit that is only reachable through a secondary parent still counts, and shared history is included
+ * rather than stopping at the first commit that matches a boundary. Each visited commit is charged against the
+ * request's resolver work budget, and the result is reused within the request.
+ */
+function reachableCommits(ctx: ExecutionContext, repoId: number, sha: string): Set<string> {
+  const cache = nodeLookups(ctx);
+  const key = `${repoId}:${sha}`;
+  const existing = cache.reachableCommits.get(key);
+  if (existing) return existing;
+
+  const reachable = new Set<string>();
+  const pending = [sha];
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (reachable.has(current)) continue;
+    // Charge the graph visit before the bounded commit lookup, so rows outside the reachable history are never touched.
+    chargeResolverWork(ctx, 1);
+    const commit = commitBySha(ctx, repoId, current);
+    if (!commit) continue;
+    reachable.add(current);
+    for (const parent of commit.parent_shas) {
+      if (!reachable.has(parent)) pending.push(parent);
+    }
+  }
+  cache.reachableCommits.set(key, reachable);
+  return reachable;
+}
+
+/**
+ * The commits a pull request adds: everything reachable from its head commit minus everything reachable from its base
+ * commit. Each side is walked in the repository that stores it, since a fork pull request joins two histories. The
+ * emulator seeds every fork with its own synthetic root commit, so that root has no counterpart in the base
+ * repository and stays part of the difference.
+ */
+function pullRequestCommitIds(ctx: ExecutionContext, pr: GitHubPullRequest): Set<number> {
+  const cache = nodeLookups(ctx);
+  const existing = cache.commitIdsByPullRequest.get(pr.id);
+  if (existing) return existing;
+
+  const head = reachableCommits(ctx, pr.head_repo_id, pr.head_sha);
+  const base = reachableCommits(ctx, pr.base_repo_id, pr.base_sha);
+  const ids = new Set<number>();
+  // Charge one unit per head commit compared, so distinct pull requests that share cached reachability still meter the
+  // set difference they perform before the result is materialized.
+  for (const sha of head) {
+    chargeResolverWork(ctx, 1);
+    if (base.has(sha)) continue;
+    const commit = commitBySha(ctx, pr.head_repo_id, sha);
+    if (commit) ids.add(commit.id);
+  }
+  cache.commitIdsByPullRequest.set(pr.id, ids);
+  return ids;
 }
 
 function reviewDecisionOf(gh: GitHubStore, pr: GitHubPullRequest): "APPROVED" | "CHANGES_REQUESTED" | null {
@@ -251,11 +358,54 @@ function pullRequestReviews(gh: GitHubStore, pr: GitHubPullRequest) {
     .sort((left, right) => left.id - right.id);
 }
 
-function pullRequestCommits(gh: GitHubStore, pr: GitHubPullRequest) {
-  const headRepo = gh.repos.get(pr.head_repo_id);
-  if (!headRepo) return [];
-  // Commits live in the head repository, which is a fork for cross-repository pull requests.
-  return walkCommitsToBase(gh, headRepo.id, pr.head_sha, pr.base_sha).map((commit) => ({ commit, repo: headRepo }));
+function pullRequestCommitNodes(ctx: ExecutionContext, pr: GitHubPullRequest): Array<Record<string, unknown>> {
+  const cache = nodeLookups(ctx);
+  const existing = cache.pullRequestCommitNodes.get(pr.id);
+  if (existing) return existing;
+
+  const headRepo = ctx.gh.repos.get(pr.head_repo_id);
+  if (!headRepo) {
+    cache.pullRequestCommitNodes.set(pr.id, []);
+    return [];
+  }
+
+  const ids = pullRequestCommitIds(ctx, pr);
+  // Charge the ordering and materialization step before it runs, and cache the finished nodes so a repeated
+  // connection alias reuses them instead of rebuilding and sorting the list outside the request budget. Commits in a
+  // fork pull request are stored in the head repository, so they keep that repository as their storage location.
+  chargeResolverWork(ctx, ids.size);
+  const nodes = [...ids]
+    .map((id) => ctx.gh.commits.get(id))
+    .filter((commit): commit is GitHubCommit => Boolean(commit))
+    .sort((left, right) => left.id - right.id)
+    .map((commit) => pullRequestCommitNode(commit, headRepo));
+  cache.pullRequestCommitNodes.set(pr.id, nodes);
+  return nodes;
+}
+
+/**
+ * The pull request whose commit list includes `commit`, or null. Membership is authorized against the pull request's
+ * own repository, which is the same policy the pull request connection applies, so a commit id resolves for exactly
+ * the callers who can read the pull request that lists it. The head repository only supplies the stored commit, and
+ * membership results are shared within the request.
+ */
+function pullRequestForCommit(ctx: ExecutionContext, commit: GitHubCommit): GitHubPullRequest | null {
+  const cache = nodeLookups(ctx);
+  if (cache.pullRequestByCommit.has(commit.id)) return cache.pullRequestByCommit.get(commit.id)!;
+
+  let member: GitHubPullRequest | null = null;
+  // Iterate the indexed candidates lazily and charge each one before it is examined, so a large bucket of unrelated
+  // pull requests is never materialized ahead of the budget.
+  for (const pr of ctx.gh.pullRequests.iterateBy("head_repo_id", commit.repo_id)) {
+    chargeResolverWork(ctx, 1);
+    const prRepo = ctx.gh.repos.get(pr.repo_id);
+    if (!prRepo || !canReadRepoResource(ctx, prRepo, ["pull_requests"])) continue;
+    if (!pullRequestCommitIds(ctx, pr).has(commit.id)) continue;
+    member = pr;
+    break;
+  }
+  cache.pullRequestByCommit.set(commit.id, member);
+  return member;
 }
 
 /**
@@ -266,10 +416,26 @@ function parentIssueOfComment(gh: GitHubStore, comment: GitHubComment) {
   return gh.issues.findBy("repo_id", comment.repo_id).find((issue) => issue.number === comment.issue_number) ?? null;
 }
 
-function nodeById(gh: GitHubStore, authUser: Parameters<typeof canAccessRepo>[1], id: string) {
+function nodeById(ctx: ExecutionContext, id: string) {
   const decoded = decodeNodeId(id);
   if (!decoded) return null;
   const { type, numericId } = decoded;
+
+  const cache = nodeLookups(ctx);
+  const key = `${type}:${numericId}`;
+  if (cache.nodes.has(key)) return cache.nodes.get(key) ?? null;
+
+  // Each distinct id costs one unit of resolver work, so a request that presents many ids cannot scan the store
+  // without bound, while a repeated id reuses the earlier result instead of paying for it again.
+  chargeResolverWork(ctx, 1);
+  const node = resolveNodeById(ctx, type, numericId);
+  cache.nodes.set(key, node);
+  return node;
+}
+
+function resolveNodeById(ctx: ExecutionContext, type: string, numericId: number) {
+  const gh = ctx.gh;
+  const authUser = ctx.authUser;
 
   const repoOf = (repoId: number, permissions: string[]) => {
     const repo = gh.repos.get(repoId);
@@ -330,10 +496,13 @@ function nodeById(gh: GitHubStore, authUser: Parameters<typeof canAccessRepo>[1]
       return review && repoOf(review.repo_id, ["pull_requests"]) ? reviewNode(review) : null;
     }
     case "PullRequestCommit": {
-      // Pull request commits are hydrated through Relay, so resolve them from the repository that owns the commit.
+      // A pull request commit is stored in the head repository but belongs to the pull request, so the pull request's
+      // own repository decides whether the commit id resolves. A commit that only exists on an unrelated branch, or
+      // that belongs to a pull request the caller cannot read, stays unresolved.
       const commit = gh.commits.get(numericId);
-      const repo = commit ? repoOf(commit.repo_id, ["pull_requests"]) : null;
-      return commit && repo ? pullRequestCommitNode(commit, repo) : null;
+      const member = commit ? pullRequestForCommit(ctx, commit) : null;
+      const headRepo = commit && member ? gh.repos.get(commit.repo_id) : null;
+      return commit && headRepo ? pullRequestCommitNode(commit, headRepo) : null;
     }
     case "Commit": {
       const commit = gh.commits.get(numericId);
@@ -728,11 +897,11 @@ const types: Record<string, TypeDefinition> = {
         const commit = parent.entity as GitHubCommit;
         return gitActor(commit.committer_name, commit.committer_email, commit.committer_date, null);
       }),
-      url: field(
-        "URI!",
-        (parent, _args, ctx) =>
-          `${repoUrl(ctx, parent.repository as GitHubRepo)}/commit/${(parent.entity as GitHubCommit).sha}`,
-      ),
+      url: field("URI!", (parent, _args, ctx) => {
+        const repo = readableCommitRepo(ctx, parent);
+        if (!repo) return null;
+        return `${repoUrl(ctx, repo)}/commit/${(parent.entity as GitHubCommit).sha}`;
+      }),
       tree: field("Tree", (parent, _args, ctx) => {
         const commit = parent.entity as GitHubCommit;
         const repo = parent.repository as GitHubRepo;
@@ -744,16 +913,22 @@ const types: Record<string, TypeDefinition> = {
         "CommitConnection!",
         (parent, args, ctx) => {
           const commit = parent.entity as GitHubCommit;
-          const repo = parent.repository as GitHubRepo;
+          const repo = readableCommitRepo(ctx, parent);
+          // A commit whose repository the caller cannot read exposes no history, so a private head repository on a
+          // cross-repository pull request cannot reveal commits outside the pull request.
+          if (!repo) return buildConnection("CommitConnection", "CommitEdge", [], connectionArgs(args));
           const parents = commit.parent_shas
-            .map((sha) => findCommitBySha(ctx.gh, repo.id, sha))
+            .map((sha) => commitBySha(ctx, repo.id, sha))
             .filter((candidate): candidate is GitHubCommit => Boolean(candidate))
             .map((candidate) => commitNode(candidate, repo));
           return buildConnection("CommitConnection", "CommitEdge", parents, connectionArgs(args));
         },
         paginationArgs,
       ),
-      repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
+      repository: field("Repository!", (parent, _args, ctx) => {
+        const repo = readableCommitRepo(ctx, parent);
+        return repo ? repositoryNode(repo) : null;
+      }),
     },
   },
 
@@ -1009,10 +1184,12 @@ const types: Record<string, TypeDefinition> = {
         "PullRequestCommitConnection!",
         (parent, args, ctx) => {
           const pr = parent.entity as GitHubPullRequest;
-          const nodes = pullRequestCommits(ctx.gh, pr).map(({ commit, repo: commitRepo }) =>
-            pullRequestCommitNode(commit, commitRepo),
+          return buildConnection(
+            "PullRequestCommitConnection",
+            "PullRequestCommitEdge",
+            pullRequestCommitNodes(ctx, pr),
+            connectionArgs(args),
           );
-          return buildConnection("PullRequestCommitConnection", "PullRequestCommitEdge", nodes, connectionArgs(args));
         },
         paginationArgs,
       ),
@@ -1249,14 +1426,16 @@ const queryFields: Record<string, FieldDefinition> = {
     }),
     { dryRun: { type: "Boolean", defaultValue: false } },
   ),
-  node: field("Node", (_parent, args, ctx) => nodeById(ctx.gh, ctx.authUser, asString(args.id, "id")), {
+  node: field("Node", (_parent, args, ctx) => nodeById(ctx, asString(args.id, "id")), {
     id: { type: "ID!" },
   }),
   nodes: field(
     "[Node]!",
     (_parent, args, ctx) => {
       const ids = Array.isArray(args.ids) ? (args.ids as unknown[]) : [];
-      return ids.map((id) => (typeof id === "string" ? nodeById(ctx.gh, ctx.authUser, id) : null));
+      // Every id is charged before its result is produced, so an unresolved id still counts against the request's
+      // resolver work budget instead of passing through unaccounted.
+      return ids.map((id) => (typeof id === "string" ? nodeById(ctx, id) : null));
     },
     { ids: { type: "[ID!]!" } },
   ),

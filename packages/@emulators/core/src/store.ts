@@ -140,6 +140,25 @@ export class Collection<T extends Entity> {
     return this.findBy(field, value)[0];
   }
 
+  /**
+   * Yields items for an indexed field value one at a time, so a caller that stops early never builds the whole result
+   * bucket. Unindexed fields fall back to a scan of the stored items.
+   */
+  *iterateBy(field: keyof T, value: T[keyof T] | string | number): IterableIterator<T> {
+    if (this.indexes.has(String(field))) {
+      const ids = this.indexes.get(String(field))!.get(String(value));
+      if (!ids) return;
+      for (const id of ids) {
+        const item = this.items.get(id);
+        if (item) yield item;
+      }
+      return;
+    }
+    for (const item of this.items.values()) {
+      if (item[field] === value) yield item;
+    }
+  }
+
   update(id: number, data: Partial<T>): T | undefined {
     const existing = this.items.get(id);
     if (!existing) return undefined;

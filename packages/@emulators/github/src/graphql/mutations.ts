@@ -6,6 +6,7 @@ import {
   assertBranchUpdateAllowed,
   assertIssueWrite,
   assertRepoContentsWrite,
+  canAccessRepo,
   ownerLoginOf,
 } from "../route-helpers.js";
 import {
@@ -262,6 +263,9 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
     );
   }
   if (!repo) throw new GraphQLExecutionError(notFoundMessage!, "NOT_FOUND");
+  // Visibility comes first so an installation credential outside the repository's access scope receives the same
+  // answer as for a repository that does not exist, while a visible repository still reports a missing permission.
+  if (!canAccessRepo(ctx.gh, ctx.authUser, repo)) throw new GraphQLExecutionError(notFoundMessage!, "NOT_FOUND");
 
   const permissionError = (() => {
     try {
@@ -480,6 +484,7 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
       `Could not resolve to a node with the global id of "${truncatedIdentifier(subjectId)}".`,
       "NOT_FOUND",
     );
+  const nodeDescription = `node with the global id of "${truncatedIdentifier(subjectId)}"`;
 
   if (decoded.type === "Issue") {
     const issue = ctx.gh.issues.get(decoded.numericId);
@@ -490,7 +495,8 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
         "NOT_FOUND",
       );
     }
-    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(subjectId)}"`);
+    assertRepoVisible(ctx, repo, nodeDescription);
+    const actor = assertCanWrite(ctx, repo, "issues", nodeDescription);
     const comment = ctx.gh.comments.insert({
       node_id: "",
       repo_id: repo.id,
@@ -531,7 +537,8 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
         "NOT_FOUND",
       );
     }
-    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(subjectId)}"`);
+    assertRepoVisible(ctx, repo, nodeDescription);
+    const actor = assertCanWrite(ctx, repo, "issues", nodeDescription);
     const comment = ctx.gh.comments.insert({
       node_id: "",
       repo_id: repo.id,
@@ -575,6 +582,16 @@ function repositoryFromNodeId(ctx: ExecutionContext, id: string, description: st
   return repo;
 }
 
+/**
+ * A repository the caller cannot see has to answer exactly like one that does not exist. The permission helpers report
+ * an installation credential outside a private repository's access scope as forbidden, which would otherwise reveal
+ * that the repository exists, so visibility is checked first and later permission errors keep their own meaning.
+ */
+function assertRepoVisible(ctx: ExecutionContext, repo: GitHubRepo, description: string): void {
+  if (canAccessRepo(ctx.gh, ctx.authUser, repo)) return;
+  throw new GraphQLExecutionError(`Could not resolve to a ${description}.`, "NOT_FOUND");
+}
+
 function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
   const input = requireInput(args, "input");
   const mutationId = clientMutationIdOf(input, ctx);
@@ -582,20 +599,15 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
   const title = requireString(input, "title", "CreateIssueInput.title");
   const body = optionalString(input, "body");
 
-  const repo = repositoryFromNodeId(
-    ctx,
-    repositoryId,
-    `Repository with the global id '${truncatedIdentifier(repositoryId)}'`,
-  );
+  const description = `Repository with the global id '${truncatedIdentifier(repositoryId)}'`;
+  const repo = repositoryFromNodeId(ctx, repositoryId, description);
+  // Authorize before reporting any repository state, so an inaccessible private repository answers exactly like a
+  // repository that does not exist instead of disclosing that issues are disabled there.
+  assertRepoVisible(ctx, repo, description);
+  const actor = assertCanWrite(ctx, repo, "issues", description);
   if (repo.has_issues === false) {
     throw new GraphQLExecutionError("Issues are disabled for this repository", "NOT_FOUND");
   }
-  const actor = assertCanWrite(
-    ctx,
-    repo,
-    "issues",
-    `Repository with the global id '${truncatedIdentifier(repositoryId)}'`,
-  );
 
   const issue = ctx.gh.issues.insert({
     node_id: "",
@@ -663,6 +675,7 @@ function setIssueState(state: "open" | "closed") {
         "NOT_FOUND",
       );
     }
+    assertRepoVisible(ctx, repo, `node with the global id of "${truncatedIdentifier(issueId)}"`);
     assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(issueId)}"`);
 
     // Closing an issue that is already closed keeps its original closed time and reason, as REST does.
