@@ -29,6 +29,15 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
       "Explicit redelivery to the latest recipient with the same event ID, retry headers, fresh signing, and recorded results.",
   },
   {
+    family: "events",
+    method: "events.subscriptions",
+    route: ["DELETE /_slack/apps/:appId/event-subscriptions", "POST /_slack/apps/:appId/event-subscriptions"],
+    status: "supported",
+    testedBy: ["slack-parity.test.ts"],
+    notes:
+      "Configures an app's Events API request URL and bot event subscriptions behind an issued credential that belongs to the app or a workspace admin. Unsafe request URLs are rejected, the response reports has_signing_secret without echoing it, changing the URL retires the previous subscription, and an explicit empty bot_events list subscribes to nothing.",
+  },
+  {
     family: "apps",
     method: "apps.uninstall",
     route: ["GET /api/apps.uninstall", "POST /api/apps.uninstall"],
@@ -619,6 +628,7 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
       "POST /_slack/simulate/block-actions",
       "POST /_slack/simulate/view-submission",
       "POST /_slack/response/:id",
+      "POST /actions/:id",
     ],
     status: "supported",
     testedBy: ["interactions.test.ts"],

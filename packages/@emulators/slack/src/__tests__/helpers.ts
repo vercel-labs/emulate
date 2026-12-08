@@ -8,7 +8,7 @@ import {
   createErrorHandler,
   serve,
 } from "@emulators/core";
-import type { AppEnv, TokenMap } from "@emulators/core";
+import type { AppEnv, AuthFallback, TokenMap } from "@emulators/core";
 import type { Server } from "node:http";
 import { vi } from "vitest";
 import { getSlackStore, slackPlugin } from "../index.js";
@@ -33,7 +33,10 @@ export interface SlackTestEmulator extends SlackTestApp {
   close: () => Promise<void>;
 }
 
-export function createSlackTestApp(baseUrl = slackTestBaseUrl): SlackTestApp {
+export function createSlackTestApp(
+  baseUrl = slackTestBaseUrl,
+  options: { fallbackUser?: AuthFallback } = {},
+): SlackTestApp {
   const store = new Store();
   const webhooks = new WebhookDispatcher();
   const tokenMap: TokenMap = new Map();
@@ -46,7 +49,7 @@ export function createSlackTestApp(baseUrl = slackTestBaseUrl): SlackTestApp {
   const app = new Hono<AppEnv>() as Hono<AppEnv> & SlackTestHttpApp;
   app.onError(createApiErrorHandler());
   app.use("*", createErrorHandler());
-  app.use("*", (authMiddleware as (tokens: TokenMap) => ReturnType<typeof authMiddleware>)(tokenMap));
+  app.use("*", authMiddleware(tokenMap, undefined, options.fallbackUser));
   slackPlugin.register!(app, store, webhooks, baseUrl, tokenMap);
   slackPlugin.seed?.(store, baseUrl);
 
