@@ -759,6 +759,12 @@ function resolveNodeById(ctx: ExecutionContext, type: string, numericId: number)
       // own permissions, so an IssueComment id may only resolve a comment whose parent is an issue or a pull request.
       const comment = gh.comments.get(numericId);
       if (!comment || comment.comment_type !== "issue") return null;
+      // Authorize repository access before scanning parent issues so inaccessible comments incur no work charge.
+      if (comment.pull_number !== null) {
+        if (!repoOf(comment.repo_id, ["pull_requests"])) return null;
+      } else if (!repoOf(comment.repo_id, ["issues"]) && !repoOf(comment.repo_id, ["pull_requests"])) {
+        return null;
+      }
       const parent = parentIssueOfComment(ctx, comment);
       if (!parent) return null;
       // A pull request conversation needs `pull_requests`, not `issues`, even though it is stored as an issue comment.
@@ -871,12 +877,12 @@ const types: Record<string, TypeDefinition> = {
         (parent, args, ctx) => {
           const user = parent.entity as GitHubUser;
           const repos = cachedLookup(ctx, `userRepositories:${user.id}`, () => {
-            const scoped = ctx.gh.repos.findBy("owner_id", user.id);
-            chargeResolverWork(ctx, scoped.length);
-            return visibleRepos(
+            const visible = visibleRepos(
               ctx,
-              scoped.filter((repo) => repo.owner_type === "User"),
+              ctx.gh.repos.findBy("owner_id", user.id).filter((repo) => repo.owner_type === "User"),
             );
+            chargeResolverWork(ctx, visible.length);
+            return visible;
           });
           return buildConnection(
             "RepositoryConnection",
@@ -893,15 +899,16 @@ const types: Record<string, TypeDefinition> = {
           const user = parent.entity as GitHubUser;
           const orgs = cachedLookup(ctx, `userOrganizations:${user.id}`, () => {
             const memberships = ctx.gh.teamMembers.findBy("user_id", user.id);
-            chargeResolverWork(ctx, memberships.length);
             const orgIds = new Set(
               memberships
                 .map((membership) => ctx.gh.teams.get(membership.team_id)?.org_id)
                 .filter((orgId): orgId is number => typeof orgId === "number"),
             );
-            return [...orgIds]
+            const visibleOrgs = [...orgIds]
               .map((orgId) => ctx.gh.orgs.get(orgId))
               .filter((org): org is NonNullable<typeof org> => Boolean(org));
+            chargeResolverWork(ctx, visibleOrgs.length);
+            return visibleOrgs;
           });
           return buildConnection(
             "OrganizationConnection",
@@ -947,12 +954,12 @@ const types: Record<string, TypeDefinition> = {
         (parent, args, ctx) => {
           const org = parent.entity as { id: number };
           const repos = cachedLookup(ctx, `orgRepositories:${org.id}`, () => {
-            const scoped = ctx.gh.repos.findBy("owner_id", org.id);
-            chargeResolverWork(ctx, scoped.length);
-            return visibleRepos(
+            const visible = visibleRepos(
               ctx,
-              scoped.filter((repo) => repo.owner_type === "Organization"),
+              ctx.gh.repos.findBy("owner_id", org.id).filter((repo) => repo.owner_type === "Organization"),
             );
+            chargeResolverWork(ctx, visible.length);
+            return visible;
           });
           return buildConnection(
             "RepositoryConnection",
