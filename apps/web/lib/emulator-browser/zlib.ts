@@ -1,4 +1,4 @@
-import { zlibSync } from "fflate";
+import { gzipSync as fflateGzipSync, zlibSync } from "fflate";
 
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
   let crc = index;
@@ -16,6 +16,11 @@ export function crc32(data: Uint8Array, value = 0): number {
 /** Compresses bytes into a zlib stream, the format node's zlib.deflateSync writes. */
 export function deflateSync(data: Uint8Array): Uint8Array {
   return zlibSync(data);
+}
+
+/** Compresses bytes into a gzip stream, the format node's zlib.gzipSync writes. */
+export function gzipSync(data: Uint8Array): Uint8Array {
+  return fflateGzipSync(data);
 }
 
 export function createGunzip(): never {
