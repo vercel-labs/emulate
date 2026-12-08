@@ -131,6 +131,22 @@ npm install @emulators/github
 - Check suites: create, get, preferences, rerequest, list by ref. Ref based lookups accept branch and tag refs containing slashes.
 - Automatic suite status rollup from check run results
 
+### GraphQL
+- `POST /graphql` - GitHub GraphQL endpoint that answers with `{ data, errors }`
+- Queries: `viewer`, `user`, `organization`, `repository`, `node`, `nodes`, `rateLimit`
+- `repository` exposes `defaultBranchRef`, `ref`, `object` (Blob, Commit, Tree), `issue`, `issues`, `pullRequest`, `pullRequests`, `labels`, `releases`
+- Mutations: `createCommitOnBranch`, `addComment`, `createIssue`, `closeIssue`, `reopenIssue`
+- Variables, aliases, named and inline fragments, and `@skip`/`@include` are supported
+- Every request needs a token: without `Authorization: Bearer <token>` the endpoint returns `401 {"message":"Bad credentials"}`
+- Request bodies are capped at 1 MiB, queries at a depth of 12 and 2000 selected fields, and one request at 5000 resolved objects. Fragment cycles and documents nested deeper than 64 levels are rejected.
+- `createCommitOnBranch` applies `fileChanges.additions` and `deletions` on top of `expectedHeadOid`, moves the branch, and sends a `push` webhook. A stale head returns an `errors[]` entry with type `STALE_DATA`, a missing repository or branch returns `NOT_FOUND`, and a credential without write access returns `FORBIDDEN`
+
+```bash
+curl -s http://localhost:4001/graphql \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"query":"{ viewer { login } repository(owner: \"octocat\", name: \"hello-world\") { nameWithOwner } }"}'
+```
+
 ### Misc
 - `GET /_emulate/installation-tokens` — inspect secret-free GitHub App installation-token metadata
 - `GET /rate_limit` — rate limit status

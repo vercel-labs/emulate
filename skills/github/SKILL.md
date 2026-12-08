@@ -1,12 +1,12 @@
 ---
 name: github
-description: Emulated GitHub REST API for local development and testing. Use when the user needs to interact with GitHub API endpoints locally, test GitHub integrations, emulate repos/issues/PRs, set up GitHub OAuth flows, configure GitHub Apps, test webhooks, or work with actions/checks without hitting the real GitHub API. Triggers include "GitHub API", "emulate GitHub", "mock GitHub", "test GitHub OAuth", "GitHub App JWT", "local GitHub", or any task requiring a local GitHub API.
+description: Emulated GitHub REST and GraphQL API for local development and testing. Use when the user needs to interact with GitHub API endpoints locally, test GitHub integrations, emulate repos/issues/PRs, set up GitHub OAuth flows, configure GitHub Apps, test webhooks, or work with actions/checks without hitting the real GitHub API. Triggers include "GitHub API", "GitHub GraphQL", "emulate GitHub", "mock GitHub", "test GitHub OAuth", "GitHub App JWT", "local GitHub", or any task requiring a local GitHub API.
 allowed-tools: Bash(npx emulate:*), Bash(curl:*)
 ---
 
 # GitHub API Emulator
 
-Fully stateful GitHub REST API emulation. Creates, updates, and deletes persist in memory and affect related entities.
+Fully stateful GitHub REST and GraphQL API emulation. Creates, updates, and deletes persist in memory and affect related entities.
 
 ## Start
 
@@ -616,6 +616,36 @@ curl http://localhost:4001/versions
 curl http://localhost:4001/octocat
 curl http://localhost:4001/zen
 ```
+
+### GraphQL
+
+`POST /graphql` serves GitHub GraphQL queries and mutations. The endpoint always needs a credential, so send the same bearer token you use for REST.
+
+```bash
+# Repository, default branch commit, and open issues
+curl -s $BASE/graphql \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"query":"query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { nameWithOwner defaultBranchRef { name target { ... on Commit { oid } } } issues(first: 5, states: [OPEN]) { totalCount nodes { number title } } } }","variables":{"owner":"octocat","name":"hello-world"}}'
+
+# Viewer and rate limit
+curl -s $BASE/graphql \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"query":"{ viewer { login id name email } rateLimit { limit cost remaining resetAt } }"}'
+
+# Commit files with createCommitOnBranch
+HEAD=$(curl -s $BASE/repos/octocat/hello-world/git/ref/heads/main \
+  -H "Authorization: Bearer $TOKEN" | jq -r .object.sha)
+
+curl -s $BASE/graphql \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"query":"mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }","variables":{"input":{"branch":{"repositoryNameWithOwner":"octocat/hello-world","branchName":"main"},"expectedHeadOid":"'$HEAD'","message":{"headline":"Add file"},"fileChanges":{"additions":[{"path":"a.txt","contents":"aGVsbG8K"}]}}}}'
+```
+
+- Queries: `viewer`, `user`, `organization`, `repository`, `node`, `nodes`, `rateLimit`. A repository exposes `defaultBranchRef`, `ref`, `object` (Blob, Commit, Tree), `issue`, `issues`, `pullRequest`, `pullRequests`, `labels`, and `releases`.
+- Mutations: `createCommitOnBranch`, `addComment`, `createIssue`, `closeIssue`, `reopenIssue`.
+- Variables, aliases, named and inline fragments, and `@skip`/`@include` work as they do on GitHub.
+- Requests without a token return `401 {"message":"Bad credentials"}`. Bodies are capped at 1 MiB, queries at a depth of 12 and 2000 selected fields, and one request at 5000 resolved objects. Fragment cycles and documents nested deeper than 64 levels are rejected.
+- GraphQL errors return HTTP 200 with an `errors[]` array. `createCommitOnBranch` reports a stale head as `STALE_DATA`, a missing repository or branch as `NOT_FOUND`, and a credential without write access as `FORBIDDEN`.
 
 ## Common Patterns
 
