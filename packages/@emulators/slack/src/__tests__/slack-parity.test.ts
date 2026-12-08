@@ -468,6 +468,89 @@ describe("Slack app event subscriptions", () => {
     expect(capture.requests).toHaveLength(1);
   });
 
+  it("withholds file activity for files the app cannot reach", async () => {
+    const setup = createSlackTestApp();
+    seedEventApp(setup, {
+      request_url: requestUrl,
+      bot_events: ["file_created", "file_shared", "file_deleted"],
+    });
+    const capture = captureFetchRequests();
+    const secret = (await post(setup, "api/conversations.create", { name: "file-vault", is_private: true })).channel;
+
+    const upload = async (filename: string, channelId?: string) => {
+      const requested = await post(setup, "api/files.getUploadURLExternal", { filename, length: 5 });
+      await setup.app.request(requested.upload_url, { method: "POST", body: "hello" });
+      return post(setup, "api/files.completeUploadExternal", {
+        files: [{ id: requested.file_id, title: filename }],
+        ...(channelId ? { channel_id: channelId } : {}),
+      });
+    };
+
+    // An upload nobody shared stays invisible, and so does its deletion.
+    const unshared = await upload("notes.txt");
+    expect(unshared).toMatchObject({ ok: true });
+    expect(capture.requests).toEqual([]);
+    expect(await post(setup, "api/files.delete", { file: unshared.files[0].id })).toMatchObject({ ok: true });
+    expect(capture.requests).toEqual([]);
+
+    // A file shared only into a private conversation without the bot is invisible as well.
+    const hidden = await upload("secret.txt", secret.id);
+    expect(hidden).toMatchObject({ ok: true });
+    expect(await post(setup, "api/files.delete", { file: hidden.files[0].id })).toMatchObject({ ok: true });
+    expect(capture.requests).toEqual([]);
+  });
+
+  it("delivers file activity for the app's channels with the other shares redacted", async () => {
+    const setup = createSlackTestApp();
+    seedEventApp(setup, {
+      request_url: requestUrl,
+      bot_events: ["file_created", "file_shared", "file_deleted"],
+    });
+    const capture = captureFetchRequests();
+    const ss = getSlackStore(setup.store);
+    const general = ss.channels.findOneBy("name", "general")!;
+    const secret = (await post(setup, "api/conversations.create", { name: "file-vault", is_private: true })).channel;
+    await post(setup, "api/conversations.invite", { channel: general.channel_id, users: botUserId });
+
+    const requested = await post(setup, "api/files.getUploadURLExternal", { filename: "plan.txt", length: 5 });
+    await setup.app.request(requested.upload_url, { method: "POST", body: "hello" });
+    expect(
+      await post(setup, "api/files.completeUploadExternal", {
+        files: [{ id: requested.file_id, title: "Plan" }],
+        channels: [general.channel_id, secret.id].join(","),
+      }),
+    ).toMatchObject({ ok: true });
+
+    // The file really is shared into the private conversation, which the bot cannot see.
+    expect(ss.files.findOneBy("file_id", requested.file_id)?.groups).toEqual([secret.id]);
+
+    // The upload precedes the shares, so the app first learns about the file through the share it can see.
+    const shared = eventBodies(capture.requests);
+    expect(shared.map((body) => body.event.type)).toEqual(["file_shared"]);
+    expect(shared[0]!.event).toMatchObject({
+      channel_id: general.channel_id,
+      file: { id: requested.file_id, channels: [general.channel_id], groups: [], ims: [] },
+    });
+    expect(JSON.stringify(shared)).not.toContain(secret.id);
+
+    expect(await post(setup, "api/files.delete", { file: requested.file_id })).toMatchObject({ ok: true });
+    const deleted = eventBodies(capture.requests).at(-1)!;
+    expect(deleted.event).toMatchObject({
+      type: "file_deleted",
+      file: {
+        id: requested.file_id,
+        channels: [general.channel_id],
+        groups: [],
+        ims: [],
+        shares: { public: { [general.channel_id]: [expect.objectContaining({ channel_name: "general" })] } },
+      },
+    });
+    expect(JSON.stringify(deleted)).not.toContain(secret.id);
+    expect(deleted.event.file.shares).toEqual({
+      public: { [general.channel_id]: [expect.objectContaining({ channel_name: "general" })] },
+    });
+  });
+
   it("retires the previous subscription when the request URL changes", async () => {
     const setup = createSlackTestApp();
     seedEventApp(setup, { request_url: "https://events.example/one", bot_events: ["message.channels"] });

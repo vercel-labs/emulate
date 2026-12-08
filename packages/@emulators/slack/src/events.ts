@@ -14,7 +14,8 @@ import { getSlackStore } from "./store.js";
 
 /**
  * Events Slack scopes to a single conversation namespace. Apps only receive them from conversations their
- * bot belongs to, so a DM between two people never reaches an app that was not added to it.
+ * bot belongs to, so a DM between two people never reaches an app that was not added to it. File events are
+ * scoped by the file's own sharing instead, which `slackFileInstallationEvent` handles.
  */
 const CONVERSATION_SCOPED_EVENT_PREFIXES = [
   "message",
@@ -25,7 +26,6 @@ const CONVERSATION_SCOPED_EVENT_PREFIXES = [
   "group_",
   "channel_",
   "im_",
-  "file_shared",
 ] as const;
 
 /** Leave notices are addressed to the app that just lost membership, so membership no longer applies. */
@@ -143,6 +143,7 @@ function slackChannelHasBot(channel: SlackChannel, installation: SlackInstallati
 /**
  * The event an installed app receives, or undefined when the app may not see it. Conversation scoped
  * events, and any event naming a DM, MPIM, or private channel, require the app's bot to be a member.
+ * File events carry their own sharing, so they are scoped by the file instead.
  */
 function slackInstallationEvent(
   store: Store,
@@ -155,23 +156,81 @@ function slackInstallationEvent(
   // Slack still tells a bot that it left the conversation.
   if (type === "member_left_channel" && event.user === installation.bot_user_id) return event;
 
+  if (type.startsWith("file_")) return slackFileInstallationEvent(store, installation, event, channel);
+
   if (!isConversationScopedEvent(type) && !(channel && isSlackPrivateConversation(channel))) return event;
   if (!channel || !slackChannelHasBot(channel, installation)) return undefined;
-  if (type !== "file_shared") return event;
-
-  return redactSlackSharedFile(store, installation, event);
+  return event;
 }
 
-/** A shared file reaches an app with only the conversations its bot can see. */
-function redactSlackSharedFile(
+type SlackFileSharing = {
+  user?: unknown;
+  channels?: unknown;
+  groups?: unknown;
+  ims?: unknown;
+  shares?: unknown;
+};
+
+/**
+ * File events reach an app only when it can reach that file: the bot uploaded it, the event names a
+ * conversation the bot belongs to, or the file is shared into one. Every other share of the file is removed
+ * before delivery, so a private channel the bot is not in never shows up in the payload.
+ */
+function slackFileInstallationEvent(
   store: Store,
   installation: SlackInstallation,
   event: Record<string, unknown>,
-): Record<string, unknown> {
+  channel: SlackChannel | undefined,
+): Record<string, unknown> | undefined {
   const visible = slackVisibleConversationIds(store, installation);
+  // A share names the conversation it happened in, so that conversation alone decides delivery.
+  if (channel && slackChannelHasBot(channel, installation)) return redactSlackFile(event, visible);
+  if (String(event.type) === "file_shared") return undefined;
+
+  const file = slackEventFileSharing(store, event);
+  if (!file || !slackFileIsReachable(file, installation, visible)) return undefined;
+
+  return redactSlackFile(event, visible);
+}
+
+/** The file an event describes, falling back to the stored record when the payload carries only an id. */
+function slackEventFileSharing(store: Store, event: Record<string, unknown>): SlackFileSharing | undefined {
+  const file = event.file;
+  if (file && typeof file === "object" && !Array.isArray(file)) return file as SlackFileSharing;
+
+  const fileId = typeof event.file_id === "string" ? event.file_id : undefined;
+  const stored = fileId ? getSlackStore(store).files.findOneBy("file_id", fileId) : undefined;
+  return stored
+    ? { user: stored.user, channels: stored.channels, groups: stored.groups, ims: stored.ims, shares: stored.shares }
+    : undefined;
+}
+
+function slackFileIsReachable(file: SlackFileSharing, installation: SlackInstallation, visible: Set<string>): boolean {
+  if (typeof file.user === "string" && file.user === installation.bot_user_id) return true;
+  return slackFileConversationIds(file).some((id) => visible.has(id));
+}
+
+function slackFileConversationIds(file: SlackFileSharing): string[] {
+  const ids = new Set<string>();
+  for (const value of [file.channels, file.groups, file.ims]) {
+    if (!Array.isArray(value)) continue;
+    for (const id of value) if (typeof id === "string") ids.add(id);
+  }
+  if (file.shares && typeof file.shares === "object" && !Array.isArray(file.shares)) {
+    for (const bucket of Object.values(file.shares as Record<string, unknown>)) {
+      if (!bucket || typeof bucket !== "object" || Array.isArray(bucket)) continue;
+      for (const id of Object.keys(bucket)) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+/** A file reaches an app with only the conversations its bot can see. */
+function redactSlackFile(event: Record<string, unknown>, visible: Set<string>): Record<string, unknown> {
   const filterIds = (value: unknown) =>
     Array.isArray(value) ? value.filter((id) => typeof id === "string" && visible.has(id)) : value;
-  const file = event.file && typeof event.file === "object" ? (event.file as Record<string, unknown>) : {};
+  if (!event.file || typeof event.file !== "object" || Array.isArray(event.file)) return event;
+  const file = event.file as Record<string, unknown>;
 
   return {
     ...event,
