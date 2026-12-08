@@ -94,10 +94,14 @@ function bearerToken(c: Context): string {
   return match ? match[1].trim() : "";
 }
 
+/**
+ * A delegated token reaches a mailbox only when it carries the mail scope the operation
+ * needs. A token whose authorization request omitted `scope` holds no grants at all, and
+ * `<resource>/.default` is an application grant, so neither one opens a mailbox. This
+ * matches the documented Mail.Read, Mail.ReadWrite, and Mail.Send permission model.
+ */
 function delegatedScopesAllow(scopes: string[], operation: MailOperation): boolean {
-  if (scopes.length === 0) return true;
   const granted = scopes.map(canonicalScope);
-  if (granted.includes(".default")) return true;
   return DELEGATED_SCOPES[operation].some((scope) => granted.includes(scope));
 }
 

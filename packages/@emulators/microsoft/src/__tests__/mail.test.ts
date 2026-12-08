@@ -571,6 +571,46 @@ describe("Microsoft Graph mail", () => {
     expect(crossMailbox.res.status).toBe(403);
   });
 
+  it("denies delegated tokens that carry no mail scope", async () => {
+    const expectNoMailAccess = async (token: string, label: string) => {
+      expect(token.startsWith("microsoft_")).toBe(true);
+
+      // The token authenticates; only the mail operations are closed off.
+      const profile = await getJson(app, "/v1.0/me", token);
+      expect(profile.res.status).toBe(200);
+
+      const list = await getJson(app, "/v1.0/me/mailFolders", token);
+      expect(list.res.status).toBe(403);
+      expect((list.body.error as Record<string, any>).code).toBe("ErrorAccessDenied");
+
+      const draft = await app.request(`${base}/v1.0/me/messages`, {
+        method: "POST",
+        headers: authHeaders(token, true),
+        body: JSON.stringify({
+          subject: `${label} draft`,
+          body: { contentType: "text", content: "x" },
+          toRecipients: selfRecipient(),
+        }),
+      });
+      expect(draft.status).toBe(403);
+      expect(((await draft.json()) as Record<string, any>).error.code).toBe("ErrorAccessDenied");
+
+      const sent = await sendMail(app, token, {
+        subject: `${label} send`,
+        body: { contentType: "text", content: "x" },
+        toRecipients: selfRecipient(),
+      });
+      expect(sent.status).toBe(403);
+      expect(((await sent.json()) as Record<string, any>).error.code).toBe("ErrorAccessDenied");
+    };
+
+    await expectNoMailAccess(await accessTokenFor(app, "testuser@example.com", ""), "No scope");
+    await expectNoMailAccess(
+      await accessTokenFor(app, "testuser@example.com", "https://graph.microsoft.com/.default"),
+      "Default scope",
+    );
+  });
+
   it("requires a registered client and a mail app role for application tokens", async () => {
     const ms = getMicrosoftStore(store);
     const user = ms.users.findOneBy("email", "testuser@example.com")!;
