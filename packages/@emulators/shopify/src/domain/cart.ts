@@ -15,7 +15,7 @@ import {
   isVariantAvailableForSale,
   isVariantTracked,
 } from "./catalog.js";
-import { nowIso } from "./clock.js";
+import { nowIso, nowMs } from "./clock.js";
 import { emitDomainEvent } from "./events.js";
 import { formatCartGid, formatCartLineGid, formatGid, parseCartId, parseCartLineId, parseGid } from "./ids.js";
 import {
@@ -298,11 +298,22 @@ export interface ComputedCartPricing {
   discountCodes: ComputedCartDiscountCode[];
 }
 
+/** Parses a discount window bound: absent bounds are open-ended, malformed ones fail closed. */
+function parseWindowBound(value: string | null): number | "invalid" | null {
+  if (value === null || value === undefined) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : "invalid";
+}
+
 function isDiscountActive(store: Store, discount: ShopifyDiscount): boolean {
   if (!discount.active) return false;
-  const now = nowIso(store);
-  if (discount.starts_at && discount.starts_at > now) return false;
-  if (discount.ends_at && discount.ends_at < now) return false;
+  const now = nowMs(store);
+  const startsAt = parseWindowBound(discount.starts_at);
+  if (startsAt === "invalid") return false;
+  if (startsAt !== null && startsAt > now) return false;
+  const endsAt = parseWindowBound(discount.ends_at);
+  if (endsAt === "invalid") return false;
+  if (endsAt !== null && endsAt < now) return false;
   return true;
 }
 

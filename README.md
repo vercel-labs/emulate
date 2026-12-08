@@ -1659,7 +1659,7 @@ Official clients built on `@shopify/graphql-client` (`@shopify/storefront-api-cl
 
 ### Auth
 
-Supports tokenless requests, public tokens (`X-Shopify-Storefront-Access-Token`), and private delegate tokens (`Shopify-Storefront-Private-Token` plus optional `Shopify-Storefront-Buyer-IP`). Default mode accepts tokenless requests and any non-empty token while rejecting known seeded tokens sent in the wrong header (for example, a private token in the public header). Set `shopify.strict_tokens: true`, `shopify.strict_scopes: true`, or `shopify.strict_coverage: true` in seed config for strict validation. Default seeded tokens are `shptka_emulate_public` and `shptka_emulate_private`.
+Supports tokenless requests, public tokens (`X-Shopify-Storefront-Access-Token`), and private delegate tokens (`Shopify-Storefront-Private-Token` plus optional `Shopify-Storefront-Buyer-IP`). Default mode accepts tokenless requests and any non-empty token while rejecting known seeded tokens sent in the wrong header (for example, a private token in the public header). Set `shopify.strict_tokens: true`, `shopify.strict_scopes: true`, or `shopify.strict_coverage: true` in seed config for strict validation. With `strict_scopes`, tokenless requests and unknown tokens carry no scopes instead of inheriting every scope. Default seeded tokens are `shptka_emulate_public` and `shptka_emulate_private`.
 
 ## Apple Sign In
 

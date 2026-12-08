@@ -2756,4 +2756,162 @@ describe("review thread regressions", () => {
     }
     expect(reversedPaged).toEqual([...expected].reverse());
   });
+
+  it("compares discount windows as instants so offset timestamps match their UTC form", async () => {
+    const codes = [
+      "START_OFFSET_ACTIVE",
+      "START_UTC_ACTIVE",
+      "START_OFFSET_FUTURE",
+      "START_UTC_FUTURE",
+      "END_OFFSET_ACTIVE",
+      "END_UTC_ACTIVE",
+      "END_OFFSET_EXPIRED",
+      "END_UTC_EXPIRED",
+      "END_EAST_EXPIRED",
+      "END_UTC_EAST_EXPIRED",
+      "MALFORMED_START",
+      "MALFORMED_END",
+    ];
+    const { app, store } = setup({
+      products: [{ title: "Window Hoodie", handle: "window-hoodie", price: "40.00" }],
+      discounts: [
+        { code: "START_OFFSET_ACTIVE", kind: "PERCENTAGE", value: 10, starts_at: "2027-06-01T06:00:00-05:00" },
+        { code: "START_UTC_ACTIVE", kind: "PERCENTAGE", value: 10, starts_at: "2027-06-01T11:00:00Z" },
+        { code: "START_OFFSET_FUTURE", kind: "PERCENTAGE", value: 10, starts_at: "2027-06-01T08:00:00-05:00" },
+        { code: "START_UTC_FUTURE", kind: "PERCENTAGE", value: 10, starts_at: "2027-06-01T13:00:00Z" },
+        { code: "END_OFFSET_ACTIVE", kind: "PERCENTAGE", value: 10, ends_at: "2027-06-01T14:00:00-05:00" },
+        { code: "END_UTC_ACTIVE", kind: "PERCENTAGE", value: 10, ends_at: "2027-06-01T19:00:00Z" },
+        { code: "END_OFFSET_EXPIRED", kind: "PERCENTAGE", value: 10, ends_at: "2027-06-01T06:00:00-05:00" },
+        { code: "END_UTC_EXPIRED", kind: "PERCENTAGE", value: 10, ends_at: "2027-06-01T11:00:00Z" },
+        { code: "END_EAST_EXPIRED", kind: "PERCENTAGE", value: 10, ends_at: "2027-06-01T15:00:00+05:00" },
+        { code: "END_UTC_EAST_EXPIRED", kind: "PERCENTAGE", value: 10, ends_at: "2027-06-01T10:00:00Z" },
+        { code: "MALFORMED_START", kind: "PERCENTAGE", value: 10, starts_at: "not-a-date" },
+        { code: "MALFORMED_END", kind: "PERCENTAGE", value: 10, ends_at: "2027-13-45T99:99:99Z" },
+      ],
+    });
+    setClockOffsetMs(store, Date.parse("2027-06-01T12:00:00Z") - Date.now());
+
+    const variantId = await firstVariant(app, "window-hoodie");
+    const cart = await cartWithDiscounts(app, { variantId, discountCodes: codes });
+    const applicable = Object.fromEntries(cart.discountCodes.map((d: any) => [d.code, d.applicable]));
+    expect(applicable).toEqual({
+      START_OFFSET_ACTIVE: true,
+      START_UTC_ACTIVE: true,
+      START_OFFSET_FUTURE: false,
+      START_UTC_FUTURE: false,
+      END_OFFSET_ACTIVE: true,
+      END_UTC_ACTIVE: true,
+      END_OFFSET_EXPIRED: false,
+      END_UTC_EXPIRED: false,
+      END_EAST_EXPIRED: false,
+      END_UTC_EAST_EXPIRED: false,
+      MALFORMED_START: false,
+      MALFORMED_END: false,
+    });
+    expect((cart.discountAllocations as Array<{ code: string }>).map((a) => a.code).sort()).toEqual([
+      "END_OFFSET_ACTIVE",
+      "END_UTC_ACTIVE",
+      "START_OFFSET_ACTIVE",
+      "START_UTC_ACTIVE",
+    ]);
+  });
+
+  it("sorts articles by author and blog title instead of falling back to insertion order", async () => {
+    const { app } = setup({
+      blogs: [
+        {
+          handle: "journal",
+          title: "Journal",
+          articles: [
+            { title: "Zulu Notes", handle: "zulu-notes", author_name: "Zulu" },
+            { title: "Alpha Notes", handle: "alpha-notes", author_name: "alpha" },
+          ],
+        },
+        {
+          handle: "almanac",
+          title: "Almanac",
+          articles: [{ title: "Almanac Post", handle: "almanac-post", author_name: "Ada" }],
+        },
+      ],
+    });
+
+    const rootHandles = async (query: string): Promise<string[]> => {
+      const r = await gql(app, query);
+      expect(r.json.errors).toBeUndefined();
+      return (r.json.data.articles.nodes as Array<{ handle: string }>).map((n) => n.handle);
+    };
+    const blogHandles = async (query: string): Promise<string[]> => {
+      const r = await gql(app, query);
+      expect(r.json.errors).toBeUndefined();
+      return (r.json.data.blog.articles.nodes as Array<{ handle: string }>).map((n) => n.handle);
+    };
+
+    expect(await rootHandles(`{ articles(first: 10, sortKey: AUTHOR) { nodes { handle } } }`)).toEqual([
+      "almanac-post",
+      "alpha-notes",
+      "zulu-notes",
+    ]);
+    expect(await rootHandles(`{ articles(first: 10, sortKey: AUTHOR, reverse: true) { nodes { handle } } }`)).toEqual([
+      "zulu-notes",
+      "alpha-notes",
+      "almanac-post",
+    ]);
+    expect(
+      await blogHandles(`{ blog(handle: "journal") { articles(first: 10, sortKey: AUTHOR) { nodes { handle } } } }`),
+    ).toEqual(["alpha-notes", "zulu-notes"]);
+    expect(await rootHandles(`{ articles(first: 10, sortKey: BLOG_TITLE) { nodes { handle } } }`)).toEqual([
+      "almanac-post",
+      "zulu-notes",
+      "alpha-notes",
+    ]);
+
+    const paged: string[] = [];
+    let after: string | null = null;
+    for (let i = 0; i < 4; i++) {
+      const r = await gql(
+        app,
+        `query ($after: String) {
+          articles(first: 1, sortKey: AUTHOR, after: $after) {
+            nodes { handle }
+            pageInfo { hasNextPage endCursor }
+          }
+        }`,
+        { variables: { after } },
+      );
+      expect(r.json.errors).toBeUndefined();
+      const conn = r.json.data.articles;
+      paged.push(...conn.nodes.map((n: any) => n.handle));
+      if (!conn.pageInfo.hasNextPage) break;
+      after = conn.pageInfo.endCursor;
+    }
+    expect(paged).toEqual(["almanac-post", "alpha-notes", "zulu-notes"]);
+  });
+
+  it("gives tokenless requests and unknown tokens no scopes when strict_scopes is on", async () => {
+    const { app } = setup({
+      strict_scopes: true,
+      products: [{ title: "Scoped Tee", handle: "scoped-tee", price: "10.00" }],
+      pages: [{ title: "Secret Page", handle: "secret-page", body: "Body" }],
+      storefront_tokens: [
+        { token: "tok_products", kind: "sf_public", scopes: ["unauthenticated_read_product_listings"] },
+      ],
+    });
+    const withToken = (token: string) => ({ headers: { "X-Shopify-Storefront-Access-Token": token } });
+    const products = `{ products(first: 5) { nodes { handle } } }`;
+    const pages = `{ pages(first: 5) { nodes { handle } } }`;
+
+    const knownProducts = await gql(app, products, withToken("tok_products"));
+    expect(knownProducts.json.errors).toBeUndefined();
+    expect(knownProducts.json.data.products.nodes).toEqual([{ handle: "scoped-tee" }]);
+    const knownPages = await gql(app, pages, withToken("tok_products"));
+    expect(knownPages.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+
+    for (const opts of [withToken("tok_unknown"), {}]) {
+      const deniedProducts = await gql(app, products, opts);
+      expect(deniedProducts.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+
+      const deniedPages = await gql(app, pages, opts);
+      expect(deniedPages.json.errors[0].extensions.code).toBe("ACCESS_DENIED");
+    }
+  });
 });

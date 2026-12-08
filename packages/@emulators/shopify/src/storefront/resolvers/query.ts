@@ -563,10 +563,19 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
         const q = args.query.trim().toLowerCase();
         blogs = blogs.filter((b) => b.title.toLowerCase().includes(q) || b.handle.toLowerCase().includes(q));
       }
-      blogs.sort((a, b) => (args.sortKey === "TITLE" ? a.title.localeCompare(b.title) || a.id - b.id : a.id - b.id));
+      const sortKey = args.sortKey === "TITLE" || args.sortKey === "HANDLE" ? args.sortKey : "ID";
+      blogs.sort((a, b) => {
+        if (sortKey === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;
+        if (sortKey === "HANDLE") return a.handle.localeCompare(b.handle) || a.id - b.id;
+        return a.id - b.id;
+      });
       if (args.reverse) blogs.reverse();
       const order = fieldKeysetOrder(
-        (b: (typeof blogs)[number]) => (args.sortKey === "TITLE" ? [b.title] : [b.id]),
+        (b: (typeof blogs)[number]) => {
+          if (sortKey === "TITLE") return [b.title];
+          if (sortKey === "HANDLE") return [b.handle];
+          return [b.id];
+        },
         (b) => b.id,
       );
       return paginateKeyset(blogs.map(tagBlog), args, (b) => String(b.entity.id), {
@@ -596,9 +605,9 @@ export const queryResolvers: FieldResolverMap<StorefrontContext> = {
         const q = args.query.trim().toLowerCase();
         articles = articles.filter((a) => a.title.toLowerCase().includes(q) || a.content.toLowerCase().includes(q));
       }
-      articles = sortArticles(articles, args.sortKey);
+      articles = sortArticles(ctx.store, articles, args.sortKey);
       if (args.reverse) articles.reverse();
-      const order = articleKeysetOrder(args.sortKey);
+      const order = articleKeysetOrder(ctx.store, args.sortKey);
       return paginateKeyset(articles.map(tagArticle), args, (a) => String(a.entity.id), {
         order: {
           valuesOf: (a) => order.valuesOf(a.entity),

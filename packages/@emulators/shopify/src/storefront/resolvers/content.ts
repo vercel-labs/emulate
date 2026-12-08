@@ -266,9 +266,9 @@ export const contentResolvers: FieldResolverMap<StorefrontContext> = {
       args: ConnectionArgs & { reverse?: boolean | null; sortKey?: string | null },
       ctx,
     ) => {
-      const articles = sortArticles(getVisibleStorefrontArticles(ctx.store, node.entity.id), args.sortKey);
+      const articles = sortArticles(ctx.store, getVisibleStorefrontArticles(ctx.store, node.entity.id), args.sortKey);
       if (args.reverse) articles.reverse();
-      const order = articleKeysetOrder(args.sortKey);
+      const order = articleKeysetOrder(ctx.store, args.sortKey);
       return paginateKeyset(articles.map(tagArticle), args, (a) => String(a.entity.id), {
         order: {
           valuesOf: (a) => order.valuesOf(a.entity),

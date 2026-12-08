@@ -108,7 +108,7 @@ export function authenticateStorefrontRequest(c: Context, store: Store): Storefr
       ok: true,
       mode: "tokenless",
       token: null,
-      scopes: new Set(ALL_STOREFRONT_SCOPES),
+      scopes: settings.strictScopes ? new Set<string>() : new Set(ALL_STOREFRONT_SCOPES),
       buyerIp,
     };
   }
@@ -159,11 +159,13 @@ export function authenticateStorefrontRequest(c: Context, store: Store): Storefr
     };
   }
 
+  // A token that is not in the storefront token list never inherits every scope: with
+  // `strict_scopes` on it behaves like a zero-scope token instead of outranking a known token.
   return {
     ok: true,
     mode: isPrivate ? "private" : "public",
     token: rawToken,
-    scopes: new Set(ALL_STOREFRONT_SCOPES),
+    scopes: settings.strictScopes ? new Set<string>() : new Set(ALL_STOREFRONT_SCOPES),
     buyerIp,
   };
 }

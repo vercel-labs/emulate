@@ -1,3 +1,4 @@
+import type { Store } from "@emulators/core";
 import { GraphQLError } from "graphql";
 import { checkStorefrontFieldAccess } from "../../auth/storefront.js";
 import { compareTimestamps, timestampSortKey } from "../../domain/clock.js";
@@ -80,10 +81,18 @@ export function resolveAssetUrl(ctx: StorefrontContext, pathOrUrl: string): stri
   return `${base}${cleanPath}`;
 }
 
-export type ArticleSortKey = "PUBLISHED_AT" | "UPDATED_AT" | "TITLE" | "ID";
+export type ArticleSortKey = "PUBLISHED_AT" | "UPDATED_AT" | "TITLE" | "AUTHOR" | "BLOG_TITLE" | "ID";
 
 export function articleSortKeyOf(sortKey: string | null | undefined): ArticleSortKey {
-  if (sortKey === "PUBLISHED_AT" || sortKey === "UPDATED_AT" || sortKey === "TITLE") return sortKey;
+  if (
+    sortKey === "PUBLISHED_AT" ||
+    sortKey === "UPDATED_AT" ||
+    sortKey === "TITLE" ||
+    sortKey === "AUTHOR" ||
+    sortKey === "BLOG_TITLE"
+  ) {
+    return sortKey;
+  }
   return "ID";
 }
 
@@ -92,28 +101,59 @@ export function timestampOrderTuple(iso: string | null | undefined, id: number):
   return [...timestampSortKey(iso), id];
 }
 
+/**
+ * Lowercased author name, so `AUTHOR` sorts case-insensitively and the keyset cursor carries the
+ * same value the comparator used.
+ */
+function authorSortName(article: ShopifyArticle): string {
+  return article.author_name.toLowerCase();
+}
+
+function blogTitleReader(store: Store): (article: ShopifyArticle) => string {
+  const blogs = getShopifyStore(store).blogs;
+  const cache = new Map<number, string>();
+  return (article) => {
+    let title = cache.get(article.blog_id);
+    if (title === undefined) {
+      title = blogs.get(article.blog_id)?.title ?? "";
+      cache.set(article.blog_id, title);
+    }
+    return title;
+  };
+}
+
 export function sortArticles(
+  store: Store,
   articles: readonly ShopifyArticle[],
   sortKey: string | null | undefined,
 ): ShopifyArticle[] {
   const key = articleSortKeyOf(sortKey);
   const list = [...articles];
+  const blogTitle = blogTitleReader(store);
   list.sort((a, b) => {
     if (key === "PUBLISHED_AT") return compareTimestamps(a.published_at, b.published_at) || a.id - b.id;
     if (key === "UPDATED_AT") return compareTimestamps(a.updated_at, b.updated_at) || a.id - b.id;
     if (key === "TITLE") return a.title.localeCompare(b.title) || a.id - b.id;
+    if (key === "AUTHOR") return authorSortName(a).localeCompare(authorSortName(b)) || a.id - b.id;
+    if (key === "BLOG_TITLE") return blogTitle(a).localeCompare(blogTitle(b)) || a.id - b.id;
     return a.id - b.id;
   });
   return list;
 }
 
-export function articleKeysetOrder(sortKey: string | null | undefined): KeysetOrderValues<ShopifyArticle> {
+export function articleKeysetOrder(
+  store: Store,
+  sortKey: string | null | undefined,
+): KeysetOrderValues<ShopifyArticle> {
   const key = articleSortKeyOf(sortKey);
+  const blogTitle = blogTitleReader(store);
   return {
     valuesOf: (article): OrderTuple => {
       if (key === "PUBLISHED_AT") return timestampOrderTuple(article.published_at, article.id);
       if (key === "UPDATED_AT") return timestampOrderTuple(article.updated_at, article.id);
       if (key === "TITLE") return [article.title, article.id];
+      if (key === "AUTHOR") return [authorSortName(article), article.id];
+      if (key === "BLOG_TITLE") return [blogTitle(article), article.id];
       return [article.id, article.id];
     },
     compareValues: compareTextOrderTuples,

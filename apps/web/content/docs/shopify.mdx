@@ -46,7 +46,7 @@ By default, tokenless requests and any non-empty token are accepted. Known seede
 Enable strict checks in seed config:
 
 - `shopify.strict_tokens: true`: rejects unknown tokens with `401` and blocks tokenless access to menus, tags, metafields, metaobjects, and customers with `ACCESS_DENIED`.
-- `shopify.strict_scopes: true`: enforces `unauthenticated_*` scopes per field.
+- `shopify.strict_scopes: true`: enforces `unauthenticated_*` scopes per field. Tokenless requests and unknown tokens carry no scopes, so they are denied every scoped field instead of inheriting all scopes.
 - `shopify.strict_coverage: true`: returns a `NOT_IMPLEMENTED` error whenever a query touches an unimplemented nullable or list field.
 
 ## GraphQL Coverage
