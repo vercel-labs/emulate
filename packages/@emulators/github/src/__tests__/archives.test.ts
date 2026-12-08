@@ -276,6 +276,32 @@ async function commitTree(
   return { sha: commit.sha, prefix: `octocat-hello-world-${commit.sha.slice(0, 7)}` };
 }
 
+/** Commits an already built tree on a new branch, for trees the flat helpers cannot spell. */
+async function commitTreeSha(
+  app: Hono,
+  store: Store,
+  branch: string,
+  treeSha: string,
+): Promise<{ sha: string; prefix: string }> {
+  const gh = getGitHubStore(store);
+  const repo = testRepo(store);
+  const committerDate = new Date().toISOString();
+  const commit = findOrCreateCommit(gh, repo.id, {
+    message: `Tree for ${branch}`,
+    author_name: "octocat",
+    author_email: "octocat@localhost",
+    author_date: committerDate,
+    committer_name: "octocat",
+    committer_email: "octocat@localhost",
+    committer_date: committerDate,
+    tree_sha: treeSha,
+    parent_shas: [],
+    user_id: null,
+  });
+  await createRef(app, `refs/heads/${branch}`, commit.sha);
+  return { sha: commit.sha, prefix: `octocat-hello-world-${commit.sha.slice(0, 7)}` };
+}
+
 async function archiveDownload(app: Hono, format: "tarball" | "zipball", ref: string): Promise<Buffer> {
   const redirect = await app.request(`${repoPath}/${format}/${ref}`, { headers: authHeaders() });
   expect(redirect.status).toBe(302);
@@ -513,6 +539,74 @@ describe("GitHub archive redirects", () => {
     });
     expect(tooLarge.status).toBe(413);
     expect(((await tooLarge.json()) as { message: string }).message).toContain("cannot be archived");
+  });
+
+  it("stops a tree that reuses subtrees at the entry budget instead of expanding every path", async () => {
+    const gh = getGitHubStore(store);
+    const repo = testRepo(store);
+    const leaf = findOrCreateTree(gh, repo.id, [blobEntry(store, "leaf.txt")]);
+    // Every level points at the level below twice, so 40 stored trees spell 2^40
+    // paths. A walk that collects the paths before checking the budget never returns.
+    let shared = leaf.sha;
+    for (let level = 0; level < 40; level += 1) {
+      shared = findOrCreateTree(gh, repo.id, [
+        { path: "a", mode: "040000", type: "tree", sha: shared },
+        { path: "b", mode: "040000", type: "tree", sha: shared },
+      ]).sha;
+    }
+    const dag = await commitTreeSha(app, store, "shared-subtrees", shared);
+    for (const segment of ["legacy.tar.gz", "legacy.zip"]) {
+      const res = await app.request(`${base}/octocat/hello-world/${segment}/${dag.sha}`, { headers: authHeaders() });
+      expect(res.status).toBe(422);
+      expect(((await res.json()) as { message: string }).message).toContain("10000 archive entries");
+    }
+
+    // A chain of subtrees stays far under the entry budget and still has to stop at the depth budget.
+    let nested = findOrCreateTree(gh, repo.id, [blobEntry(store, "leaf.txt")]).sha;
+    for (let level = 0; level < 70; level += 1) {
+      nested = findOrCreateTree(gh, repo.id, [{ path: `d${level}`, mode: "040000", type: "tree", sha: nested }]).sha;
+    }
+    const deep = await commitTreeSha(app, store, "nested-subtrees", nested);
+    const tooDeep = await app.request(`${base}/octocat/hello-world/legacy.tar.gz/${deep.sha}`, {
+      headers: authHeaders(),
+    });
+    expect(tooDeep.status).toBe(422);
+    expect(((await tooDeep.json()) as { message: string }).message).toContain("deeper than 64 directories");
+  });
+
+  it("follows chained symlinks under any casing so a case variant cannot escape the root", async () => {
+    const { prefix } = await commitTree(app, store, "case-chain", [
+      blobEntry(store, "inside.txt"),
+      blobEntry(store, "Dup"),
+      linkEntry(store, "SubDir/Link", "../../etc/passwd"),
+      linkEntry(store, "evil", "subdir/link"),
+      linkEntry(store, "evil-upper", "SUBDIR/LINK"),
+      linkEntry(store, "SubDir/SafeLink", "inside.txt"),
+      linkEntry(store, "safe-variant", "subdir/safelink"),
+      linkEntry(store, "dup", "../../etc/passwd"),
+      linkEntry(store, "via-dup", "DUP"),
+      linkEntry(store, "Amb", "inside.txt"),
+      linkEntry(store, "amb", "../../etc/passwd"),
+      linkEntry(store, "via-amb", "AMB"),
+    ]);
+
+    const entries = readTarball(await archiveDownload(app, "tarball", "case-chain"));
+    const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+
+    expect(byPath.get(`${prefix}/safe-variant`)).toMatchObject({ type: "2", linkname: "subdir/safelink" });
+    expect(byPath.get(`${prefix}/Amb`)).toMatchObject({ type: "2", linkname: "inside.txt" });
+    for (const dropped of ["SubDir/Link", "evil", "evil-upper", "dup", "via-dup", "amb", "via-amb"]) {
+      expect(byPath.has(`${prefix}/${dropped}`), dropped).toBe(false);
+    }
+    expect(byPath.get(`${prefix}/Dup`)).toMatchObject({ type: "0" });
+
+    const zip = readZipball(await archiveDownload(app, "zipball", "case-chain"));
+    for (const dropped of ["SubDir/Link", "evil", "evil-upper", "dup", "via-dup", "amb", "via-amb"]) {
+      expect(
+        zip.some((entry) => entry.name === `${prefix}/${dropped}`),
+        dropped,
+      ).toBe(false);
+    }
   });
 
   it("clamps commit timestamps that fall outside the tar and zip ranges", async () => {

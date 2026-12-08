@@ -3,10 +3,10 @@ import { ApiError } from "@emulators/core";
 import type { AppEnv, Context, RouteContext } from "@emulators/core";
 import { getGitHubStore } from "../store.js";
 import type { GitHubStore } from "../store.js";
-import type { GitHubCommit, GitHubRepo } from "../entities.js";
+import type { GitHubCommit, GitHubRepo, GitHubTree } from "../entities.js";
 import { lookupRepo } from "../helpers.js";
 import { assertRepoContentsRead, notFoundResponse, ownerLoginOf } from "../route-helpers.js";
-import { blobBytes, flattenTree, resolveRefToCommit } from "../git-helpers.js";
+import { blobBytes, resolveRefToCommit } from "../git-helpers.js";
 
 type ArchiveFormat = "tarball" | "zipball";
 
@@ -41,6 +41,10 @@ const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 /** A chain of symlinks counts as a loop once it runs this long, which mirrors the kernel. */
 const SYMLINK_HOP_LIMIT = 40;
 
+const ENTRY_BUDGET_MESSAGE = `Repository tree has more than ${MAX_ARCHIVE_ENTRIES} archive entries, so it cannot be archived`;
+const DEPTH_BUDGET_MESSAGE = `Repository tree is deeper than ${MAX_ARCHIVE_DEPTH} directories, so it cannot be archived`;
+const BYTE_BUDGET_MESSAGE = `Repository tree holds more than ${MAX_ARCHIVE_BYTES} bytes of file content, so it cannot be archived`;
+
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 const WINDOWS_ABSOLUTE_TARGET = /^[a-zA-Z]:/;
 
@@ -70,12 +74,46 @@ function isArchiveRelativeTarget(target: string): boolean {
   return !CONTROL_CHARACTERS.test(target);
 }
 
+/** Link targets of a tree, indexed for both an exact and a case-insensitive lookup. */
+interface SymlinkTargets {
+  /** Archive path -> link target. */
+  exact: Map<string, string>;
+  /** Lowercased archive path -> link target, for the lookup macOS and Windows do. */
+  folded: Map<string, string>;
+  /** Lowercased paths that two links claim with different targets, so neither is followed. */
+  ambiguous: Set<string>;
+}
+
+/**
+ * Indexes every symlink in the tree. The folded map lets a chain follow a link whose
+ * path is spelled in another case, which is how extractors on case-insensitive
+ * filesystems resolve it.
+ */
+function indexSymlinkTargets(entries: Map<string, ArchiveEntry>): SymlinkTargets {
+  const targets: SymlinkTargets = { exact: new Map(), folded: new Map(), ambiguous: new Set() };
+  for (const entry of entries.values()) {
+    if (entry.kind !== "symlink") continue;
+    const target = entry.data.toString("utf8");
+    targets.exact.set(entry.path, target);
+    const key = entry.path.toLowerCase();
+    if (targets.ambiguous.has(key)) continue;
+    const seen = targets.folded.get(key);
+    if (seen === undefined) {
+      targets.folded.set(key, target);
+    } else if (seen !== target) {
+      targets.folded.delete(key);
+      targets.ambiguous.add(key);
+    }
+  }
+  return targets;
+}
+
 /**
  * Resolves a symlink target the way an extractor would, following chained links in
  * the archive, and returns the archive path it lands on. Returns undefined when the
  * target climbs above the archive root or the chain runs past the hop limit.
  */
-function resolveSymlinkPath(linkPath: string, target: string, targets: Map<string, string>): string | undefined {
+function resolveSymlinkPath(linkPath: string, target: string, targets: SymlinkTargets): string | undefined {
   const resolved = linkPath.split("/");
   // Start in the directory that holds the link, never above the archive root entry.
   resolved.pop();
@@ -91,7 +129,12 @@ function resolveSymlinkPath(linkPath: string, target: string, targets: Map<strin
       continue;
     }
     resolved.push(segment);
-    const chained = targets.get(resolved.join("/"));
+    const path = resolved.join("/");
+    const key = path.toLowerCase();
+    // A path two links claim under one casing has no single target on a filesystem
+    // that ignores case, so a chain through it cannot be shown to stay inside the root.
+    if (targets.ambiguous.has(key)) return undefined;
+    const chained = targets.exact.get(path) ?? targets.folded.get(key);
     if (chained === undefined) continue;
     if (++hops > SYMLINK_HOP_LIMIT) return undefined;
     resolved.pop();
@@ -105,51 +148,68 @@ function resolveSymlinkPath(linkPath: string, target: string, targets: Map<strin
  * Drops the symlinks that would write outside the extracted directory: absolute
  * targets, targets carrying control characters, and targets that resolve outside
  * the archive root, including through a chain of symlinks. A chain is resolved
- * against every link in the tree, so a link that points at an escaping link goes
- * too. Relative links that stay inside the root are kept, as GitHub keeps them.
+ * against every link in the tree, under any casing, so a link that points at an
+ * escaping link goes too. Relative links that stay inside the root are kept, as
+ * GitHub keeps them.
  */
 function dropEscapingSymlinks(entries: Map<string, ArchiveEntry>): void {
-  const targets = new Map<string, string>();
-  for (const entry of entries.values()) {
-    if (entry.kind === "symlink") targets.set(entry.path, entry.data.toString("utf8"));
-  }
+  const targets = indexSymlinkTargets(entries);
 
   const escaping: string[] = [];
-  for (const [path, target] of targets) {
+  for (const [path, target] of targets.exact) {
     if (!isArchiveRelativeTarget(target) || resolveSymlinkPath(path, target, targets) === undefined)
       escaping.push(path);
   }
   for (const path of escaping) entries.delete(path);
 }
 
+/** A tree entry that ends up as a file, a symlink, or a submodule in the archive. */
+type TreeBlobEntry = { mode: string; type: "blob" | "commit"; sha: string; size?: number };
+
+/**
+ * Flattens the tree into full paths while enforcing the entry and depth budgets as
+ * it expands. A tree may point at the same subtree from several paths, so the number
+ * of paths grows with the number of reachable spellings instead of the number of
+ * stored trees, and a walk that collects first and checks second can exhaust memory.
+ * Checking inside the walk stops at the budget right away.
+ */
+function walkTreeWithinBudget(gh: GitHubStore, repoId: number, treeSha: string): Map<string, TreeBlobEntry> {
+  const trees = new Map<string, GitHubTree>(gh.trees.findBy("repo_id", repoId).map((tree) => [tree.sha, tree]));
+  const blobs = new Map<string, TreeBlobEntry>();
+  let visited = 0;
+
+  const walk = (sha: string, prefix: string, ancestors: Set<string>) => {
+    // A subtree that is its own ancestor would walk forever.
+    if (ancestors.has(sha)) return;
+    const tree = trees.get(sha);
+    if (!tree) return;
+    const nextAncestors = new Set(ancestors).add(sha);
+    for (const entry of tree.tree) {
+      const path = prefix ? `${prefix}/${entry.path}` : entry.path;
+      if (++visited > MAX_ARCHIVE_ENTRIES) throw new ApiError(422, ENTRY_BUDGET_MESSAGE);
+      if (path.split("/").length > MAX_ARCHIVE_DEPTH) throw new ApiError(422, DEPTH_BUDGET_MESSAGE);
+      if (entry.type === "tree") walk(entry.sha, path, nextAncestors);
+      else blobs.set(path, { mode: entry.mode, type: entry.type, sha: entry.sha, size: entry.size });
+    }
+  };
+
+  walk(treeSha, "", new Set());
+  return blobs;
+}
+
 function collectEntries(gh: GitHubStore, repo: GitHubRepo, commit: GitHubCommit, prefix: string): ArchiveEntry[] {
-  const flat = flattenTree(gh, repo.id, commit.tree_sha);
+  const paths = walkTreeWithinBudget(gh, repo.id, commit.tree_sha);
   const blobs = new Map(gh.blobs.findBy("repo_id", repo.id).map((blob) => [blob.sha, blob]));
   const entries = new Map<string, ArchiveEntry>();
   const directories = new Set<string>();
   let totalBytes = 0;
 
   const assertBudget = () => {
-    if (entries.size > MAX_ARCHIVE_ENTRIES) {
-      throw new ApiError(
-        422,
-        `Repository tree has more than ${MAX_ARCHIVE_ENTRIES} archive entries, so it cannot be archived`,
-      );
-    }
-    if (totalBytes > MAX_ARCHIVE_BYTES) {
-      throw new ApiError(
-        413,
-        `Repository tree holds more than ${MAX_ARCHIVE_BYTES} bytes of file content, so it cannot be archived`,
-      );
-    }
+    if (entries.size > MAX_ARCHIVE_ENTRIES) throw new ApiError(422, ENTRY_BUDGET_MESSAGE);
+    if (totalBytes > MAX_ARCHIVE_BYTES) throw new ApiError(413, BYTE_BUDGET_MESSAGE);
   };
   const assertDepth = (path: string) => {
-    if (path.split("/").length > MAX_ARCHIVE_DEPTH) {
-      throw new ApiError(
-        422,
-        `Repository tree is deeper than ${MAX_ARCHIVE_DEPTH} directories, so it cannot be archived`,
-      );
-    }
+    if (path.split("/").length > MAX_ARCHIVE_DEPTH) throw new ApiError(422, DEPTH_BUDGET_MESSAGE);
   };
   const addDirectory = (path: string) => {
     if (directories.has(path)) return;
@@ -161,7 +221,7 @@ function collectEntries(gh: GitHubStore, repo: GitHubRepo, commit: GitHubCommit,
   // Directories come from the archive-safe paths themselves, so a rejected path
   // cannot leave a parent directory behind.
   addDirectory(prefix);
-  for (const path of flat.blobs.keys()) {
+  for (const path of paths.keys()) {
     const safe = archiveSafePath(path);
     if (!safe) continue;
     assertDepth(safe);
@@ -170,7 +230,7 @@ function collectEntries(gh: GitHubStore, repo: GitHubRepo, commit: GitHubCommit,
       addDirectory(`${prefix}/${segments.slice(0, index).join("/")}`);
   }
 
-  for (const [path, entry] of flat.blobs) {
+  for (const [path, entry] of paths) {
     const safe = archiveSafePath(path);
     if (!safe) continue;
     assertDepth(safe);
