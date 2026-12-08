@@ -568,6 +568,120 @@ describe("Google plugin integration", () => {
     expect(stopRes.status).toBe(200);
   });
 
+  it("returns the mailbox profile for me and for an explicit email address", async () => {
+    const meRes = await app.request(`${base}/gmail/v1/users/me/profile`, { headers: authHeaders() });
+    expect(meRes.status).toBe(200);
+
+    const me = (await meRes.json()) as {
+      emailAddress: string;
+      messagesTotal: number;
+      threadsTotal: number;
+      historyId: string;
+    };
+    expect(me).toEqual({
+      emailAddress: "testuser@example.com",
+      messagesTotal: 4,
+      threadsTotal: 3,
+      historyId: expect.any(String),
+    });
+    expect(BigInt(me.historyId)).toBeGreaterThan(0n);
+
+    const explicitRes = await app.request(`${base}/gmail/v1/users/testuser@example.com/profile`, {
+      headers: authHeaders(),
+    });
+    expect(explicitRes.status).toBe(200);
+    expect(await explicitRes.json()).toEqual(me);
+  });
+
+  it("rejects unauthenticated and cross-user profile requests", async () => {
+    const unauthenticated = await app.request(`${base}/gmail/v1/users/me/profile`);
+    expect(unauthenticated.status).toBe(401);
+    expect(await unauthenticated.json()).toMatchObject({
+      error: { code: 401, status: "UNAUTHENTICATED", errors: [{ reason: "authError" }] },
+    });
+
+    for (const userId of ["consumer@gmail.com", "missing@example.com"]) {
+      const res = await app.request(`${base}/gmail/v1/users/${userId}/profile`, { headers: authHeaders() });
+      expect(res.status).toBe(404);
+      expect(await res.json()).toMatchObject({ error: { code: 404, status: "NOT_FOUND" } });
+    }
+  });
+
+  it("tracks mailbox totals and historyId as messages change", async () => {
+    const readProfile = async () => {
+      const res = await app.request(`${base}/gmail/v1/users/me/profile`, { headers: authHeaders() });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        emailAddress: string;
+        messagesTotal: number;
+        threadsTotal: number;
+        historyId: string;
+      };
+    };
+    const readHistory = async (startHistoryId: string) => {
+      const res = await app.request(`${base}/gmail/v1/users/me/history?startHistoryId=${startHistoryId}`, {
+        headers: authHeaders(),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        historyId: string;
+        history: Array<{ messagesAdded?: Array<{ message: { id: string } }> }>;
+      };
+    };
+
+    const initial = await readProfile();
+
+    const sendRes = await jsonRequest(app, "/gmail/v1/users/me/messages/send", {
+      method: "POST",
+      body: { to: "teammate@example.com", subject: "Status update", body_text: "The sync finished." },
+    });
+    expect(sendRes.status).toBe(200);
+    const sent = (await sendRes.json()) as { id: string };
+
+    const afterSend = await readProfile();
+    expect(afterSend.messagesTotal).toBe(initial.messagesTotal + 1);
+    expect(afterSend.threadsTotal).toBe(initial.threadsTotal + 1);
+    expect(BigInt(afterSend.historyId)).toBeGreaterThan(BigInt(initial.historyId));
+
+    const history = await readHistory(initial.historyId);
+    expect(history.historyId).toBe(afterSend.historyId);
+    expect(history.history.some((entry) => entry.messagesAdded?.some((item) => item.message.id === sent.id))).toBe(
+      true,
+    );
+
+    const caughtUp = await readHistory(afterSend.historyId);
+    expect(caughtUp.historyId).toBe(afterSend.historyId);
+    expect(caughtUp.history).toEqual([]);
+
+    const insertRes = await jsonRequest(app, "/gmail/v1/users/me/messages", {
+      method: "POST",
+      body: {
+        threadId: "thread_support",
+        from: "Support <support@example.com>",
+        to: "testuser@example.com",
+        subject: "Re: Your support ticket has been updated",
+        body_text: "One more update on your ticket.",
+      },
+    });
+    expect(insertRes.status).toBe(200);
+
+    const afterInsert = await readProfile();
+    expect(afterInsert.messagesTotal).toBe(afterSend.messagesTotal + 1);
+    expect(afterInsert.threadsTotal).toBe(afterSend.threadsTotal);
+    expect(BigInt(afterInsert.historyId)).toBeGreaterThan(BigInt(afterSend.historyId));
+
+    const trashRes = await app.request(`${base}/gmail/v1/users/me/messages/msg_invoice/trash`, {
+      method: "POST",
+      headers: authHeaders(),
+    });
+    expect(trashRes.status).toBe(200);
+
+    const afterTrash = await readProfile();
+    expect(afterTrash.messagesTotal).toBe(afterInsert.messagesTotal - 1);
+    expect(afterTrash.threadsTotal).toBe(afterInsert.threadsTotal - 1);
+    expect(BigInt(afterTrash.historyId)).toBeGreaterThan(BigInt(afterInsert.historyId));
+  });
+
   it("lists settings resources and applies Gmail filters to matching messages", async () => {
     const sendAsRes = await app.request(`${base}/gmail/v1/users/me/settings/sendAs`, {
       headers: authHeaders(),
