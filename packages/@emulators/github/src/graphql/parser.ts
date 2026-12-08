@@ -409,8 +409,17 @@ class Parser {
         const materialized = this.parseDirectives();
         return { kind: "inline", typeCondition, directives: materialized, selectionSet: this.parseSelectionSet() };
       }
-      if (this.atPunct("{")) {
+      // An inline fragment may omit its type condition, in which case a directive or the selection set follows the
+      // spread directly. A directive makes the selection unambiguous, since a fragment spread always starts with a
+      // fragment name.
+      if (this.atPunct("{") || this.atPunct("@")) {
         const directives = this.parseDirectives();
+        if (!this.atPunct("{")) {
+          throw new GraphQLSyntaxError(
+            `Expected "{" after the directives of an inline fragment, found ${describeToken(this.peek())}`,
+            this.peek().location,
+          );
+        }
         return { kind: "inline", typeCondition: null, directives, selectionSet: this.parseSelectionSet() };
       }
       const name = this.expectName().value;

@@ -532,6 +532,9 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     }
     assertRepoVisible(ctx, repo, nodeDescription);
     const actor = assertCanWrite(ctx, repo, "issues", nodeDescription);
+    // An issue conversation in a repository with issues disabled answers 404 after the same checks, while commenting
+    // on a pull request below stays allowed.
+    assertIssuesEnabled(repo);
     const comment = ctx.gh.comments.insert({
       node_id: "",
       repo_id: repo.id,
@@ -652,6 +655,17 @@ function assertRepoVisible(ctx: ExecutionContext, repo: GitHubRepo, description:
   throw new GraphQLExecutionError(`Could not resolve to a ${description}.`, "NOT_FOUND");
 }
 
+/**
+ * REST answers 404 for an issue in a repository with issues disabled, after the same visibility and write checks, so
+ * the issue mutations refuse it at the same point instead of succeeding where REST does not. Pull request
+ * conversations stay writable, which is why callers only apply this to issues themselves.
+ */
+function assertIssuesEnabled(repo: GitHubRepo): void {
+  if (repo.has_issues === false) {
+    throw new GraphQLExecutionError("Issues are disabled for this repository", "NOT_FOUND");
+  }
+}
+
 function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
   const input = requireInput(args, "input");
   const mutationId = clientMutationIdOf(input, ctx);
@@ -665,9 +679,7 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
   // repository that does not exist instead of disclosing that issues are disabled there.
   assertRepoVisible(ctx, repo, description);
   const actor = assertCanWrite(ctx, repo, "issues", description);
-  if (repo.has_issues === false) {
-    throw new GraphQLExecutionError("Issues are disabled for this repository", "NOT_FOUND");
-  }
+  assertIssuesEnabled(repo);
 
   const issue = ctx.gh.issues.insert({
     node_id: "",
@@ -739,6 +751,7 @@ function setIssueState(state: "open" | "closed") {
     }
     assertRepoVisible(ctx, repo, `node with the global id of "${truncatedIdentifier(issueId)}"`);
     const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(issueId)}"`);
+    assertIssuesEnabled(repo);
 
     // Closing an issue that is already closed keeps its original closed time and reason, as REST does.
     const alreadyClosed = issue.state === "closed";

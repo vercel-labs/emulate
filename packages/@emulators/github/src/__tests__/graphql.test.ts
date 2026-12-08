@@ -15,6 +15,8 @@ import { githubSchema } from "../graphql/schema.js";
 import type { ObjectTypeDefinition } from "../graphql/executor.js";
 import { MAX_RESOLVER_WORK, MAX_RESPONSE_BYTES, RESPONSE_ENVELOPE_BYTES } from "../graphql/executor.js";
 import { MAX_CLIENT_MUTATION_ID_BYTES } from "../graphql/mutations.js";
+import { parseDocument } from "../graphql/parser.js";
+import type { FieldNode, InlineFragmentNode } from "../graphql/ast.js";
 
 const base = "http://localhost:4000";
 
@@ -2735,6 +2737,9 @@ describe("POST /graphql hardening", () => {
               nodes {
                 commit {
                   oid
+                  parents(first: 5) {
+                    totalCount
+                  }
                   tree {
                     oid
                     entries {
@@ -2757,6 +2762,8 @@ describe("POST /graphql hardening", () => {
     for (const node of deniedRepo.pullRequest.commits.nodes) {
       expect(node.commit.oid).toMatch(/^[0-9a-f]{40}$/);
       expect(node.commit.tree).toBeNull();
+      // Commit history is contents too, so a pull request reader cannot walk outside the pull request through parents.
+      expect(node.commit.parents.totalCount).toBe(0);
     }
 
     const contentsUser: AuthUser = {
@@ -2772,6 +2779,7 @@ describe("POST /graphql hardening", () => {
     const allowedRepo = (allowed.body.data as Record<string, any>).repository;
     expect(allowedRepo.object.oid).toMatch(/^[0-9a-f]{40}$/);
     expect(allowedRepo.pullRequest.commits.nodes[0].commit.tree.entries[0].path).toBe("README.md");
+    expect(allowedRepo.pullRequest.commits.nodes[0].commit.parents.totalCount).toBeGreaterThan(0);
 
     // Blob text, byteSize, and isBinary are only reachable through contents-gated fields, so the resolvers are
     // exercised directly for the denied case.
@@ -3063,6 +3071,8 @@ describe("POST /graphql hardening", () => {
         oid
         repository { nameWithOwner }
         url
+        commitUrl
+        commitResourcePath
         parents(first: 5) { totalCount }
       }
     `;
@@ -3086,7 +3096,11 @@ describe("POST /graphql hardening", () => {
     expect(baseNode.commit.oid).toBe(forkHead);
     expect(baseNode.commit.repository).toBeNull();
     expect(baseNode.commit.url).toBeNull();
+    // The commit URLs and resource paths embed the head repository's name, so they stay null for the same reason.
+    expect(baseNode.commit.commitUrl).toBeNull();
+    expect(baseNode.commit.commitResourcePath).toBeNull();
     expect(baseNode.commit.parents.totalCount).toBe(0);
+    expect(JSON.stringify(baseReader.body)).not.toContain("outsider/secret");
 
     // The same visibility rules apply to the pull request commit connection.
     const connectionQuery = `
@@ -3122,6 +3136,8 @@ describe("POST /graphql hardening", () => {
     for (const commitNode of basePull.commits.nodes) {
       expect(commitNode.commit.repository).toBeNull();
       expect(commitNode.commit.url).toBeNull();
+      expect(commitNode.commit.commitUrl).toBeNull();
+      expect(commitNode.commit.commitResourcePath).toBeNull();
       expect(commitNode.commit.parents.totalCount).toBe(0);
     }
 
@@ -3131,6 +3147,8 @@ describe("POST /graphql hardening", () => {
     const fullNode = (fullReader.body.data as Record<string, any>).node;
     expect(fullNode.commit.repository.nameWithOwner).toBe("outsider/secret");
     expect(fullNode.commit.url).toBe(`${base}/outsider/secret/commit/${forkHead}`);
+    expect(fullNode.commit.commitUrl).toBe(`${base}/outsider/secret/commit/${forkHead}`);
+    expect(fullNode.commit.commitResourcePath).toBe(`/outsider/secret/commit/${forkHead}`);
     expect(fullNode.commit.parents.totalCount).toBe(1);
   });
 
@@ -4754,5 +4772,432 @@ describe("POST /graphql hidden commit budgets", () => {
       { __typename: "PullRequestCommit" },
       { __typename: "PullRequestCommit" },
     ]);
+  });
+});
+
+function nodeIdOf(type: string, id: number): string {
+  return Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+}
+
+describe("POST /graphql regressions", () => {
+  let app: Hono;
+  let store: Store;
+  let webhooks: WebhookDispatcher;
+
+  beforeEach(() => {
+    const created = createTestApp();
+    app = created.app;
+    store = created.store;
+    webhooks = created.webhooks;
+  });
+
+  it("gives each repository's default branch a distinct Ref id that node(id:) resolves", async () => {
+    const gh = getGitHubStore(store);
+    // A repository can record a default branch without a matching Ref row, which used to share one synthetic id
+    // across every repository.
+    for (const fullName of ["octocat/hello-world", "acme/project"]) {
+      const repo = gh.repos.findOneBy("full_name", fullName)!;
+      for (const ref of gh.refs.findBy("repo_id", repo.id)) gh.refs.delete(ref.id);
+    }
+
+    const query = `
+      {
+        first: repository(owner: "octocat", name: "hello-world") {
+          defaultBranchRef { id name }
+        }
+        second: repository(owner: "acme", name: "project") {
+          defaultBranchRef { id name }
+        }
+      }
+    `;
+    const response = await graphql(app, query);
+    expectNoErrors(response);
+    const data = response.body.data as Record<string, any>;
+    expect(data.first.defaultBranchRef.name).toBe("main");
+    expect(data.second.defaultBranchRef.name).toBe("main");
+    expect(data.first.defaultBranchRef.id).not.toBe(data.second.defaultBranchRef.id);
+
+    const nodeQuery = `
+      query RefNode($id: ID!) {
+        node(id: $id) {
+          __typename
+          ... on Ref {
+            name
+            prefix
+            repository { nameWithOwner }
+          }
+        }
+      }
+    `;
+    const cases: Array<[string, string]> = [
+      ["first", "octocat/hello-world"],
+      ["second", "acme/project"],
+    ];
+    for (const [alias, fullName] of cases) {
+      const resolved = await graphql(
+        app,
+        nodeQuery,
+        { id: data[alias].defaultBranchRef.id as string },
+        { operationName: "RefNode" },
+      );
+      expectNoErrors(resolved);
+      expect((resolved.body.data as Record<string, any>).node).toEqual({
+        __typename: "Ref",
+        name: "main",
+        prefix: "refs/heads/",
+        repository: { nameWithOwner: fullName },
+      });
+    }
+
+    // The id stays stable across requests because the ref the resolver reads is a stored row.
+    const repeated = await graphql(app, query);
+    expectNoErrors(repeated);
+    const repeatedData = repeated.body.data as Record<string, any>;
+    expect(repeatedData.first.defaultBranchRef.id).toBe(data.first.defaultBranchRef.id);
+    expect(repeatedData.second.defaultBranchRef.id).toBe(data.second.defaultBranchRef.id);
+  });
+
+  it("refuses issue comments and state changes when the repository has issues disabled", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const issue = await createIssueRest(app, "Disabled issues");
+    const pr = await createPullRequest(app);
+
+    const subjectQuery = await graphql(
+      app,
+      `
+        query Subjects($issue: Int!, $pull: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            issue(number: $issue) {
+              id
+            }
+            pullRequest(number: $pull) {
+              id
+            }
+          }
+        }
+      `,
+      { issue: issue.number, pull: pr.number },
+      { operationName: "Subjects" },
+    );
+    expectNoErrors(subjectQuery);
+    const subjects = (subjectQuery.body.data as Record<string, any>).repository;
+    const issueId = subjects.issue.id as string;
+    const pullRequestId = subjects.pullRequest.id as string;
+
+    gh.repos.update(repo.id, { has_issues: false });
+
+    // REST answers 404 for the same operations, so the mutations answer NOT_FOUND instead of succeeding.
+    const restComment = await rest(app, `/repos/octocat/hello-world/issues/${issue.number}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body: "Disabled comment" }),
+    });
+    expect(restComment.status).toBe(404);
+    const restClose = await rest(app, `/repos/octocat/hello-world/issues/${issue.number}`, {
+      method: "PATCH",
+      body: JSON.stringify({ state: "closed" }),
+    });
+    expect(restClose.status).toBe(404);
+
+    const addComment = `
+      mutation Comment($input: AddCommentInput!) {
+        addComment(input: $input) {
+          commentEdge { node { id } }
+        }
+      }
+    `;
+    const closeIssue = `
+      mutation Close($input: CloseIssueInput!) {
+        closeIssue(input: $input) {
+          issue { number }
+        }
+      }
+    `;
+    const reopenIssue = `
+      mutation Reopen($input: ReopenIssueInput!) {
+        reopenIssue(input: $input) {
+          issue { number }
+        }
+      }
+    `;
+    const attempts: Array<[string, string, Record<string, unknown>]> = [
+      ["Comment", addComment, { input: { subjectId: issueId, body: "Disabled comment" } }],
+      ["Close", closeIssue, { input: { issueId } }],
+      ["Reopen", reopenIssue, { input: { issueId } }],
+    ];
+    for (const [operationName, mutation, variables] of attempts) {
+      const response = await graphql(app, mutation, variables, { operationName });
+      expect(response.body.data).toBeNull();
+      expect(response.body.errors).toHaveLength(1);
+      expect(response.body.errors![0]!.message).toBe("Issues are disabled for this repository");
+      expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
+    }
+
+    // Pull request conversations stay writable while issues are disabled.
+    const pullComment = await graphql(
+      app,
+      addComment,
+      { input: { subjectId: pullRequestId, body: "Still allowed" } },
+      { operationName: "Comment" },
+    );
+    expectNoErrors(pullComment);
+    expect((pullComment.body.data as Record<string, any>).addComment.commentEdge.node.id).toBeTruthy();
+  });
+
+  it("parses and executes an inline fragment that has a directive but no type condition", async () => {
+    const document = parseDocument("{ viewer { ... @include(if: true) { login } } }");
+    const operation = document.operations[0]!;
+    const viewer = operation.selectionSet[0] as FieldNode;
+    expect(viewer.name).toBe("viewer");
+    const inline = viewer.selectionSet![0] as InlineFragmentNode;
+    expect(inline.kind).toBe("inline");
+    expect(inline.typeCondition).toBeNull();
+    expect(inline.directives).toEqual([
+      { name: "include", arguments: [{ name: "if", value: { kind: "boolean", value: true } }] },
+    ]);
+    expect(inline.selectionSet).toHaveLength(1);
+    expect((inline.selectionSet[0] as FieldNode).name).toBe("login");
+
+    const response = await graphql(
+      app,
+      `
+        query Inline($show: Boolean!) {
+          viewer {
+            login
+            ... @include(if: $show) {
+              name
+            }
+            ... @skip(if: $show) {
+              bio
+            }
+            ... {
+              email
+            }
+          }
+        }
+      `,
+      { show: true },
+      { operationName: "Inline" },
+    );
+    expectNoErrors(response);
+    expect((response.body.data as Record<string, any>).viewer).toEqual({
+      login: "octocat",
+      name: "The Octocat",
+      email: "octocat@example.com",
+    });
+  });
+
+  it("resolves commit author and committer users the way REST does", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const restCommit = (await (await rest(app, `/repos/octocat/hello-world/commits/${head}`)).json()) as {
+      author: { login: string } | null;
+      committer: { login: string } | null;
+    };
+    expect(restCommit.author?.login).toBe("octocat");
+
+    const response = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            object(expression: "main") {
+              ... on Commit {
+                author {
+                  name
+                  email
+                  user {
+                    login
+                  }
+                }
+                committer {
+                  name
+                  email
+                  user {
+                    login
+                  }
+                }
+              }
+            }
+          }
+        }
+      `,
+    );
+    expectNoErrors(response);
+    const commit = (response.body.data as Record<string, any>).repository.object;
+    expect(commit.author.user?.login).toBe(restCommit.author?.login);
+    expect(commit.committer.user?.login).toBe(restCommit.committer?.login);
+
+    // The same email and login rules apply to a stored commit, and an email that matches no user leaves `user` null.
+    const at = new Date(0).toISOString();
+    const insertCommit = (email: string, name: string) =>
+      gh.commits.insert({
+        repo_id: repo.id,
+        sha: `identity-${name.toLowerCase()}`,
+        node_id: "",
+        message: `Identity ${name}`,
+        author_name: name,
+        author_email: email,
+        author_date: at,
+        committer_name: name,
+        committer_email: email,
+        committer_date: at,
+        tree_sha: "identity-tree",
+        parent_shas: [],
+        user_id: null,
+      });
+    const noreply = insertCommit("1234+octocat@users.noreply.github.com", "Noreply");
+    const stranger = insertCommit("stranger@example.com", "Stranger");
+    const actorQuery = `
+      query CommitActor($id: ID!) {
+        node(id: $id) {
+          __typename
+          ... on Commit {
+            author {
+              name
+              email
+              user { login }
+            }
+          }
+        }
+      }
+    `;
+    const noreplyResponse = await graphql(
+      app,
+      actorQuery,
+      { id: nodeIdOf("Commit", noreply.id) },
+      { operationName: "CommitActor" },
+    );
+    expectNoErrors(noreplyResponse);
+    expect((noreplyResponse.body.data as Record<string, any>).node.author).toEqual({
+      name: "Noreply",
+      email: "1234+octocat@users.noreply.github.com",
+      user: { login: "octocat" },
+    });
+
+    const strangerResponse = await graphql(
+      app,
+      actorQuery,
+      { id: nodeIdOf("Commit", stranger.id) },
+      { operationName: "CommitActor" },
+    );
+    expectNoErrors(strangerResponse);
+    expect((strangerResponse.body.data as Record<string, any>).node.author).toEqual({
+      name: "Stranger",
+      email: "stranger@example.com",
+      user: null,
+    });
+  });
+
+  it("collapses duplicate state filters to one bounded lookup across aliases", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const pr = await createPullRequest(app);
+    for (const event of ["APPROVE", "COMMENT", "REQUEST_CHANGES"]) {
+      const response = await rest(app, `/repos/octocat/hello-world/pulls/${pr.number}/reviews`, {
+        method: "POST",
+        body: JSON.stringify({ event, body: `${event} review` }),
+      });
+      expect(response.status).toBe(201);
+    }
+    const pullRequest = gh.pullRequests.findBy("repo_id", repo.id).find((row) => row.number === pr.number)!;
+
+    const duplicateStates = Array.from({ length: 60 }, () => "APPROVED").join(", ");
+    const aliasCount = 900;
+    const aliases = Array.from(
+      { length: aliasCount },
+      (_, index) => `alias${index}: reviews(first: 10, states: [${duplicateStates}]) { totalCount }`,
+    ).join(" ");
+    const response = await graphql(
+      app,
+      `
+        query DuplicateStates($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) { ${aliases} }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "DuplicateStates" },
+    );
+    expectNoErrors(response);
+    const pull = (response.body.data as Record<string, any>).repository.pullRequest;
+    expect(pull.alias0).toEqual({ totalCount: 1 });
+    expect(pull[`alias${aliasCount - 1}`]).toEqual({ totalCount: 1 });
+
+    // A resolver-level run shows the work bound: the first filtered lookup charges the scan once, and every alias
+    // after it reuses the same nodes without touching the store again.
+    const reviewsField = (githubSchema.types.PullRequest as ObjectTypeDefinition).fields.reviews!;
+    const context: any = {
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser: { login: "octocat", id: 1, scopes: ["repo", "user"] },
+      actor: null,
+      variables: {},
+      cost: 0,
+    };
+    const parent = { entity: pullRequest, repository: repo };
+    const states = ["APPROVED", "APPROVED", "APPROVED"];
+    const first = (await reviewsField.resolve!(parent, { first: 10, states }, context)) as any;
+    expect(first.totalCount).toBe(1);
+    const charged = context.resolverWork;
+    expect(charged).toBe(3);
+    for (let index = 0; index < aliasCount; index += 1) {
+      const repeated = (await reviewsField.resolve!(parent, { first: 10, states }, context)) as any;
+      expect(repeated.nodes[0]).toBe(first.nodes[0]);
+    }
+    expect(context.resolverWork).toBe(charged);
+
+    // A different filter scans once on its own, and the unfiltered list is cached separately.
+    const changes = (await reviewsField.resolve!(parent, { first: 10, states: ["CHANGES_REQUESTED"] }, context)) as any;
+    expect(changes.totalCount).toBe(1);
+    expect(context.resolverWork).toBe(charged + 3);
+    const all = (await reviewsField.resolve!(parent, { first: 10 }, context)) as any;
+    expect(all.totalCount).toBe(3);
+    expect(context.resolverWork).toBe(charged + 6);
+
+    // A filter longer than the accepted bound is rejected before any scan runs.
+    const oversized = Array.from({ length: 5000 }, () => "APPROVED").join(", ");
+    const rejected = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { pullRequest(number: ${pr.number}) {
+        reviews(states: [${oversized}]) { totalCount }
+      } } }`,
+    );
+    expect(rejected.body.data).toBeNull();
+    expect(rejected.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+
+    // Issue and pull request state filters validate their values the same way instead of silently ignoring them.
+    const invalidIssueState = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            issues(states: [NOT_A_STATE]) {
+              totalCount
+            }
+          }
+        }
+      `,
+    );
+    expect(invalidIssueState.body.data).toBeNull();
+    expect(invalidIssueState.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    const invalidPullState = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequests(states: [NOT_A_STATE]) {
+              totalCount
+            }
+          }
+        }
+      `,
+    );
+    expect(invalidPullState.body.data).toBeNull();
+    expect(invalidPullState.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
   });
 });

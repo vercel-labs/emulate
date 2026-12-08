@@ -44,6 +44,8 @@ export interface ExecutionContext {
   rawVariables?: Record<string, unknown>;
   /** True when the field currently resolving passed `clientMutationId` as an enum literal. */
   invalidClientMutationIdEnum?: boolean;
+  /** Incremented before each root Mutation field so read caches do not return pre-mutation lists. */
+  mutationStep?: number;
 }
 
 /** Maximum number of objects a single GraphQL request may resolve. */
@@ -766,6 +768,9 @@ async function executeSelectionSet(
     );
 
     let value: unknown;
+    if (typeName === "Mutation") {
+      ctx.mutationStep = (ctx.mutationStep ?? 0) + 1;
+    }
     try {
       if (definition.resolve) {
         value = await definition.resolve(parent, args, ctx);

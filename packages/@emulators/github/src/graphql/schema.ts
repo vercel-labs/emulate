@@ -20,11 +20,20 @@ import type {
   GitHubCommit,
   GitHubIssue,
   GitHubPullRequest,
+  GitHubRef,
   GitHubRepo,
   GitHubUser,
 } from "../entities.js";
 import { canAccessRepo, canAccessRepoWithPermission } from "../route-helpers.js";
-import { blobBytes, findCommitBySha, flattenTree, resolveBranchToCommit, resolveRefToCommit } from "../git-helpers.js";
+import {
+  blobBytes,
+  findCommitBySha,
+  flattenTree,
+  resolveBranchToCommit,
+  resolveCommitUser,
+  resolveRefToCommit,
+} from "../git-helpers.js";
+import { generateNodeId } from "../helpers.js";
 import {
   blobNode,
   buildConnection,
@@ -83,26 +92,40 @@ function asNumber(value: unknown, fieldName: string): number | undefined {
   return value;
 }
 
-/** Values the schema accepts for the `PullRequestReviewState` enum. */
+/** Values the schema accepts for each enum-list filter argument. */
+const ISSUE_STATES = new Set(["OPEN", "CLOSED"]);
+const PULL_REQUEST_STATES = new Set(["OPEN", "CLOSED", "MERGED"]);
 const PULL_REQUEST_REVIEW_STATES = new Set(["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"]);
 
+/** Maximum number of values one enum-list filter argument accepts. */
+export const MAX_ENUM_FILTER_VALUES = 100;
+
 /**
- * Reads a `[PullRequestReviewState!]` filter. The executor leaves an enum literal as a plain string and does not apply
- * list coercion, so a singleton argument arrives unwrapped; accept it the way GraphQL input coercion would and
- * validate every element instead of casting the list.
+ * Reads a `[SomeEnum!]` filter. The executor leaves an enum literal as a plain string and does not apply list
+ * coercion, so a singleton argument arrives unwrapped; accept it the way GraphQL input coercion would and validate
+ * every element instead of casting the list. The raw list is capped, and the returned Set holds at most the enum's own
+ * values, so duplicate elements cannot lengthen the comparisons a scan performs.
  */
-function asReviewStates(value: unknown): string[] {
-  if (value === undefined || value === null) return [];
+function asEnumFilter(value: unknown, allowed: Set<string>, argument: string, enumName: string): Set<string> {
+  const selected = new Set<string>();
+  if (value === undefined || value === null) return selected;
   const values = Array.isArray(value) ? value : [value];
-  return values.map((state) => {
-    if (typeof state !== "string" || !PULL_REQUEST_REVIEW_STATES.has(state.toUpperCase())) {
+  if (values.length > MAX_ENUM_FILTER_VALUES) {
+    throw new GraphQLExecutionError(
+      `Argument "${argument}" accepts at most ${MAX_ENUM_FILTER_VALUES} values.`,
+      "INVALID_ARGUMENT",
+    );
+  }
+  for (const state of values) {
+    if (typeof state !== "string" || !allowed.has(state.toUpperCase())) {
       throw new GraphQLExecutionError(
-        'Argument "states" must be a list of PullRequestReviewState values.',
+        `Argument "${argument}" must be a list of ${enumName} values.`,
         "INVALID_ARGUMENT",
       );
     }
-    return state.toUpperCase();
-  });
+    selected.add(state.toUpperCase());
+  }
+  return selected;
 }
 
 function sortedByDate<T>(items: T[], getDate: (item: T) => string | null, direction: "ASC" | "DESC"): T[] {
@@ -155,24 +178,28 @@ function readableCommitRepo(ctx: CallerContext, parent: Record<string, unknown>)
   return repo;
 }
 
+/**
+ * The stored Ref row for `refName`, created on demand when a repository records a branch without a matching Ref row.
+ * A stored row gives the Ref a unique id that `node(id:)` resolves, so two repositories never share one synthetic
+ * default branch id, and the row it creates stays in the store instead of being rebuilt on every read.
+ */
+function persistedBranchRef(gh: GitHubStore, repo: GitHubRepo, branchName: string): GitHubRef | undefined {
+  const fullRef = `refs/heads/${branchName}`;
+  const stored = gh.refs.findBy("repo_id", repo.id).find((candidate) => candidate.ref === fullRef);
+  if (stored) return stored;
+  const commit = resolveBranchToCommit(gh, repo, branchName);
+  if (!commit) return undefined;
+  const inserted = gh.refs.insert({ repo_id: repo.id, ref: fullRef, sha: commit.sha, node_id: "" });
+  return gh.refs.update(inserted.id, { node_id: generateNodeId("Ref", inserted.id) });
+}
+
 function resolveRefForName(gh: GitHubStore, repo: GitHubRepo, qualifiedName: string) {
   const name = qualifiedName.replace(/^refs\/heads\//, "");
   const candidates = [qualifiedName, `refs/heads/${name}`, name];
   const ref = gh.refs.findBy("repo_id", repo.id).find((candidate) => candidates.includes(candidate.ref));
   if (ref) return ref;
-
-  const commit = resolveBranchToCommit(gh, repo, name);
-  const branch = gh.branches.findBy("repo_id", repo.id).find((candidate) => candidate.name === name);
-  if (!commit || !branch) return undefined;
-  return {
-    id: 0,
-    created_at: branch.created_at,
-    updated_at: branch.updated_at,
-    repo_id: repo.id,
-    ref: `refs/heads/${branch.name}`,
-    sha: commit.sha,
-    node_id: "",
-  };
+  if (qualifiedName.startsWith("refs/") && !qualifiedName.startsWith("refs/heads/")) return undefined;
+  return persistedBranchRef(gh, repo, name);
 }
 
 /** Resolves `branchname:path` the way GitHub's GitObject expression works. */
@@ -216,6 +243,14 @@ function gitActor(name: string, email: string, date: string, login: string | nul
   return { __typename: "GitActor", name, email, date, login };
 }
 
+/**
+ * The login of the user a commit email belongs to, resolved with the same email and login lookup the REST commit
+ * formatter uses, so `author.user` and `committer.user` name the same user the REST `author` and `committer` do.
+ */
+function commitUserLogin(gh: GitHubStore, email: string): string | null {
+  return resolveCommitUser(gh, email)?.login ?? null;
+}
+
 function repoUrl(ctx: { baseUrl: string }, repo: GitHubRepo): string {
   return `${ctx.baseUrl}/${repo.full_name}`;
 }
@@ -241,8 +276,9 @@ type ReadablePullRequestCursor = {
 };
 
 /**
- * Request-scoped caches for node identity and pull request commit graphs. Repeating an id, reusing a pull request's
- * commit list, or walking history a second pull request already walked costs no extra resolver work.
+ * Request-scoped caches for node identity, pull request commit graphs, and filtered child connections. Repeating an
+ * id, reusing a pull request's commit list, walking history a second pull request already walked, or repeating a
+ * connection filter costs no extra resolver work.
  */
 type NodeLookupCache = {
   nodes: Map<string, Record<string, unknown> | null>;
@@ -253,6 +289,7 @@ type NodeLookupCache = {
   readablePullRequestsByHeadRepo: Map<number, ReadablePullRequestCursor>;
   readablePullRequestRepos: Map<number, boolean>;
   pullRequestCommitNodes: Map<number, Array<Record<string, unknown>>>;
+  filteredLists: Map<string, Array<Record<string, unknown>>>;
 };
 
 const nodeLookupCaches = new WeakMap<ExecutionContext, NodeLookupCache>();
@@ -269,9 +306,35 @@ function nodeLookups(ctx: ExecutionContext): NodeLookupCache {
     readablePullRequestsByHeadRepo: new Map(),
     readablePullRequestRepos: new Map(),
     pullRequestCommitNodes: new Map(),
+    filteredLists: new Map(),
   };
   nodeLookupCaches.set(ctx, created);
   return created;
+}
+
+/** A request cache key for one filtered child connection, short because the filter holds at most an enum's values. */
+function filteredNodesKey(collection: string, parentId: number, filter: ReadonlySet<string>): string {
+  const values = filter.size === 0 ? "*" : [...filter].sort().join(",");
+  return `${collection}:${parentId}:${values}`;
+}
+
+/**
+ * The nodes of one filtered child connection, cached for the rest of the request under the parent, the collection,
+ * and the normalized filter, so every alias that repeats the filter reuses the finished list instead of scanning and
+ * sorting again. The first lookup runs `build`, which charges the store scan against the request's resolver work.
+ */
+function filteredNodes(
+  ctx: ExecutionContext,
+  key: string,
+  build: () => Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const cache = nodeLookups(ctx);
+  const scopedKey = `${ctx.mutationStep ?? 0}:${key}`;
+  const existing = cache.filteredLists.get(scopedKey);
+  if (existing) return existing;
+  const nodes = build();
+  cache.filteredLists.set(scopedKey, nodes);
+  return nodes;
 }
 
 /**
@@ -387,13 +450,6 @@ function pullRequestComments(gh: GitHubStore, pr: GitHubPullRequest): GitHubComm
         comment.comment_type === "issue" &&
         (comment.pull_number === pr.number || (comment.issue_number === pr.number && comment.pull_number === null)),
     )
-    .sort((left, right) => left.id - right.id);
-}
-
-function pullRequestReviews(gh: GitHubStore, pr: GitHubPullRequest) {
-  return gh.reviews
-    .findBy("repo_id", pr.repo_id)
-    .filter((review) => review.pull_number === pr.number)
     .sort((left, right) => left.id - right.id);
 }
 
@@ -630,9 +686,14 @@ const actorFields: Record<string, FieldDefinition> = {
   url: field("URI!", (parent, _args, ctx) => `${ctx.baseUrl}/${parent.login as string}`),
 };
 
-/** The path segment GitHub uses for each kind of Git object. */
-function gitObjectPathOf(parent: Record<string, unknown>): string {
-  const repo = parent.repository as GitHubRepo;
+/**
+ * The repository path for a Git object, but only when the caller may read the repository that stores it. A pull
+ * request commit can live in a private fork the caller cannot read, so the path never carries that repository's name,
+ * matching `Commit.repository` and `Commit.url`.
+ */
+function gitObjectPathOf(ctx: ExecutionContext, parent: Record<string, unknown>): string | null {
+  const repo = readableCommitRepo(ctx, parent);
+  if (!repo) return null;
   const sha = (parent.entity as { sha: string }).sha;
   const typename = parent.__typename as string | undefined;
   const kind = typename === "Blob" ? "blob" : typename === "Tree" ? "tree" : "commit";
@@ -643,9 +704,15 @@ const gitObjectFields: Record<string, FieldDefinition> = {
   ...nodeInterfaceFields,
   oid: field("GitObjectID!"),
   abbreviatedOid: field("String!"),
-  commitResourcePath: field("URI!", (parent) => gitObjectPathOf(parent)),
-  commitUrl: field("URI!", (parent, _args, ctx) => `${ctx.baseUrl}${gitObjectPathOf(parent)}`),
-  repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
+  commitResourcePath: field("URI!", (parent, _args, ctx) => gitObjectPathOf(ctx, parent)),
+  commitUrl: field("URI!", (parent, _args, ctx) => {
+    const path = gitObjectPathOf(ctx, parent);
+    return path === null ? null : `${ctx.baseUrl}${path}`;
+  }),
+  repository: field("Repository!", (parent, _args, ctx) => {
+    const repo = readableCommitRepo(ctx, parent);
+    return repo ? repositoryNode(repo) : null;
+  }),
 };
 
 const types: Record<string, TypeDefinition> = {
@@ -801,20 +868,8 @@ const types: Record<string, TypeDefinition> = {
       defaultBranchRef: field("Ref", (parent, _args, ctx) => {
         const repo = parent.entity as GitHubRepo;
         if (!canReadContents(ctx, repo)) return null;
-        const commit = resolveBranchToCommit(ctx.gh, repo, repo.default_branch);
-        if (!commit) return null;
-        return refNode(
-          {
-            id: 0,
-            created_at: commit.created_at,
-            updated_at: commit.updated_at,
-            repo_id: repo.id,
-            ref: `refs/heads/${repo.default_branch}`,
-            sha: commit.sha,
-            node_id: "",
-          },
-          repo,
-        );
+        const ref = persistedBranchRef(ctx.gh, repo, repo.default_branch);
+        return ref ? refNode(ref, repo) : null;
       }),
       ref: field(
         "Ref",
@@ -856,19 +911,18 @@ const types: Record<string, TypeDefinition> = {
           if (!canReadRepoResource(ctx, repo, ["issues"])) {
             return buildConnection("IssueConnection", "IssueEdge", [], connectionArgs(args));
           }
-          const states = Array.isArray(args.states) ? (args.states as string[]) : [];
+          const states = asEnumFilter(args.states, ISSUE_STATES, "states", "IssueState");
           const direction = orderDirection(args);
-          let issues = ctx.gh.issues
-            .findBy("repo_id", repo.id)
-            .filter((issue) => !issue.is_pull_request)
-            .filter((issue) => states.length === 0 || states.includes(issue.state.toUpperCase()));
-          issues = sortedByDate(issues, (issue) => issue.created_at, direction);
-          return buildConnection(
-            "IssueConnection",
-            "IssueEdge",
-            issues.map((issue) => issueNode(issue, repo)),
-            connectionArgs(args),
-          );
+          const nodes = filteredNodes(ctx, filteredNodesKey(`issues:${direction}`, repo.id, states), () => {
+            const scoped = ctx.gh.issues.findBy("repo_id", repo.id);
+            // Charge the scan before it runs, so a filtered connection cannot traverse the issue store for free.
+            chargeResolverWork(ctx, scoped.length);
+            const issues = scoped
+              .filter((issue) => !issue.is_pull_request)
+              .filter((issue) => states.size === 0 || states.has(issue.state.toUpperCase()));
+            return sortedByDate(issues, (issue) => issue.created_at, direction).map((issue) => issueNode(issue, repo));
+          });
+          return buildConnection("IssueConnection", "IssueEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, states: { type: "[IssueState!]" }, orderBy: { type: "IssueOrder" } },
       ),
@@ -891,20 +945,20 @@ const types: Record<string, TypeDefinition> = {
           if (!canReadRepoResource(ctx, repo, ["pull_requests"])) {
             return buildConnection("PullRequestConnection", "PullRequestEdge", [], connectionArgs(args));
           }
-          const states = Array.isArray(args.states) ? (args.states as string[]) : [];
+          const states = asEnumFilter(args.states, PULL_REQUEST_STATES, "states", "PullRequestState");
           const direction = orderDirection(args);
-          let prs = ctx.gh.pullRequests.findBy("repo_id", repo.id).filter((pr) => {
-            if (states.length === 0) return true;
-            const prState = pr.merged ? "MERGED" : pr.state === "closed" ? "CLOSED" : "OPEN";
-            return states.includes(prState);
+          const nodes = filteredNodes(ctx, filteredNodesKey(`pullRequests:${direction}`, repo.id, states), () => {
+            const scoped = ctx.gh.pullRequests.findBy("repo_id", repo.id);
+            // Charge the scan before it runs, so a filtered connection cannot traverse the pull request store for free.
+            chargeResolverWork(ctx, scoped.length);
+            const prs = scoped.filter((pr) => {
+              if (states.size === 0) return true;
+              const prState = pr.merged ? "MERGED" : pr.state === "closed" ? "CLOSED" : "OPEN";
+              return states.has(prState);
+            });
+            return sortedByDate(prs, (pr) => pr.created_at, direction).map((pr) => pullRequestNode(pr, repo));
           });
-          prs = sortedByDate(prs, (pr) => pr.created_at, direction);
-          return buildConnection(
-            "PullRequestConnection",
-            "PullRequestEdge",
-            prs.map((pr) => pullRequestNode(pr, repo)),
-            connectionArgs(args),
-          );
+          return buildConnection("PullRequestConnection", "PullRequestEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, states: { type: "[PullRequestState!]" }, orderBy: { type: "IssueOrder" } },
       ),
@@ -979,13 +1033,24 @@ const types: Record<string, TypeDefinition> = {
       messageBody: field("String", (parent) => bodyOf((parent.entity as GitHubCommit).message)),
       committedDate: field("DateTime!", (parent) => (parent.entity as GitHubCommit).committer_date),
       authoredDate: field("DateTime!", (parent) => (parent.entity as GitHubCommit).author_date),
-      author: field("GitActor", (parent) => {
+      author: field("GitActor", (parent, _args, ctx) => {
         const commit = parent.entity as GitHubCommit;
-        return gitActor(commit.author_name, commit.author_email, commit.author_date, null);
+        // Resolve the login the way the REST commit formatter does, so `author.user` is not always null.
+        return gitActor(
+          commit.author_name,
+          commit.author_email,
+          commit.author_date,
+          commitUserLogin(ctx.gh, commit.author_email),
+        );
       }),
-      committer: field("GitActor", (parent) => {
+      committer: field("GitActor", (parent, _args, ctx) => {
         const commit = parent.entity as GitHubCommit;
-        return gitActor(commit.committer_name, commit.committer_email, commit.committer_date, null);
+        return gitActor(
+          commit.committer_name,
+          commit.committer_email,
+          commit.committer_date,
+          commitUserLogin(ctx.gh, commit.committer_email),
+        );
       }),
       url: field("URI!", (parent, _args, ctx) => {
         const repo = readableCommitRepo(ctx, parent);
@@ -1005,8 +1070,13 @@ const types: Record<string, TypeDefinition> = {
           const commit = parent.entity as GitHubCommit;
           const repo = readableCommitRepo(ctx, parent);
           // A commit whose repository the caller cannot read exposes no history, so a private head repository on a
-          // cross-repository pull request cannot reveal commits outside the pull request.
-          if (!repo) return buildConnection("CommitConnection", "CommitEdge", [], connectionArgs(args));
+          // cross-repository pull request cannot reveal commits outside the pull request. A credential that can read
+          // only the pull request is not granted the repository's commit history either, since `parents` walks
+          // contents the way `object` and `tree` do; the pull request's own commit list stays readable through
+          // `PullRequest.commits`.
+          if (!repo || !canReadContents(ctx, repo)) {
+            return buildConnection("CommitConnection", "CommitEdge", [], connectionArgs(args));
+          }
           const parents = commit.parent_shas
             .map((sha) => commitBySha(ctx, repo.id, sha))
             .filter((candidate): candidate is GitHubCommit => Boolean(candidate))
@@ -1256,11 +1326,16 @@ const types: Record<string, TypeDefinition> = {
         "PullRequestReviewConnection",
         (parent, args, ctx) => {
           const pr = parent.entity as GitHubPullRequest;
-          const states = asReviewStates(args.states);
-          const reviews = pullRequestReviews(ctx.gh, pr).filter(
-            (review) => states.length === 0 || states.includes(review.state),
-          );
-          const nodes = reviews.map(reviewNode);
+          const states = asEnumFilter(args.states, PULL_REQUEST_REVIEW_STATES, "states", "PullRequestReviewState");
+          const nodes = filteredNodes(ctx, filteredNodesKey("reviews", pr.id, states), () => {
+            const scoped = ctx.gh.reviews.findBy("repo_id", pr.repo_id);
+            // Charge the scan before it runs, so a filtered connection cannot traverse the review store for free.
+            chargeResolverWork(ctx, scoped.length);
+            return scoped
+              .filter((review) => review.pull_number === pr.number && (states.size === 0 || states.has(review.state)))
+              .sort((left, right) => left.id - right.id)
+              .map(reviewNode);
+          });
           return buildConnection("PullRequestReviewConnection", "PullRequestReviewEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, states: { type: "[PullRequestReviewState!]" } },
