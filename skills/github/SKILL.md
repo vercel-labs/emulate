@@ -321,6 +321,12 @@ curl "http://localhost:4001/repos/octocat/hello-world/contents/README.md?ref=mai
 # Download raw file content from the URL advertised by contents and commit responses
 curl http://localhost:4001/octocat/hello-world/raw/main/README.md
 
+# Download an archive of the repository at a branch, tag, or commit (omitted ref means the default branch)
+# Both archive endpoints answer 302 and curl -L follows the redirect to the tar.gz or zip download
+curl -L -o hello-world.tar.gz http://localhost:4001/repos/octocat/hello-world/tarball/main
+curl -L -o hello-world.zip http://localhost:4001/repos/octocat/hello-world/zipball/v1.0.0
+# Trees over 10,000 entries, deeper than 64 directories, or larger than 50 MiB answer 422 or 413
+
 # Create or update a file and commit the change
 curl -X PUT http://localhost:4001/repos/octocat/hello-world/contents/notes.txt \
   -H "Authorization: Bearer $TOKEN" \

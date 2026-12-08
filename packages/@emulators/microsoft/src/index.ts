@@ -3,6 +3,7 @@ import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteCo
 import { getMicrosoftStore } from "./store.js";
 import { generateOid, DEFAULT_TENANT_ID } from "./helpers.js";
 import { oauthRoutes } from "./routes/oauth.js";
+import { mailRoutes } from "./routes/mail.js";
 
 export { getMicrosoftStore, type MicrosoftStore } from "./store.js";
 export * from "./entities.js";
@@ -23,6 +24,8 @@ export interface MicrosoftSeedConfig {
     name: string;
     redirect_uris: string[];
     tenant_id?: string;
+    /** App roles granted to client credentials tokens, for example `Mail.ReadWrite` */
+    app_roles?: string[];
   }>;
 }
 
@@ -78,6 +81,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         name: client.name,
         redirect_uris: client.redirect_uris,
         tenant_id: client.tenant_id ?? DEFAULT_TENANT_ID,
+        ...(client.app_roles ? { app_roles: client.app_roles } : {}),
       });
     }
   }
@@ -88,6 +92,7 @@ export const microsoftPlugin: ServicePlugin = {
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
     oauthRoutes(ctx);
+    mailRoutes(ctx);
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);

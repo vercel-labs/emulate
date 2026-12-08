@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { RouteContext } from "@emulators/core";
+import type { Context, RouteContext } from "@emulators/core";
 import type { SlackJsonObject, SlackMessage, SlackView } from "../entities.js";
 import { dispatchSlackEvent } from "../events.js";
 import {
@@ -14,6 +14,7 @@ import {
   slackBotMessageFields,
   slackError,
   slackOk,
+  slackResponseUrl,
 } from "../helpers.js";
 import { slackRequestHeaders } from "../signing.js";
 import { getSlackStore } from "../store.js";
@@ -179,7 +180,7 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
             },
       channel: { id: channel.channel_id, name: channel.name },
       message: formatSlackMessage(message),
-      response_url: `${baseUrl.replace(/\/$/, "")}/_slack/response/${response.response_id}`,
+      response_url: slackResponseUrl(store, baseUrl, response.response_id),
       actions: [
         {
           type: "button",
@@ -317,7 +318,7 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
     return { response_action: action ?? "close" };
   }
 
-  app.post("/_slack/response/:id", async (c) => {
+  const handleResponse = async (c: Context) => {
     const body = await parseSlackBody(c);
     const response = ss().responseUrls.findOneBy("response_id", c.req.param("id"));
     if (!response) return slackError(c, "invalid_response_url", 404);
@@ -416,7 +417,9 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
       } else ss().ephemeralMessages.insert({ ...message, target_user: response.user_id });
     }
     return slackOk(c, {});
-  });
+  };
+  app.post("/_slack/response/:id", handleResponse);
+  app.post("/actions/:id", handleResponse);
 
   async function messageEvent(teamId: string, event: SlackJsonObject) {
     await dispatchSlackEvent(store, webhooks, teamId, event);

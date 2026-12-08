@@ -312,17 +312,23 @@
       "headings": [
         "Clients",
         "Routes",
-        "Messages",
+        "Anthropic Messages",
         "Rules",
         "Rule fields",
         "Matching",
         "Replies",
+        "Finish reasons",
+        "Request limits",
         "Errors and faults",
-        "Defaults and strict mode",
         "Variants",
+        "Timing",
+        "Defaults and strict mode",
+        "Strict mode",
+        "Schema validation and generation",
         "State",
         "Stored responses",
         "Control routes",
+        "Access",
         "Inspector and call record",
         "Limits"
       ]
@@ -344,6 +350,24 @@
         "Playwright CDP virtual authenticator",
         "Errors",
         "Limits"
+      ]
+    },
+    "/docs/shopify": {
+      "title": "Shopify Storefront API | emulate",
+      "description": "Local drop-in replacement services for CI and no-network sandboxes. Fully stateful, production-fidelity API emulation.",
+      "ogImage": "/og/shopify",
+      "ogTitle": "Shopify Storefront API | emulate",
+      "headings": [
+        "Start",
+        "URL Mapping",
+        "SDKs and HTTPS",
+        "Auth",
+        "GraphQL Coverage",
+        "Variant Matrix and Cart Behavior",
+        "Seed Config",
+        "Images and next/image",
+        "Inspector",
+        "Current Limits"
       ]
     },
     "/docs/authentication": {

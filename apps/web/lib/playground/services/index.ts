@@ -10,6 +10,7 @@ import { microsoft } from "./microsoft";
 import { mongoatlas } from "./mongoatlas";
 import { okta } from "./okta";
 import { resend } from "./resend";
+import { shopify } from "./shopify";
 import { slack } from "./slack";
 import { stripe } from "./stripe";
 import { twilio } from "./twilio";
@@ -33,6 +34,7 @@ export const consoleServices: ConsoleService[] = [
   mongoatlas,
   okta,
   resend,
+  shopify,
   slack,
   stripe,
   twilio,

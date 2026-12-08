@@ -3,17 +3,17 @@ title: "AI Responses"
 navTitle: "AI"
 ---
 
-OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini emulation, plus image, audio, video, and decision APIs, for CI and offline sandboxes. It is not a model: rules and deterministic defaults decide every reply, so text, structured output, tool calls, reasoning, refusals, media files, job progress, errors, and stream timing repeat exactly on every run.
+Deterministic emulation for OpenAI Responses, OpenAI Chat Completions, Anthropic Messages, and Gemini, plus image, audio, video, and decision APIs. Rules and deterministic defaults decide every reply, so the same config and request sequence repeat text, structured output, tool calls, reasoning, refusals, media files, job progress, errors, and stream timing identically with no API key or network access.
 
 ```bash
 npx emulate start --service ai --port 4014
 ```
 
-Examples on this page use port 4014, the port AI gets when all services start. A sole AI service without `--port` starts on 4000.
+Examples on this page use port `4014`, the default port when all services start together. Starting `ai` alone without `--port` uses `EMULATE_PORT`, `PORT`, or `4000`.
 
 ## Clients
 
-Point any OpenAI client at `http://localhost:4014/v1`. Any API key and any model id work, including `provider/model` slugs, and the reply echoes the model.
+Point OpenAI clients at `http://localhost:4014/v1` and the Anthropic SDK at `http://localhost:4014`. Any API key and any model id work, including `provider/model` slugs, and replies echo the requested model.
 
 ```typescript
 import OpenAI from "openai";
@@ -28,12 +28,11 @@ openai("anthropic/claude-sonnet-5");
 openai.chat("anthropic/claude-sonnet-5");
 ```
 
-The Anthropic SDK adds `/v1/messages` itself, so give it the origin without `/v1`.
-
+- The Anthropic SDK adds `/v1/messages` itself, so give it the origin without `/v1`.
 - `openai(model)` uses Responses; `openai.chat(model)` uses Chat Completions.
-- `createOpenAICompatible` uses Chat Completions. Set `supportsStructuredOutputs: true` for `generateObject`, or it sends `json_object` without a schema and the `{}` default fails its schema check.
+- `createOpenAICompatible` from `@ai-sdk/openai-compatible` uses Chat Completions. Set `supportsStructuredOutputs: true` for `generateObject`; otherwise it sends `json_object` without a schema and the default `{}` reply fails validation.
 - To replace Vercel AI Gateway's OpenAI-compatible API, swap `https://ai-gateway.vercel.sh/v1` for the emulator URL, or set `OPENAI_BASE_URL`. For AI SDK code that passes plain model strings, see [AI Gateway](#ai-gateway).
-- Keys are never validated, stored, or logged. Some SDKs still need a placeholder.
+- Inference API keys are never validated, stored, or logged. Some SDKs still need a placeholder.
 - Every generation response carries a deterministic request id: `x-request-id` on the OpenAI and Gemini routes and `request-id` on the Anthropic Messages route.
 - Point `@google/genai` at the origin with `httpOptions.baseUrl`, and `@ai-sdk/google` at `http://localhost:4014/v1beta`.
 
@@ -41,48 +40,114 @@ The Anthropic SDK adds `/v1/messages` itself, so give it the origin without `/v1
 
 The format is read from the end of the path, so any prefix works (`/v1`, `/api/v1`).
 
-- `POST .../responses` — OpenAI Responses, unary and streamed
-- `POST .../chat/completions` — OpenAI Chat Completions, unary and streamed
-- `POST .../messages` — Anthropic Messages, unary and streamed
-- `POST .../messages/count_tokens` — Anthropic token count, using the same input estimate as `usage.input_tokens`
-- `POST .../messages/batches`, `GET .../messages/batches/:id`, `GET .../messages/batches/:id/results` — Anthropic Message Batches, ended immediately and answered with the same rules as Messages. An instance keeps its newest batches, up to 1,000 batches and 64 MiB of results in total, and a create whose results would exceed 64 MiB fails with `413 request_too_large`
-- `POST .../models/:model:generateContent` and `:streamGenerateContent` — Gemini, with text, image, and speech output
-- `GET .../responses/:id` — retrieve a stored response
-- `DELETE .../responses/:id` — delete a stored response
-- `GET .../models` — configured and previously requested models, in OpenAI's list shape
-- `POST .../images/generations` — OpenAI and xAI image generation, unary and streamed
-- `POST .../images/edits` — OpenAI and xAI image edits, multipart or JSON, unary and streamed
-- `POST .../audio/speech` — OpenAI text to speech, as a file or as server-sent events
-- `POST .../audio/transcriptions` — OpenAI speech to text, unary and streamed
-- `POST .../audio/translations` — OpenAI speech translation to English
-- `POST /v1/text-to-speech/:voice_id` — ElevenLabs text to speech, also at `/stream` and `/with-timestamps`
-- `POST /v1/speech-to-text` — ElevenLabs speech to text
-- `POST .../videos`, `GET .../videos`, `GET` or `DELETE .../videos/:id`, `GET .../videos/:id/content`, `POST .../videos/:id/remix`, `POST .../videos/edits`, `POST .../videos/extensions` — OpenAI video jobs
-- `POST .../videos/generations` and `GET .../videos/:request_id` — xAI video jobs
-- `POST .../models/:model:predictLongRunning`, `GET .../operations/:id`, `GET .../files/:id:download` — Gemini API Veo
-- `POST .../publishers/google/models/:model:predictLongRunning` and `POST .../:fetchPredictOperation` — Vertex AI Veo
-- `POST .../decisions` — OpenAI, Gemini API, and Perplexity decision models, told apart by the body
-- `POST .../systemone` — TypeSafe Jev decisions
-- `POST /api/alpha/decisions` — OpenRouter decisions
-- `POST .../keys`, `GET .../keys`, `GET`, `PATCH` or `DELETE .../keys/:hash`, `GET .../key` — OpenRouter key management and current-key lookup
-- `POST .../language-model`, `.../image-model`, `.../speech-model`, `.../transcription-model`, `.../video-model`, `.../video-model/start`, `.../video-model/status`, `.../decision-model` — the AI Gateway protocol `@ai-sdk/gateway` speaks
-- `GET /` — inspector
+| Method   | Path                                                                 | Behavior                                                                                         |
+| -------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `POST`   | `.../responses`                                                      | OpenAI Responses, unary and streamed                                                             |
+| `POST`   | `.../chat/completions`                                               | OpenAI Chat Completions, unary and streamed                                                      |
+| `POST`   | `.../messages`                                                       | Anthropic Messages, unary and streamed                                                           |
+| `POST`   | `.../messages/count_tokens`                                          | Anthropic token count, from the same estimate as `usage.input_tokens`                            |
+| `POST`   | `.../messages/batches`                                               | Anthropic Message Batches create; the batch ends before the response returns                     |
+| `GET`    | `.../messages/batches/:id`                                           | Retrieve a message batch                                                                         |
+| `GET`    | `.../messages/batches/:id/results`                                   | Message batch results                                                                            |
+| `POST`   | `.../models/:model:generateContent`                                  | Gemini, unary                                                                                    |
+| `POST`   | `.../models/:model:streamGenerateContent`                            | Gemini, streamed                                                                                 |
+| `GET`    | `.../responses/:id`                                                  | Retrieve a stored response                                                                       |
+| `DELETE` | `.../responses/:id`                                                  | Delete a stored response                                                                         |
+| `GET`    | `.../models`                                                         | Configured and previously requested models, in OpenAI's list shape                               |
+| `POST`   | `.../images/generations`                                             | OpenAI and xAI image generation, unary and streamed                                              |
+| `POST`   | `.../images/edits`                                                   | OpenAI and xAI image edits, multipart or JSON, unary and streamed                                |
+| `POST`   | `.../audio/speech`                                                   | OpenAI text to speech, as a file or as server-sent events                                        |
+| `POST`   | `.../audio/transcriptions`                                           | OpenAI speech to text, unary and streamed                                                        |
+| `POST`   | `.../audio/translations`                                             | OpenAI speech translation to English                                                             |
+| `POST`   | `/v1/text-to-speech/:voice_id`                                       | ElevenLabs text to speech, also at `/stream` and `/with-timestamps`                              |
+| `POST`   | `/v1/speech-to-text`                                                 | ElevenLabs speech to text                                                                        |
+| `POST`   | `.../videos`                                                         | OpenAI video job create                                                                          |
+| `GET`    | `.../videos`                                                         | List OpenAI video jobs                                                                           |
+| `GET`    | `.../videos/:id`                                                     | Read an OpenAI video job                                                                         |
+| `DELETE` | `.../videos/:id`                                                     | Delete a completed or failed OpenAI video job                                                    |
+| `GET`    | `.../videos/:id/content`                                             | OpenAI video content                                                                             |
+| `POST`   | `.../videos/:id/remix`                                               | OpenAI video remix                                                                               |
+| `POST`   | `.../videos/edits`                                                   | OpenAI video edit                                                                                |
+| `POST`   | `.../videos/extensions`                                              | OpenAI video extension                                                                           |
+| `POST`   | `.../videos/generations`                                             | xAI video job                                                                                    |
+| `GET`    | `.../videos/:request_id`                                             | xAI video job status                                                                             |
+| `POST`   | `.../models/:model:predictLongRunning`                               | Gemini API Veo job                                                                               |
+| `GET`    | `.../operations/:id`                                                 | Gemini API Veo operation status                                                                  |
+| `GET`    | `.../files/:id:download`                                             | Gemini API Veo file download                                                                     |
+| `POST`   | `.../publishers/google/models/:model:predictLongRunning`             | Vertex AI Veo job                                                                                |
+| `POST`   | `.../models/:model:fetchPredictOperation`                            | Vertex AI Veo operation poll                                                                     |
+| `POST`   | `.../decisions`                                                      | OpenAI, Gemini API, and Perplexity decisions, told apart by the body                             |
+| `POST`   | `.../systemone`                                                      | TypeSafe Jev decisions                                                                           |
+| `POST`   | `/api/alpha/decisions`                                               | OpenRouter decisions                                                                             |
+| `POST`   | `.../keys`                                                           | OpenRouter key create                                                                            |
+| `GET`    | `.../keys`                                                           | OpenRouter key list                                                                              |
+| `GET`    | `.../keys/:hash`                                                     | Read one OpenRouter key                                                                          |
+| `PATCH`  | `.../keys/:hash`                                                     | Update one OpenRouter key                                                                        |
+| `DELETE` | `.../keys/:hash`                                                     | Remove one OpenRouter key                                                                        |
+| `GET`    | `.../key`                                                            | Current-key lookup, the key that authenticated the request                                       |
+| `POST`   | `.../language-model`                                                 | AI Gateway protocol that `@ai-sdk/gateway` speaks                                                |
+| `POST`   | `.../image-model`                                                    | AI Gateway protocol that `@ai-sdk/gateway` speaks                                                |
+| `POST`   | `.../speech-model`                                                   | AI Gateway protocol that `@ai-sdk/gateway` speaks                                                |
+| `POST`   | `.../transcription-model`                                            | AI Gateway protocol that `@ai-sdk/gateway` speaks                                                |
+| `POST`   | `.../video-model`, `.../video-model/start`, `.../video-model/status` | AI Gateway protocol that `@ai-sdk/gateway` speaks                                                |
+| `POST`   | `.../decision-model`                                                 | AI Gateway protocol that `@ai-sdk/gateway` speaks                                                |
+| `GET`    | `/`                                                                  | Read-only inspector                                                                              |
 
 Other paths return the native OpenAI 404 naming the supported paths.
 
-### Messages
+### Anthropic Messages
 
-The Messages route speaks Anthropic's wire format, not OpenAI's: `system` is a top-level field, `max_tokens` is required, content is a list of blocks (`text`, `image`, `document`, `search_result`, `tool_use`, `tool_result`). An image or document `url` source must be an HTTP or HTTPS URL. Replies use `stop_reason` (`end_turn`, `tool_use`, `max_tokens`, `stop_sequence`, `refusal`; a `content_filter` finish also maps to `refusal`) and content blocks, and a stream sends `message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, and `message_stop`. Tool arguments stream as `input_json_delta` pieces of partial JSON. On the Messages route, tools carry `input_schema`, except Anthropic-defined client tools (bash, text editor, computer use, memory), which are accepted by name without one. Server-side tools (web search, web fetch, code execution, tool search, MCP toolset) return a 400. A base64 image source must be `image/jpeg`, `image/png`, `image/gif`, or `image/webp`, and a base64 document source must be `application/pdf`. Messages errors use Anthropic's envelope, and a validation error starts with the failing field, as in `max_tokens: Expected a number.` Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, get a `not_found_error` in the same envelope. `POST /v1/messages/count_tokens` does not require `max_tokens`. It returns `{ "input_tokens": n }` from the same estimate as a later `messages.create`, records the call, and still fails when an error rule matches. Message Batches create, retrieve, and results use Anthropic's batch object and JSONL results. Each request is answered by the same rules as `POST /v1/messages`, and the batch ends before the create response returns.
+`POST /v1/messages` implements Anthropic's Messages wire format. Match `format: anthropic-messages` in a rule to target this route alone. Rules, variants, timing, faults, and the inspector work the same way.
 
-Structured output arrives in `output_config.format` and comes back as a text block holding JSON. Errors use Anthropic's envelope, `{"type":"error","error":{"type":"invalid_request_error","message":"..."},"request_id":"..."}`, and keep Anthropic's error types: `invalid_request_error`, `authentication_error`, `permission_error`, `not_found_error`, `request_too_large`, `rate_limit_error`, `api_error`, and `overloaded_error`. Anthropic's schema limits apply, so `oneOf`, numeric and string constraints, and external references return a 400.
+| Area              | Behavior                                                                                                             |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Required fields   | `model`, `messages`, and a positive integer `max_tokens`; `system` is top-level                                      |
+| Content blocks    | `text`, `image`, `document`, `search_result`, `tool_use`, `tool_result`, `thinking`, `redacted_thinking`             |
+| URL sources       | `http:` or `https:` URLs for image and document blocks                                                               |
+| Base64 media      | Images: `image/jpeg`, `image/png`, `image/gif`, `image/webp`; documents: `application/pdf`                           |
+| Tools             | Client tools accept optional `input_schema`; hosted tool types return 400                                            |
+| Structured output | Read from `output_config.format` (`type: "json_schema"`) and returned as a `text` block holding JSON                 |
+| `stop_reason`     | `end_turn`, `tool_use`, `max_tokens`, `stop_sequence`, or `refusal` (`content_filter` also maps to `refusal`)        |
+| Stream events     | `message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop` |
+| Tool streaming    | Tool arguments stream as `input_json_delta` pieces of partial JSON                                                   |
+| Token count       | `POST .../messages/count_tokens`, no `max_tokens` needed                                                             |
+| Message Batches   | Create, retrieve, and results as JSONL                                                                               |
 
-Rules, variants, timing, faults, and the inspector work the same way; match on `format: anthropic-messages` to target this route alone.
+`count_tokens` returns `{ "input_tokens": n }` from the same estimate as a later `messages.create`. It records the call and still fails when an error rule matches.
+
+A batch answers each request with the same rules as `POST .../messages`. An instance keeps its newest batches, up to 1,000 batches and 64 MiB of results in total, and a create whose results would exceed 64 MiB fails with `413 request_too_large`.
+
+Because `input_schema` is optional on client tools, Anthropic-defined client tools such as bash, text editor, computer use, and memory work by name. Hosted server tool types (`web_search_*`, `web_fetch_*`, `code_execution_*`, `tool_search_tool_*`, `mcp_toolset`) return 400.
+
+Errors use Anthropic's envelope and error types (`invalid_request_error`, `authentication_error`, `permission_error`, `not_found_error`, `request_too_large`, `rate_limit_error`, `api_error`, `overloaded_error`), and validation errors start with the failing field. Anthropic's schema limits apply, so `oneOf`, numeric and string constraints, and external references return a 400.
+
+```json
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "max_tokens: Expected a number."
+  },
+  "request_id": "req_1"
+}
+```
+
+Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, return `not_found_error` in this envelope.
 
 ### Gemini
 
-`POST /v1beta/models/:model:generateContent` and `:streamGenerateContent` (also under `/v1`) speak the Gemini API, so `@google/genai` and `@ai-sdk/google` work with `baseUrl` (or `baseURL` ending in `/v1beta`) pointed at the emulator. The model comes from the path. `contents` (`text`, `inlineData`, `fileData`, `functionCall`, and `functionResponse` parts), `systemInstruction`, `tools` with `functionDeclarations`, `toolConfig` (`AUTO`, `ANY`, `NONE`), and `generationConfig` (`maxOutputTokens`, `stopSequences`, `responseMimeType` with `responseSchema` or `responseJsonSchema`, and `thinkingConfig.includeThoughts`) map onto the same rules and defaults as the other text routes. Function calls carry a `thoughtSignature`, as Gemini 3 models return. A stream sends one `GenerateContentResponse` per `data:` event and puts `finishReason` and `usageMetadata` on the last one. Field names may be camelCase or snake_case, as the Gemini API accepts both. Errors use Google's envelope, `{"error":{"code":400,"message":"...","status":"INVALID_ARGUMENT"}}`.
+`POST .../models/:model:generateContent` and `:streamGenerateContent` (also under `/v1`) speak the Gemini API, so `@google/genai` and `@ai-sdk/google` work when pointed at the emulator. The model comes from the path.
 
-`generationConfig.responseModalities` picks the task. `IMAGE` (alone or with `TEXT`) is an image request answered with `inlineData` PNG parts sized by `imageConfig.aspectRatio` and `imageSize` (`512`, `1K` by default, `2K`, or `4K`); image rules may add `text` events, which come back as text parts. `AUDIO` is a speech request answered with raw 24 kHz 16-bit audio labelled `audio/L16;codec=pcm;rate=24000`, or the format `responseFormat.audio.mimeType` asks for (`AUDIO_WAV`, `AUDIO_MP3`, `AUDIO_OGG_OPUS`, `AUDIO_ALAW`, `AUDIO_MULAW`). Match `format: gemini` to target these routes. The Interactions API (`/v1beta/interactions`) is not served.
+- `contents` parts: `text`, `inlineData`, `fileData`, `functionCall`, and `functionResponse`.
+- `systemInstruction`, `tools` with `functionDeclarations`, and `toolConfig` (`AUTO`, `ANY`, `NONE`).
+- `generationConfig`: `maxOutputTokens`, `stopSequences`, `responseMimeType` with `responseSchema` or `responseJsonSchema`, and `thinkingConfig.includeThoughts`. These map onto the same rules and defaults as the other text routes.
+- Function calls carry a `thoughtSignature`, as Gemini 3 models return.
+- A stream sends one `GenerateContentResponse` per `data:` event and puts `finishReason` and `usageMetadata` on the last one.
+- Field names may be camelCase or snake_case.
+- Errors use Google's envelope: `{"error":{"code":400,"message":"...","status":"INVALID_ARGUMENT"}}`.
+- `generationConfig.responseModalities` picks the task. `IMAGE` (alone or with `TEXT`) is an image request answered with `inlineData` PNG parts. Size comes from `imageConfig.aspectRatio` and `imageSize` (`512`, `1K` by default, `2K`, or `4K`). Image rules may add `text` events, which come back as text parts.
+- `AUDIO` is a speech request answered with raw 24 kHz 16-bit audio labelled `audio/L16;codec=pcm;rate=24000`, or the format `responseFormat.audio.mimeType` asks for (`AUDIO_WAV`, `AUDIO_MP3`, `AUDIO_OGG_OPUS`, `AUDIO_ALAW`, `AUDIO_MULAW`).
+- Match `format: gemini` to target these routes. The Interactions API (`/v1beta/interactions`) is not served.
 
 ### AI Gateway
 
@@ -96,15 +161,29 @@ globalThis.AI_SDK_DEFAULT_PROVIDER = createGateway({ baseURL: "http://localhost:
 await generateText({ model: "anthropic/claude-sonnet-5", prompt: "Hi" });
 ```
 
-The model id comes from the `ai-model-id` header (`ai-language-model-id` for text), and every route matches `format: gateway` with the usual `task`. Text, streaming, structured output, tool loops, reasoning, and files share the rules and defaults of the other text routes; results carry `providerMetadata.gateway` with routing, a zero `cost`, and a `generationId`. `generateImage` returns PNGs sized by `size` or `aspectRatio` (long side 1024). `generateSpeech` returns `mp3` by default or `wav`, `pcm`, `flac`, `opus`, or `aac`, and reports any other `outputFormat` as a warning. `transcribe` returns timed segments and words. `generateVideo` returns base64 MP4s in one server-sent event, or, with `poll`, starts a job that each status read moves through the same state machine as the other video routes; a `video_error` event fails it. `decide` answers `boolean`, `choice`, and `score` questions. Errors use the gateway envelope, `{"error":{"message":"...","type":"rate_limit_exceeded"},"generationId":"..."}`, which the client turns into typed errors such as `GatewayRateLimitError`; set `error.type` for types like `model_not_found` or `quota_for_entity_exceeded`. Streaming speech, transcription, and realtime use WebSockets and are not served.
+- The model id comes from the `ai-model-id` header (`ai-language-model-id` for text). Every route matches `format: gateway` with the usual `task`.
+- Text, streaming, structured output, tool loops, reasoning, and files share the rules and defaults of the other text routes. Results carry `providerMetadata.gateway` with routing, a zero `cost`, and a `generationId`.
+- `generateImage` returns PNGs sized by `size` or `aspectRatio` (long side 1024).
+- `generateSpeech` returns `mp3` by default, or `wav`, `pcm`, `flac`, `opus`, or `aac`. Any other `outputFormat` is reported as a warning.
+- `transcribe` returns timed segments and words.
+- `generateVideo` returns base64 MP4s in one server-sent event. With `poll`, it starts a job that each status read moves through the same state machine as the other video routes. A `video_error` event fails it.
+- `decide` answers `boolean`, `choice`, and `score` questions.
+- Errors use the gateway envelope, `{"error":{"message":"...","type":"rate_limit_exceeded"},"generationId":"..."}`, which the client turns into typed errors such as `GatewayRateLimitError`. Set `error.type` for types like `model_not_found` or `quota_for_entity_exceeded`.
+- Streaming speech, transcription, and realtime use WebSockets and are not served.
 
-Chat Completions requests with `"image"` in `modalities`, as AI Gateway and OpenRouter accept for image models, are image requests answered with `message.images` (`delta.images` when streaming) holding `data:` URL PNGs sized by `image_config.aspect_ratio` and `image_size`. Image rules may add `text` events, which come back as `content`.
+Chat Completions requests with `"image"` in `modalities`, as AI Gateway and OpenRouter accept for image models, are image requests answered with `message.images` (`delta.images` when streaming). These hold `data:` URL PNGs sized by `image_config.aspect_ratio` and `image_size`. Image rules may add `text` events, which come back as `content`.
 
 ### Images
 
-`POST .../images/generations` and `POST .../images/edits` speak the OpenAI Images API, which xAI's image endpoints share. Generations take JSON. Edits take multipart uploads (`image`, repeated `image` or `image[]`, and an optional `mask`), OpenAI's JSON `images` list of `image_url` or `file_id` references, or xAI's JSON `image` and `images` URL objects.
+`POST .../images/generations` and `POST .../images/edits` speak the OpenAI Images API, which xAI's image endpoints share.
 
-Every image is a real, decodable file at the requested size: `png` (the default), `jpeg`, `webp`, `gif`, or `svg` from `output_format`. `size` takes `auto` (1024x1024) or `WIDTHxHEIGHT` with both sides divisible by 16, each at most 3840, and an aspect ratio within 3:1; xAI's `aspect_ratio` sizes the long side at 1024, or 2048 with `resolution: 2k`. With no matching rule each image is a solid color derived from the prompt, the input files, and its position, so the same request returns the same bytes and `n` images differ from one another. `background: transparent` renders a translucent image and is rejected with `jpeg` and `svg`. Replies carry `b64_json`, or a `data:` URL in `url` when `response_format: url`, plus `created`, `background`, `output_format`, `quality`, `size`, and deterministic token `usage`. `stream: true` sends `partial_image_index` events for each of `partial_images` (0 to 3) and then a `completed` event per image, named `image_generation.*` for generations and `image_edit.*` for edits.
+- Generations take JSON. Edits take multipart uploads (`image`, repeated `image` or `image[]`, and an optional `mask`), OpenAI's JSON `images` list of `image_url` or `file_id` references, or xAI's JSON `image` and `images` URL objects.
+- `output_format` sets the file type: `png` (the default), `jpeg`, `webp`, `gif`, or `svg`. Every image is a real, decodable file at the requested size.
+- `size` takes `auto` (1024x1024) or `WIDTHxHEIGHT` with both sides divisible by 16, each at most 3840, and an aspect ratio within 3:1. xAI's `aspect_ratio` sizes the long side at 1024, or 2048 with `resolution: 2k`.
+- With no matching rule, each image is a solid color derived from the prompt, the input files, and its position. The same request returns the same bytes, and `n` images differ from one another.
+- `background: transparent` renders a translucent image and is rejected with `jpeg` and `svg`.
+- Replies carry `b64_json`, or a `data:` URL in `url` when `response_format: url`, plus `created`, `background`, `output_format`, `quality`, `size`, and deterministic token `usage`.
+- `stream: true` sends `partial_image_index` events for each of `partial_images` (0 to 3), then a `completed` event per image. Names are `image_generation.*` for generations and `image_edit.*` for edits.
 
 Image rules set `match.task: image`, so text rules never answer an image request and image rules never answer a chat:
 
@@ -122,17 +201,29 @@ ai:
       error: { status: 429, message: Image quota exceeded. }
 ```
 
-An `image` event without `data` renders the generated image. With `n` above the number of events, the events repeat in order. Errors, `times`, `variants`, `timing`, and `strict` behave as they do for text, and a strict miss suggests an image rule.
+- An `image` event without `data` renders the generated image.
+- With `n` above the number of events, the events repeat in order.
+- `error`, `times`, `variants`, `timing`, and `strict` behave as they do for text. A strict miss suggests an image rule.
 
 ### Audio
 
-`POST .../audio/speech` speaks the OpenAI speech API. It returns a real, decodable clip in `response_format` (`mp3` by default, `opus` in Ogg, `aac` in ADTS, `flac`, `wav`, or raw 24 kHz 16-bit `pcm`) with the matching `Content-Type`. The clip is silent and lasts about one second per fifteen characters of `input`, divided by `speed`, from half a second up to ten minutes. `stream_format: sse` sends `speech.audio.delta` events carrying base64 chunks and a final `speech.audio.done` with usage. `instructions` and `stream_format: sse` are rejected for `tts-1` and `tts-1-hd`, as the real API does.
+Speech and transcription routes return and accept real audio, each in its provider's wire format.
 
-`POST .../audio/transcriptions` and `POST .../audio/translations` take multipart uploads (`file`, `model`, and the optional fields both the `openai` SDK and `@ai-sdk/openai` send). Each `response_format` has its real shape: `json`, `text`, `srt`, `vtt`, `verbose_json` with `segments` and, when `timestamp_granularities` asks for them, `words`, and `diarized_json` with speaker segments. The formats a model accepts follow OpenAI's rules, so `gpt-4o-transcribe` accepts only `json`. The duration comes from a WAV header, or is estimated at 128 kbit/s for other files, and word timings are spread across it in proportion to word length. `stream: true` on a non-Whisper model sends `transcript.text.delta` events and `transcript.text.done`. `include[]=logprobs` adds per-word log probabilities. With no matching rule the transcript is `This is a deterministic transcript of <file name>.`
-
-ElevenLabs is served at `POST /v1/text-to-speech/{voice_id}` (plus `/stream` and `/with-timestamps`) and `POST /v1/speech-to-text`. `output_format` sets the codec and sample rate, as in `mp3_44100_128`, `pcm_24000`, `wav_16000`, `ulaw_8000`, `alaw_8000`, or `opus_48000_64`; rates ElevenLabs does not offer for a codec are rejected with 422. `/with-timestamps` returns `audio_base64` with character alignment. Speech to text returns `text` with timed `words` and `spacing` entries, plus `speaker_id` when `diarize` is set. Invalid bodies return 422 with ElevenLabs' `detail` envelope.
-
-Chat Completions speaks replies when the request sets `modalities: ["text", "audio"]` and `audio: { voice, format }`. The message then carries `audio` with an `id`, base64 `data` in the requested format, `expires_at`, and the reply text as `transcript`, and `content` is `null`. A stream sends the transcript in `delta.audio.transcript` pieces, then the audio in `delta.audio.data` pieces, then `delta.audio.expires_at`. `input_audio` content parts (`wav` or `mp3`) are accepted as attachments, so `match.file: audio/*` selects them.
+- `POST .../audio/speech` speaks the OpenAI speech API. `response_format` picks the codec: `mp3` (default), `opus` in Ogg, `aac` in ADTS, `flac`, `wav`, or raw 24 kHz 16-bit `pcm`. The response carries the matching `Content-Type`.
+- The clip is silent and lasts about one second per fifteen characters of `input`, divided by `speed`, from half a second up to ten minutes.
+- `stream_format: sse` sends `speech.audio.delta` events with base64 chunks and a final `speech.audio.done` with usage.
+- `instructions` and `stream_format: sse` are rejected for `tts-1` and `tts-1-hd`, as the real API does.
+- `POST .../audio/transcriptions` and `POST .../audio/translations` take multipart uploads (`file`, `model`, and the optional fields both the `openai` SDK and `@ai-sdk/openai` send).
+- Each `response_format` has its real shape: `json`, `text`, `srt`, `vtt`, `verbose_json` with `segments` and, when `timestamp_granularities` asks for them, `words`, and `diarized_json` with speaker segments.
+- The formats a model accepts follow OpenAI's rules, so `gpt-4o-transcribe` accepts only `json`.
+- The duration comes from a WAV header, or is estimated at 128 kbit/s for other files. Word timings are spread across it in proportion to word length.
+- `stream: true` on a non-Whisper model sends `transcript.text.delta` events and `transcript.text.done`. `include[]=logprobs` adds per-word log probabilities.
+- With no matching rule, the transcript is `This is a deterministic transcript of <file name>.`
+- ElevenLabs is served at `POST /v1/text-to-speech/{voice_id}` (plus `/stream` and `/with-timestamps`) and `POST /v1/speech-to-text`. `output_format` sets the codec and sample rate, as in `mp3_44100_128`, `pcm_24000`, `wav_16000`, `ulaw_8000`, `alaw_8000`, or `opus_48000_64`. Rates ElevenLabs does not offer for a codec are rejected with 422.
+- `/with-timestamps` returns `audio_base64` with character alignment. Speech to text returns `text` with timed `words` and `spacing` entries, plus `speaker_id` when `diarize` is set. Invalid bodies return 422 with ElevenLabs' `detail` envelope.
+- Chat Completions speaks replies when the request sets `modalities: ["text", "audio"]` and `audio: { voice, format }`. The message then carries `audio` with an `id`, base64 `data` in the requested format, `expires_at`, and the reply text as `transcript`, and `content` is `null`.
+- A stream sends the transcript in `delta.audio.transcript` pieces, then the audio in `delta.audio.data` pieces, then `delta.audio.expires_at`.
+- `input_audio` content parts (`wav` or `mp3`) are accepted as attachments, so `match.file: audio/*` selects them.
 
 Speech rules set `match.task: speech` and reply with `{ type: audio, data }` to return exact bytes. Transcription rules set `match.task: transcription` and reply with `text` events, which become the transcript:
 
@@ -153,7 +244,11 @@ ai:
 
 ### Video
 
-Video generation is asynchronous, so each request creates a job that moves through an explicit state machine: `queued`, then `in_progress`, then `completed` or `failed`. A job advances only when a client reads its status, which keeps polling deterministic: each of the first `polls` reads (one by default) reports `in_progress` with rising `progress`, and the next read settles the job. Completed and failed jobs never change again. A completed job's video is a real H.264 MP4 at the job's size and duration, a uniform gray frame at 24 fps.
+Video generation is asynchronous, so each request creates a job that moves through an explicit state machine: `queued`, then `in_progress`, then `completed` or `failed`.
+
+- A job advances only when a client reads its status, which keeps polling deterministic. Each of the first `polls` reads (one by default) reports `in_progress` with rising `progress`, and the next read settles the job.
+- Completed and failed jobs never change again.
+- A completed job's video is a real H.264 MP4 at the job's size and duration: a uniform gray frame at 24 fps.
 
 | Provider   | Start                                                                                                                                            | Poll                                                         | Result                                                                                           |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------ |
@@ -162,7 +257,9 @@ Video generation is asynchronous, so each request creates a job that moves throu
 | Gemini API | `POST /v1beta/models/:model:predictLongRunning`, returning `models/:model/operations/:id`                                                        | `GET /v1beta/models/:model/operations/:id`                   | `generatedSamples[].video.uri`, downloaded from `GET /v1beta/files/:id:download`                 |
 | Vertex AI  | `POST .../publishers/google/models/:model:predictLongRunning`                                                                                    | `POST .../models/:model:fetchPredictOperation`               | `videos[].bytesBase64Encoded`, or `gcsUri` under `parameters.storageUri`                         |
 
-OpenAI lists jobs at `GET .../videos` with `after`, `limit`, and `order`, and deletes completed or failed jobs with `DELETE .../videos/:id`. Content, remixes, edits, and extensions need a completed job, and deleting a running job is refused. xAI requests take `duration` from 1 to 15 seconds, `aspect_ratio` (`16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `3:2`, or `2:3`), and `resolution` (`480p` or `720p`). Veo requests take `sampleCount` (or `numberOfVideos`) from 1 to 4, `durationSeconds`, `aspectRatio` (`16:9` or `9:16`), and `resolution` (`720p`, `1080p`, or `4k`). A pending Veo operation omits `done`, as Google's does.
+- OpenAI lists jobs at `GET .../videos` with `after`, `limit`, and `order`. It deletes completed or failed jobs with `DELETE .../videos/:id`. Content, remixes, edits, and extensions need a completed job, and deleting a running job is refused.
+- xAI requests take `duration` from 1 to 15 seconds, `aspect_ratio` (`16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `3:2`, or `2:3`), and `resolution` (`480p` or `720p`).
+- Veo requests take `sampleCount` (or `numberOfVideos`) from 1 to 4, `durationSeconds`, `aspectRatio` (`16:9` or `9:16`), and `resolution` (`720p`, `1080p`, or `4k`). A pending Veo operation omits `done`, as Google's does.
 
 Video rules set `match.task: video`. A `video` event can supply exact MP4 bytes as base64 `data` and a `polls` count. A `video_error` event fails the job with its `code` and `message` after its `polls`. An `error` rule rejects the start request itself:
 
@@ -197,9 +294,13 @@ Decision models answer typed questions about an input with probabilities instead
 | OpenRouter         | `POST /api/alpha/decisions`                   | The TypeSafe shape, plus an `id`, `provider`, `usage.cost`, and `refusal` answers                                                    |
 | Perplexity         | `POST .../decisions` with `state` and a map   | The TypeSafe shape with `locate` questions; unknown top-level fields are rejected                                                    |
 
-`/decisions` is shared, so the body picks the format: a `questions` array is OpenAI, `state` is Perplexity, and `input` with a question map is Gemini. Each provider's limits apply, such as 1 to 400 OpenAI questions with 2 to 255 choices and 2 to 10 levels, and errors use each provider's envelope: OpenAI's, Google's, TypeSafe's 422 `detail` list, and OpenRouter's `error.code`.
+- `/decisions` is shared, so the body picks the format: a `questions` array is OpenAI, `state` is Perplexity, and `input` with a question map is Gemini.
+- Each provider's limits apply, such as 1 to 400 OpenAI questions with 2 to 255 choices and 2 to 10 levels.
+- Errors use each provider's envelope: OpenAI's, Google's, TypeSafe's 422 `detail` list, and OpenRouter's `error.code`.
+- With no matching rule, answers are deterministic per question and input. Probabilities have two decimals and sum to one. The choice is the most likely option, and a score is the probability-weighted level. A legend echoes the levels. Confidence follows each provider's formula.
+- Questions a rule does not answer get the deterministic default.
 
-With no matching rule, answers are deterministic per question and input. Probabilities have two decimals and sum to one, the choice is the most likely option, a score is the probability-weighted level, and a legend echoes the levels. Confidence follows each provider's formula. Decision rules set `match.task: decision` and reply with a `decision` event whose `answers` are keyed by question id (an OpenAI question's `name`, or its position when unnamed):
+Decision rules set `match.task: decision` and reply with a `decision` event whose `answers` are keyed by question id (an OpenAI question's `name`, or its position when unnamed):
 
 ```yaml
 ai:
@@ -216,13 +317,20 @@ ai:
             policy: null # a refusal, on OpenAI and OpenRouter
 ```
 
-Questions a rule does not answer get the deterministic default.
-
 ### OpenRouter API keys
 
-OpenRouter's key management API is served so provisioning flows run offline. `POST .../keys` creates a key and returns `{ "data": KeyRecord, "key": "sk-or-v1-..." }`; the secret is returned only in that response, and later reads address the record by `data.hash`. `GET .../keys` lists keys with `include_disabled`, `include_expired`, `offset`, `workspace_id`, and `creator_user_id`, `GET`, `PATCH`, and `DELETE .../keys/:hash` read, update, and remove one, and `GET .../key` reports the key that authenticated the request. Errors use `{ "error": { "code": 400, "message": "..." } }`, an unknown hash returns 404 `Resource not found`, and usage starts at zero so `limit_remaining` equals `limit`.
+OpenRouter's key management API is served so provisioning flows run offline.
 
-By default the key routes are as permissive as inference: any token, or none, may manage keys. Seed `ai.managementKey` to require that management key on `.../keys` routes; a provisioned key then gets 403 and a missing header gets 401. `GET .../key` marks the management key with `is_management_key: true` and requires a Bearer token, returning any unknown key as a default record. Seeded keys give tests a stable secret to send:
+- `POST .../keys` creates a key and returns `{ "data": KeyRecord, "key": "sk-or-v1-..." }`. The secret is returned only in that response. Later reads address the record by `data.hash`.
+- `GET .../keys` lists keys with `include_disabled`, `include_expired`, `offset`, `workspace_id`, and `creator_user_id`.
+- `GET`, `PATCH`, and `DELETE .../keys/:hash` read, update, and remove one key. `GET .../key` reports the key that authenticated the request.
+- Errors use `{ "error": { "code": 400, "message": "..." } }`. An unknown hash returns 404 `Resource not found`.
+- Usage starts at zero, so `limit_remaining` equals `limit`.
+- By default the key routes are as permissive as inference: any token, or none, may manage keys.
+- Seed `ai.managementKey` to require that management key on `.../keys` routes. A provisioned key then gets 403, and a missing header gets 401.
+- `GET .../key` marks the management key with `is_management_key: true` and requires a Bearer token. Any unknown key is returned as a default record.
+- Set `key` to the token the test sends. When it is omitted, the emulator derives a deterministic `sk-or-v1-...` secret that is never returned.
+- Keys created at runtime are stored by hash and cleared by `POST /_ai/reset`; seeded keys are restored. The plaintext secret is never recorded in the call record.
 
 ```yaml
 ai:
@@ -237,11 +345,9 @@ ai:
       disabled: true
 ```
 
-Set `key` to the token the test sends; when it is omitted the emulator derives a deterministic `sk-or-v1-...` secret that is never returned. Keys created at runtime are stored by hash and cleared by `POST /_ai/reset`; seeded keys are restored. The plaintext secret is never recorded in the call record.
-
 ## Rules
 
-Rules come from the `ai` seed block or `PUT /_ai/rules`. They are checked in order and the first match answers. This pair drives a two-step tool loop:
+Save rules under `ai` in `emulate.config.yaml` (or pass `--seed <file>`), or replace them at runtime with `PUT /_ai/rules`. Rules are checked in order and the first match answers. This pair drives a two-step tool loop:
 
 ```yaml
 ai:
@@ -263,35 +369,38 @@ ai:
         hasToolResult: true
       reply:
         - type: text
-          text: The temperature is 20 C.
+          text: The temperature in Paris is 20 C.
 ```
 
-In a project config with a `services:` map, the seed goes under `services.<name>.seed`, not a top-level `ai:` block, which would start a second service named `ai`:
+In a project config with a `services:` map, put the seed under `services.<name>.seed`. A top-level `ai:` block starts a second service named `ai`.
 
 ```yaml
 services:
   llm:
     emulator: ai
-    seed: { rules: [{ id: weather, match: { textContains: weather }, reply: [{ type: text, text: Sunny }] }] }
+    seed:
+      rules:
+        - id: weather
+          match: { textContains: weather }
+          reply: [{ type: text, text: Sunny }]
 ```
 
 ### Rule fields
 
-| Field      | What it does                                                                                                                                             |
-| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`       | Names the rule in the call record, the inspector, and `/_ai/rules`                                                                                       |
-| `match`    | Conditions the request must meet; omit it to match everything                                                                                            |
-| `times`    | How many times the rule can answer; omit it for unlimited                                                                                                |
-| `reply`    | The events to send back                                                                                                                                  |
-| `variants` | Bodies the seed picks from, one per matching call; each may override `finish`, `timing`, and `fault`                                                     |
-| `finish`   | Overrides the finish reason; the rule-level value is the default for its variants                                                                        |
-| `error`    | Returns an HTTP error instead of a reply                                                                                                                 |
-| `fault`    | Stalls or cuts a streamed reply partway through; the rule-level value is the default for its variants                                                    |
-| `timing`   | Per-rule `ttftMs` and `chunkDelayMs`, over the global timing; `chunkDelayMs` also takes a list, and the rule-level value is the default for its variants |
+| Field      | Purpose                                                                                                                                  |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`       | Names the rule in the call record, inspector, and `/_ai/rules`                                                                           |
+| `match`    | Request conditions; omit to match every request                                                                                          |
+| `times`    | Maximum matches before skipping; omit for unlimited                                                                                      |
+| `reply`    | Ordered list of reply events                                                                                                             |
+| `variants` | Multiple reply or error bodies cycled per call; each may override `finish`, `timing`, and `fault`                                        |
+| `finish`   | Overrides the finish reason (default for variants)                                                                                       |
+| `error`    | Returns an HTTP error instead of a reply                                                                                                 |
+| `fault`    | Stalls or disconnects a stream (default for variants)                                                                                    |
+| `timing`   | Per-rule `ttftMs` and `chunkDelayMs` (default for variants)                                                                              |
 
-A rule has one of `reply`, `variants`, or `error`. `finish`, `timing`, and `fault` apply only to `reply` and `variants`, and `fault` needs `match.stream: true`. Inside `variants`, each variant overrides the rule-level `finish`, `timing`, and `fault`. SDK retries spend the next variant.
-
-`times` is spent on every outcome, including errors, faults, and SDK retries. An exhausted rule is skipped until `POST /_ai/reset` or a `PUT /_ai/rules` replaces the rules; both restore every rule's full budget.
+- Every rule sets exactly one of `reply`, `variants`, or `error`. `finish`, `timing`, and `fault` apply only to `reply` and `variants`.
+- `times` is spent on every match, including errors, faults, and SDK retries. `POST /_ai/reset` and `PUT /_ai/rules` restore full budgets.
 
 ### Matching
 
@@ -300,17 +409,17 @@ Every condition in `match` must hold.
 | Matcher         | Matches when                                                                                                                                                                                                                                                                                            |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `task`          | The request asks for `text` (the default when omitted), `image`, `speech`, `transcription`, `video`, or `decision`                                                                                                                                                                                      |
-| `model`         | The model id matches; `*` wildcards allowed                                                                                                                                                                                                                                                             |
+| `model`         | Model id matches (`*` wildcards allowed)                                                                                                                                                                                                                                                                |
 | `format`        | `openai-chat`, `openai-responses`, `anthropic-messages`, `gemini`, `openai-images`, `openai-audio`, `elevenlabs`, `openai-videos`, `xai-videos`, `gemini-veo`, `vertex-veo`, `openai-decisions`, `gemini-decisions`, `typesafe-systemone`, `openrouter-decisions`, `perplexity-decisions`, or `gateway` |
-| `stream`        | The request does or does not stream                                                                                                                                                                                                                                                                     |
-| `textContains`  | The latest user text contains the string; tool results are ignored                                                                                                                                                                                                                                      |
-| `tool`          | The request declares a matching tool; `*` wildcards allowed                                                                                                                                                                                                                                             |
-| `hasToolResult` | The current turn does or does not carry a tool result                                                                                                                                                                                                                                                   |
-| `file`          | `true` matches any attachment, including one returned inside a tool result; a media type or glob such as `image/*` matches that type                                                                                                                                                                    |
+| `stream`        | Request is or is not streaming                                                                                                                                                                                                                                                                          |
+| `textContains`  | Latest user text contains the string (case-sensitive, ignores tool results)                                                                                                                                                                                                                             |
+| `tool`          | Request declares a matching tool (`*` wildcards allowed)                                                                                                                                                                                                                                                |
+| `hasToolResult` | Current turn does or does not carry a tool result                                                                                                                                                                                                                                                       |
+| `file`          | `true` for any attachment (including inside tool results), or a media-type glob such as `image/*`                                                                                                                                                                                                       |
 
 ### Replies
 
-`reply` is a list of events. The service adds ids, usage, and the format's terminal events.
+`reply` is an ordered list of events. The emulator adds ids, usage estimates, and format-specific terminal events.
 
 | Event         | Fields                              | Sends                                                                                                                                         |
 | ------------- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -325,13 +434,33 @@ Every condition in `match` must hold.
 | `video_error` | `code`, `message`, optional `polls` | Fails a `task: video` job with that error after `polls` status reads                                                                          |
 | `decision`    | `answers`                           | Answers for a `task: decision` rule, keyed by question id: a probability, an option, a score, explicit probabilities, or `null` for a refusal |
 
-Without `finish`, a reply with a tool call ends with `tool_calls`, and anything else ends with `stop`. A refusal with no tool call is recorded as `refusal` in the call record, but the client still sees `stop` on Chat Completions and `completed` on Responses. A `finish: refusal` override is recorded the same way. Set `finish` to `length` or `content_filter` to test those outcomes; Chat Completions returns them as `finish_reason`, and Responses returns `status: "incomplete"`. The override is used as given, so it can describe an outcome your events would not produce, such as `length` on plain text.
+Passing a JSON string for `tool_call.arguments` fails validation at startup and on `PUT /_ai/rules`.
 
-Request limits apply to every reply, scripted or default:
+#### Finish reasons
 
-- Stop sequences (`stop` on Chat Completions) cut the reply text at the first match. The sequence itself is not returned, nothing after it is sent, and the reply ends with `stop`. On Messages, `stop_sequences` works the same way, and the reply reports `stop_reason: "stop_sequence"` with the match in `stop_sequence`.
-- Token caps (`max_completion_tokens` or `max_tokens` on Chat Completions, `max_output_tokens` on Responses) count output at one token per four characters, the same estimate the usage numbers use. A reply over the cap is cut there and ends with `length`. On Responses that is `status: "incomplete"` with `incomplete_details.reason: "max_output_tokens"`. A tool call that does not fit is dropped whole rather than sent partially. On Messages, `max_tokens` is the cap, and a reply over it ends with `stop_reason: "max_tokens"`.
-- A rule's own `finish` still wins when it is set.
+Without `finish`, a reply containing a tool call ends with `tool_calls`, a refusal with no tool call is recorded as `refusal`, and anything else ends with `stop`.
+
+| `finish` value   | Chat Completions                                | Responses                                     | Messages                    |
+| ---------------- | ----------------------------------------------- | --------------------------------------------- | --------------------------- |
+| `stop`           | `finish_reason: "stop"`                         | `status: "completed"`                         | `stop_reason: "end_turn"`   |
+| `tool_calls`     | `finish_reason: "tool_calls"`                   | `status: "completed"`                         | `stop_reason: "tool_use"`   |
+| `length`         | `finish_reason: "length"`                       | `status: "incomplete"`                        | `stop_reason: "max_tokens"` |
+| `content_filter` | `finish_reason: "content_filter"`               | `status: "incomplete"`                        | `stop_reason: "refusal"`    |
+| `refusal`        | `finish_reason: "stop"` (recorded as `refusal`) | `status: "completed"` (recorded as `refusal`) | `stop_reason: "refusal"`    |
+
+A rule's `finish` value overrides inferred and limit-triggered finish reasons, even when the events themselves would produce a different outcome. The override is used as given, so it can describe an outcome your events would not produce, such as `length` on plain text.
+
+#### Request limits
+
+Request limits apply to both scripted and default replies.
+
+| Limit          | Chat Completions                                   | Responses                                                                                      | Messages                                                                |
+| -------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Stop sequences | `stop` (ends with `stop`)                          | Not supported                                                                                  | `stop_sequences` (`stop_reason: "stop_sequence"`, sets `stop_sequence`) |
+| Token cap      | `max_completion_tokens` or `max_tokens` (`length`) | `max_output_tokens` (`status: "incomplete"`, `incomplete_details.reason: "max_output_tokens"`) | `max_tokens` (`stop_reason: "max_tokens"`)                              |
+
+- Stop sequences cut reply text at the first match and omit the matched sequence. Nothing after it is sent.
+- Token caps estimate 1 token per 4 characters. Text past the cap is truncated, and a tool call that does not fit is dropped whole.
 
 ### Errors and faults
 
@@ -361,32 +490,76 @@ ai:
         stallMs: 30000
 ```
 
-| Field                                     | What it does                                                |
-| ----------------------------------------- | ----------------------------------------------------------- |
-| `error.status`                            | HTTP status from 400 to 599                                 |
-| `error.message`                           | Error message in the native error body                      |
-| `error.type`, `error.code`, `error.param` | Optional native error fields                                |
-| `error.headers`                           | Response headers, such as `retry-after`                     |
-| `fault.kind`                              | `stall` pauses the stream; `disconnect` cuts the connection |
-| `fault.afterChunks`                       | Text or tool-argument deltas to send first                  |
-| `fault.stallMs`                           | How long a stall lasts                                      |
+| Field                                     | Behavior                                                            |
+| ----------------------------------------- | ------------------------------------------------------------------- |
+| `error.status`                            | HTTP status from `400` to `599`                                     |
+| `error.message`                           | Error message in the native error body                              |
+| `error.type`, `error.code`, `error.param` | Optional native error fields                                        |
+| `error.headers`                           | Response headers, such as `retry-after`                             |
+| `fault.kind`                              | `stall` pauses the stream; `disconnect` cuts the connection         |
+| `fault.afterChunks`                       | Content chunks (text or tool-argument deltas) sent before the fault |
+| `fault.stallMs`                           | Stall duration in milliseconds                                      |
 
-A fault needs `match.stream: true`. The call record shows the fault and whether delivery completed, failed, or the client aborted.
+Fault rules require `match.stream: true`. The call record separates `fault` (`none`, `disconnect`, `stall`) from `delivery` (`pending`, `completed`, `client_aborted`, `error`).
+
+### Variants
+
+Use `variants` instead of `reply` to cycle through different responses across matching calls.
+
+```yaml
+ai:
+  random:
+    seed: 7
+  rules:
+    - id: flaky-answer
+      match:
+        textContains: flaky
+      variants:
+        - reply: [{ type: text, text: Complete answer. }]
+        - reply: [{ type: text, text: Cut short. }]
+          finish: length
+        - reply: [{ type: text, text: Slow stream. }]
+          timing: { ttftMs: 400, chunkDelayMs: 120 }
+        - error: { status: 429, message: Slow down. }
+```
+
+- `ai.random.seed` shuffles each rule's variants into a cycle so every variant runs once before repeating. The same seed and match order always produce the same sequence, and a different seed changes the order.
+- Each rule tracks its own match count since startup, reset, or `PUT /_ai/rules`, so other rules do not shift its sequence.
+- Variants can hold `error` instead of `reply` and override rule-level `finish`, `timing`, and `fault`. SDK retries consume the next variant.
+
+### Timing
+
+- Replies are instant by default (`ttftMs: 0`, `chunkDelayMs: 0`).
+- `ai.timing.ttftMs` delays the first byte of both unary and streamed replies. `ai.timing.chunkDelayMs` sets the delay between streamed frames and accepts either a number or a list applied in frame order, with the last value repeating.
+- Pending timers cancel on client disconnect or reset. Streamed structured output splits only at JSON structural characters so a partial JSON parser can read values as they arrive.
 
 ## Defaults and strict mode
 
-With no matching rule:
+When no rule matches, the emulator returns a deterministic default:
 
-| Request                    | Reply                                            |
-| -------------------------- | ------------------------------------------------ |
-| Plain text                 | The latest user text, echoed                     |
-| Attachments only           | `Received N files (...)`                         |
-| JSON mode without a schema | `{}`                                             |
-| A JSON schema              | A schema-valid object, identical every run       |
-| A forced tool choice       | A call with arguments built from the tool schema |
-| A tool result              | `Received the result of <tool>.`                 |
+| Request                  | Default reply                                       |
+| ------------------------ | --------------------------------------------------- |
+| Plain text               | Echoes the latest user text                         |
+| Attachments only         | `Received N files (...)`                            |
+| JSON mode without schema | `{}`                                                |
+| JSON schema              | Deterministic, schema-valid object                  |
+| Forced tool choice       | Tool call with arguments generated from tool schema |
+| Tool result              | `Received the result of <tool or call id>.`         |
 
-A strict JSON Schema is checked against OpenAI's documented subset before anything is generated, and a rejected keyword returns OpenAI's own error:
+### Strict mode
+
+Set `ai.strict: true` to fail every unmatched request with a 400 instead of returning a default. The error names the model and declared tools, and prints the missing rule as YAML and as a JSON body for `PUT /_ai/rules`.
+
+### Schema validation and generation
+
+On Chat Completions (`response_format`) and Responses (`text.format`), models starting with `claude` (with or without a prefix such as `anthropic/`) use Anthropic schema rules, and all other models use OpenAI rules; errors keep the route's error envelope. On Messages, `output_config.format` and strict tools always use Anthropic schema rules regardless of model.
+
+| Dialect                 | Required shape                                                                                                                                                     | Rejected keywords                                                                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| OpenAI (`strict: true`) | Objects require `additionalProperties: false` and every property in `required`                                                                                     | `allOf`, `not`, `dependentRequired`, `dependentSchemas`, `if`, `then`, `else`                        |
+| Anthropic               | On OpenAI routes, `response_format` requires `json_schema` with `strict: true` (`json_object` returns 400); on Messages, `output_config.format` uses `json_schema` | `oneOf`, numeric and string constraints, array constraints beyond `minItems` 0 or 1, external `$ref` |
+
+Non-strict OpenAI schemas skip validation. Strict response schemas return `param: "response_format"` on Chat Completions or `param: "text.format"` on Responses, while strict function tools return `Invalid schema for function '<name>'` with `code: "invalid_function_parameters"`:
 
 ```json
 {
@@ -399,89 +572,32 @@ A strict JSON Schema is checked against OpenAI's documented subset before anythi
 }
 ```
 
-Composition keywords `allOf`, `not`, `dependentRequired`, `dependentSchemas`, `if`, `then`, and `else` are rejected, on the Responses endpoint with `param: "text.format"`. An object that does not set `additionalProperties: false`, or leaves a property out of `required`, is rejected the same way. A function tool marked `strict` gets the same checks on its parameters, worded `Invalid schema for function '<name>'` with code `invalid_function_parameters`. Non-strict schemas are not checked, matching the API.
+Default schema generation supports a bounded subset:
 
-The emulator can generate `type`, `properties`, `required`, `enum`, `const`, `items`, numeric and length bounds, `nullable`, the first `anyOf` branch that yields a valid sample, the first `oneOf` branch whose sample matches exactly one branch (the native 400 when none does), string `format` values for the common formats, and local `$ref`. Keywords written next to `$ref`, `anyOf`, or `oneOf` shape the sample as well. A schema outside that set returns a 400 naming the schema path. A string with `pattern` is generated only when it also has a common `format` the generator knows; otherwise the request returns the native 400 asking for an explicit reply rule. A format sample, `enum` value, or `const` that fails the pattern returns the same 400, and pattern checks run under a time limit.
-
-Provider rules differ, so the dialect is chosen per request: a model name starting with `claude`, with or without a provider prefix such as `anthropic/`, is checked with Anthropic's rules, anything else with OpenAI's, on Chat Completions and Responses alike. The error envelope stays the one the endpoint speaks, which is what Anthropic's OpenAI compatibility layer does: same shape, different message.
-
-Anthropic is stricter about the request shape: `response_format` must be `json_schema` with `strict: true`, and `json_object` returns a 400. Its schema rules also reject `oneOf`, numeric and string constraints, array constraints beyond `minItems` 0 or 1, and external references.
-
-Set `ai.strict: true` to turn every default into a 400. The message names the model and tools and includes the missing rule as YAML and as a JSON body for `PUT /_ai/rules`.
-
-Replies are instant by default. Set `ai.timing.ttftMs` for the delay before the first byte of any reply, streamed or not, and `ai.timing.chunkDelayMs` for the gap between the frames of a stream. `chunkDelayMs` also takes a list, used in frame order with the last entry repeating, so a reply can start fast, slow down, and speed up again.
-
-Streamed structured output is split between JSON structural characters, never inside a string, so a client can parse partial values as they arrive.
-
-### Variants
-
-Give a rule `variants` instead of `reply` to vary the answer per call:
-
-```yaml
-ai:
-  random:
-    seed: 7
-  rules:
-    - id: tone
-      match:
-        textContains: hello
-      variants:
-        - reply:
-            - type: text
-              text: Morning.
-        - reply:
-            - type: text
-              text: Hey there.
-        - reply:
-            - type: text
-              text: Hello.
-```
-
-A variant can carry `error` instead of `reply`, so a test meets a 429 on some calls and a normal reply on others.
-
-Each variant may also override `finish`, `timing`, and `fault`, so one rule covers the same content delivered different ways:
-
-```yaml
-- id: flaky-answer
-  match:
-    textContains: flaky
-  variants:
-    - reply:
-        - type: text
-          text: A complete answer.
-    - reply:
-        - type: text
-          text: An answer that stops early.
-      finish: length
-    - reply:
-        - type: text
-          text: An answer that streams slowly.
-      timing:
-        ttftMs: 400
-        chunkDelayMs: 120
-```
-
-The seed shuffles the variants per rule and calls walk that order in a cycle, so every variant appears once before any repeat. The same seed and call order always produce the same sequence, and a different seed changes the order. Each rule counts its own matches since startup, reset, or a rules update, so requests answered by other rules do not shift its order.
+- Supported keywords: `type`, `properties`, `required`, `enum`, `const`, `items`, numeric and length bounds, `nullable`, `anyOf` (first valid branch), `oneOf` (first branch whose sample matches only one branch; returns a native 400 if none does), common string `format` values, and local `$ref`. Sibling keywords alongside `$ref`, `anyOf`, or `oneOf` apply too.
+- `pattern` generates only when paired with a known `format`; otherwise the request returns 400 asking for an explicit rule. Format samples, `enum`, or `const` values that fail `pattern` also return 400, and regex checks run under a time limit.
+- Unsupported keywords return a 400 naming the schema path.
 
 ## State
 
 ### Stored responses
 
-Responses are stored by default so multi-turn AI SDK sessions work. `previous_response_id` and `item_reference` inputs resolve before rules run. `@ai-sdk/openai` 3.x resends earlier turns as item references; 4.x sends tool-call history inline. Both work.
+Responses are stored by default (up to the 1000 most recent; older ones are evicted) so multi-turn sessions resolve `previous_response_id` and `item_reference` inputs before rules run. Both `@ai-sdk/openai` 3.x (item references) and 4.x (inline tool history) work.
 
-- An unknown id continues with empty context and is recorded as unresolved.
-- A function call with no matching `function_call_output` returns OpenAI's 400, `No tool output found for function call <id>.`, unless the history it refers to is missing.
-- `store: false` keeps nothing; the id later returns 404. The call is still recorded.
-- Deleting returns the native deleted object; a second delete returns 404.
-- Reset clears stored responses.
+- An unknown id continues with empty context and records an unresolved reference.
+- A function call with no matching `function_call_output` returns OpenAI's 400 (`No tool output found for function call <id>.`) unless its referenced history is missing.
+- `store: false` skips storage, so later lookups return 404 while the call is still recorded.
+- `DELETE` returns the native deleted object; a second delete returns 404. Reset clears stored responses.
 
 ### Control routes
 
-- `GET /_ai/calls` — call records as a bare array, oldest first
-- `DELETE /_ai/calls` — clear calls; returns `{ "deleted": n }`
-- `GET /_ai/rules` — active rules, each with `remaining` (`null` is unlimited), plus `strict`, `timing`, and `models`
-- `PUT /_ai/rules` — replace the runtime config
-- `POST /_ai/reset` — restore seeded rules, budgets, and keys, clear calls and stored responses; returns `{ "reset": true }`
+| Method   | Path         | Behavior                                                                                                                       |
+| -------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `GET`    | `/_ai/calls` | Recorded calls as a JSON array, oldest first                                                                                   |
+| `DELETE` | `/_ai/calls` | Clear calls; returns `{ "deleted": n }`                                                                                        |
+| `GET`    | `/_ai/rules` | Active config (`rules` with `remaining`, `strict`, `timing`, `random`, `models`)                                               |
+| `PUT`    | `/_ai/rules` | Replace runtime config; returns the same shape as `GET`                                                                        |
+| `POST`   | `/_ai/reset` | Restore seeded rules, budgets, and keys, clear calls and stored responses; returns `{ "reset": true }`                         |
 
 ```bash
 curl http://localhost:4014/_ai/rules > rules.json
@@ -489,26 +605,34 @@ curl -X PUT http://localhost:4014/_ai/rules \
   -H 'content-type: application/json' --data @rules.json
 ```
 
-`PUT` takes the same fields as the seed block (`rules`, `strict`, `timing`, `random`, `models`) and replaces all of them, so omitted fields reset to defaults. `keys` and `managementKey` are not part of that set: they are ignored in the body and stay as seeded, so writing back a `GET /_ai/rules` body cannot drop the management key. It ignores `remaining`, `port`, and `baseUrl`. Every replacement restores each rule's full `times` budget. `GET /_ai/rules` returns `rules`, `strict`, `timing`, `models`, and `random`, in the shape `PUT` accepts. An invalid body returns 400 with the failing path and keeps the old rules. Runtime changes never touch the seed file.
+- `PUT /_ai/rules` replaces the full config (`rules`, `strict`, `timing`, `random`, `models`), resetting omitted fields to defaults and restoring every rule's full `times` budget.
+- `keys` and `managementKey` are not part of that set. They are ignored in the body and stay as seeded, so writing back a `GET /_ai/rules` body cannot drop the management key.
+- `remaining` (`null` for unlimited), `port`, and `baseUrl` are ignored on `PUT`.
+- Invalid bodies return 400 with the failing path and leave previous rules active. Runtime changes never touch the seed file.
 
-Control routes and the inspector refuse cross-origin browser requests. curl and tests, which send no `Origin`, work. Data routes accept SDK and server calls, which send no `Origin`, and browser pages served on this machine (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`); a page on any other website gets 403. Startup warns when the service listens beyond loopback. The AI service also checks the request's own host, so a website whose name is rebound to this machine cannot read it: it answers only on loopback names, IP addresses, and the host of its base URL, and any other name gets 403. To allow another name, such as a Docker service name, start with `--base-url http://<host>:<port>`. When embedded through `createEmulateHandler`, set `publicUrl` to the public origin.
+### Access
+
+- Control routes and the inspector allow requests with no `Origin` (curl, tests) and same-origin requests; other origins get 403.
+- Data routes allow requests with no `Origin`, same-origin requests, and loopback browser origins (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`); foreign browser origins get 403.
+- Host-header validation allows only loopback names, IP addresses, and the configured base URL host to block DNS rebinding. Pass `--base-url http://<host>:<port>` for other hosts (such as Docker service names), or set `publicUrl` in `createEmulateHandler`.
+- Startup warns when listening beyond loopback.
 
 ### Inspector and call record
 
-Open `http://localhost:4014/` to browse calls and rules with their remaining budgets.
+Open `http://localhost:4014/` for read-only Calls and Rules tabs.
 
-Each call record keeps the format, path, model, normalized messages, tools, references, `matched`, a reply summary, status, fault, and delivery, for the last 500 generation requests. Stored responses are capped at the most recent 1000; older ones are evicted. `matched` is `{ id, remaining, rule }` for a rule, `{ default }` for a default, and `null` for a strict-mode miss.
-
-Prompts and tool arguments are recorded. API keys, auth headers, URL credentials, and file bytes are not; attachments keep only name, media type, size, and SHA-256.
+- The call record retains the last 500 generation requests with format, path, model, normalized messages, tools, references, `matched`, reply summary, status, fault, and delivery.
+- `matched` is `{ id, remaining, rule }` for a rule, `{ default }` for a default, or `null` for a strict-mode miss.
+- Prompts and tool arguments are recorded. API keys, auth headers, URL credentials, and file bytes are stripped; attachments keep only name, media type, size, and SHA-256.
 
 ## Limits
 
-- The Vercel AI SDK cannot parse native refusals. Script refusal-like content as `text`, or use the `openai` SDK.
+- `@ai-sdk/openai` 3.x and 4.x cannot parse native refusal parts, in non-streaming calls and in streams. Script refusal-like content as `text`, or use the `openai` SDK.
 - Chat Completions carries no reasoning text, only reasoning tokens in usage, and omits OpenRouter's `reasoning` extensions.
 - The AI SDK sends only PDFs and images unless `passThroughUnsupportedFiles` is set. Chat Completions accepts only PDF files and no file URLs.
 - On the OpenAI routes, result-changing features outside this version return a native 400 naming the feature: hosted tools, custom tools, allowed tool choice, background mode, the Conversations API, multiple candidates, audio input and output on Responses, and legacy functions.
-- Paths with no route return the native 404 naming the supported paths: the Gemini Interactions API, embeddings, image variations, file uploads, input item listing, token counting, and response cancellation.
+- Paths with no route return the native 404 naming the supported paths: the Gemini Interactions API, embeddings, image variations, file uploads, input item listing, OpenAI token counting, and response cancellation.
 - Accepted and ignored, with no effect on replies: OpenRouter `reasoning` fields and unknown optional fields. Reply text is sent as written with no templating.
 - Usage numbers are deterministic estimates.
 
-An unknown key in the `ai` seed block fails startup with its path. See [Configuration](/docs/configuration) for the file format.
+An unknown key in the `ai` seed block fails startup with its path. See [Configuration](/docs/configuration).

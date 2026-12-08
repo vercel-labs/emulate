@@ -82,8 +82,12 @@ function sortedByDate<T>(items: T[], getDate: (item: T) => string | null, direct
   return [...items].sort((left, right) => {
     const a = getDate(left) ?? "";
     const b = getDate(right) ?? "";
-    if (a === b) return 0;
-    return a < b ? -factor : factor;
+    if (a !== b) return a < b ? -factor : factor;
+    // GitHub timestamps are second-granular, so equal dates are common and break by id.
+    const idA = (left as { id?: number }).id ?? 0;
+    const idB = (right as { id?: number }).id ?? 0;
+    if (idA === idB) return 0;
+    return idA < idB ? -factor : factor;
   });
 }
 

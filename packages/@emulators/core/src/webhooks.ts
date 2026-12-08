@@ -8,6 +8,8 @@ export interface WebhookSubscription {
   secret?: string;
   owner: string;
   repo?: string;
+  /** The redirect policy this subscription uses, kept so a redelivery treats redirects the same way. */
+  redirect?: WebhookRedirectPolicy;
 }
 
 export interface WebhookDelivery {
@@ -22,6 +24,8 @@ export interface WebhookDelivery {
   success: boolean;
   redelivery_of?: number;
   redelivery_count?: number;
+  /** The policy the attempt used, recorded when redirects were not followed, so a redelivery keeps refusing them. */
+  redirect?: WebhookRedirectPolicy;
 }
 
 export interface WebhookHeaderContext {
@@ -33,6 +37,19 @@ export interface WebhookHeaderContext {
 }
 
 export type WebhookHeaderFactory = (context: WebhookHeaderContext) => Record<string, string>;
+
+/**
+ * `redirect` decides how the delivery request treats a redirect. The default follows it, which suits receivers
+ * that move their own endpoint. A receiver that must never be bounced to an unvalidated destination (for example
+ * Slack app event subscriptions) passes `manual`, so the redirect is recorded as the delivery result instead.
+ * The policy is kept on the subscription and the delivery, so a redelivery refuses redirects just as the first
+ * attempt did.
+ */
+export type WebhookRedirectPolicy = "follow" | "manual";
+
+export interface WebhookDispatchOptions {
+  redirect?: WebhookRedirectPolicy;
+}
 
 const MAX_DELIVERIES = 1000;
 
@@ -111,6 +128,7 @@ export class WebhookDispatcher {
     payload: unknown,
     owner: string,
     repo?: string,
+    options: WebhookDispatchOptions = {},
   ): Promise<void> {
     const matchingSubs = this.subscriptions.filter((s) => {
       if (!s.active) return false;
@@ -124,7 +142,7 @@ export class WebhookDispatcher {
     });
 
     for (const sub of matchingSubs) {
-      await this.deliver(sub, event, action, payload);
+      await this.deliver(sub, event, action, payload, options);
     }
   }
 
@@ -136,10 +154,12 @@ export class WebhookDispatcher {
     if (!original) return undefined;
     const sub = this.getSubscription(original.hook_id);
     if (!sub?.active) return undefined;
+    const policy = original.redirect ?? sub.redirect;
     return this.deliver(sub, original.event, original.action, original.payload, {
       headers: options.headers,
       redelivery_of: original.id,
       redelivery_count: (original.redelivery_count ?? 0) + 1,
+      ...(policy ? { redirect: policy } : {}),
     });
   }
 
@@ -148,9 +168,17 @@ export class WebhookDispatcher {
     event: string,
     action: string | undefined,
     payload: unknown,
-    options: { headers?: Record<string, string>; redelivery_of?: number; redelivery_count?: number } = {},
+    options: {
+      headers?: Record<string, string>;
+      redelivery_of?: number;
+      redelivery_count?: number;
+      redirect?: WebhookRedirectPolicy;
+    } = {},
   ): Promise<WebhookDelivery> {
     const body = JSON.stringify(payload);
+    // A caller that states a policy fixes it for the subscription, so later redeliveries keep the same stance.
+    if (options.redirect) sub.redirect = options.redirect;
+    const redirect = options.redirect ?? sub.redirect ?? "follow";
     const delivery: WebhookDelivery = {
       id: this.deliveryIdCounter++,
       hook_id: sub.id,
@@ -164,6 +192,7 @@ export class WebhookDispatcher {
       ...(options.redelivery_of !== undefined
         ? { redelivery_of: options.redelivery_of, redelivery_count: options.redelivery_count }
         : {}),
+      ...(redirect === "manual" ? { redirect } : {}),
     };
 
     // Reserve the attempt before sending so concurrent retries can see it.
@@ -182,6 +211,7 @@ export class WebhookDispatcher {
         method: "POST",
         headers,
         body,
+        redirect,
         signal: this.options.signal
           ? AbortSignal.any([this.options.signal, AbortSignal.timeout(10000)])
           : AbortSignal.timeout(10000),

@@ -49,6 +49,14 @@ npm install @emulators/github
 - `GET /repos/:owner/:repo/commits/:ref` — get a commit with file diffs and stats
 - `GET /repos/:owner/:repo/compare/:base...:head` — compare two refs
 
+### Archives
+- `GET /repos/:owner/:repo/tarball/:ref` — 302 to a gzipped tar archive of the tree at a branch, tag, or commit; `ref` defaults to the default branch
+- `GET /repos/:owner/:repo/zipball/:ref` — 302 to a zip archive of the same tree
+- `GET /:owner/:repo/legacy.tar.gz/:ref` and `GET /:owner/:repo/legacy.zip/:ref` — archive downloads the redirects point at
+- Archives unpack under `<owner>-<repo>-<short sha>/`, include directory and symlink entries (links that resolve outside the tree are omitted), and answer 404 for unknown repositories or refs
+- Archives over 10,000 entries, deeper than 64 directories, or larger than 50 MiB of file content answer 422 or 413
+- Release and tag `tarball_url`/`zipball_url` values resolve to these archives
+
 ### Issues
 - `GET /repos/:owner/:repo/issues` — list (filter by state, labels, assignee, milestone, creator, since)
 - `POST /repos/:owner/:repo/issues` — create
