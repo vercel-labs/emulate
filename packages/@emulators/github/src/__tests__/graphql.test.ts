@@ -9,8 +9,10 @@ import {
   createApiErrorHandler,
   createErrorHandler,
 } from "@emulators/core";
-import type { TokenMap } from "@emulators/core";
+import type { AuthUser, TokenMap } from "@emulators/core";
 import { getGitHubStore, githubPlugin, seedFromConfig } from "../index.js";
+import { githubSchema } from "../graphql/schema.js";
+import type { ObjectTypeDefinition } from "../graphql/executor.js";
 
 const base = "http://localhost:4000";
 
@@ -92,6 +94,19 @@ async function createIssueRest(app: Hono, title: string, extra: Record<string, u
     body: JSON.stringify({ title, body: `${title} body`, ...extra }),
   });
   return (await res.json()) as { number: number; id: number };
+}
+
+async function createPullRequestFrom(app: Hono, owner: string, repoName: string, headRef: string) {
+  const head = await branchHead(app, owner, repoName, "main");
+  await rest(app, `/repos/${owner}/${repoName}/git/refs`, {
+    method: "POST",
+    body: JSON.stringify({ ref: `refs/heads/${headRef}`, sha: head }),
+  });
+  const res = await rest(app, `/repos/${owner}/${repoName}/pulls`, {
+    method: "POST",
+    body: JSON.stringify({ title: `${headRef} work`, head: headRef, base: "main", body: `Implements ${headRef}` }),
+  });
+  return (await res.json()) as { number: number };
 }
 
 async function createPullRequest(app: Hono) {
@@ -509,6 +524,161 @@ describe("POST /graphql queries", () => {
     expect(pull.comments.totalCount).toBe(1);
     expect(pull.comments.nodes[0].body).toBe("A pull request comment");
     expect(pull.commits.nodes[0].commit.oid).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it("filters pull requests by every requested state", async () => {
+    const open = await createPullRequestFrom(app, "octocat", "hello-world", "open-work");
+    const closed = await createPullRequestFrom(app, "octocat", "hello-world", "closed-work");
+    const merged = await createPullRequestFrom(app, "octocat", "hello-world", "merged-work");
+
+    const closeResponse = await rest(app, `/repos/octocat/hello-world/pulls/${closed.number}`, {
+      method: "PATCH",
+      body: JSON.stringify({ state: "closed" }),
+    });
+    expect(closeResponse.status).toBe(200);
+    const mergeResponse = await rest(app, `/repos/octocat/hello-world/pulls/${merged.number}/merge`, {
+      method: "PUT",
+      body: JSON.stringify({ merge_method: "merge" }),
+    });
+    expect(mergeResponse.status).toBe(200);
+
+    const query = `
+      query States($states: [PullRequestState!]) {
+        repository(owner: "octocat", name: "hello-world") {
+          pullRequests(states: $states, first: 10) {
+            nodes {
+              number
+              merged
+            }
+          }
+        }
+      }
+    `;
+    const matched = async (states: string[]) => {
+      const response = await graphql(app, query, { states });
+      expectNoErrors(response);
+      const nodes = (response.body.data as Record<string, any>).repository.pullRequests.nodes as Array<{
+        number: number;
+        merged: boolean;
+      }>;
+      return nodes.map((node) => ({ number: node.number, merged: node.merged })).sort((a, b) => a.number - b.number);
+    };
+
+    expect(await matched(["OPEN"])).toEqual([{ number: open.number, merged: false }]);
+    expect(await matched(["MERGED"])).toEqual([{ number: merged.number, merged: true }]);
+    expect(await matched(["CLOSED"])).toEqual([{ number: closed.number, merged: false }]);
+    expect(await matched(["OPEN", "MERGED"])).toEqual([
+      { number: open.number, merged: false },
+      { number: merged.number, merged: true },
+    ]);
+    expect(await matched(["OPEN", "CLOSED"])).toEqual([
+      { number: open.number, merged: false },
+      { number: closed.number, merged: false },
+    ]);
+    expect(await matched(["MERGED", "CLOSED"])).toEqual([
+      { number: closed.number, merged: false },
+      { number: merged.number, merged: true },
+    ]);
+  });
+
+  it("excludes pull request backing rows from repository issues", async () => {
+    const issue = await createIssueRest(app, "Real issue");
+    const pr = await createPullRequestFrom(app, "octocat", "hello-world", "issue-leak");
+
+    const response = await graphql(
+      app,
+      `
+        query PullAndIssue($pullNumber: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            issue(number: $pullNumber) {
+              number
+              title
+            }
+            issues(first: 10) {
+              totalCount
+              nodes {
+                number
+                title
+              }
+            }
+            pullRequest(number: $pullNumber) {
+              number
+              title
+            }
+          }
+        }
+      `,
+      { pullNumber: pr.number },
+    );
+    expectNoErrors(response);
+    const repository = (response.body.data as Record<string, any>).repository;
+    expect(repository.issue).toBeNull();
+    expect(repository.issues.totalCount).toBe(1);
+    expect(repository.issues.nodes).toEqual([{ number: issue.number, title: "Real issue" }]);
+    expect(repository.pullRequest.number).toBe(pr.number);
+  });
+
+  it("reads GitObject fields without inline fragments", async () => {
+    const response = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            defaultBranchRef {
+              target {
+                __typename
+                oid
+                abbreviatedOid
+                commitUrl
+                commitResourcePath
+                repository {
+                  nameWithOwner
+                }
+                ... on Commit {
+                  messageHeadline
+                  tree {
+                    __typename
+                    oid
+                    commitUrl
+                  }
+                }
+              }
+            }
+            head: object(expression: "main") {
+              __typename
+              oid
+            }
+            blob: object(expression: "main:README.md") {
+              __typename
+              oid
+              ... on Blob {
+                text
+                byteSize
+              }
+            }
+          }
+        }
+      `,
+    );
+    expectNoErrors(response);
+    const repository = (response.body.data as Record<string, any>).repository;
+    const target = repository.defaultBranchRef.target;
+    expect(target.__typename).toBe("Commit");
+    expect(target.oid).toMatch(/^[0-9a-f]{40}$/);
+    expect(target.abbreviatedOid).toBe(target.oid.slice(0, 7));
+    expect(target.commitUrl).toBe(`${base}/octocat/hello-world/commit/${target.oid}`);
+    expect(target.commitResourcePath).toBe(`/octocat/hello-world/commit/${target.oid}`);
+    expect(target.repository.nameWithOwner).toBe("octocat/hello-world");
+    expect(target.messageHeadline).toBe("Initial commit");
+    expect(target.tree.__typename).toBe("Tree");
+    expect(target.tree.commitUrl).toBe(`${base}/octocat/hello-world/tree/${target.tree.oid}`);
+
+    expect(repository.head.__typename).toBe("Commit");
+    expect(repository.head.oid).toBe(target.oid);
+    expect(repository.blob.__typename).toBe("Blob");
+    expect(repository.blob.oid).toMatch(/^[0-9a-f]{40}$/);
+    expect(repository.blob.text).toContain("# hello-world");
+    expect(repository.blob.byteSize).toBeGreaterThan(0);
   });
 
   it("reports rate limit details", async () => {
@@ -1202,6 +1372,102 @@ describe("POST /graphql hardening", () => {
     expect(contentsData.repository.object?.oid).toMatch(/^[0-9a-f]{40}$/);
     expect(contentsData.repository.issue).toBeNull();
     expect(contentsData.repository.issues.totalCount).toBe(0);
+  });
+
+  it("denies commit trees and blob contents without contents permission", async () => {
+    const created = createTestApp();
+    app = created.app;
+    store = created.store;
+    tokenMap = created.tokenMap;
+
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+    const pr = await createPullRequestFrom(app, "octocat", "secret", "private-work");
+
+    const installation = {
+      installationId: 11,
+      appId: 556,
+      accountId: owner.id,
+      accountType: "User" as const,
+      permissions: { metadata: "read", pull_requests: "read" },
+      repositoryIds: [secret.id],
+      repositorySelection: "all" as const,
+    };
+    const pullsUser: AuthUser = { login: "octocat[bot]", id: 902, scopes: [], installation };
+    tokenMap.set("pull-token", pullsUser);
+
+    const query = `
+      query Tree($number: Int!) {
+        repository(owner: "octocat", name: "secret") {
+          object(expression: "main:README.md") {
+            oid
+          }
+          pullRequest(number: $number) {
+            commits(first: 5) {
+              totalCount
+              nodes {
+                commit {
+                  oid
+                  tree {
+                    oid
+                    entries {
+                      path
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    `;
+
+    const denied = await graphql(app, query, { number: pr.number }, { token: "pull-token" });
+    expectNoErrors(denied);
+    const deniedRepo = (denied.body.data as Record<string, any>).repository;
+    expect(deniedRepo.object).toBeNull();
+    expect(deniedRepo.pullRequest.commits.totalCount).toBeGreaterThan(0);
+    for (const node of deniedRepo.pullRequest.commits.nodes) {
+      expect(node.commit.oid).toMatch(/^[0-9a-f]{40}$/);
+      expect(node.commit.tree).toBeNull();
+    }
+
+    const contentsUser: AuthUser = {
+      login: "octocat[bot]",
+      id: 903,
+      scopes: [],
+      installation: { ...installation, permissions: { metadata: "read", pull_requests: "read", contents: "read" } },
+    };
+    tokenMap.set("contents-token", contentsUser);
+
+    const allowed = await graphql(app, query, { number: pr.number }, { token: "contents-token" });
+    expectNoErrors(allowed);
+    const allowedRepo = (allowed.body.data as Record<string, any>).repository;
+    expect(allowedRepo.object.oid).toMatch(/^[0-9a-f]{40}$/);
+    expect(allowedRepo.pullRequest.commits.nodes[0].commit.tree.entries[0].path).toBe("README.md");
+
+    // Blob text, byteSize, and isBinary are only reachable through contents-gated fields, so the resolvers are
+    // exercised directly for the denied case.
+    const blob = gh.blobs.findBy("repo_id", secret.id)[0]!;
+    const blobFields = (githubSchema.types.Blob as ObjectTypeDefinition).fields;
+    const blobParent = { __typename: "Blob", entity: blob, repository: secret };
+    const contextFor = (authUser: AuthUser) => ({
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser,
+      actor: null,
+      variables: {},
+      cost: 0,
+    });
+
+    expect(blobFields.byteSize!.resolve!(blobParent, {}, contextFor(pullsUser))).toBeNull();
+    expect(blobFields.text!.resolve!(blobParent, {}, contextFor(pullsUser))).toBeNull();
+    expect(blobFields.isBinary!.resolve!(blobParent, {}, contextFor(pullsUser))).toBeNull();
+    expect(blobFields.byteSize!.resolve!(blobParent, {}, contextFor(contentsUser))).toBeGreaterThan(0);
+    expect(blobFields.text!.resolve!(blobParent, {}, contextFor(contentsUser))).toContain("# secret");
   });
 
   it("hides private repository names when node access is denied", async () => {

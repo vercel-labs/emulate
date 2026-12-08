@@ -106,6 +106,11 @@ function canReadRepoResource(ctx: CallerContext, repo: GitHubRepo, permissions: 
   return canAccessRepoWithPermission(ctx.gh, ctx.authUser, repo, permissions, "read");
 }
 
+/** True when the caller may read repository contents, which every tree and blob field requires. */
+function canReadContents(ctx: CallerContext, repo: GitHubRepo): boolean {
+  return canReadRepoResource(ctx, repo, ["contents"]);
+}
+
 function resolveRefForName(gh: GitHubStore, repo: GitHubRepo, qualifiedName: string) {
   const name = qualifiedName.replace(/^refs\/heads\//, "");
   const candidates = [qualifiedName, `refs/heads/${name}`, name];
@@ -270,6 +275,7 @@ function nodeById(gh: GitHubStore, authUser: Parameters<typeof canAccessRepo>[1]
     }
     case "Issue": {
       const issue = gh.issues.get(numericId);
+      if (issue?.is_pull_request) return null;
       const repo = issue ? repoOf(issue.repo_id, ["issues"]) : null;
       return issue && repo ? issueNode(issue, repo) : null;
     }
@@ -330,9 +336,22 @@ const actorFields: Record<string, FieldDefinition> = {
   url: field("URI!", (parent, _args, ctx) => `${ctx.baseUrl}/${parent.login as string}`),
 };
 
+/** The path segment GitHub uses for each kind of Git object. */
+function gitObjectPathOf(parent: Record<string, unknown>): string {
+  const repo = parent.repository as GitHubRepo;
+  const sha = (parent.entity as { sha: string }).sha;
+  const typename = parent.__typename as string | undefined;
+  const kind = typename === "Blob" ? "blob" : typename === "Tree" ? "tree" : "commit";
+  return `/${repo.full_name}/${kind}/${sha}`;
+}
+
 const gitObjectFields: Record<string, FieldDefinition> = {
   ...nodeInterfaceFields,
   oid: field("GitObjectID!"),
+  abbreviatedOid: field("String!"),
+  commitResourcePath: field("URI!", (parent) => gitObjectPathOf(parent)),
+  commitUrl: field("URI!", (parent, _args, ctx) => `${ctx.baseUrl}${gitObjectPathOf(parent)}`),
+  repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
 };
 
 const types: Record<string, TypeDefinition> = {
@@ -487,7 +506,7 @@ const types: Record<string, TypeDefinition> = {
       }),
       defaultBranchRef: field("Ref", (parent, _args, ctx) => {
         const repo = parent.entity as GitHubRepo;
-        if (!canReadRepoResource(ctx, repo, ["contents"])) return null;
+        if (!canReadContents(ctx, repo)) return null;
         const commit = resolveBranchToCommit(ctx.gh, repo, repo.default_branch);
         if (!commit) return null;
         return refNode(
@@ -507,7 +526,7 @@ const types: Record<string, TypeDefinition> = {
         "Ref",
         (parent, args, ctx) => {
           const repo = parent.entity as GitHubRepo;
-          if (!canReadRepoResource(ctx, repo, ["contents"])) return null;
+          if (!canReadContents(ctx, repo)) return null;
           const ref = resolveRefForName(ctx.gh, repo, asString(args.qualifiedName, "qualifiedName"));
           return ref ? refNode(ref, repo) : null;
         },
@@ -517,7 +536,7 @@ const types: Record<string, TypeDefinition> = {
         "GitObject",
         (parent, args, ctx) => {
           const repo = parent.entity as GitHubRepo;
-          if (!canReadRepoResource(ctx, repo, ["contents"])) return null;
+          if (!canReadContents(ctx, repo)) return null;
           return resolveObjectExpression(ctx.gh, repo, asString(args.expression, "expression"));
         },
         { expression: { type: "String!" } },
@@ -529,7 +548,9 @@ const types: Record<string, TypeDefinition> = {
           const number = asNumber(args.number, "number");
           if (number === undefined) return null;
           if (!canReadRepoResource(ctx, repo, ["issues"])) return null;
-          const issue = ctx.gh.issues.findBy("repo_id", repo.id).find((candidate) => candidate.number === number);
+          const issue = ctx.gh.issues
+            .findBy("repo_id", repo.id)
+            .find((candidate) => candidate.number === number && !candidate.is_pull_request);
           return issue ? issueNode(issue, repo) : null;
         },
         { number: { type: "Int!" } },
@@ -545,6 +566,7 @@ const types: Record<string, TypeDefinition> = {
           const direction = orderDirection(args);
           let issues = ctx.gh.issues
             .findBy("repo_id", repo.id)
+            .filter((issue) => !issue.is_pull_request)
             .filter((issue) => states.length === 0 || states.includes(issue.state.toUpperCase()));
           issues = sortedByDate(issues, (issue) => issue.created_at, direction);
           return buildConnection(
@@ -579,9 +601,8 @@ const types: Record<string, TypeDefinition> = {
           const direction = orderDirection(args);
           let prs = ctx.gh.pullRequests.findBy("repo_id", repo.id).filter((pr) => {
             if (states.length === 0) return true;
-            if (states.includes("MERGED")) return pr.merged;
-            if (states.includes("CLOSED")) return pr.state === "closed" && !pr.merged;
-            return states.includes("OPEN") && pr.state === "open";
+            const prState = pr.merged ? "MERGED" : pr.state === "closed" ? "CLOSED" : "OPEN";
+            return states.includes(prState);
           });
           prs = sortedByDate(prs, (pr) => pr.created_at, direction);
           return buildConnection(
@@ -609,7 +630,7 @@ const types: Record<string, TypeDefinition> = {
         "ReleaseConnection!",
         (parent, args, ctx) => {
           const repo = parent.entity as GitHubRepo;
-          if (!canReadRepoResource(ctx, repo, ["contents"])) {
+          if (!canReadContents(ctx, repo)) {
             return buildConnection("ReleaseConnection", "ReleaseEdge", [], connectionArgs(args));
           }
           const releases = sortedByDate(
@@ -680,6 +701,7 @@ const types: Record<string, TypeDefinition> = {
       tree: field("Tree", (parent, _args, ctx) => {
         const commit = parent.entity as GitHubCommit;
         const repo = parent.repository as GitHubRepo;
+        if (!canReadContents(ctx, repo)) return null;
         const tree = findTree(ctx.gh, repo, commit.tree_sha);
         return tree ? treeNode(tree, repo) : null;
       }),
@@ -722,10 +744,22 @@ const types: Record<string, TypeDefinition> = {
       ...gitObjectFields,
       oid: field("GitObjectID!", (parent) => parent.entity.sha as string),
       abbreviatedOid: field("String!", (parent) => (parent.entity.sha as string).slice(0, 7)),
-      byteSize: field("Int!", (parent) => parent.entity.size as number),
-      isBinary: field("Boolean", (parent) => blobBytes(parent.entity).includes(0)),
+      byteSize: field("Int!", (parent, _args, ctx) => {
+        const repo = parent.repository as GitHubRepo;
+        if (!canReadContents(ctx, repo)) return null;
+        return parent.entity.size as number;
+      }),
+      isBinary: field("Boolean", (parent, _args, ctx) => {
+        const repo = parent.repository as GitHubRepo;
+        if (!canReadContents(ctx, repo)) return null;
+        return blobBytes(parent.entity).includes(0);
+      }),
       isTruncated: field("Boolean!", () => false),
-      text: field("String", (parent) => blobBytes(parent.entity).toString("utf8")),
+      text: field("String", (parent, _args, ctx) => {
+        const repo = parent.repository as GitHubRepo;
+        if (!canReadContents(ctx, repo)) return null;
+        return blobBytes(parent.entity).toString("utf8");
+      }),
       url: field(
         "URI!",
         (parent, _args, ctx) =>
@@ -742,7 +776,9 @@ const types: Record<string, TypeDefinition> = {
       ...gitObjectFields,
       oid: field("GitObjectID!", (parent) => parent.entity.sha as string),
       abbreviatedOid: field("String!", (parent) => (parent.entity.sha as string).slice(0, 7)),
-      entries: field("TreeEntry", (parent) => {
+      entries: field("[TreeEntry!]", (parent, _args, ctx) => {
+        const repo = parent.repository as GitHubRepo;
+        if (!canReadContents(ctx, repo)) return null;
         const tree = parent.entity as { tree: Array<{ path: string; mode: string; type: string; sha: string }> };
         return tree.tree.map((entry) => ({
           __typename: "TreeEntry",
@@ -1064,8 +1100,8 @@ const types: Record<string, TypeDefinition> = {
     fields: { ...nodeInterfaceFields, login: field("String!"), avatarUrl: field("URI!"), url: field("URI!") },
   },
   GitObject: {
-    kind: "union",
-    possibleTypes: ["Commit", "Blob", "Tree"],
+    kind: "interface",
+    fields: gitObjectFields,
   },
 
   ...connectionTypes(),
