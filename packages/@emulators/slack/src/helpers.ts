@@ -484,7 +484,8 @@ export function formatSlackEventSubscription(subscription: SlackEventSubscriptio
 export function slackResponseUrl(store: Store, baseUrl: string, responseId: string): string {
   const configured = parseSlackOriginUrl(store.getData<string>("slack.response_url_base"));
   if (configured) return new URL(`/actions/${responseId}`, configured).toString();
-  return new URL(`/_slack/response/${responseId}`, baseUrl).toString();
+  // A reverse proxy can mount the emulator under a path prefix, which the default URL has to keep.
+  return `${baseUrl.replace(/\/+$/, "")}/_slack/response/${responseId}`;
 }
 
 export function slackMessageSubscriptionName(channel: SlackChannel | undefined): string | undefined {

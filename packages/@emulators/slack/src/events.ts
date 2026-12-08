@@ -101,12 +101,15 @@ export async function dispatchSlackEvent(
     normalizedEvent.type === "message" ? (slackMessageSubscriptionName(channel) ?? "message") : legacyEventName;
 
   for (const installation of installations.length > 0 ? installations : [undefined]) {
-    // Registered webhook subscriptions stay unfiltered and keep receiving the original event.
+    // Registered webhook subscriptions stay unfiltered and keep receiving the original event. Slack never follows
+    // a redirect from an event receiver, so a 3xx is the delivery result rather than a hop to an unvalidated host.
     await webhooks.dispatch(
       legacyEventName,
       undefined,
       buildSlackEventEnvelope(store, teamId, normalizedEvent, installation),
       "slack",
+      undefined,
+      { redirect: "manual" },
     );
 
     if (!installation) continue;
@@ -120,6 +123,7 @@ export async function dispatchSlackEvent(
       buildSlackEventEnvelope(store, teamId, appEvent, installation),
       "slack",
       appSubscriptionRepo(installation.app_id),
+      { redirect: "manual" },
     );
   }
 }

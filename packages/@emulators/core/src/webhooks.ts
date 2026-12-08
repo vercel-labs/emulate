@@ -34,6 +34,17 @@ export interface WebhookHeaderContext {
 
 export type WebhookHeaderFactory = (context: WebhookHeaderContext) => Record<string, string>;
 
+/**
+ * `redirect` decides how the delivery request treats a redirect. The default follows it, which suits receivers
+ * that move their own endpoint. A receiver that must never be bounced to an unvalidated destination (for example
+ * Slack app event subscriptions) passes `manual`, so the redirect is recorded as the delivery result instead.
+ */
+export type WebhookRedirectPolicy = "follow" | "manual";
+
+export interface WebhookDispatchOptions {
+  redirect?: WebhookRedirectPolicy;
+}
+
 const MAX_DELIVERIES = 1000;
 
 function githubHeaders({ event, body, subscription, deliveryId }: WebhookHeaderContext): Record<string, string> {
@@ -111,6 +122,7 @@ export class WebhookDispatcher {
     payload: unknown,
     owner: string,
     repo?: string,
+    options: WebhookDispatchOptions = {},
   ): Promise<void> {
     const matchingSubs = this.subscriptions.filter((s) => {
       if (!s.active) return false;
@@ -124,7 +136,7 @@ export class WebhookDispatcher {
     });
 
     for (const sub of matchingSubs) {
-      await this.deliver(sub, event, action, payload);
+      await this.deliver(sub, event, action, payload, options);
     }
   }
 
@@ -148,7 +160,12 @@ export class WebhookDispatcher {
     event: string,
     action: string | undefined,
     payload: unknown,
-    options: { headers?: Record<string, string>; redelivery_of?: number; redelivery_count?: number } = {},
+    options: {
+      headers?: Record<string, string>;
+      redelivery_of?: number;
+      redelivery_count?: number;
+      redirect?: WebhookRedirectPolicy;
+    } = {},
   ): Promise<WebhookDelivery> {
     const body = JSON.stringify(payload);
     const delivery: WebhookDelivery = {
@@ -182,6 +199,7 @@ export class WebhookDispatcher {
         method: "POST",
         headers,
         body,
+        redirect: options.redirect ?? "follow",
         signal: this.options.signal
           ? AbortSignal.any([this.options.signal, AbortSignal.timeout(10000)])
           : AbortSignal.timeout(10000),

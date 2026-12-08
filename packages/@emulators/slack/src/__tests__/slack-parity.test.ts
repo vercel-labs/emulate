@@ -1,4 +1,6 @@
 import { createHmac } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateSlackId } from "../helpers.js";
 import { dispatchSlackEvent } from "../events.js";
@@ -498,6 +500,38 @@ describe("Slack app event subscriptions", () => {
     expect(capture.requests.map((request) => request.url)).toEqual(["https://events.example/one"]);
   });
 
+  it("does not follow a redirect from an app event receiver to a blocked destination", async () => {
+    const received: string[] = [];
+    const receiver = createServer((request, response) => {
+      received.push(request.url ?? "");
+      response.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+      response.end();
+    });
+    await new Promise<void>((resolve) => receiver.listen(0, "127.0.0.1", resolve));
+    const { port } = receiver.address() as AddressInfo;
+    const subscribed = `http://127.0.0.1:${port}/events`;
+    const sent: string[] = [];
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      sent.push(String(input));
+      return realFetch(input, init);
+    });
+
+    try {
+      const setup = createSlackTestApp();
+      seedEventApp(setup, { request_url: subscribed, bot_events: ["message.channels"] });
+      const general = getSlackStore(setup.store).channels.findOneBy("name", "general")!;
+      await post(setup, "api/conversations.invite", { channel: general.channel_id, users: botUserId });
+      await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: "redirected" });
+
+      expect(sent).toEqual([subscribed]);
+      expect(received).toEqual(["/events"]);
+      expect(setup.webhooks.getDeliveries().at(-1)).toMatchObject({ status_code: 302, success: false });
+    } finally {
+      await new Promise<void>((resolve, reject) => receiver.close((error) => (error ? reject(error) : resolve())));
+    }
+  });
+
   it("treats an explicit empty bot_events list as no subscriptions", async () => {
     const setup = createSlackTestApp();
     seedEventApp(setup, { request_url: requestUrl, bot_events: [] });
@@ -700,6 +734,18 @@ describe("Slack response_url base", () => {
     const payloads = receiver();
     await click(setup);
     expect(payloads[0]!.response_url).toMatch(new RegExp(`^${base}/_slack/response/[0-9a-f-]{36}$`));
+  });
+
+  it("keeps a reverse-proxy path prefix when no base is configured", async () => {
+    for (const proxyBase of ["https://proxy.example.com/slack", "https://proxy.example.com/slack/"]) {
+      const setup = createSlackTestApp(proxyBase);
+      configure(setup);
+      const payloads = receiver();
+      await click(setup);
+      expect(payloads[0]!.response_url).toMatch(
+        /^https:\/\/proxy\.example\.com\/slack\/_slack\/response\/[0-9a-f-]{36}$/,
+      );
+    }
   });
 
   it("rejects a response_url_base that is not an origin", () => {
