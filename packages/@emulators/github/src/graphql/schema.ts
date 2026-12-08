@@ -220,23 +220,43 @@ function sortedByIssueOrder<T extends { created_at: string; updated_at: string; 
 
 /**
  * Orders labels the way GitHub lists them: by name ascending by default, comparing case-insensitively so `Apple` and
- * `apple` stay together, with `CREATED_AT` available through `orderBy`.
+ * `apple` stay together, with `CREATED_AT` available through `orderBy`. Precomputes lowercase keys once and charges
+ * resolver work for both label count and name length so repeated or oversized label sorts stay bounded.
  */
 function sortedByLabelOrder(
+  ctx: ExecutionContext,
   labels: GitHubLabel[],
   field: (typeof LABEL_ORDER_FIELDS)[number],
   direction: OrderDirection,
 ): GitHubLabel[] {
-  const factor = direction === "ASC" ? 1 : -1;
-  return [...labels].sort((left, right) => {
-    let result: number;
-    if (field === "NAME") {
-      const a = left.name.toLowerCase();
-      const b = right.name.toLowerCase();
-      result = a < b ? -1 : a > b ? 1 : left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
-    } else {
-      result = compareSortKeys(left.created_at, right.created_at);
+  let work = labels.length;
+  if (field === "NAME") {
+    for (const label of labels) {
+      work += Math.ceil(label.name.length / 256);
     }
+  }
+  if (work > 0) chargeResolverWork(ctx, work);
+  const factor = direction === "ASC" ? 1 : -1;
+  if (field === "NAME") {
+    const keyed = labels.map((label) => ({ label, lower: label.name.toLowerCase() }));
+    keyed.sort((left, right) => {
+      const result =
+        left.lower < right.lower
+          ? -1
+          : left.lower > right.lower
+            ? 1
+            : left.label.name < right.label.name
+              ? -1
+              : left.label.name > right.label.name
+                ? 1
+                : 0;
+      if (result !== 0) return result * factor;
+      return left.label.id < right.label.id ? -1 : left.label.id > right.label.id ? 1 : 0;
+    });
+    return keyed.map((entry) => entry.label);
+  }
+  return [...labels].sort((left, right) => {
+    const result = compareSortKeys(left.created_at, right.created_at);
     if (result !== 0) return result * factor;
     return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
   });
@@ -1394,12 +1414,11 @@ const types: Record<string, TypeDefinition> = {
           const orderBy = orderByObject(args);
           const orderField = orderEnumValue(orderBy, "field", LABEL_ORDER_FIELDS, "NAME");
           const direction = orderEnumValue(orderBy, "direction", ORDER_DIRECTIONS, "ASC");
-          const labels = cachedLookup(ctx, `repoLabels:${repo.id}:${orderField}:${direction}`, () => {
+          const nodes = cachedLookup(ctx, `repoLabels:${repo.id}:${orderField}:${direction}`, () => {
             const scoped = ctx.gh.labels.findBy("repo_id", repo.id);
-            chargeResolverWork(ctx, scoped.length);
-            return sortedByLabelOrder(scoped, orderField, direction);
+            return sortedByLabelOrder(ctx, scoped, orderField, direction).map(labelNode);
           });
-          return buildConnection("LabelConnection", "LabelEdge", labels.map(labelNode), connectionArgs(args));
+          return buildConnection("LabelConnection", "LabelEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, orderBy: { type: "LabelOrder" } },
       ),
@@ -1635,14 +1654,13 @@ const types: Record<string, TypeDefinition> = {
       labels: field(
         "LabelConnection",
         (parent, args, ctx) => {
+          const issue = parent.entity as GitHubIssue;
           const orderBy = orderByObject(args);
           const orderField = orderEnumValue(orderBy, "field", LABEL_ORDER_FIELDS, "NAME");
           const direction = orderEnumValue(orderBy, "direction", ORDER_DIRECTIONS, "ASC");
-          const nodes = sortedByLabelOrder(
-            issueLabels(ctx.gh, parent.entity as GitHubIssue),
-            orderField,
-            direction,
-          ).map(labelNode);
+          const nodes = cachedLookup(ctx, `issueLabels:${issue.id}:${orderField}:${direction}`, () =>
+            sortedByLabelOrder(ctx, issueLabels(ctx.gh, issue), orderField, direction).map(labelNode),
+          );
           return buildConnection("LabelConnection", "LabelEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, orderBy: { type: "LabelOrder" } },
@@ -1736,10 +1754,12 @@ const types: Record<string, TypeDefinition> = {
           const orderBy = orderByObject(args);
           const orderField = orderEnumValue(orderBy, "field", LABEL_ORDER_FIELDS, "NAME");
           const direction = orderEnumValue(orderBy, "direction", ORDER_DIRECTIONS, "ASC");
-          const labels = pr.label_ids
-            .map((id) => ctx.gh.labels.get(id))
-            .filter((label): label is NonNullable<typeof label> => Boolean(label));
-          const nodes = sortedByLabelOrder(labels, orderField, direction).map(labelNode);
+          const nodes = cachedLookup(ctx, `prLabels:${pr.id}:${orderField}:${direction}`, () => {
+            const labels = pr.label_ids
+              .map((id) => ctx.gh.labels.get(id))
+              .filter((label): label is NonNullable<typeof label> => Boolean(label));
+            return sortedByLabelOrder(ctx, labels, orderField, direction).map(labelNode);
+          });
           return buildConnection("LabelConnection", "LabelEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, orderBy: { type: "LabelOrder" } },
