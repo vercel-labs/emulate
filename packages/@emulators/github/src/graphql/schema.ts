@@ -1,0 +1,1184 @@
+import type {
+  FieldArgumentDefinition,
+  FieldDefinition,
+  ObjectTypeDefinition,
+  Resolver,
+  Schema,
+  TypeDefinition,
+} from "./executor.js";
+import { GraphQLExecutionError } from "./executor.js";
+import type { GitHubStore } from "../store.js";
+import type {
+  GitHubComment,
+  GitHubCommit,
+  GitHubCommit as CommitEntity,
+  GitHubIssue,
+  GitHubPullRequest,
+  GitHubRepo,
+  GitHubUser,
+} from "../entities.js";
+import { canAccessRepo, canAccessRepoWithPermission } from "../route-helpers.js";
+import { blobBytes, findCommitBySha, flattenTree, resolveBranchToCommit, resolveRefToCommit } from "../git-helpers.js";
+import {
+  blobNode,
+  buildConnection,
+  commentNode,
+  commitNode,
+  decodeNodeId,
+  findRepo,
+  issueNode,
+  labelNode,
+  organizationNode,
+  ownerNode,
+  pullRequestCommitNode,
+  pullRequestNode,
+  refNode,
+  releaseNode,
+  repositoryNode,
+  reviewNode,
+  treeNode,
+  userNode,
+  type ConnectionArgs,
+} from "./nodes.js";
+import { mutationFields, mutationTypes } from "./mutations.js";
+
+function field(type: string, resolve?: Resolver, args?: Record<string, FieldArgumentDefinition>): FieldDefinition {
+  return { type, ...(resolve ? { resolve } : {}), ...(args ? { args } : {}) };
+}
+
+const paginationArgs: Record<string, FieldArgumentDefinition> = {
+  first: { type: "Int" },
+  after: { type: "String" },
+  last: { type: "Int" },
+  before: { type: "String" },
+};
+
+function connectionArgs(args: Record<string, unknown>): ConnectionArgs {
+  return {
+    first: typeof args.first === "number" ? args.first : undefined,
+    after: typeof args.after === "string" ? args.after : undefined,
+    last: typeof args.last === "number" ? args.last : undefined,
+    before: typeof args.before === "string" ? args.before : undefined,
+  };
+}
+
+function asString(value: unknown, fieldName: string): string {
+  if (typeof value !== "string") {
+    throw new GraphQLExecutionError(`Argument "${fieldName}" must be a string.`, "INVALID_ARGUMENT");
+  }
+  return value;
+}
+
+function asNumber(value: unknown, fieldName: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new GraphQLExecutionError(`Argument "${fieldName}" must be an integer.`, "INVALID_ARGUMENT");
+  }
+  return value;
+}
+
+function sortedByDate<T>(items: T[], getDate: (item: T) => string | null, direction: "ASC" | "DESC"): T[] {
+  const factor = direction === "ASC" ? 1 : -1;
+  return [...items].sort((left, right) => {
+    const a = getDate(left) ?? "";
+    const b = getDate(right) ?? "";
+    if (a === b) return 0;
+    return a < b ? -factor : factor;
+  });
+}
+
+function orderDirection(args: Record<string, unknown>): "ASC" | "DESC" {
+  const orderBy = args.orderBy as { direction?: unknown } | undefined;
+  return orderBy?.direction === "ASC" ? "ASC" : "DESC";
+}
+
+type CallerContext = { gh: GitHubStore; authUser?: Parameters<typeof canAccessRepo>[1] };
+
+function visibleRepos(ctx: CallerContext, repos: GitHubRepo[]) {
+  return repos.filter((repo) => canAccessRepo(ctx.gh, ctx.authUser, repo));
+}
+
+/**
+ * True when the caller may read a repository resource, applying the same per-resource installation permissions the
+ * REST routes use so an installation token cannot read issues, pull requests, or contents it was not granted.
+ */
+function canReadRepoResource(ctx: CallerContext, repo: GitHubRepo, permissions: string[]): boolean {
+  return canAccessRepoWithPermission(ctx.gh, ctx.authUser, repo, permissions, "read");
+}
+
+function resolveRefForName(gh: GitHubStore, repo: GitHubRepo, qualifiedName: string) {
+  const name = qualifiedName.replace(/^refs\/heads\//, "");
+  const candidates = [qualifiedName, `refs/heads/${name}`, name];
+  const ref = gh.refs.findBy("repo_id", repo.id).find((candidate) => candidates.includes(candidate.ref));
+  if (ref) return ref;
+
+  const commit = resolveBranchToCommit(gh, repo, name);
+  const branch = gh.branches.findBy("repo_id", repo.id).find((candidate) => candidate.name === name);
+  if (!commit || !branch) return undefined;
+  return {
+    id: 0,
+    created_at: branch.created_at,
+    updated_at: branch.updated_at,
+    repo_id: repo.id,
+    ref: `refs/heads/${branch.name}`,
+    sha: commit.sha,
+    node_id: "",
+  };
+}
+
+/** Resolves `branchname:path` the way GitHub's GitObject expression works. */
+function resolveObjectExpression(gh: GitHubStore, repo: GitHubRepo, expression: string) {
+  const separator = expression.indexOf(":");
+  const refPart = separator === -1 ? expression : expression.slice(0, separator);
+  const path = separator === -1 ? "" : expression.slice(separator + 1);
+
+  const commit = resolveRefToCommit(gh, repo, refPart || undefined);
+  if (!commit) return null;
+  if (!path) return commitNode(commit, repo);
+
+  if (path.endsWith("/")) {
+    const flat = flattenTree(gh, repo.id, commit.tree_sha);
+    const treeSha = flat.dirs.get(path.slice(0, -1));
+    if (!treeSha) return null;
+    const tree = gh.trees.findBy("repo_id", repo.id).find((candidate) => candidate.sha === treeSha);
+    return tree ? treeNode(tree, repo) : null;
+  }
+
+  const flat = flattenTree(gh, repo.id, commit.tree_sha);
+  const entry = flat.blobs.get(path);
+  if (!entry || entry.type !== "blob") return null;
+  const blob = gh.blobs.findBy("repo_id", repo.id).find((candidate) => candidate.sha === entry.sha);
+  return blob ? blobNode(blob, repo) : null;
+}
+
+function findTree(gh: GitHubStore, repo: GitHubRepo, sha: string) {
+  return gh.trees.findBy("repo_id", repo.id).find((tree) => tree.sha === sha);
+}
+
+function gitActor(name: string, email: string, date: string, login: string | null) {
+  return { __typename: "GitActor", name, email, date, login };
+}
+
+function repoUrl(ctx: { baseUrl: string }, repo: GitHubRepo): string {
+  return `${ctx.baseUrl}/${repo.full_name}`;
+}
+
+function repoApiUrl(ctx: { baseUrl: string }, repo: GitHubRepo): string {
+  return `${ctx.baseUrl}/repos/${repo.full_name}`;
+}
+
+function authorNode(gh: GitHubStore, userId: number) {
+  const user = gh.users.get(userId);
+  return user ? userNode(user) : null;
+}
+
+function walkCommitsToBase(gh: GitHubStore, repoId: number, headSha: string, baseSha: string): CommitEntity[] {
+  const out: CommitEntity[] = [];
+  const seen = new Set<string>();
+  let current: string | undefined = headSha;
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    const commit = gh.commits.findBy("repo_id", repoId).find((candidate) => candidate.sha === current);
+    if (!commit) break;
+    out.push(commit);
+    if (current === baseSha) break;
+    current = commit.parent_shas[0];
+  }
+  return out.reverse();
+}
+
+function reviewDecisionOf(gh: GitHubStore, pr: GitHubPullRequest): "APPROVED" | "CHANGES_REQUESTED" | null {
+  const latest = new Map<number, string>();
+  for (const review of gh.reviews.findBy("repo_id", pr.repo_id).filter((r) => r.pull_number === pr.number)) {
+    if (review.state === "COMMENTED" || review.state === "PENDING") continue;
+    latest.set(review.user_id, review.state);
+  }
+  const states = [...latest.values()];
+  if (states.includes("CHANGES_REQUESTED")) return "CHANGES_REQUESTED";
+  if (states.includes("APPROVED")) return "APPROVED";
+  return null;
+}
+
+function issueLabels(gh: GitHubStore, issue: GitHubIssue) {
+  return issue.label_ids
+    .map((id) => gh.labels.get(id))
+    .filter((label): label is NonNullable<typeof label> => Boolean(label))
+    .map(labelNode);
+}
+
+function issueComments(gh: GitHubStore, repo: GitHubRepo, issueNumber: number): GitHubComment[] {
+  return gh.comments
+    .findBy("repo_id", repo.id)
+    .filter(
+      (comment) =>
+        comment.comment_type === "issue" && comment.issue_number === issueNumber && comment.pull_number === null,
+    )
+    .sort((left, right) => left.id - right.id);
+}
+
+function pullRequestComments(gh: GitHubStore, pr: GitHubPullRequest): GitHubComment[] {
+  return gh.comments
+    .findBy("repo_id", pr.repo_id)
+    .filter(
+      (comment) =>
+        comment.comment_type === "issue" &&
+        (comment.pull_number === pr.number || (comment.issue_number === pr.number && comment.pull_number === null)),
+    )
+    .sort((left, right) => left.id - right.id);
+}
+
+function pullRequestReviews(gh: GitHubStore, pr: GitHubPullRequest) {
+  return gh.reviews
+    .findBy("repo_id", pr.repo_id)
+    .filter((review) => review.pull_number === pr.number)
+    .sort((left, right) => left.id - right.id);
+}
+
+function pullRequestCommits(gh: GitHubStore, pr: GitHubPullRequest) {
+  const headRepo = gh.repos.get(pr.head_repo_id);
+  if (!headRepo) return [];
+  return walkCommitsToBase(gh, headRepo.id, pr.head_sha, pr.base_sha);
+}
+
+function nodeById(gh: GitHubStore, authUser: Parameters<typeof canAccessRepo>[1], id: string) {
+  const decoded = decodeNodeId(id);
+  if (!decoded) return null;
+  const { type, numericId } = decoded;
+
+  const repoOf = (repoId: number, permissions: string[]) => {
+    const repo = gh.repos.get(repoId);
+    if (!repo || !canAccessRepoWithPermission(gh, authUser, repo, permissions, "read")) return null;
+    return repo;
+  };
+
+  switch (type) {
+    case "User": {
+      const user = gh.users.get(numericId);
+      return user && user.type !== "Organization" ? userNode(user) : null;
+    }
+    case "Bot": {
+      const user = gh.users.get(numericId);
+      return user && user.type === "Bot" ? userNode(user) : null;
+    }
+    case "Organization": {
+      const org = gh.orgs.get(numericId);
+      return org ? organizationNode(org) : null;
+    }
+    case "Repository": {
+      const repo = gh.repos.get(numericId);
+      return repo && canAccessRepo(gh, authUser, repo) ? repositoryNode(repo) : null;
+    }
+    case "Issue": {
+      const issue = gh.issues.get(numericId);
+      const repo = issue ? repoOf(issue.repo_id, ["issues"]) : null;
+      return issue && repo ? issueNode(issue, repo) : null;
+    }
+    case "PullRequest": {
+      const pr = gh.pullRequests.get(numericId);
+      const repo = pr ? repoOf(pr.repo_id, ["pull_requests"]) : null;
+      return pr && repo ? pullRequestNode(pr, repo) : null;
+    }
+    case "Label": {
+      const label = gh.labels.get(numericId);
+      return label && repoOf(label.repo_id, ["issues", "pull_requests"]) ? labelNode(label) : null;
+    }
+    case "Release": {
+      const release = gh.releases.get(numericId);
+      return release && repoOf(release.repo_id, ["contents"]) ? releaseNode(release) : null;
+    }
+    case "IssueComment": {
+      const comment = gh.comments.get(numericId);
+      return comment && repoOf(comment.repo_id, ["issues"]) ? commentNode(comment) : null;
+    }
+    case "PullRequestReview": {
+      const review = gh.reviews.get(numericId);
+      return review && repoOf(review.repo_id, ["pull_requests"]) ? reviewNode(review) : null;
+    }
+    case "Commit": {
+      const commit = gh.commits.get(numericId);
+      const repo = commit ? repoOf(commit.repo_id, ["contents"]) : null;
+      return commit && repo ? commitNode(commit, repo) : null;
+    }
+    case "Blob": {
+      const blob = gh.blobs.get(numericId);
+      const repo = blob ? repoOf(blob.repo_id, ["contents"]) : null;
+      return blob && repo ? blobNode(blob, repo) : null;
+    }
+    case "Tree": {
+      const tree = gh.trees.get(numericId);
+      const repo = tree ? repoOf(tree.repo_id, ["contents"]) : null;
+      return tree && repo ? treeNode(tree, repo) : null;
+    }
+    case "Ref": {
+      const ref = gh.refs.get(numericId);
+      const repo = ref ? repoOf(ref.repo_id, ["contents"]) : null;
+      return ref && repo ? refNode(ref, repo) : null;
+    }
+    default:
+      return null;
+  }
+}
+
+const nodeInterfaceFields: Record<string, FieldDefinition> = {
+  id: field("ID!"),
+};
+
+const actorFields: Record<string, FieldDefinition> = {
+  ...nodeInterfaceFields,
+  login: field("String!"),
+  avatarUrl: field("URI!", (parent, _args, ctx) => `${ctx.baseUrl}/avatars/u/${parent.login as string}`),
+  url: field("URI!", (parent, _args, ctx) => `${ctx.baseUrl}/${parent.login as string}`),
+};
+
+const gitObjectFields: Record<string, FieldDefinition> = {
+  ...nodeInterfaceFields,
+  oid: field("GitObjectID!"),
+};
+
+const types: Record<string, TypeDefinition> = {
+  Query: { kind: "object", fields: {} },
+  Mutation: { kind: "object", fields: {} },
+
+  User: {
+    kind: "object",
+    implements: ["Node", "Actor", "RepositoryOwner"],
+    fields: {
+      ...actorFields,
+      databaseId: field("Int", (parent) => (parent.entity as GitHubUser).id),
+      name: field("String"),
+      email: field("String!"),
+      bio: field("String"),
+      company: field("String"),
+      location: field("String"),
+      websiteUrl: field("URI", (parent) => {
+        const blog = (parent.entity as GitHubUser).blog;
+        return blog.length > 0 ? blog : null;
+      }),
+      isSiteAdmin: field("Boolean!", (parent) => (parent.entity as GitHubUser).site_admin),
+      createdAt: field("DateTime!", (parent) => (parent.entity as GitHubUser).created_at),
+      updatedAt: field("DateTime!", (parent) => (parent.entity as GitHubUser).updated_at),
+      repositories: field(
+        "RepositoryConnection!",
+        (parent, args, ctx) => {
+          const user = parent.entity as GitHubUser;
+          const repos = visibleRepos(
+            ctx,
+            ctx.gh.repos.findBy("owner_id", user.id).filter((repo) => repo.owner_type === "User"),
+          );
+          return buildConnection(
+            "RepositoryConnection",
+            "RepositoryEdge",
+            repos.map((repo) => repositoryNode(repo)),
+            connectionArgs(args),
+          );
+        },
+        { ...paginationArgs, ownerAffiliations: { type: "[RepositoryAffiliation]" } },
+      ),
+      organizations: field(
+        "OrganizationConnection!",
+        (parent, args, ctx) => {
+          const user = parent.entity as GitHubUser;
+          const orgIds = new Set(
+            ctx.gh.teamMembers
+              .findBy("user_id", user.id)
+              .map((membership) => ctx.gh.teams.get(membership.team_id)?.org_id)
+              .filter((orgId): orgId is number => typeof orgId === "number"),
+          );
+          const orgs = [...orgIds]
+            .map((orgId) => ctx.gh.orgs.get(orgId))
+            .filter((org): org is NonNullable<typeof org> => Boolean(org));
+          return buildConnection(
+            "OrganizationConnection",
+            "OrganizationEdge",
+            orgs.map((org) => organizationNode(org)),
+            connectionArgs(args),
+          );
+        },
+        paginationArgs,
+      ),
+    },
+  },
+
+  Bot: {
+    kind: "object",
+    implements: ["Node", "Actor"],
+    fields: {
+      ...actorFields,
+      databaseId: field("Int", (parent) => (parent.entity as GitHubUser).id),
+      createdAt: field("DateTime!", (parent) => (parent.entity as GitHubUser).created_at),
+      updatedAt: field("DateTime!", (parent) => (parent.entity as GitHubUser).updated_at),
+    },
+  },
+
+  Organization: {
+    kind: "object",
+    implements: ["Node", "Actor", "RepositoryOwner"],
+    fields: {
+      ...actorFields,
+      databaseId: field("Int", (parent) => (parent.entity as { id: number }).id),
+      name: field("String"),
+      email: field("String"),
+      description: field("String"),
+      websiteUrl: field("URI", (parent) => {
+        const blog = (parent.entity as { blog: string }).blog;
+        return blog.length > 0 ? blog : null;
+      }),
+      isVerified: field("Boolean!", (parent) => parent.entity.is_verified as boolean),
+      createdAt: field("DateTime!", (parent) => parent.entity.created_at as string),
+      updatedAt: field("DateTime!", (parent) => parent.entity.updated_at as string),
+      repositories: field(
+        "RepositoryConnection!",
+        (parent, args, ctx) => {
+          const org = parent.entity as { id: number };
+          const repos = visibleRepos(
+            ctx,
+            ctx.gh.repos.findBy("owner_id", org.id).filter((repo) => repo.owner_type === "Organization"),
+          );
+          return buildConnection(
+            "RepositoryConnection",
+            "RepositoryEdge",
+            repos.map((repo) => repositoryNode(repo)),
+            connectionArgs(args),
+          );
+        },
+        paginationArgs,
+      ),
+    },
+  },
+
+  Repository: {
+    kind: "object",
+    implements: ["Node"],
+    fields: {
+      id: field("ID!"),
+      databaseId: field("Int", (parent) => (parent.entity as GitHubRepo).id),
+      name: field("String!"),
+      nameWithOwner: field("String!", (parent) => (parent.entity as GitHubRepo).full_name),
+      description: field("String"),
+      isPrivate: field("Boolean!", (parent) => (parent.entity as GitHubRepo).private),
+      visibility: field("RepositoryVisibility!", (parent) => (parent.entity as GitHubRepo).visibility.toUpperCase()),
+      isFork: field("Boolean!", (parent) => (parent.entity as GitHubRepo).fork),
+      isArchived: field("Boolean!", (parent) => (parent.entity as GitHubRepo).archived),
+      isEmpty: field("Boolean!", (parent, _args, ctx) => {
+        const repo = parent.entity as GitHubRepo;
+        return ctx.gh.branches.findBy("repo_id", repo.id).length === 0;
+      }),
+      stargazerCount: field("Int!", (parent) => (parent.entity as GitHubRepo).stargazers_count),
+      forkCount: field("Int!", (parent) => (parent.entity as GitHubRepo).forks_count),
+      diskUsage: field("Int", (parent) => (parent.entity as GitHubRepo).size),
+      url: field("URI!", (parent, _args, ctx) => repoUrl(ctx, parent.entity as GitHubRepo)),
+      sshUrl: field("GitSSHRemote!", (parent) => `git@localhost:${(parent.entity as GitHubRepo).full_name}.git`),
+      createdAt: field("DateTime!", (parent) => (parent.entity as GitHubRepo).created_at),
+      updatedAt: field("DateTime!", (parent) => (parent.entity as GitHubRepo).updated_at),
+      pushedAt: field("DateTime", (parent) => (parent.entity as GitHubRepo).pushed_at),
+      owner: field("RepositoryOwner!", (parent, _args, ctx) => {
+        const repo = parent.entity as GitHubRepo;
+        return ownerNode(ctx.gh, repo.owner_id, repo.owner_type);
+      }),
+      primaryLanguage: field("Language", (parent) => {
+        const repo = parent.entity as GitHubRepo;
+        return repo.language ? { __typename: "Language", name: repo.language, color: null } : null;
+      }),
+      licenseInfo: field("License", (parent) => {
+        const repo = parent.entity as GitHubRepo;
+        return repo.license
+          ? { __typename: "License", key: repo.license.key, name: repo.license.name, spdxId: repo.license.spdx_id }
+          : null;
+      }),
+      defaultBranchRef: field("Ref", (parent, _args, ctx) => {
+        const repo = parent.entity as GitHubRepo;
+        if (!canReadRepoResource(ctx, repo, ["contents"])) return null;
+        const commit = resolveBranchToCommit(ctx.gh, repo, repo.default_branch);
+        if (!commit) return null;
+        return refNode(
+          {
+            id: 0,
+            created_at: commit.created_at,
+            updated_at: commit.updated_at,
+            repo_id: repo.id,
+            ref: `refs/heads/${repo.default_branch}`,
+            sha: commit.sha,
+            node_id: "",
+          },
+          repo,
+        );
+      }),
+      ref: field(
+        "Ref",
+        (parent, args, ctx) => {
+          const repo = parent.entity as GitHubRepo;
+          if (!canReadRepoResource(ctx, repo, ["contents"])) return null;
+          const ref = resolveRefForName(ctx.gh, repo, asString(args.qualifiedName, "qualifiedName"));
+          return ref ? refNode(ref, repo) : null;
+        },
+        { qualifiedName: { type: "String!" } },
+      ),
+      object: field(
+        "GitObject",
+        (parent, args, ctx) => {
+          const repo = parent.entity as GitHubRepo;
+          if (!canReadRepoResource(ctx, repo, ["contents"])) return null;
+          return resolveObjectExpression(ctx.gh, repo, asString(args.expression, "expression"));
+        },
+        { expression: { type: "String!" } },
+      ),
+      issue: field(
+        "Issue",
+        (parent, args, ctx) => {
+          const repo = parent.entity as GitHubRepo;
+          const number = asNumber(args.number, "number");
+          if (number === undefined) return null;
+          if (!canReadRepoResource(ctx, repo, ["issues"])) return null;
+          const issue = ctx.gh.issues.findBy("repo_id", repo.id).find((candidate) => candidate.number === number);
+          return issue ? issueNode(issue, repo) : null;
+        },
+        { number: { type: "Int!" } },
+      ),
+      issues: field(
+        "IssueConnection!",
+        (parent, args, ctx) => {
+          const repo = parent.entity as GitHubRepo;
+          if (!canReadRepoResource(ctx, repo, ["issues"])) {
+            return buildConnection("IssueConnection", "IssueEdge", [], connectionArgs(args));
+          }
+          const states = Array.isArray(args.states) ? (args.states as string[]) : [];
+          const direction = orderDirection(args);
+          let issues = ctx.gh.issues
+            .findBy("repo_id", repo.id)
+            .filter((issue) => states.length === 0 || states.includes(issue.state.toUpperCase()));
+          issues = sortedByDate(issues, (issue) => issue.created_at, direction);
+          return buildConnection(
+            "IssueConnection",
+            "IssueEdge",
+            issues.map((issue) => issueNode(issue, repo)),
+            connectionArgs(args),
+          );
+        },
+        { ...paginationArgs, states: { type: "[IssueState!]" }, orderBy: { type: "IssueOrder" } },
+      ),
+      pullRequest: field(
+        "PullRequest",
+        (parent, args, ctx) => {
+          const repo = parent.entity as GitHubRepo;
+          const number = asNumber(args.number, "number");
+          if (number === undefined) return null;
+          if (!canReadRepoResource(ctx, repo, ["pull_requests"])) return null;
+          const pr = ctx.gh.pullRequests.findBy("repo_id", repo.id).find((candidate) => candidate.number === number);
+          return pr ? pullRequestNode(pr, repo) : null;
+        },
+        { number: { type: "Int!" } },
+      ),
+      pullRequests: field(
+        "PullRequestConnection!",
+        (parent, args, ctx) => {
+          const repo = parent.entity as GitHubRepo;
+          if (!canReadRepoResource(ctx, repo, ["pull_requests"])) {
+            return buildConnection("PullRequestConnection", "PullRequestEdge", [], connectionArgs(args));
+          }
+          const states = Array.isArray(args.states) ? (args.states as string[]) : [];
+          const direction = orderDirection(args);
+          let prs = ctx.gh.pullRequests.findBy("repo_id", repo.id).filter((pr) => {
+            if (states.length === 0) return true;
+            if (states.includes("MERGED")) return pr.merged;
+            if (states.includes("CLOSED")) return pr.state === "closed" && !pr.merged;
+            return states.includes("OPEN") && pr.state === "open";
+          });
+          prs = sortedByDate(prs, (pr) => pr.created_at, direction);
+          return buildConnection(
+            "PullRequestConnection",
+            "PullRequestEdge",
+            prs.map((pr) => pullRequestNode(pr, repo)),
+            connectionArgs(args),
+          );
+        },
+        { ...paginationArgs, states: { type: "[PullRequestState!]" }, orderBy: { type: "IssueOrder" } },
+      ),
+      labels: field(
+        "LabelConnection!",
+        (parent, args, ctx) => {
+          const repo = parent.entity as GitHubRepo;
+          if (!canReadRepoResource(ctx, repo, ["issues", "pull_requests"])) {
+            return buildConnection("LabelConnection", "LabelEdge", [], connectionArgs(args));
+          }
+          const labels = ctx.gh.labels.findBy("repo_id", repo.id).sort((left, right) => left.id - right.id);
+          return buildConnection("LabelConnection", "LabelEdge", labels.map(labelNode), connectionArgs(args));
+        },
+        { ...paginationArgs, orderBy: { type: "LabelOrder" } },
+      ),
+      releases: field(
+        "ReleaseConnection!",
+        (parent, args, ctx) => {
+          const repo = parent.entity as GitHubRepo;
+          if (!canReadRepoResource(ctx, repo, ["contents"])) {
+            return buildConnection("ReleaseConnection", "ReleaseEdge", [], connectionArgs(args));
+          }
+          const releases = sortedByDate(
+            ctx.gh.releases.findBy("repo_id", repo.id),
+            (release) => release.created_at,
+            orderDirection(args),
+          );
+          return buildConnection("ReleaseConnection", "ReleaseEdge", releases.map(releaseNode), connectionArgs(args));
+        },
+        { ...paginationArgs, orderBy: { type: "ReleaseOrder" } },
+      ),
+      watchers: field(
+        "UserConnection!",
+        (_parent, args) => buildConnection("UserConnection", "UserEdge", [], connectionArgs(args)),
+        paginationArgs,
+      ),
+    },
+  },
+
+  Ref: {
+    kind: "object",
+    implements: ["Node"],
+    fields: {
+      id: field("ID!"),
+      name: field("String!", (parent) => {
+        const ref = parent.entity as { ref: string };
+        return ref.ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "");
+      }),
+      prefix: field("String!", (parent) => {
+        const ref = parent.entity as { ref: string };
+        return ref.ref.startsWith("refs/tags/") ? "refs/tags/" : "refs/heads/";
+      }),
+      target: field("GitObject", (parent, _args, ctx) => {
+        const ref = parent.entity as { sha: string };
+        const repo = parent.repository as GitHubRepo;
+        const commit = resolveRefToCommit(ctx.gh, repo, ref.sha);
+        return commit ? commitNode(commit, repo) : null;
+      }),
+      repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
+    },
+  },
+
+  Commit: {
+    kind: "object",
+    implements: ["Node", "GitObject"],
+    fields: {
+      ...gitObjectFields,
+      oid: field("GitObjectID!", (parent) => (parent.entity as GitHubCommit).sha),
+      abbreviatedOid: field("String!", (parent) => (parent.entity as GitHubCommit).sha.slice(0, 7)),
+      message: field("String!", (parent) => (parent.entity as GitHubCommit).message),
+      messageHeadline: field("String!", (parent) => headlineOf((parent.entity as GitHubCommit).message)),
+      messageBody: field("String", (parent) => bodyOf((parent.entity as GitHubCommit).message)),
+      committedDate: field("DateTime!", (parent) => (parent.entity as GitHubCommit).committer_date),
+      authoredDate: field("DateTime!", (parent) => (parent.entity as GitHubCommit).author_date),
+      author: field("GitActor", (parent) => {
+        const commit = parent.entity as GitHubCommit;
+        return gitActor(commit.author_name, commit.author_email, commit.author_date, null);
+      }),
+      committer: field("GitActor", (parent) => {
+        const commit = parent.entity as GitHubCommit;
+        return gitActor(commit.committer_name, commit.committer_email, commit.committer_date, null);
+      }),
+      url: field(
+        "URI!",
+        (parent, _args, ctx) =>
+          `${repoUrl(ctx, parent.repository as GitHubRepo)}/commit/${(parent.entity as GitHubCommit).sha}`,
+      ),
+      tree: field("Tree", (parent, _args, ctx) => {
+        const commit = parent.entity as GitHubCommit;
+        const repo = parent.repository as GitHubRepo;
+        const tree = findTree(ctx.gh, repo, commit.tree_sha);
+        return tree ? treeNode(tree, repo) : null;
+      }),
+      parents: field(
+        "CommitConnection!",
+        (parent, args, ctx) => {
+          const commit = parent.entity as GitHubCommit;
+          const repo = parent.repository as GitHubRepo;
+          const parents = commit.parent_shas
+            .map((sha) => findCommitBySha(ctx.gh, repo.id, sha))
+            .filter((candidate): candidate is GitHubCommit => Boolean(candidate))
+            .map((candidate) => commitNode(candidate, repo));
+          return buildConnection("CommitConnection", "CommitEdge", parents, connectionArgs(args));
+        },
+        paginationArgs,
+      ),
+      repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
+    },
+  },
+
+  GitActor: {
+    kind: "object",
+    fields: {
+      name: field("String"),
+      email: field("String"),
+      date: field("DateTime"),
+      user: field("User", (parent, _args, ctx) => {
+        const login = parent.login as string | null;
+        if (!login) return null;
+        const user = ctx.gh.users.findOneBy("login", login);
+        return user ? userNode(user) : null;
+      }),
+    },
+  },
+
+  Blob: {
+    kind: "object",
+    implements: ["Node", "GitObject"],
+    fields: {
+      ...gitObjectFields,
+      oid: field("GitObjectID!", (parent) => parent.entity.sha as string),
+      abbreviatedOid: field("String!", (parent) => (parent.entity.sha as string).slice(0, 7)),
+      byteSize: field("Int!", (parent) => parent.entity.size as number),
+      isBinary: field("Boolean", (parent) => blobBytes(parent.entity).includes(0)),
+      isTruncated: field("Boolean!", () => false),
+      text: field("String", (parent) => blobBytes(parent.entity).toString("utf8")),
+      url: field(
+        "URI!",
+        (parent, _args, ctx) =>
+          `${repoApiUrl(ctx, parent.repository as GitHubRepo)}/git/blobs/${parent.entity.sha as string}`,
+      ),
+      repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
+    },
+  },
+
+  Tree: {
+    kind: "object",
+    implements: ["Node", "GitObject"],
+    fields: {
+      ...gitObjectFields,
+      oid: field("GitObjectID!", (parent) => parent.entity.sha as string),
+      abbreviatedOid: field("String!", (parent) => (parent.entity.sha as string).slice(0, 7)),
+      entries: field("TreeEntry", (parent) => {
+        const tree = parent.entity as { tree: Array<{ path: string; mode: string; type: string; sha: string }> };
+        return tree.tree.map((entry) => ({
+          __typename: "TreeEntry",
+          name: entry.path,
+          path: entry.path,
+          mode: Number.parseInt(entry.mode, 8),
+          type: entry.type,
+          oid: entry.sha,
+        }));
+      }),
+      repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
+    },
+  },
+
+  TreeEntry: {
+    kind: "object",
+    fields: {
+      name: field("String!"),
+      path: field("String!"),
+      mode: field("Int!"),
+      type: field("String!"),
+      oid: field("GitObjectID!"),
+    },
+  },
+
+  Issue: {
+    kind: "object",
+    implements: ["Node"],
+    fields: {
+      id: field("ID!"),
+      databaseId: field("Int", (parent) => (parent.entity as GitHubIssue).id),
+      number: field("Int!", (parent) => (parent.entity as GitHubIssue).number),
+      title: field("String!", (parent) => (parent.entity as GitHubIssue).title),
+      body: field("String!", (parent) => (parent.entity as GitHubIssue).body ?? ""),
+      state: field("IssueState!", (parent) => (parent.entity as GitHubIssue).state.toUpperCase()),
+      stateReason: field("IssueStateReason", (parent) => {
+        const reason = (parent.entity as GitHubIssue).state_reason;
+        return reason ? reason.toUpperCase() : null;
+      }),
+      isLocked: field("Boolean!", (parent) => (parent.entity as GitHubIssue).locked),
+      url: field("URI!", (parent, _args, ctx) => {
+        const repo = parent.repository as GitHubRepo;
+        return `${repoUrl(ctx, repo)}/issues/${(parent.entity as GitHubIssue).number}`;
+      }),
+      createdAt: field("DateTime!", (parent) => (parent.entity as GitHubIssue).created_at),
+      updatedAt: field("DateTime!", (parent) => (parent.entity as GitHubIssue).updated_at),
+      closedAt: field("DateTime", (parent) => (parent.entity as GitHubIssue).closed_at),
+      author: field("Actor", (parent, _args, ctx) => authorNode(ctx.gh, (parent.entity as GitHubIssue).user_id)),
+      editor: field("Actor", () => null),
+      repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
+      labels: field(
+        "LabelConnection",
+        (parent, args, ctx) => {
+          const nodes = issueLabels(ctx.gh, parent.entity as GitHubIssue);
+          return buildConnection("LabelConnection", "LabelEdge", nodes, connectionArgs(args));
+        },
+        { ...paginationArgs, orderBy: { type: "LabelOrder" } },
+      ),
+      assignees: field(
+        "UserConnection!",
+        (parent, args, ctx) => {
+          const issue = parent.entity as GitHubIssue;
+          const nodes = issue.assignee_ids
+            .map((id) => ctx.gh.users.get(id))
+            .filter((user): user is GitHubUser => Boolean(user))
+            .map((user) => userNode(user));
+          return buildConnection("UserConnection", "UserEdge", nodes, connectionArgs(args));
+        },
+        paginationArgs,
+      ),
+      comments: field(
+        "IssueCommentConnection!",
+        (parent, args, ctx) => {
+          const issue = parent.entity as GitHubIssue;
+          const repo = parent.repository as GitHubRepo;
+          const nodes = issueComments(ctx.gh, repo, issue.number).map(commentNode);
+          return buildConnection("IssueCommentConnection", "IssueCommentEdge", nodes, connectionArgs(args));
+        },
+        paginationArgs,
+      ),
+    },
+  },
+
+  PullRequest: {
+    kind: "object",
+    implements: ["Node"],
+    fields: {
+      id: field("ID!"),
+      databaseId: field("Int", (parent) => (parent.entity as GitHubPullRequest).id),
+      number: field("Int!", (parent) => (parent.entity as GitHubPullRequest).number),
+      title: field("String!", (parent) => (parent.entity as GitHubPullRequest).title),
+      body: field("String!", (parent) => (parent.entity as GitHubPullRequest).body ?? ""),
+      state: field("PullRequestState!", (parent) => (parent.entity as GitHubPullRequest).state.toUpperCase()),
+      isDraft: field("Boolean!", (parent) => (parent.entity as GitHubPullRequest).draft),
+      isLocked: field("Boolean!", (parent) => (parent.entity as GitHubPullRequest).locked),
+      merged: field("Boolean!", (parent) => (parent.entity as GitHubPullRequest).merged),
+      mergedAt: field("DateTime", (parent) => (parent.entity as GitHubPullRequest).merged_at),
+      closedAt: field("DateTime", (parent) => (parent.entity as GitHubPullRequest).closed_at),
+      createdAt: field("DateTime!", (parent) => (parent.entity as GitHubPullRequest).created_at),
+      updatedAt: field("DateTime!", (parent) => (parent.entity as GitHubPullRequest).updated_at),
+      mergeable: field("MergeableState!", (parent) => {
+        const mergeable = (parent.entity as GitHubPullRequest).mergeable;
+        if (mergeable === null || mergeable === undefined) return "UNKNOWN";
+        return mergeable ? "MERGEABLE" : "CONFLICTING";
+      }),
+      reviewDecision: field("PullRequestReviewDecision", (parent, _args, ctx) =>
+        reviewDecisionOf(ctx.gh, parent.entity as GitHubPullRequest),
+      ),
+      headRefName: field("String!", (parent) => (parent.entity as GitHubPullRequest).head_ref),
+      baseRefName: field("String!", (parent) => (parent.entity as GitHubPullRequest).base_ref),
+      headRefOid: field("GitObjectID!", (parent) => (parent.entity as GitHubPullRequest).head_sha),
+      baseRefOid: field("GitObjectID!", (parent) => (parent.entity as GitHubPullRequest).base_sha),
+      additions: field("Int!", (parent) => (parent.entity as GitHubPullRequest).additions),
+      deletions: field("Int!", (parent) => (parent.entity as GitHubPullRequest).deletions),
+      changedFiles: field("Int!", (parent) => (parent.entity as GitHubPullRequest).changed_files),
+      url: field("URI!", (parent, _args, ctx) => {
+        const repo = parent.repository as GitHubRepo;
+        return `${repoUrl(ctx, repo)}/pull/${(parent.entity as GitHubPullRequest).number}`;
+      }),
+      author: field("Actor", (parent, _args, ctx) => authorNode(ctx.gh, (parent.entity as GitHubPullRequest).user_id)),
+      editor: field("Actor", () => null),
+      headRepository: field("Repository", (parent, _args, ctx) => {
+        const repo = ctx.gh.repos.get((parent.entity as GitHubPullRequest).head_repo_id);
+        return repo && canAccessRepo(ctx.gh, ctx.authUser, repo) ? repositoryNode(repo) : null;
+      }),
+      baseRepository: field("Repository", (parent, _args, ctx) => {
+        const repo = ctx.gh.repos.get((parent.entity as GitHubPullRequest).base_repo_id);
+        return repo && canAccessRepo(ctx.gh, ctx.authUser, repo) ? repositoryNode(repo) : null;
+      }),
+      mergeCommit: field("Commit", (parent, _args, ctx) => {
+        const pr = parent.entity as GitHubPullRequest;
+        if (!pr.merge_commit_sha) return null;
+        const commit = findCommitBySha(ctx.gh, pr.repo_id, pr.merge_commit_sha);
+        return commit ? commitNode(commit, parent.repository as GitHubRepo) : null;
+      }),
+      repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
+      labels: field(
+        "LabelConnection",
+        (parent, args, ctx) => {
+          const pr = parent.entity as GitHubPullRequest;
+          const nodes = pr.label_ids
+            .map((id) => ctx.gh.labels.get(id))
+            .filter((label): label is NonNullable<typeof label> => Boolean(label))
+            .map(labelNode);
+          return buildConnection("LabelConnection", "LabelEdge", nodes, connectionArgs(args));
+        },
+        { ...paginationArgs, orderBy: { type: "LabelOrder" } },
+      ),
+      assignees: field(
+        "UserConnection!",
+        (parent, args, ctx) => {
+          const pr = parent.entity as GitHubPullRequest;
+          const nodes = pr.assignee_ids
+            .map((id) => ctx.gh.users.get(id))
+            .filter((user): user is GitHubUser => Boolean(user))
+            .map((user) => userNode(user));
+          return buildConnection("UserConnection", "UserEdge", nodes, connectionArgs(args));
+        },
+        paginationArgs,
+      ),
+      reviews: field(
+        "PullRequestReviewConnection",
+        (parent, args, ctx) => {
+          const pr = parent.entity as GitHubPullRequest;
+          const nodes = pullRequestReviews(ctx.gh, pr).map(reviewNode);
+          return buildConnection("PullRequestReviewConnection", "PullRequestReviewEdge", nodes, connectionArgs(args));
+        },
+        { ...paginationArgs, states: { type: "[PullRequestReviewState!]" } },
+      ),
+      comments: field(
+        "IssueCommentConnection!",
+        (parent, args, ctx) => {
+          const pr = parent.entity as GitHubPullRequest;
+          const nodes = pullRequestComments(ctx.gh, pr).map(commentNode);
+          return buildConnection("IssueCommentConnection", "IssueCommentEdge", nodes, connectionArgs(args));
+        },
+        paginationArgs,
+      ),
+      commits: field(
+        "PullRequestCommitConnection!",
+        (parent, args, ctx) => {
+          const pr = parent.entity as GitHubPullRequest;
+          const repo = parent.repository as GitHubRepo;
+          const nodes = pullRequestCommits(ctx.gh, pr).map((commit) => pullRequestCommitNode(commit, repo));
+          return buildConnection("PullRequestCommitConnection", "PullRequestCommitEdge", nodes, connectionArgs(args));
+        },
+        paginationArgs,
+      ),
+    },
+  },
+
+  PullRequestCommit: {
+    kind: "object",
+    implements: ["Node"],
+    fields: {
+      id: field("ID!"),
+      commit: field("Commit!", (parent) => commitNode(parent.entity as GitHubCommit, parent.repository as GitHubRepo)),
+    },
+  },
+
+  IssueComment: {
+    kind: "object",
+    implements: ["Node"],
+    fields: {
+      id: field("ID!"),
+      databaseId: field("Int", (parent) => (parent.entity as GitHubComment).id),
+      body: field("String!", (parent) => (parent.entity as GitHubComment).body),
+      url: field("URI!", (parent, _args, ctx) => {
+        const comment = parent.entity as GitHubComment;
+        const repo = ctx.gh.repos.get(comment.repo_id);
+        if (!repo) return ctx.baseUrl;
+        if (comment.issue_number !== null) {
+          return `${repoUrl(ctx, repo)}/issues/${comment.issue_number}#issuecomment-${comment.id}`;
+        }
+        return `${repoUrl(ctx, repo)}/pull/${comment.pull_number ?? 0}#issuecomment-${comment.id}`;
+      }),
+      createdAt: field("DateTime!", (parent) => (parent.entity as GitHubComment).created_at),
+      updatedAt: field("DateTime!", (parent) => (parent.entity as GitHubComment).updated_at),
+      author: field("Actor", (parent, _args, ctx) => authorNode(ctx.gh, (parent.entity as GitHubComment).user_id)),
+      editor: field("Actor", () => null),
+      bodyText: field("String!", (parent) => (parent.entity as GitHubComment).body),
+    },
+  },
+
+  PullRequestReview: {
+    kind: "object",
+    implements: ["Node"],
+    fields: {
+      id: field("ID!"),
+      databaseId: field("Int", (parent) => parent.entity.id as number),
+      state: field("PullRequestReviewState!"),
+      body: field("String!", (parent) => parent.entity.body ?? ""),
+      bodyText: field("String!", (parent) => parent.entity.body ?? ""),
+      submittedAt: field("DateTime", (parent) => (parent.entity as { submitted_at: string | null }).submitted_at),
+      createdAt: field("DateTime!", (parent) => parent.entity.created_at),
+      updatedAt: field("DateTime!", (parent) => parent.entity.updated_at),
+      author: field("Actor", (parent, _args, ctx) => authorNode(ctx.gh, parent.entity.user_id as number)),
+      commit: field("Commit", (parent, _args, ctx) => {
+        const review = parent.entity as { repo_id: number; commit_id: string };
+        const repo = ctx.gh.repos.get(review.repo_id);
+        if (!repo) return null;
+        const commit = findCommitBySha(ctx.gh, repo.id, review.commit_id);
+        return commit ? commitNode(commit, repo) : null;
+      }),
+    },
+  },
+
+  Label: {
+    kind: "object",
+    implements: ["Node"],
+    fields: {
+      id: field("ID!"),
+      databaseId: field("Int", (parent) => (parent.entity as { id: number }).id),
+      name: field("String!"),
+      description: field("String"),
+      color: field("String!"),
+      isDefault: field("Boolean!", (parent) => (parent.entity as { default: boolean }).default),
+    },
+  },
+
+  Release: {
+    kind: "object",
+    implements: ["Node"],
+    fields: {
+      id: field("ID!"),
+      databaseId: field("Int", (parent) => (parent.entity as { id: number }).id),
+      name: field("String", (parent) => parent.entity.name as string | null),
+      tagName: field("String!", (parent) => parent.entity.tag_name as string),
+      description: field("String", (parent) => parent.entity.body as string | null),
+      isDraft: field("Boolean!", (parent) => parent.entity.draft as boolean),
+      isPrerelease: field("Boolean!", (parent) => parent.entity.prerelease as boolean),
+      publishedAt: field("DateTime", (parent) => parent.entity.published_at as string | null),
+      createdAt: field("DateTime!", (parent) => parent.entity.created_at as string),
+      url: field("URI!", (parent, _args, ctx) => {
+        const release = parent.entity as { repo_id: number; tag_name: string };
+        const repo = ctx.gh.repos.get(release.repo_id);
+        return repo ? `${repoUrl(ctx, repo)}/releases/tag/${release.tag_name}` : ctx.baseUrl;
+      }),
+      author: field("User", (parent, _args, ctx) => authorNode(ctx.gh, parent.entity.author_id as number)),
+    },
+  },
+
+  RateLimit: {
+    kind: "object",
+    fields: {
+      limit: field("Int!"),
+      cost: field("Int!"),
+      remaining: field("Int!"),
+      used: field("Int!"),
+      nodeCount: field("Int!"),
+      resetAt: field("DateTime!"),
+    },
+  },
+
+  PageInfo: {
+    kind: "object",
+    fields: {
+      hasNextPage: field("Boolean!"),
+      hasPreviousPage: field("Boolean!"),
+      startCursor: field("String"),
+      endCursor: field("String"),
+    },
+  },
+
+  Language: {
+    kind: "object",
+    fields: { name: field("String!"), color: field("String") },
+  },
+
+  License: {
+    kind: "object",
+    fields: { key: field("String!"), name: field("String!"), spdxId: field("String") },
+  },
+
+  Node: { kind: "interface", fields: nodeInterfaceFields },
+  Actor: { kind: "interface", fields: actorFields },
+  RepositoryOwner: {
+    kind: "interface",
+    fields: { ...nodeInterfaceFields, login: field("String!"), avatarUrl: field("URI!"), url: field("URI!") },
+  },
+  GitObject: {
+    kind: "union",
+    possibleTypes: ["Commit", "Blob", "Tree"],
+  },
+
+  ...connectionTypes(),
+  ...mutationTypes,
+};
+
+function connectionTypes(): Record<string, ObjectTypeDefinition> {
+  const connections: Array<[string, string]> = [
+    ["RepositoryConnection", "RepositoryEdge"],
+    ["IssueConnection", "IssueEdge"],
+    ["PullRequestConnection", "PullRequestEdge"],
+    ["LabelConnection", "LabelEdge"],
+    ["ReleaseConnection", "ReleaseEdge"],
+    ["IssueCommentConnection", "IssueCommentEdge"],
+    ["PullRequestReviewConnection", "PullRequestReviewEdge"],
+    ["PullRequestCommitConnection", "PullRequestCommitEdge"],
+    ["CommitConnection", "CommitEdge"],
+    ["UserConnection", "UserEdge"],
+    ["OrganizationConnection", "OrganizationEdge"],
+  ];
+
+  const definitions: Record<string, ObjectTypeDefinition> = {};
+  for (const [connectionName, edgeName] of connections) {
+    definitions[connectionName] = {
+      kind: "object",
+      fields: {
+        totalCount: field("Int!"),
+        nodes: field("[" + edgeName.replace(/Edge$/, "") + "]"),
+        edges: field("[" + edgeName + "]"),
+        pageInfo: field("PageInfo!"),
+        issueCount: field("Int"),
+      },
+    };
+    definitions[edgeName] = {
+      kind: "object",
+      fields: { cursor: field("String!"), node: field(edgeName.replace(/Edge$/, "")) },
+    };
+  }
+  return definitions;
+}
+
+function headlineOf(message: string): string {
+  return message.split("\n")[0] ?? message;
+}
+
+function bodyOf(message: string): string | null {
+  const index = message.indexOf("\n");
+  if (index === -1) return null;
+  const body = message.slice(index + 1).replace(/^\n+/, "");
+  return body.length > 0 ? body : null;
+}
+
+function organizationByLogin(gh: GitHubStore, login: string) {
+  return gh.orgs.findOneBy("login", login);
+}
+
+const queryFields: Record<string, FieldDefinition> = {
+  viewer: field("User", (_parent, _args, ctx) => (ctx.actor ? userNode(ctx.actor) : null)),
+  user: field(
+    "User",
+    (_parent, args, ctx) => {
+      const user = ctx.gh.users.findOneBy("login", asString(args.login, "login"));
+      return user && user.type !== "Organization" ? userNode(user) : null;
+    },
+    { login: { type: "String!" } },
+  ),
+  organization: field(
+    "Organization",
+    (_parent, args, ctx) => {
+      const org = organizationByLogin(ctx.gh, asString(args.login, "login"));
+      return org ? organizationNode(org) : null;
+    },
+    { login: { type: "String!" } },
+  ),
+  repository: field(
+    "Repository",
+    (_parent, args, ctx) => {
+      const owner = asString(args.owner, "owner");
+      const name = asString(args.name, "name");
+      const repo = findRepo(ctx.gh, owner, name);
+      if (!repo || !canAccessRepo(ctx.gh, ctx.authUser, repo)) return null;
+      return repositoryNode(repo);
+    },
+    { owner: { type: "String!" }, name: { type: "String!" } },
+  ),
+  rateLimit: field(
+    "RateLimit",
+    (_parent, _args, ctx) => ({
+      __typename: "RateLimit",
+      limit: 5000,
+      cost: ctx.cost,
+      remaining: Math.max(0, 5000 - ctx.cost),
+      used: ctx.cost,
+      nodeCount: ctx.cost,
+      resetAt: new Date(Date.now() + 3600_000).toISOString(),
+    }),
+    { dryRun: { type: "Boolean", defaultValue: false } },
+  ),
+  node: field("Node", (_parent, args, ctx) => nodeById(ctx.gh, ctx.authUser, asString(args.id, "id")), {
+    id: { type: "ID!" },
+  }),
+  nodes: field(
+    "[Node]!",
+    (_parent, args, ctx) => {
+      const ids = Array.isArray(args.ids) ? (args.ids as unknown[]) : [];
+      return ids.map((id) => (typeof id === "string" ? nodeById(ctx.gh, ctx.authUser, id) : null));
+    },
+    { ids: { type: "[ID!]!" } },
+  ),
+};
+
+export const githubSchema: Schema = {
+  query: queryFields,
+  mutation: mutationFields,
+  types,
+};
