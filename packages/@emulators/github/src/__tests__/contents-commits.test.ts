@@ -5,6 +5,7 @@ import { Store } from "@emulators/core";
 import { WebhookDispatcher } from "@emulators/core";
 import { authMiddleware, createApiErrorHandler, createErrorHandler, type TokenMap } from "@emulators/core";
 import { getGitHubStore, githubPlugin, seedFromConfig } from "../index.js";
+import { findOrCreateBlob, findOrCreateTree, flattenTree } from "../git-helpers.js";
 
 const base = "http://localhost:4000";
 
@@ -153,9 +154,12 @@ async function issueInstallationToken(app: Hono, installationId: number, request
 
 describe("GitHub contents routes", () => {
   let app: Hono;
+  let store: Store;
 
   beforeEach(() => {
-    app = createTestApp().app;
+    const fixture = createTestApp();
+    app = fixture.app;
+    store = fixture.store;
   });
 
   it("returns the auto-init README via /contents/{path}", async () => {
@@ -1224,6 +1228,178 @@ describe("GitHub contents routes", () => {
     expect(recursiveBody.tree.map((entry) => entry.path)).toEqual(
       expect.arrayContaining(["dir", "dir/base.txt", "dir/file.txt"]),
     );
+  });
+
+  it("rejects tree paths past the component and full path byte limits", async () => {
+    const create = (path: string) =>
+      app.request(`${base}/repos/octocat/hello-world/git/trees`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ tree: [{ path, mode: "100644", type: "blob", content: "x\n" }] }),
+      });
+
+    const longComponent = await create(`${"c".repeat(256)}/file.txt`);
+    expect(longComponent.status).toBe(422);
+    expect(((await longComponent.json()) as { message: string }).message).toContain(
+      "longer than the 255 a component holds",
+    );
+
+    const longPath = await create(Array.from({ length: 17 }, () => "d".repeat(250)).join("/"));
+    expect(longPath.status).toBe(422);
+    expect(((await longPath.json()) as { message: string }).message).toContain(
+      "longer than the 4096 a tree path holds",
+    );
+
+    const allowed = await create(`${"c".repeat(255)}/${"f".repeat(255)}`);
+    expect(allowed.status).toBe(201);
+  });
+
+  it("reports a recursive listing as truncated once a shared subtree passes the expansion budget", async () => {
+    const create = (tree: Array<Record<string, unknown>>) =>
+      app.request(`${base}/repos/octocat/hello-world/git/trees`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ tree }),
+      });
+    const leaf = await create([{ path: "leaf.txt", mode: "100644", type: "blob", content: "leaf\n" }]);
+    expect(leaf.status).toBe(201);
+    let subtreeSha = ((await leaf.json()) as { sha: string }).sha;
+    // Every level points at the level below twice, so 40 stored trees spell 2^40 paths.
+    for (let level = 0; level < 40; level += 1) {
+      const doubled = await create([
+        { path: "a", mode: "040000", type: "tree", sha: subtreeSha },
+        { path: "b", mode: "040000", type: "tree", sha: subtreeSha },
+      ]);
+      expect(doubled.status).toBe(201);
+      subtreeSha = ((await doubled.json()) as { sha: string }).sha;
+    }
+
+    const recursive = await app.request(`${base}/repos/octocat/hello-world/git/trees/${subtreeSha}?recursive=1`, {
+      headers: authHeaders(),
+    });
+    expect(recursive.status).toBe(200);
+    const body = (await recursive.json()) as { tree: Array<{ path: string }>; truncated: boolean };
+    expect(body.truncated).toBe(true);
+    expect(body.tree.length).toBe(10_000);
+  });
+
+  it("measures tree path components and full paths in UTF-8 bytes at the boundary", async () => {
+    const create = (path: string) =>
+      app.request(`${base}/repos/octocat/hello-world/git/trees`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ tree: [{ path, mode: "100644", type: "blob", content: "x\n" }] }),
+      });
+
+    // 127 two-byte characters plus one ASCII byte is exactly the 255 byte component limit.
+    const allowedComponent = await create(`${"é".repeat(127)}a`);
+    expect(allowedComponent.status).toBe(201);
+    const rejectedComponent = await create(`${"é".repeat(127)}ab`);
+    expect(rejectedComponent.status).toBe(422);
+    expect(((await rejectedComponent.json()) as { message: string }).message).toContain(
+      "longer than the 255 a component holds",
+    );
+
+    const components = Array.from({ length: 16 }, () => "d".repeat(254)).join("/");
+    const allowedPath = `${components}/${"f".repeat(16)}`;
+    expect(Buffer.byteLength(allowedPath, "utf8")).toBe(4_096);
+    const allowedFullPath = await create(allowedPath);
+    expect(allowedFullPath.status).toBe(201);
+    const rejectedFullPath = await create(`${components}/${"f".repeat(17)}`);
+    expect(rejectedFullPath.status).toBe(422);
+    expect(((await rejectedFullPath.json()) as { message: string }).message).toContain(
+      "longer than the 4096 a tree path holds",
+    );
+  });
+
+  it("rejects tree and contents paths deeper than the expansion depth limit before writing", async () => {
+    const deepPath = (directories: number) =>
+      `${Array.from({ length: directories }, (_, index) => `d${index}`).join("/")}/file.txt`;
+    const createTree = (path: string) =>
+      app.request(`${base}/repos/octocat/hello-world/git/trees`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ tree: [{ path, mode: "100644", type: "blob", content: "x\n" }] }),
+      });
+
+    expect((await createTree(deepPath(63))).status).toBe(201);
+    const tooDeepTree = await createTree(deepPath(64));
+    expect(tooDeepTree.status).toBe(422);
+    expect(((await tooDeepTree.json()) as { message: string }).message).toContain("deeper than 64 directories");
+
+    const put = await app.request(`${base}/repos/octocat/hello-world/contents/${deepPath(64)}`, {
+      method: "PUT",
+      headers: jsonHeaders(),
+      body: JSON.stringify({ message: "deep", content: Buffer.from("deep\n").toString("base64") }),
+    });
+    expect(put.status).toBe(422);
+    expect(((await put.json()) as { message: string }).message).toContain("deeper than 64 directories");
+  });
+
+  it("reports a recursive listing as truncated once composed subtree paths pass the byte limit", async () => {
+    const create = (tree: Array<Record<string, unknown>>) =>
+      app.request(`${base}/repos/octocat/hello-world/git/trees`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ tree }),
+      });
+    const leaf = await create([{ path: "leaf.txt", mode: "100644", type: "blob", content: "leaf\n" }]);
+    expect(leaf.status).toBe(201);
+    let subtreeSha = ((await leaf.json()) as { sha: string }).sha;
+    // Every name fits on its own, while the joined paths pass 4,096 bytes after 17 levels.
+    for (let level = 0; level < 17; level += 1) {
+      const wrapped = await create([{ path: "d".repeat(250), mode: "040000", type: "tree", sha: subtreeSha }]);
+      expect(wrapped.status).toBe(201);
+      subtreeSha = ((await wrapped.json()) as { sha: string }).sha;
+    }
+
+    const recursive = await app.request(`${base}/repos/octocat/hello-world/git/trees/${subtreeSha}?recursive=1`, {
+      headers: authHeaders(),
+    });
+    expect(recursive.status).toBe(200);
+    const body = (await recursive.json()) as { tree: Array<{ path: string }>; truncated: boolean };
+    expect(body.truncated).toBe(true);
+    expect(body.tree.length).toBeGreaterThan(0);
+    expect(body.tree.length).toBeLessThan(10_000);
+  });
+
+  it("charges generated parent directories while flattening a flat tree", () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const blob = findOrCreateBlob(gh, repo.id, Buffer.from("x\n", "utf8"));
+    const flat = (count: number) =>
+      findOrCreateTree(
+        gh,
+        repo.id,
+        Array.from({ length: count }, (_, index) => ({
+          path: `d${index}/f`,
+          mode: "100644",
+          type: "blob" as const,
+          sha: blob.sha,
+          size: blob.size,
+        })),
+      );
+
+    // Each flat path adds a file and the parent it names, so 5,000 paths fill the entry budget.
+    const atBudget = flattenTree(gh, repo.id, flat(5_000).sha);
+    expect(atBudget.blobs.size).toBe(5_000);
+    expect(atBudget.dirs.size).toBe(5_000);
+    expect(() => flattenTree(gh, repo.id, flat(5_001).sha)).toThrow(/more than 10000 entries/);
+  });
+
+  it("rejects a composed path past the full path limit while flattening", () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const blob = findOrCreateBlob(gh, repo.id, Buffer.from("x\n", "utf8"));
+    let nested = findOrCreateTree(gh, repo.id, [
+      { path: "leaf.txt", mode: "100644", type: "blob", sha: blob.sha, size: blob.size },
+    ]).sha;
+    for (let level = 0; level < 17; level += 1) {
+      nested = findOrCreateTree(gh, repo.id, [
+        { path: "d".repeat(250), mode: "040000", type: "tree", sha: nested },
+      ]).sha;
+    }
+    expect(() => flattenTree(gh, repo.id, nested)).toThrow(/longer than 4096 bytes/);
   });
 
   it("supports documented Git tree modes and rejects invalid mode and type pairs", async () => {

@@ -554,6 +554,112 @@ describe("GitHub archive redirects", () => {
     expect(((await tooLarge.json()) as { message: string }).message).toContain("cannot be archived");
   });
 
+  it("rejects a long parent component above many tiny files in both archive formats", async () => {
+    const gh = getGitHubStore(store);
+    const repo = testRepo(store);
+    const parent = "p".repeat(4_096);
+    const files = findOrCreateTree(
+      gh,
+      repo.id,
+      Array.from({ length: 256 }, (_, index) => blobEntry(store, `file-${index}.txt`)),
+    );
+    const tree = findOrCreateTree(gh, repo.id, [{ path: parent, mode: "040000", type: "tree", sha: files.sha }]);
+    const commit = await commitTreeSha(app, store, "long-parent", tree.sha);
+
+    for (const segment of ["legacy.tar.gz", "legacy.zip"]) {
+      const res = await app.request(`${base}/octocat/hello-world/${segment}/${commit.sha}`, { headers: authHeaders() });
+      expect(res.status, segment).toBe(422);
+      expect(((await res.json()) as { message: string }).message, segment).toContain(
+        "path component longer than 255 bytes",
+      );
+    }
+  });
+
+  it("rejects an archive path past the full path limit in both archive formats", async () => {
+    const gh = getGitHubStore(store);
+    const repo = testRepo(store);
+    let nested = findOrCreateTree(gh, repo.id, [blobEntry(store, "leaf.txt")]).sha;
+    for (let level = 0; level < 17; level += 1) {
+      nested = findOrCreateTree(gh, repo.id, [
+        { path: "d".repeat(250), mode: "040000", type: "tree", sha: nested },
+      ]).sha;
+    }
+    const commit = await commitTreeSha(app, store, "long-path", nested);
+
+    for (const segment of ["legacy.tar.gz", "legacy.zip"]) {
+      const res = await app.request(`${base}/octocat/hello-world/${segment}/${commit.sha}`, { headers: authHeaders() });
+      expect(res.status, segment).toBe(422);
+      expect(((await res.json()) as { message: string }).message, segment).toContain(
+        "archive path longer than 4096 bytes",
+      );
+    }
+  });
+
+  it("stops a long parent above thousands of tiny files at the path metadata budget", async () => {
+    const gh = getGitHubStore(store);
+    const repo = testRepo(store);
+    const fileName = (index: number) => `f${String(index).padStart(4, "0")}-${"n".repeat(140)}.txt`;
+    let nested = findOrCreateTree(
+      gh,
+      repo.id,
+      Array.from({ length: 5_000 }, (_, index) => blobEntry(store, fileName(index))),
+    ).sha;
+    // Eight nested directories of the longest component the limit allows put every tiny file
+    // more than 2100 bytes deep, so the expanded metadata passes the budget while each path
+    // stays inside the component and full path limits.
+    for (let level = 0; level < 8; level += 1) {
+      nested = findOrCreateTree(gh, repo.id, [
+        { path: "d".repeat(250), mode: "040000", type: "tree", sha: nested },
+      ]).sha;
+    }
+    const commit = await commitTreeSha(app, store, "long-parent-many-files", nested);
+
+    for (const segment of ["legacy.tar.gz", "legacy.zip"]) {
+      const res = await app.request(`${base}/octocat/hello-world/${segment}/${commit.sha}`, { headers: authHeaders() });
+      expect(res.status, segment).toBe(422);
+      expect(((await res.json()) as { message: string }).message, segment).toContain("32 MiB of path metadata");
+    }
+  });
+
+  it("measures path components in UTF-8 bytes at the boundary", async () => {
+    // 127 two-byte characters plus one ASCII byte is exactly the 255 byte component limit.
+    const allowed = `${"é".repeat(127)}a`;
+    const allowedTree = await commitTree(app, store, "utf8-component-allowed", [blobEntry(store, allowed)]);
+    const tar = readTarball(await archiveDownload(app, "tarball", allowedTree.sha));
+    expect(tar.some((entry) => entry.path === `${allowedTree.prefix}/${allowed}`)).toBe(true);
+
+    // The same content one byte longer crosses the limit.
+    const rejected = `${"é".repeat(127)}ab`;
+    const rejectedTree = await commitTree(app, store, "utf8-component-rejected", [blobEntry(store, rejected)]);
+    for (const segment of ["legacy.tar.gz", "legacy.zip"]) {
+      const res = await app.request(`${base}/octocat/hello-world/${segment}/${rejectedTree.sha}`, {
+        headers: authHeaders(),
+      });
+      expect(res.status, segment).toBe(422);
+      expect(((await res.json()) as { message: string }).message, segment).toContain(
+        "path component longer than 255 bytes",
+      );
+    }
+  });
+
+  it("charges generated parent directories against the archive entry budget", async () => {
+    const gh = getGitHubStore(store);
+    const repo = testRepo(store);
+    // Each flat path names its own parent, so 5,001 files need 5,001 generated directories and
+    // the archive asks for more entries than the tree stores.
+    const tree = findOrCreateTree(
+      gh,
+      repo.id,
+      Array.from({ length: 5_001 }, (_, index) => blobEntry(store, `d${index}/f`)),
+    );
+    const commit = await commitTreeSha(app, store, "implicit-directories", tree.sha);
+    const res = await app.request(`${base}/octocat/hello-world/legacy.tar.gz/${commit.sha}`, {
+      headers: authHeaders(),
+    });
+    expect(res.status).toBe(422);
+    expect(((await res.json()) as { message: string }).message).toContain("10000 archive entries");
+  });
+
   it("stops a tree that reuses subtrees at the entry budget instead of expanding every path", async () => {
     const gh = getGitHubStore(store);
     const repo = testRepo(store);
