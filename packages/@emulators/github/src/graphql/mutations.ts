@@ -1,0 +1,654 @@
+import { ApiError } from "@emulators/core";
+import type { FieldDefinition, ObjectTypeDefinition } from "./executor.js";
+import { GraphQLExecutionError, type ExecutionContext } from "./executor.js";
+import type { GitHubIssue, GitHubRef, GitHubRepo, GitHubUser } from "../entities.js";
+import {
+  assertBranchUpdateAllowed,
+  assertIssueWrite,
+  assertRepoContentsWrite,
+  ownerLoginOf,
+} from "../route-helpers.js";
+import {
+  findOrCreateBlob,
+  findOrCreateCommit,
+  findOrCreateTree,
+  flattenTree,
+  resolveBranchToCommit,
+} from "../git-helpers.js";
+import { formatRepo, formatUser, generateNodeId, getNextIssueNumber, timestamp } from "../helpers.js";
+import { commentNode, commitNode, decodeNodeId, encodeCursor, issueNode, refNode, findRepo } from "./nodes.js";
+
+interface TreeEntry {
+  mode: string;
+  type: "blob" | "commit";
+  sha: string;
+  size?: number;
+}
+
+interface PendingTree {
+  files: Map<string, TreeEntry>;
+  dirs: Map<string, PendingTree>;
+}
+
+/** Builds the directory tree for `entries`, rejecting paths that are both a file and a directory. */
+function planTree(entries: Map<string, TreeEntry>): PendingTree {
+  const root: PendingTree = { files: new Map(), dirs: new Map() };
+
+  for (const [path, entry] of entries) {
+    const parts = path.split("/");
+    let current = root;
+    for (const part of parts.slice(0, -1)) {
+      if (current.files.has(part)) {
+        throw new GraphQLExecutionError(
+          `File "${path}" conflicts with an existing file at "${part}".`,
+          "UNPROCESSABLE",
+        );
+      }
+      let child = current.dirs.get(part);
+      if (!child) {
+        child = { files: new Map(), dirs: new Map() };
+        current.dirs.set(part, child);
+      }
+      current = child;
+    }
+    const name = parts.at(-1)!;
+    if (current.dirs.has(name)) {
+      throw new GraphQLExecutionError(`File "${path}" conflicts with an existing directory.`, "UNPROCESSABLE");
+    }
+    current.files.set(name, entry);
+  }
+
+  return root;
+}
+
+/** Persists a planned tree bottom up, returning the root tree. */
+function writeTree(gh: ExecutionContext["gh"], repoId: number, pending: PendingTree) {
+  const write = (current: PendingTree) => {
+    const treeEntries: Array<{
+      path: string;
+      mode: string;
+      type: "blob" | "tree" | "commit";
+      sha: string;
+      size?: number;
+    }> = [];
+    for (const [name, child] of [...current.dirs].sort(([a], [b]) => a.localeCompare(b))) {
+      const subtree = write(child);
+      treeEntries.push({ path: name, mode: "040000", type: "tree", sha: subtree.sha });
+    }
+    for (const [name, entry] of [...current.files].sort(([a], [b]) => a.localeCompare(b))) {
+      treeEntries.push({ path: name, mode: entry.mode, type: entry.type, sha: entry.sha, size: entry.size });
+    }
+    return findOrCreateTree(gh, repoId, treeEntries);
+  };
+
+  return write(pending);
+}
+
+function requireInput(args: Record<string, unknown>, name: string): Record<string, unknown> {
+  const input = args[name];
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new GraphQLExecutionError(`Argument "${name}" must be an input object.`, "INVALID_ARGUMENT");
+  }
+  return input as Record<string, unknown>;
+}
+
+function requireString(source: Record<string, unknown>, key: string, label: string): string {
+  const value = source[key];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new GraphQLExecutionError(`${label} is required and must be a non-empty string.`, "INVALID_ARGUMENT");
+  }
+  return value;
+}
+
+function optionalString(source: Record<string, unknown>, key: string): string | null {
+  const value = source[key];
+  return typeof value === "string" ? value : null;
+}
+
+function optionalObject(source: Record<string, unknown>, key: string): Record<string, unknown> | null {
+  const value = source[key];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function requireActor(ctx: ExecutionContext): GitHubUser {
+  if (!ctx.actor) throw new GraphQLExecutionError("Requires authentication", "UNAUTHORIZED");
+  return ctx.actor;
+}
+
+function translateApiError(error: ApiError, description: string): GraphQLExecutionError {
+  if (error.status === 404) {
+    return new GraphQLExecutionError(`Could not resolve to a ${description}.`, "NOT_FOUND");
+  }
+  if (error.status === 403) {
+    return new GraphQLExecutionError("Resource not accessible by this credential.", "FORBIDDEN");
+  }
+  return new GraphQLExecutionError(error.message, "UNAUTHORIZED");
+}
+
+function assertCanWrite(
+  ctx: ExecutionContext,
+  repo: GitHubRepo,
+  permission: "contents" | "issues",
+  description: string,
+): GitHubUser {
+  const actor = requireActor(ctx);
+  try {
+    if (permission === "contents") assertRepoContentsWrite(ctx.gh, ctx.authUser, repo);
+    else assertIssueWrite(ctx.gh, ctx.authUser, repo);
+  } catch (error) {
+    if (error instanceof ApiError) throw translateApiError(error, description);
+    throw error;
+  }
+  return actor;
+}
+
+function safeRelativePath(raw: unknown): string {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new GraphQLExecutionError("File path must be a non-empty string.", "UNPROCESSABLE");
+  }
+  if (raw.includes("\0") || raw.startsWith("/")) {
+    throw new GraphQLExecutionError(
+      `Invalid file path "${raw}": paths must be relative and must not start with "/".`,
+      "UNPROCESSABLE",
+    );
+  }
+  const segments = raw.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    throw new GraphQLExecutionError(
+      `Invalid file path "${raw}": paths must not contain "." or ".." segments.`,
+      "UNPROCESSABLE",
+    );
+  }
+  if (segments.some((segment) => segment.toLowerCase() === ".git")) {
+    throw new GraphQLExecutionError(
+      `Invalid file path "${raw}": paths must not contain a ".git" segment.`,
+      "UNPROCESSABLE",
+    );
+  }
+  return raw;
+}
+
+function decodeBase64Contents(contents: unknown, path: string): Buffer {
+  if (typeof contents !== "string") {
+    throw new GraphQLExecutionError(`File contents for "${path}" must be a Base64 encoded string.`, "UNPROCESSABLE");
+  }
+  const normalized = contents.replace(/\s/g, "");
+  if (
+    normalized.length % 4 === 1 ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(normalized) ||
+    normalized.slice(0, -2).includes("=") ||
+    (normalized.includes("=") && normalized.length % 4 !== 0)
+  ) {
+    throw new GraphQLExecutionError(`File contents for "${path}" are not valid Base64 encoded data.`, "UNPROCESSABLE");
+  }
+  const buffer = Buffer.from(normalized, "base64");
+  if (buffer.toString("base64").replace(/=+$/, "") !== normalized.replace(/=+$/, "")) {
+    throw new GraphQLExecutionError(`File contents for "${path}" are not valid Base64 encoded data.`, "UNPROCESSABLE");
+  }
+  return buffer;
+}
+
+async function createCommitOnBranch(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
+  const input = requireInput(args, "input");
+  const actor = requireActor(ctx);
+
+  const branchInput = optionalObject(input, "branch");
+  if (!branchInput) {
+    throw new GraphQLExecutionError("CreateCommitOnBranchInput.branch is required.", "INVALID_ARGUMENT");
+  }
+  const branchName = requireString(branchInput, "branchName", "branch.branchName");
+  const nameWithOwner = optionalString(branchInput, "repositoryNameWithOwner");
+  const repositoryId = optionalString(branchInput, "repositoryId");
+
+  // Access denied has to look exactly like a repository that does not exist, so the message is built only from the
+  // caller's input and never from the stored repository, whose full name may be private.
+  const notFoundMessage = nameWithOwner
+    ? `Could not resolve to a Repository with the name "${nameWithOwner}".`
+    : repositoryId
+      ? `Could not resolve to a Repository with the global id '${repositoryId}'.`
+      : null;
+
+  let repo: GitHubRepo | undefined;
+  if (nameWithOwner) {
+    const separator = nameWithOwner.indexOf("/");
+    if (separator < 1 || separator === nameWithOwner.length - 1) {
+      throw new GraphQLExecutionError(notFoundMessage!, "NOT_FOUND");
+    }
+    repo = findRepo(ctx.gh, nameWithOwner.slice(0, separator), nameWithOwner.slice(separator + 1));
+  } else if (repositoryId) {
+    const decoded = decodeNodeId(repositoryId);
+    repo = decoded?.type === "Repository" ? ctx.gh.repos.get(decoded.numericId) : undefined;
+  } else {
+    throw new GraphQLExecutionError(
+      "branch.repositoryNameWithOwner or branch.repositoryId is required.",
+      "INVALID_ARGUMENT",
+    );
+  }
+  if (!repo) throw new GraphQLExecutionError(notFoundMessage!, "NOT_FOUND");
+
+  const permissionError = (() => {
+    try {
+      assertRepoContentsWrite(ctx.gh, ctx.authUser, repo);
+      return null;
+    } catch (error) {
+      if (error instanceof ApiError) return error;
+      throw error;
+    }
+  })();
+  if (permissionError) {
+    if (permissionError.status === 403) throw translateApiError(permissionError, "Repository");
+    throw new GraphQLExecutionError(notFoundMessage!, "NOT_FOUND");
+  }
+
+  const head = resolveBranchToCommit(ctx.gh, repo, branchName);
+  if (!head) {
+    throw new GraphQLExecutionError(`Could not resolve to a Branch named "${branchName}".`, "NOT_FOUND");
+  }
+
+  const expectedHeadOid = requireString(input, "expectedHeadOid", "expectedHeadOid");
+  if (!/^[0-9a-f]{40}$/i.test(expectedHeadOid)) {
+    throw new GraphQLExecutionError(
+      "expectedHeadOid must be a 40 character hexadecimal commit OID.",
+      "INVALID_ARGUMENT",
+    );
+  }
+  if (expectedHeadOid.toLowerCase() !== head.sha.toLowerCase()) {
+    throw new GraphQLExecutionError(
+      `Branch ${branchName} is at ${head.sha} but expected ${expectedHeadOid}.`,
+      "STALE_DATA",
+    );
+  }
+
+  const messageInput = optionalObject(input, "message");
+  if (!messageInput) {
+    throw new GraphQLExecutionError("CreateCommitOnBranchInput.message is required.", "INVALID_ARGUMENT");
+  }
+  const headline = requireString(messageInput, "headline", "message.headline");
+  const body = optionalString(messageInput, "body");
+
+  const rawFileChanges = input.fileChanges;
+  if (
+    rawFileChanges !== undefined &&
+    rawFileChanges !== null &&
+    (typeof rawFileChanges !== "object" || Array.isArray(rawFileChanges))
+  ) {
+    throw new GraphQLExecutionError(
+      "CreateCommitOnBranchInput.fileChanges must be an input object.",
+      "INVALID_ARGUMENT",
+    );
+  }
+  const fileChanges = (rawFileChanges ?? undefined) as Record<string, unknown> | undefined;
+  for (const key of ["additions", "deletions"]) {
+    const value = fileChanges?.[key];
+    if (value !== undefined && value !== null && !Array.isArray(value)) {
+      throw new GraphQLExecutionError(
+        `CreateCommitOnBranchInput.fileChanges.${key} must be a list.`,
+        "INVALID_ARGUMENT",
+      );
+    }
+  }
+  const additions = Array.isArray(fileChanges?.additions) ? fileChanges.additions : [];
+  const deletions = Array.isArray(fileChanges?.deletions) ? fileChanges.deletions : [];
+
+  const entries = new Map<string, TreeEntry>();
+  const originalPaths = new Set<string>();
+  for (const [path, entry] of flattenTree(ctx.gh, repo.id, head.tree_sha).blobs) {
+    entries.set(path, { mode: entry.mode, type: entry.type, sha: entry.sha, size: entry.size });
+    originalPaths.add(path);
+  }
+
+  const added: string[] = [];
+  const modified: string[] = [];
+  const removed: string[] = [];
+  const seenPaths = new Set<string>();
+  for (const deletion of deletions) {
+    if (!deletion || typeof deletion !== "object" || Array.isArray(deletion)) {
+      throw new GraphQLExecutionError("Each deletion must be an object with a path.", "INVALID_ARGUMENT");
+    }
+    const path = safeRelativePath((deletion as Record<string, unknown>).path);
+    if (seenPaths.has(path)) {
+      throw new GraphQLExecutionError(
+        `File path "${path}" appears more than once in the file changes.`,
+        "UNPROCESSABLE",
+      );
+    }
+    seenPaths.add(path);
+    entries.delete(path);
+    if (originalPaths.has(path)) removed.push(path);
+  }
+
+  const contentsByPath = new Map<string, Buffer>();
+  for (const addition of additions) {
+    if (!addition || typeof addition !== "object" || Array.isArray(addition)) {
+      throw new GraphQLExecutionError("Each addition must be an object with a path and contents.", "INVALID_ARGUMENT");
+    }
+    const record = addition as Record<string, unknown>;
+    const path = safeRelativePath(record.path);
+    if (seenPaths.has(path)) {
+      throw new GraphQLExecutionError(
+        `File path "${path}" appears more than once in the file changes.`,
+        "UNPROCESSABLE",
+      );
+    }
+    seenPaths.add(path);
+    const contents = decodeBase64Contents(record.contents, path);
+    contentsByPath.set(path, contents);
+    entries.set(path, { mode: "100644", type: "blob", sha: "", size: contents.byteLength });
+  }
+
+  // Validate the resulting tree and the branch protection rules before any blob or commit is persisted.
+  const plan = planTree(entries);
+  try {
+    assertBranchUpdateAllowed(ctx.gh, actor, repo, branchName, { currentSha: head.sha, parentCount: 1 });
+  } catch (error) {
+    if (error instanceof ApiError) {
+      throw new GraphQLExecutionError(error.message, "BRANCH_PROTECTION_RULE_VIOLATION");
+    }
+    throw error;
+  }
+
+  for (const [path, contents] of contentsByPath) {
+    const blob = findOrCreateBlob(ctx.gh, repo.id, contents);
+    entries.get(path)!.sha = blob.sha;
+    if (originalPaths.has(path)) modified.push(path);
+    else added.push(path);
+  }
+
+  const tree = writeTree(ctx.gh, repo.id, plan);
+  const now = timestamp();
+  const identity = {
+    name: actor.name ?? actor.login,
+    email: actor.email ?? `${actor.login}@users.noreply.github.com`,
+  };
+
+  const saved = findOrCreateCommit(ctx.gh, repo.id, {
+    message: body ? `${headline}\n\n${body}` : headline,
+    author_name: identity.name,
+    author_email: identity.email,
+    author_date: now,
+    committer_name: "GitHub",
+    committer_email: "noreply@github.com",
+    committer_date: now,
+    tree_sha: tree.sha,
+    parent_shas: [head.sha],
+    user_id: actor.id,
+  });
+
+  const fullRef = `refs/heads/${branchName}`;
+  const existingRef = ctx.gh.refs.findBy("repo_id", repo.id).find((candidate) => candidate.ref === fullRef);
+  if (existingRef) {
+    ctx.gh.refs.update(existingRef.id, { sha: saved.sha });
+  } else {
+    ctx.gh.refs.insert({
+      repo_id: repo.id,
+      ref: fullRef,
+      sha: saved.sha,
+      node_id: "",
+    } as Omit<GitHubRef, "id" | "created_at" | "updated_at">);
+  }
+
+  const branch = ctx.gh.branches.findBy("repo_id", repo.id).find((candidate) => candidate.name === branchName);
+  if (branch) ctx.gh.branches.update(branch.id, { sha: saved.sha });
+  ctx.gh.repos.update(repo.id, { pushed_at: now });
+
+  const updatedRef = ctx.gh.refs.findBy("repo_id", repo.id).find((candidate) => candidate.ref === fullRef);
+
+  const dispatchPush = ctx.webhooks.dispatch(
+    "push",
+    undefined,
+    {
+      ref: fullRef,
+      before: head.sha,
+      after: saved.sha,
+      repository: formatRepo(ctx.gh.repos.get(repo.id)!, ctx.gh, ctx.baseUrl),
+      sender: formatUser(actor, ctx.baseUrl),
+      commits: [
+        {
+          id: saved.sha,
+          message: saved.message,
+          timestamp: saved.committer_date,
+          author: { name: saved.author_name, email: saved.author_email },
+          added,
+          removed,
+          modified,
+        },
+      ],
+    },
+    ownerLoginOf(ctx.gh, repo),
+    repo.name,
+  );
+  // Delivery is best effort and must not stall the mutation, matching the REST write routes.
+  void dispatchPush.catch(() => undefined);
+
+  return {
+    __typename: "CreateCommitOnBranchPayload",
+    clientMutationId: optionalString(input, "clientMutationId"),
+    commit: commitNode(saved, repo),
+    ref: updatedRef ? refNode(updatedRef, repo) : null,
+  };
+}
+
+function addComment(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
+  const input = requireInput(args, "input");
+  const subjectId = requireString(input, "subjectId", "AddCommentInput.subjectId");
+  const body = requireString(input, "body", "AddCommentInput.body");
+
+  const decoded = decodeNodeId(subjectId);
+  if (!decoded)
+    throw new GraphQLExecutionError(`Could not resolve to a node with the global id of "${subjectId}".`, "NOT_FOUND");
+
+  if (decoded.type === "Issue") {
+    const issue = ctx.gh.issues.get(decoded.numericId);
+    const repo = issue ? ctx.gh.repos.get(issue.repo_id) : null;
+    if (!issue || !repo) {
+      throw new GraphQLExecutionError(`Could not resolve to a node with the global id of "${subjectId}".`, "NOT_FOUND");
+    }
+    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${subjectId}"`);
+    const comment = ctx.gh.comments.insert({
+      node_id: "",
+      repo_id: repo.id,
+      issue_number: issue.number,
+      pull_number: null,
+      commit_sha: null,
+      body,
+      user_id: actor.id,
+      in_reply_to_id: null,
+      path: null,
+      position: null,
+      line: null,
+      side: null,
+      subject_type: null,
+      comment_type: "issue",
+      review_id: null,
+    } as Parameters<typeof ctx.gh.comments.insert>[0]);
+    ctx.gh.comments.update(comment.id, { node_id: generateNodeId("IssueComment", comment.id) });
+    ctx.gh.issues.update(issue.id, { comments: issue.comments + 1 });
+    return {
+      __typename: "AddCommentPayload",
+      clientMutationId: optionalString(input, "clientMutationId"),
+      subjectId,
+      commentEdge: {
+        __typename: "IssueCommentEdge",
+        cursor: encodeCursor(0),
+        node: commentNode(comment),
+      },
+    };
+  }
+
+  if (decoded.type === "PullRequest") {
+    const pr = ctx.gh.pullRequests.get(decoded.numericId);
+    const repo = pr ? ctx.gh.repos.get(pr.repo_id) : null;
+    if (!pr || !repo) {
+      throw new GraphQLExecutionError(`Could not resolve to a node with the global id of "${subjectId}".`, "NOT_FOUND");
+    }
+    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${subjectId}"`);
+    const comment = ctx.gh.comments.insert({
+      node_id: "",
+      repo_id: repo.id,
+      issue_number: pr.number,
+      pull_number: null,
+      commit_sha: null,
+      body,
+      user_id: actor.id,
+      in_reply_to_id: null,
+      path: null,
+      position: null,
+      line: null,
+      side: null,
+      subject_type: null,
+      comment_type: "issue",
+      review_id: null,
+    } as Parameters<typeof ctx.gh.comments.insert>[0]);
+    ctx.gh.comments.update(comment.id, { node_id: generateNodeId("IssueComment", comment.id) });
+    ctx.gh.pullRequests.update(pr.id, { comments: pr.comments + 1 });
+    const issueRow = ctx.gh.issues.findBy("repo_id", repo.id).find((candidate) => candidate.number === pr.number);
+    if (issueRow) ctx.gh.issues.update(issueRow.id, { comments: issueRow.comments + 1 });
+    return {
+      __typename: "AddCommentPayload",
+      clientMutationId: optionalString(input, "clientMutationId"),
+      subjectId,
+      commentEdge: {
+        __typename: "IssueCommentEdge",
+        cursor: encodeCursor(0),
+        node: commentNode(comment),
+      },
+    };
+  }
+
+  throw new GraphQLExecutionError("addComment supports issue and pull request nodes.", "UNSUPPORTED");
+}
+
+function repositoryFromNodeId(ctx: ExecutionContext, id: string, description: string): GitHubRepo {
+  const decoded = decodeNodeId(id);
+  const repo = decoded?.type === "Repository" ? ctx.gh.repos.get(decoded.numericId) : null;
+  if (!repo) throw new GraphQLExecutionError(`Could not resolve to a ${description}.`, "NOT_FOUND");
+  return repo;
+}
+
+function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
+  const input = requireInput(args, "input");
+  const repositoryId = requireString(input, "repositoryId", "CreateIssueInput.repositoryId");
+  const title = requireString(input, "title", "CreateIssueInput.title");
+  const body = optionalString(input, "body");
+
+  const repo = repositoryFromNodeId(ctx, repositoryId, `Repository with the global id '${repositoryId}'`);
+  const actor = assertCanWrite(ctx, repo, "issues", `Repository with the global id '${repositoryId}'`);
+
+  const issue = ctx.gh.issues.insert({
+    node_id: "",
+    number: getNextIssueNumber(ctx.gh, repo.id),
+    repo_id: repo.id,
+    title,
+    body,
+    state: "open",
+    state_reason: null,
+    locked: false,
+    active_lock_reason: null,
+    user_id: actor.id,
+    assignee_ids: [],
+    label_ids: [],
+    milestone_id: null,
+    comments: 0,
+    closed_at: null,
+    closed_by_id: null,
+    is_pull_request: false,
+  } as Parameters<typeof ctx.gh.issues.insert>[0]);
+  ctx.gh.issues.update(issue.id, { node_id: generateNodeId("Issue", issue.id) });
+  ctx.gh.repos.update(repo.id, { open_issues_count: repo.open_issues_count + 1 });
+
+  return {
+    __typename: "CreateIssuePayload",
+    clientMutationId: optionalString(input, "clientMutationId"),
+    issue: issueNode(issue, repo),
+  };
+}
+
+function setIssueState(state: "open" | "closed") {
+  return (_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) => {
+    const input = requireInput(args, "input");
+    const issueId = requireString(input, "issueId", "issueId");
+    const decoded = decodeNodeId(issueId);
+    const issue = decoded?.type === "Issue" ? ctx.gh.issues.get(decoded.numericId) : null;
+    const repo = issue ? ctx.gh.repos.get(issue.repo_id) : null;
+    if (!issue || !repo) {
+      throw new GraphQLExecutionError(`Could not resolve to a node with the global id of "${issueId}".`, "NOT_FOUND");
+    }
+    assertCanWrite(ctx, repo, "issues", `node with the global id of "${issueId}"`);
+
+    const now = timestamp();
+    const updated = ctx.gh.issues.update(issue.id, {
+      state,
+      state_reason: state === "closed" ? "completed" : "reopened",
+      closed_at: state === "closed" ? now : null,
+    }) as GitHubIssue;
+
+    if (state !== issue.state) {
+      const delta = state === "closed" ? -1 : 1;
+      ctx.gh.repos.update(repo.id, { open_issues_count: Math.max(0, repo.open_issues_count + delta) });
+    }
+
+    return {
+      __typename: state === "closed" ? "CloseIssuePayload" : "ReopenIssuePayload",
+      clientMutationId: optionalString(input, "clientMutationId"),
+      issue: issueNode(updated, repo),
+    };
+  };
+}
+
+export const mutationFields: Record<string, FieldDefinition> = {
+  createCommitOnBranch: {
+    type: "CreateCommitOnBranchPayload",
+    args: { input: { type: "CreateCommitOnBranchInput!" } },
+    resolve: createCommitOnBranch,
+  },
+  addComment: {
+    type: "AddCommentPayload",
+    args: { input: { type: "AddCommentInput!" } },
+    resolve: addComment,
+  },
+  createIssue: {
+    type: "CreateIssuePayload",
+    args: { input: { type: "CreateIssueInput!" } },
+    resolve: createIssue,
+  },
+  closeIssue: {
+    type: "CloseIssuePayload",
+    args: { input: { type: "CloseIssueInput!" } },
+    resolve: setIssueState("closed"),
+  },
+  reopenIssue: {
+    type: "ReopenIssuePayload",
+    args: { input: { type: "ReopenIssueInput!" } },
+    resolve: setIssueState("open"),
+  },
+};
+
+const clientMutationId = { clientMutationId: { type: "String" } };
+
+export const mutationTypes: Record<string, ObjectTypeDefinition> = {
+  CreateCommitOnBranchPayload: {
+    kind: "object",
+    fields: { ...clientMutationId, commit: { type: "Commit" }, ref: { type: "Ref" } },
+  },
+  AddCommentPayload: {
+    kind: "object",
+    fields: {
+      ...clientMutationId,
+      subjectId: { type: "ID" },
+      commentEdge: { type: "IssueCommentEdge" },
+    },
+  },
+  CreateIssuePayload: {
+    kind: "object",
+    fields: { ...clientMutationId, issue: { type: "Issue" } },
+  },
+  CloseIssuePayload: {
+    kind: "object",
+    fields: { ...clientMutationId, issue: { type: "Issue" } },
+  },
+  ReopenIssuePayload: {
+    kind: "object",
+    fields: { ...clientMutationId, issue: { type: "Issue" } },
+  },
+};
