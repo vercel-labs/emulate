@@ -830,15 +830,19 @@ function pullRequestForCommit(ctx: ExecutionContext, commit: GitHubCommit): GitH
 }
 
 /**
- * Resolves the issue a comment hangs off, so a comment lookup can tell an issue conversation from a pull request one.
+ * Resolves the issue a comment hangs off through a per-repository number index without charging work before
+ * issue-vs-pull-request permission is verified, so inaccessible PR comment IDs cannot exhaust the work budget.
  */
 function parentIssueOfComment(ctx: ExecutionContext, comment: GitHubComment) {
   if (comment.issue_number === null) return null;
-  return cachedLookup(ctx, `parentIssueOfComment:${comment.id}`, () => {
-    const scoped = ctx.gh.issues.findBy("repo_id", comment.repo_id);
-    chargeResolverWork(ctx, scoped.length);
-    return scoped.find((issue) => issue.number === comment.issue_number) ?? null;
+  const byNumber = cachedLookup(ctx, `issuesByNumber:${comment.repo_id}`, () => {
+    const map = new Map<number, GitHubIssue>();
+    for (const issue of ctx.gh.issues.iterateBy("repo_id", comment.repo_id)) {
+      map.set(issue.number, issue);
+    }
+    return map;
   });
+  return byNumber.get(comment.issue_number) ?? null;
 }
 
 function nodeById(ctx: ExecutionContext, id: string) {
