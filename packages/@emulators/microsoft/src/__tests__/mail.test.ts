@@ -1,0 +1,937 @@
+import { describe, it, expect, beforeEach } from "vitest";
+import { Hono } from "@emulators/core";
+import { Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
+import { microsoftPlugin, seedFromConfig, getMicrosoftStore } from "../index.js";
+import { MAX_ATTACHMENT_BYTES, MAX_TOMBSTONES, currentDeltaSeq, encodeDeltaToken, recordTombstone } from "../mail.js";
+
+const base = "http://localhost:4000";
+const DEFAULT_SCOPE = "openid email profile Mail.ReadWrite Mail.Send";
+
+interface TestAppOptions {
+  /** Attach the generic fallback principal the CLI uses when it starts the emulator. */
+  fallback?: boolean;
+  /** Seed the oauth_clients registrations. */
+  clients?: boolean;
+}
+
+function createTestApp(options: TestAppOptions = {}) {
+  const store = new Store();
+  const webhooks = new WebhookDispatcher();
+  const tokenMap: TokenMap = new Map();
+  const fallbackUser = options.fallback ? { login: "testuser@example.com", id: 1, scopes: [] } : undefined;
+
+  const app = new Hono();
+  app.use("*", authMiddleware(tokenMap, undefined, fallbackUser));
+  microsoftPlugin.register(app as any, store, webhooks, base, tokenMap);
+  microsoftPlugin.seed?.(store, base);
+  seedFromConfig(store, base, {
+    users: [
+      { email: "testuser@example.com", name: "Test User" },
+      { email: "other@example.com", name: "Other User" },
+    ],
+    ...(options.clients === false
+      ? {}
+      : {
+          oauth_clients: [
+            {
+              client_id: "test-client",
+              client_secret: "test-secret",
+              name: "Test App",
+              redirect_uris: ["http://localhost:3000/callback"],
+              app_roles: ["Mail.ReadWrite", "Mail.Send"],
+            },
+            {
+              client_id: "readonly-client",
+              client_secret: "readonly-secret",
+              name: "Read Only App",
+              redirect_uris: ["http://localhost:3000/callback"],
+              app_roles: ["Mail.Read"],
+            },
+            {
+              client_id: "norole-client",
+              client_secret: "norole-secret",
+              name: "No Role App",
+              redirect_uris: ["http://localhost:3000/callback"],
+            },
+          ],
+        }),
+  });
+
+  return { app, store, webhooks, tokenMap };
+}
+
+async function getAuthCode(app: Hono, email: string, scope = DEFAULT_SCOPE): Promise<string> {
+  const formData = new URLSearchParams({
+    email,
+    redirect_uri: "http://localhost:3000/callback",
+    scope,
+    state: "test-state",
+    nonce: "test-nonce",
+    client_id: "test-client",
+    response_mode: "query",
+    code_challenge: "",
+    code_challenge_method: "",
+  });
+
+  const res = await app.request(`${base}/oauth2/v2.0/authorize/callback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: formData.toString(),
+  });
+
+  const location = res.headers.get("location") ?? "";
+  return new URL(location).searchParams.get("code") ?? "";
+}
+
+async function accessTokenFor(app: Hono, email: string, scope = DEFAULT_SCOPE): Promise<string> {
+  const code = await getAuthCode(app, email, scope);
+  const formData = new URLSearchParams({
+    grant_type: "authorization_code",
+    code,
+    client_id: "test-client",
+    client_secret: "test-secret",
+    redirect_uri: "http://localhost:3000/callback",
+  });
+
+  const res = await app.request(`${base}/oauth2/v2.0/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: formData.toString(),
+  });
+  const body = (await res.json()) as Record<string, unknown>;
+  return body.access_token as string;
+}
+
+async function clientCredentialsToken(
+  app: Hono,
+  clientId: string,
+  clientSecret: string,
+  scope = "https://graph.microsoft.com/.default",
+): Promise<string> {
+  const formData = new URLSearchParams({
+    grant_type: "client_credentials",
+    client_id: clientId,
+    client_secret: clientSecret,
+    scope,
+  });
+
+  const res = await app.request(`${base}/oauth2/v2.0/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: formData.toString(),
+  });
+  const body = (await res.json()) as Record<string, unknown>;
+  return body.access_token as string;
+}
+
+function authHeaders(token: string, json = false): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    ...(json ? { "Content-Type": "application/json" } : {}),
+  };
+}
+
+function selfRecipient(email = "testuser@example.com") {
+  return [{ emailAddress: { name: "Test User", address: email } }];
+}
+
+async function sendMail(app: Hono, token: string, message: Record<string, unknown>): Promise<Response> {
+  return app.request(`${base}/v1.0/me/sendMail`, {
+    method: "POST",
+    headers: authHeaders(token, true),
+    body: JSON.stringify({ message }),
+  });
+}
+
+async function getJson(app: Hono, path: string, token: string) {
+  const res = await app.request(path.startsWith("http") ? path : `${base}${path}`, {
+    headers: authHeaders(token),
+  });
+  const body = (await res.json()) as Record<string, any>;
+  return { res, body };
+}
+
+function parseMime(raw: string) {
+  const separator = raw.indexOf("\r\n\r\n");
+  const headerBlock = separator >= 0 ? raw.slice(0, separator) : raw;
+  const body = separator >= 0 ? raw.slice(separator + 4) : "";
+  const headers = new Map<string, string>();
+  for (const line of headerBlock.split("\r\n")) {
+    if (!line) continue;
+    const index = line.indexOf(":");
+    if (index <= 0) continue;
+    headers.set(line.slice(0, index).toLowerCase(), line.slice(index + 1).trim());
+  }
+  return { headers, body };
+}
+
+describe("Microsoft Graph mail", () => {
+  let app: Hono;
+  let store: Store;
+
+  beforeEach(() => {
+    const testApp = createTestApp();
+    app = testApp.app;
+    store = testApp.store;
+  });
+
+  it("requires an access token for mailbox routes", async () => {
+    const ms = getMicrosoftStore(store);
+    const user = ms.users.findOneBy("email", "testuser@example.com")!;
+
+    for (const path of [
+      "/v1.0/me/mailFolders",
+      `/v1.0/users/${user.oid}/mailFolders`,
+      "/v1.0/me/mailFolders/inbox/messages",
+      "/v1.0/me/mailFolders/inbox/messages/delta",
+    ]) {
+      const res = await app.request(`${base}${path}`);
+      expect(res.status).toBe(401);
+      const body = (await res.json()) as { error: Record<string, unknown> };
+      expect(body.error.code).toBe("InvalidAuthenticationToken");
+    }
+  });
+
+  it("lists well-known folders, resolves them case-insensitively, and supports child folders", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const ms = getMicrosoftStore(store);
+    const user = ms.users.findOneBy("email", "testuser@example.com")!;
+
+    const list = await getJson(app, "/v1.0/me/mailFolders", token);
+    expect(list.res.status).toBe(200);
+    const names = (list.body.value as Array<Record<string, any>>).map((folder) => folder.wellKnownName);
+    expect(names).toEqual(expect.arrayContaining(["inbox", "drafts", "sentitems", "deleteditems"]));
+
+    const inbox = await getJson(app, "/v1.0/me/mailFolders/inbox", token);
+    expect(inbox.res.status).toBe(200);
+    expect(inbox.body.displayName).toBe("Inbox");
+    expect(inbox.body.wellKnownName).toBe("inbox");
+
+    const inboxByMixedCase = await getJson(app, "/v1.0/me/mailFolders/InBox", token);
+    expect(inboxByMixedCase.res.status).toBe(200);
+    expect(inboxByMixedCase.body.id).toBe(inbox.body.id);
+
+    const inboxById = await getJson(app, `/v1.0/users/${user.oid}/mailFolders/${inbox.body.id}`, token);
+    expect(inboxById.res.status).toBe(200);
+    expect(inboxById.body.id).toBe(inbox.body.id);
+
+    const created = await app.request(`${base}/v1.0/me/mailFolders`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ displayName: "Receipts", parentFolderId: inbox.body.id }),
+    });
+    expect(created.status).toBe(201);
+    const createdBody = (await created.json()) as Record<string, any>;
+    expect(createdBody.displayName).toBe("Receipts");
+    expect(createdBody.parentFolderId).toBe(inbox.body.id);
+
+    const children = await getJson(app, `/v1.0/users/${user.oid}/mailFolders/${inbox.body.id}/childFolders`, token);
+    expect(children.res.status).toBe(200);
+    expect((children.body.value as Array<Record<string, any>>).map((folder) => folder.displayName)).toEqual([
+      "Receipts",
+    ]);
+
+    const refreshedInbox = await getJson(app, "/v1.0/me/mailFolders/inbox", token);
+    expect(refreshedInbox.body.childFolderCount).toBe(1);
+
+    const childrenFromMe = await getJson(app, "/v1.0/me/mailFolders/inbox/childFolders", token);
+    expect((childrenFromMe.body.value as Array<Record<string, any>>).map((folder) => folder.displayName)).toEqual([
+      "Receipts",
+    ]);
+  });
+
+  it("runs a full delta sync cycle with additions, an empty poll, and a removal", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+
+    const welcome = await sendMail(app, token, {
+      subject: "Welcome",
+      body: { contentType: "text", content: "First message" },
+      toRecipients: selfRecipient(),
+    });
+    expect(welcome.status).toBe(202);
+
+    const initial = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta", token);
+    expect(initial.res.status).toBe(200);
+    const initialValues = initial.body.value as Array<Record<string, any>>;
+    expect(initialValues).toHaveLength(1);
+    expect(initialValues[0].subject).toBe("Welcome");
+    const firstDeltaLink = initial.body["@odata.deltaLink"] as string;
+    expect(firstDeltaLink).toContain("$deltatoken=");
+
+    const withAttachment = await sendMail(app, token, {
+      subject: "With attachment",
+      body: { contentType: "html", content: "<p>Report attached</p>" },
+      toRecipients: selfRecipient(),
+      attachments: [
+        {
+          "@odata.type": "#microsoft.graph.fileAttachment",
+          name: "note.txt",
+          contentType: "text/plain",
+          contentBytes: Buffer.from("attachment-body").toString("base64"),
+        },
+      ],
+    });
+    expect(withAttachment.status).toBe(202);
+
+    const second = await getJson(app, firstDeltaLink, token);
+    expect(second.res.status).toBe(200);
+    const secondValues = second.body.value as Array<Record<string, any>>;
+    expect(secondValues).toHaveLength(1);
+    expect(secondValues[0].subject).toBe("With attachment");
+    expect(secondValues[0].hasAttachments).toBe(true);
+    const secondDeltaLink = second.body["@odata.deltaLink"] as string;
+    expect(secondDeltaLink).toBeDefined();
+    expect(secondDeltaLink).not.toBe(firstDeltaLink);
+
+    const empty = await getJson(app, secondDeltaLink, token);
+    expect(empty.res.status).toBe(200);
+    expect(empty.body.value).toEqual([]);
+    const thirdDeltaLink = empty.body["@odata.deltaLink"] as string;
+
+    const removed = await app.request(`${base}/v1.0/me/messages/${secondValues[0].id}`, {
+      method: "DELETE",
+      headers: authHeaders(token),
+    });
+    expect(removed.status).toBe(204);
+
+    const afterDelete = await getJson(app, thirdDeltaLink, token);
+    expect(afterDelete.res.status).toBe(200);
+    const deletionValues = afterDelete.body.value as Array<Record<string, any>>;
+    expect(deletionValues).toHaveLength(1);
+    expect(deletionValues[0].id).toBe(secondValues[0].id);
+    expect(deletionValues[0]["@removed"]).toEqual({ reason: "deleted" });
+  });
+
+  it("pages delta results with $top and keeps the cursor across pages", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+
+    for (const subject of ["One", "Two", "Three"]) {
+      const res = await sendMail(app, token, {
+        subject,
+        body: { contentType: "text", content: subject },
+        toRecipients: selfRecipient(),
+      });
+      expect(res.status).toBe(202);
+    }
+
+    const firstPage = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta?$top=2", token);
+    expect(firstPage.res.status).toBe(200);
+    expect(firstPage.body.value as unknown[]).toHaveLength(2);
+    expect(firstPage.body["@odata.nextLink"]).toBeDefined();
+    expect(firstPage.body["@odata.deltaLink"]).toBeUndefined();
+
+    const secondPage = await getJson(app, firstPage.body["@odata.nextLink"] as string, token);
+    expect(secondPage.res.status).toBe(200);
+    expect(secondPage.body.value as unknown[]).toHaveLength(1);
+    const deltaLink = secondPage.body["@odata.deltaLink"] as string;
+    expect(deltaLink).toBeDefined();
+
+    const settled = await getJson(app, deltaLink, token);
+    expect(settled.body.value).toEqual([]);
+
+    const changedDeltaLink = settled.body["@odata.deltaLink"] as string;
+    for (const subject of ["Four", "Five", "Six"]) {
+      await sendMail(app, token, {
+        subject,
+        body: { contentType: "text", content: subject },
+        toRecipients: selfRecipient(),
+      });
+    }
+
+    const changedFirst = await getJson(app, `${changedDeltaLink}&$top=2`, token);
+    expect(changedFirst.body.value as unknown[]).toHaveLength(2);
+    const changedNext = await getJson(app, changedFirst.body["@odata.nextLink"] as string, token);
+    expect(changedNext.body.value as unknown[]).toHaveLength(1);
+    const changedSettled = await getJson(app, changedNext.body["@odata.deltaLink"] as string, token);
+    expect(changedSettled.body.value).toEqual([]);
+  });
+
+  it("returns changeKey, rotates it on mutations, and exposes a raw MIME message", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const ms = getMicrosoftStore(store);
+    const user = ms.users.findOneBy("email", "testuser@example.com")!;
+
+    const sent = await sendMail(app, token, {
+      subject: "Raw message",
+      body: { contentType: "text", content: "Hello from MIME" },
+      toRecipients: selfRecipient(),
+      attachments: [
+        {
+          name: "note.txt",
+          contentType: "text/plain",
+          contentBytes: Buffer.from("attachment-body").toString("base64"),
+        },
+      ],
+    });
+    expect(sent.status).toBe(202);
+
+    const delta = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta", token);
+    const message = (delta.body.value as Array<Record<string, any>>)[0];
+    expect(message.changeKey).toBeTruthy();
+
+    const detail = await getJson(app, `/v1.0/users/${user.oid}/messages/${message.id}`, token);
+    expect(detail.res.status).toBe(200);
+    expect(detail.body.changeKey).toBe(message.changeKey);
+    expect(detail.body["@odata.etag"]).toBe(`W/"${message.changeKey}"`);
+
+    const patched = await app.request(`${base}/v1.0/me/messages/${message.id}`, {
+      method: "PATCH",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ isRead: true }),
+    });
+    expect(patched.status).toBe(200);
+    const patchedBody = (await patched.json()) as Record<string, any>;
+    expect(patchedBody.isRead).toBe(true);
+    expect(patchedBody.changeKey).not.toBe(message.changeKey);
+
+    const raw = await app.request(`${base}/v1.0/users/${user.oid}/messages/${message.id}/$value`, {
+      headers: authHeaders(token),
+    });
+    expect(raw.status).toBe(200);
+    expect(raw.headers.get("content-type")).toContain("message/rfc822");
+
+    const rawText = await raw.text();
+    const outer = parseMime(rawText);
+    expect(outer.headers.get("mime-version")).toBe("1.0");
+    expect(outer.headers.get("from")).toContain("testuser@example.com");
+    expect(outer.headers.get("to")).toContain("testuser@example.com");
+    expect(outer.headers.get("subject")).toBe("Raw message");
+    expect(outer.headers.get("message-id")).toMatch(/^<.+>$/);
+    expect(outer.headers.get("date")).toBeTruthy();
+
+    const contentType = outer.headers.get("content-type") ?? "";
+    expect(contentType).toContain("multipart/mixed");
+    const boundary = /boundary="([^"]+)"/.exec(contentType)?.[1];
+    expect(boundary).toBeTruthy();
+
+    const segments = outer.body.split(`--${boundary}`);
+    expect(segments.some((segment) => segment.includes("Hello from MIME"))).toBe(true);
+    const attachmentSegment = segments.find((segment) => segment.includes("Content-Disposition: attachment"));
+    expect(attachmentSegment).toBeTruthy();
+    expect(attachmentSegment).toContain("Content-Transfer-Encoding: base64");
+    expect(attachmentSegment).toContain('filename="note.txt"');
+    const attachmentBody = attachmentSegment!.split("\r\n\r\n")[1] ?? "";
+    expect(Buffer.from(attachmentBody.replace(/\r\n/g, "").trim(), "base64").toString()).toBe("attachment-body");
+  });
+
+  it("supports $top, $select, and $filter on folder messages", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+
+    for (const subject of ["Alpha", "Beta", "Gamma"]) {
+      const res = await sendMail(app, token, {
+        subject,
+        body: { contentType: "text", content: `${subject} body` },
+        toRecipients: selfRecipient(),
+      });
+      expect(res.status).toBe(202);
+    }
+
+    const top = await getJson(app, "/v1.0/me/mailFolders/inbox/messages?$top=2", token);
+    expect(top.res.status).toBe(200);
+    expect((top.body.value as unknown[]).length).toBe(2);
+    expect(top.body["@odata.nextLink"]).toBeDefined();
+
+    const nextPage = await getJson(app, top.body["@odata.nextLink"] as string, token);
+    expect((nextPage.body.value as Array<Record<string, any>>).length).toBe(1);
+
+    const selected = await getJson(app, "/v1.0/me/mailFolders/inbox/messages?$select=subject,isRead", token);
+    const selectedMessage = (selected.body.value as Array<Record<string, any>>)[0];
+    expect(Object.keys(selectedMessage).sort()).toEqual(["id", "isRead", "subject"]);
+
+    const filtered = await getJson(app, "/v1.0/me/mailFolders/inbox/messages?$filter=isRead%20eq%20false", token);
+    expect((filtered.body.value as unknown[]).length).toBe(3);
+
+    const bySubject = await getJson(app, "/v1.0/me/mailFolders/inbox/messages?$filter=subject%20eq%20'Beta'", token);
+    const beta = bySubject.body.value as Array<Record<string, any>>;
+    expect(beta).toHaveLength(1);
+    expect(beta[0].subject).toBe("Beta");
+  });
+
+  it("handles malformed, tampered, and cross-mailbox delta tokens without server errors", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const otherToken = await accessTokenFor(app, "other@example.com");
+    const ms = getMicrosoftStore(store);
+    const other = ms.users.findOneBy("email", "other@example.com")!;
+
+    const malformed = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=not-a-token", token);
+    expect(malformed.res.status).toBe(400);
+    expect((malformed.body.error as Record<string, unknown>).code).toBe("InvalidDeltaToken");
+
+    const initial = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta", token);
+    const deltaLink = new URL(initial.body["@odata.deltaLink"] as string);
+    const validToken = deltaLink.searchParams.get("$deltatoken") as string;
+    const tampered = validToken.slice(0, -2) + (validToken.endsWith("AA") ? "BB" : "AA");
+    const tamperedRes = await getJson(app, `/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=${tampered}`, token);
+    expect(tamperedRes.res.status).toBe(400);
+
+    const otherInbox = await getJson(app, "/v1.0/me/mailFolders/inbox", otherToken);
+    const crossMailbox = await getJson(
+      app,
+      `/v1.0/users/${other.oid}/mailFolders/${otherInbox.body.id}/messages/delta?$deltatoken=${validToken}`,
+      otherToken,
+    );
+    expect(crossMailbox.res.status).toBe(410);
+    expect((crossMailbox.body.error as Record<string, unknown>).code).toBe("SyncStateNotFound");
+  });
+
+  it("returns clean errors for unknown users, folders, and messages, and blocks cross-user reads", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const otherToken = await accessTokenFor(app, "other@example.com");
+    const ms = getMicrosoftStore(store);
+    const user = ms.users.findOneBy("email", "testuser@example.com")!;
+
+    const unknownUser = await getJson(app, "/v1.0/users/missing-user/mailFolders", token);
+    expect(unknownUser.res.status).toBe(404);
+
+    const unknownFolder = await getJson(app, "/v1.0/me/mailFolders/does-not-exist", token);
+    expect(unknownFolder.res.status).toBe(404);
+    expect((unknownFolder.body.error as Record<string, unknown>).code).toBe("ErrorItemNotFound");
+
+    const unknownMessage = await getJson(app, "/v1.0/me/messages/does-not-exist", token);
+    expect(unknownMessage.res.status).toBe(404);
+
+    const crossUser = await getJson(app, `/v1.0/users/${user.oid}/mailFolders`, otherToken);
+    expect(crossUser.res.status).toBe(403);
+    expect((crossUser.body.error as Record<string, unknown>).code).toBe("ErrorAccessDenied");
+  });
+
+  it("creates a draft, sends it, and moves the copy into Sent Items", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+
+    const created = await app.request(`${base}/v1.0/me/messages`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({
+        subject: "Draft subject",
+        body: { contentType: "text", content: "Draft body" },
+        toRecipients: selfRecipient(),
+      }),
+    });
+    expect(created.status).toBe(201);
+    const draft = (await created.json()) as Record<string, any>;
+    expect(draft.isDraft).toBe(true);
+
+    const drafts = await getJson(app, "/v1.0/me/mailFolders/drafts/messages", token);
+    expect((drafts.body.value as Array<Record<string, any>>).map((message) => message.id)).toContain(draft.id);
+
+    const send = await app.request(`${base}/v1.0/me/messages/${draft.id}/send`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    expect(send.status).toBe(202);
+
+    const sentItems = await getJson(app, "/v1.0/me/mailFolders/sentitems/messages", token);
+    expect((sentItems.body.value as Array<Record<string, any>>).map((message) => message.id)).toContain(draft.id);
+
+    const inbox = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token);
+    const delivered = inbox.body.value as Array<Record<string, any>>;
+    expect(delivered.map((message) => message.subject)).toEqual(["Draft subject"]);
+  });
+
+  it("rejects bearer tokens that only the core fallback principal recognizes", async () => {
+    const fallbackApp = createTestApp({ fallback: true });
+
+    const unknown = await fallbackApp.app.request(`${base}/v1.0/me/mailFolders`, {
+      headers: authHeaders("not-a-microsoft-token"),
+    });
+    expect(unknown.status).toBe(401);
+    expect(((await unknown.json()) as Record<string, any>).error.code).toBe("InvalidAuthenticationToken");
+
+    const otherMailbox = await fallbackApp.app.request(`${base}/v1.0/me/mailFolders`, {
+      headers: authHeaders("microsoft_made_up_token"),
+    });
+    expect(otherMailbox.status).toBe(401);
+
+    const token = await accessTokenFor(fallbackApp.app, "testuser@example.com");
+    const accepted = await fallbackApp.app.request(`${base}/v1.0/me/mailFolders`, { headers: authHeaders(token) });
+    expect(accepted.status).toBe(200);
+  });
+
+  it("enforces delegated mail scopes per operation and keeps mailboxes isolated", async () => {
+    const ms = getMicrosoftStore(store);
+    const other = ms.users.findOneBy("email", "other@example.com")!;
+
+    const readWrite = await accessTokenFor(app, "testuser@example.com", "openid email profile Mail.ReadWrite");
+    const read = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", readWrite);
+    expect(read.res.status).toBe(200);
+
+    const deniedSend = await sendMail(app, readWrite, {
+      subject: "No send scope",
+      body: { contentType: "text", content: "x" },
+      toRecipients: selfRecipient(),
+    });
+    expect(deniedSend.status).toBe(403);
+    expect(((await deniedSend.json()) as Record<string, any>).error.code).toBe("ErrorAccessDenied");
+
+    const profileOnly = await accessTokenFor(app, "testuser@example.com", "openid email profile User.Read");
+    const deniedRead = await getJson(app, "/v1.0/me/mailFolders", profileOnly);
+    expect(deniedRead.res.status).toBe(403);
+
+    const crossMailbox = await getJson(app, `/v1.0/users/${other.oid}/mailFolders`, readWrite);
+    expect(crossMailbox.res.status).toBe(403);
+  });
+
+  it("requires a registered client and a mail app role for application tokens", async () => {
+    const ms = getMicrosoftStore(store);
+    const user = ms.users.findOneBy("email", "testuser@example.com")!;
+
+    const writable = await clientCredentialsToken(app, "test-client", "test-secret");
+    const list = await getJson(app, `/v1.0/users/${user.oid}/mailFolders`, writable);
+    expect(list.res.status).toBe(200);
+
+    const sent = await app.request(`${base}/v1.0/users/${user.oid}/sendMail`, {
+      method: "POST",
+      headers: authHeaders(writable, true),
+      body: JSON.stringify({
+        message: {
+          subject: "From the app",
+          body: { contentType: "text", content: "app mail" },
+          toRecipients: selfRecipient("other@example.com"),
+        },
+      }),
+    });
+    expect(sent.status).toBe(202);
+
+    const meRoute = await getJson(app, "/v1.0/me/mailFolders", writable);
+    expect(meRoute.res.status).toBe(400);
+
+    const readOnly = await clientCredentialsToken(app, "readonly-client", "readonly-secret");
+    const readAllowed = await getJson(app, `/v1.0/users/${user.oid}/mailFolders`, readOnly);
+    expect(readAllowed.res.status).toBe(200);
+    const writeDenied = await app.request(`${base}/v1.0/users/${user.oid}/sendMail`, {
+      method: "POST",
+      headers: authHeaders(readOnly, true),
+      body: JSON.stringify({
+        message: {
+          subject: "Not allowed",
+          body: { contentType: "text", content: "x" },
+          toRecipients: selfRecipient(),
+        },
+      }),
+    });
+    expect(writeDenied.status).toBe(403);
+
+    const noRole = await clientCredentialsToken(app, "norole-client", "norole-secret");
+    const noRoleList = await getJson(app, `/v1.0/users/${user.oid}/mailFolders`, noRole);
+    expect(noRoleList.res.status).toBe(403);
+
+    const unconfigured = createTestApp({ clients: false });
+    const ghostUser = getMicrosoftStore(unconfigured.store).users.findOneBy("email", "other@example.com")!;
+    const ghostToken = await clientCredentialsToken(unconfigured.app, "ghost-client", "any-secret");
+    const ghostList = await getJson(unconfigured.app, `/v1.0/users/${ghostUser.oid}/mailFolders`, ghostToken);
+    expect(ghostList.res.status).toBe(403);
+  });
+
+  it("pages a frozen delta snapshot after a page-one message is deleted", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    for (const subject of ["First", "Second", "Third"]) {
+      const res = await sendMail(app, token, {
+        subject,
+        body: { contentType: "text", content: subject },
+        toRecipients: selfRecipient(),
+      });
+      expect(res.status).toBe(202);
+    }
+
+    const first = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta?$top=2", token);
+    expect(first.res.status).toBe(200);
+    const firstPage = first.body.value as Array<Record<string, any>>;
+    expect(firstPage.map((message) => message.subject)).toEqual(["Third", "Second"]);
+    const nextLink = first.body["@odata.nextLink"] as string;
+    expect(nextLink).toBeDefined();
+
+    const deleted = await app.request(`${base}/v1.0/me/messages/${firstPage[0].id}`, {
+      method: "DELETE",
+      headers: authHeaders(token),
+    });
+    expect(deleted.status).toBe(204);
+
+    const midPagination = await sendMail(app, token, {
+      subject: "Fourth",
+      body: { contentType: "text", content: "Fourth" },
+      toRecipients: selfRecipient(),
+    });
+    expect(midPagination.status).toBe(202);
+
+    const second = await getJson(app, nextLink, token);
+    expect(second.res.status).toBe(200);
+    const secondPage = second.body.value as Array<Record<string, any>>;
+    expect(secondPage.map((message) => message.subject)).toEqual(["First"]);
+
+    const deltaLink = second.body["@odata.deltaLink"] as string;
+    expect(deltaLink).toBeDefined();
+
+    // The next round reports the deletion and the message sent mid-pagination, once each.
+    const after = await getJson(app, deltaLink, token);
+    expect(after.res.status).toBe(200);
+    const afterValues = after.body.value as Array<Record<string, any>>;
+    const removed = afterValues.filter((message) => message["@removed"]);
+    expect(removed.map((message) => message.id)).toEqual([firstPage[0].id]);
+    const added = afterValues.filter((message) => !message["@removed"]).map((message) => message.subject);
+    expect(added).toEqual(["Fourth"]);
+  });
+
+  it("rejects empty, mismatched, and evicted delta cursors", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const ms = getMicrosoftStore(store);
+    const user = ms.users.findOneBy("email", "testuser@example.com")!;
+
+    const emptyDelta = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=", token);
+    expect(emptyDelta.res.status).toBe(400);
+    expect((emptyDelta.body.error as Record<string, any>).code).toBe("InvalidDeltaToken");
+
+    const emptySkip = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=", token);
+    expect(emptySkip.res.status).toBe(400);
+    expect((emptySkip.body.error as Record<string, any>).code).toBe("InvalidDeltaToken");
+
+    const initial = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta", token);
+    const deltaLink = initial.body["@odata.deltaLink"] as string;
+    const deltaToken = new URL(deltaLink).searchParams.get("$deltatoken") as string;
+
+    const wrongParameter = await getJson(
+      app,
+      `/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=${deltaToken}`,
+      token,
+    );
+    expect(wrongParameter.res.status).toBe(400);
+    expect((wrongParameter.body.error as Record<string, any>).code).toBe("InvalidDeltaToken");
+
+    const inbox = await getJson(app, "/v1.0/me/mailFolders/inbox", token);
+    const orphan = encodeDeltaToken(store, {
+      version: 2,
+      kind: "next",
+      mailbox: user.oid,
+      folder: inbox.body.id,
+      snapshot: "missing-snapshot",
+      offset: 0,
+      cursor: currentDeltaSeq(store),
+      filter: "",
+      select: "",
+      expand: "",
+      top: 100,
+    });
+    const expired = await getJson(app, `/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=${orphan}`, token);
+    expect(expired.res.status).toBe(410);
+    expect((expired.body.error as Record<string, any>).code).toBe("SyncStateNotFound");
+
+    for (let index = 0; index < MAX_TOMBSTONES + 1; index += 1) {
+      recordTombstone(store, { user_email: user.email, folder_id: inbox.body.id, graph_id: `evicted-${index}` });
+    }
+
+    const evicted = await getJson(app, deltaLink, token);
+    expect(evicted.res.status).toBe(410);
+    expect((evicted.body.error as Record<string, any>).code).toBe("SyncStateNotFound");
+  });
+
+  it("parses $filter once with a quote-aware tokenizer and rejects unsupported syntax", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    for (const subject of ["rock and roll", "jazz"]) {
+      const res = await sendMail(app, token, {
+        subject,
+        body: { contentType: "text", content: subject },
+        toRecipients: selfRecipient(),
+      });
+      expect(res.status).toBe(202);
+    }
+
+    const quoted = await getJson(
+      app,
+      `/v1.0/me/mailFolders/inbox/messages?$filter=${encodeURIComponent("subject eq 'rock and roll'")}`,
+      token,
+    );
+    expect(quoted.res.status).toBe(200);
+    expect((quoted.body.value as Array<Record<string, any>>).map((message) => message.subject)).toEqual([
+      "rock and roll",
+    ]);
+
+    const conjunction = await getJson(
+      app,
+      `/v1.0/me/mailFolders/inbox/messages?$filter=${encodeURIComponent("isRead eq false and subject eq 'jazz'")}`,
+      token,
+    );
+    expect((conjunction.body.value as Array<Record<string, any>>).map((message) => message.subject)).toEqual(["jazz"]);
+
+    for (const filter of ["subject eq", "toRecipients eq 'x'", "isRead eq 'yes'", "subject eq 'jazz"]) {
+      const invalid = await getJson(
+        app,
+        `/v1.0/me/mailFolders/inbox/messages?$filter=${encodeURIComponent(filter)}`,
+        token,
+      );
+      expect(invalid.res.status).toBe(400);
+      expect((invalid.body.error as Record<string, any>).code).toBe("BadRequest");
+    }
+
+    const tooLong = `${"isRead eq false and ".repeat(30)}isRead eq false`;
+    const longFilter = await getJson(
+      app,
+      `/v1.0/me/mailFolders/inbox/messages?$filter=${encodeURIComponent(tooLong)}`,
+      token,
+    );
+    expect(longFilter.res.status).toBe(400);
+
+    const tooMany = Array.from({ length: 9 }, () => "isRead eq false").join(" and ");
+    const manyClauses = await getJson(
+      app,
+      `/v1.0/me/mailFolders/inbox/messages?$filter=${encodeURIComponent(tooMany)}`,
+      token,
+    );
+    expect(manyClauses.res.status).toBe(400);
+
+    const ordered = await getJson(
+      app,
+      `/v1.0/me/mailFolders/inbox/messages?$orderby=${encodeURIComponent("subject asc")}`,
+      token,
+    );
+    expect(ordered.res.status).toBe(200);
+    expect((ordered.body.value as Array<Record<string, any>>).map((message) => message.subject)).toEqual([
+      "jazz",
+      "rock and roll",
+    ]);
+
+    for (const orderBy of ["bogus asc", "receivedDateTime sideways", "subject asc,isRead desc"]) {
+      const invalid = await getJson(
+        app,
+        `/v1.0/me/mailFolders/inbox/messages?$orderby=${encodeURIComponent(orderBy)}`,
+        token,
+      );
+      expect(invalid.res.status).toBe(400);
+    }
+
+    const prototypeSelect = await getJson(app, "/v1.0/me/mailFolders/inbox/messages?$select=constructor", token);
+    const selected = (prototypeSelect.body.value as Array<Record<string, any>>)[0];
+    expect(Object.keys(selected)).toEqual(["id"]);
+  });
+
+  it("strips Bcc from recipient copies and takes From from the authenticated mailbox", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const sent = await sendMail(app, token, {
+      subject: "Blind copy",
+      from: { emailAddress: { name: "Spoofed Boss", address: "boss@example.com" } },
+      body: { contentType: "text", content: "hidden" },
+      toRecipients: selfRecipient("other@example.com"),
+      bccRecipients: selfRecipient("testuser@example.com"),
+    });
+    expect(sent.status).toBe(202);
+
+    const sentItems = await getJson(app, "/v1.0/me/mailFolders/sentitems/messages", token);
+    const sentCopy = (sentItems.body.value as Array<Record<string, any>>)[0];
+    expect(sentCopy.bccRecipients.map((recipient: any) => recipient.emailAddress.address)).toEqual([
+      "testuser@example.com",
+    ]);
+    expect(sentCopy.from.emailAddress.address).toBe("testuser@example.com");
+
+    const inbox = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token);
+    const received = inbox.body.value as Array<Record<string, any>>;
+    expect(received).toHaveLength(1);
+    expect(received[0].bccRecipients).toEqual([]);
+    expect(received[0].from.emailAddress.address).toBe("testuser@example.com");
+  });
+
+  it("caps the streaming body and validates attachments strictly", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const message = (extra: Record<string, unknown> = {}) => ({
+      subject: "Attachments",
+      body: { contentType: "text", content: "body" },
+      toRecipients: selfRecipient(),
+      ...extra,
+    });
+
+    const huge = await app.request(`${base}/v1.0/me/sendMail`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({
+        message: message({ body: { contentType: "text", content: "a".repeat(10 * 1024 * 1024 + 1) } }),
+      }),
+    });
+    expect(huge.status).toBe(413);
+
+    const invalidAttachmentSets: unknown[] = [
+      [{ name: "bad.txt", contentType: "text/plain", contentBytes: "not base64!!" }],
+      [{ name: "bad.txt", contentType: "text/plain", contentBytes: "aGVsbG8" }],
+      [{ name: "bad.txt", contentType: "text/plain; charset=utf-8", contentBytes: "aGVsbG8=" }],
+      Array.from({ length: 21 }, (_, index) => ({
+        name: `${index}.txt`,
+        contentType: "text/plain",
+        contentBytes: "aGVsbG8=",
+      })),
+      [
+        {
+          name: "big.bin",
+          contentType: "application/octet-stream",
+          contentBytes: Buffer.alloc(MAX_ATTACHMENT_BYTES + 1).toString("base64"),
+        },
+      ],
+    ];
+
+    for (const attachments of invalidAttachmentSets) {
+      const res = await app.request(`${base}/v1.0/me/sendMail`, {
+        method: "POST",
+        headers: authHeaders(token, true),
+        body: JSON.stringify({ message: message({ attachments }) }),
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as Record<string, any>).error.code).toBe("BadRequest");
+    }
+  });
+
+  it("writes RFC-safe MIME headers and parameters", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const sent = await sendMail(app, token, {
+      subject: "Report\r\nBcc: evil@example.com",
+      body: { contentType: "text", content: "body" },
+      toRecipients: selfRecipient(),
+      attachments: [
+        {
+          name: "naïve report.txt",
+          contentType: "text/plain",
+          contentBytes: Buffer.from("hi").toString("base64"),
+        },
+        {
+          name: 'semi;colon "quote".txt',
+          contentType: "application/octet-stream",
+          contentBytes: Buffer.from("ok").toString("base64"),
+        },
+      ],
+    });
+    expect(sent.status).toBe(202);
+
+    const odd = await sendMail(app, token, {
+      subject: "Odd attachment",
+      body: { contentType: "text", content: "odd" },
+      toRecipients: selfRecipient(),
+      attachments: [
+        {
+          name: "bad\uD800name.txt",
+          contentType: "text/plain",
+          contentBytes: Buffer.from("hi").toString("base64"),
+        },
+      ],
+    });
+    expect(odd.status).toBe(202);
+
+    const inbox = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token);
+    const messages = inbox.body.value as Array<Record<string, any>>;
+    const report = messages.find((message) => message.subject?.startsWith("Report"));
+    const oddMessage = messages.find((message) => message.subject === "Odd attachment");
+    expect(report).toBeDefined();
+    expect(oddMessage).toBeDefined();
+
+    const raw = await app.request(`${base}/v1.0/me/messages/${report!.id}/$value`, { headers: authHeaders(token) });
+    expect(raw.status).toBe(200);
+    const text = await raw.text();
+    const headerBlock = text.slice(0, text.indexOf("\r\n\r\n"));
+    const headerLines = headerBlock.split("\r\n");
+    expect(headerLines.some((line) => /^bcc:/i.test(line))).toBe(false);
+    expect(headerLines.filter((line) => /^subject:/i.test(line))).toHaveLength(1);
+    expect(headerLines.find((line) => /^subject:/i.test(line))).toBe("Subject: Report Bcc: evil@example.com");
+    expect(text).toContain("filename=\"na_ve report.txt\"; filename*=UTF-8''na%C3%AFve%20report.txt");
+    expect(text).toContain('filename="semi;colon _quote_.txt"');
+
+    const oddRaw = await app.request(`${base}/v1.0/me/messages/${oddMessage!.id}/$value`, {
+      headers: authHeaders(token),
+    });
+    expect(oddRaw.status).toBe(200);
+    const oddText = await oddRaw.text();
+    expect(oddText).toContain("filename*=UTF-8''bad%EF%BF%BDname.txt");
+  });
+});
