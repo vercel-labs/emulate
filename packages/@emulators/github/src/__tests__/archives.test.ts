@@ -469,6 +469,8 @@ describe("GitHub archive redirects", () => {
       linkEntry(store, "link", "../../etc/passwd"),
       blobEntry(store, "link/child.txt"),
       linkEntry(store, "absolute-link", "/etc/passwd"),
+      linkEntry(store, "drive-link", "C:/windows/system32"),
+      linkEntry(store, "chain-drive", "drive-link"),
       linkEntry(store, "nul-link", "a\0b"),
       linkEntry(store, "escape-chain", "link"),
       linkEntry(store, "chain-escape", "escape-chain"),
@@ -502,7 +504,18 @@ describe("GitHub archive redirects", () => {
     expect(byPath.get(`${prefix}/safe-link`)).toMatchObject({ type: "2", linkname: "ok.txt" });
     expect(byPath.get(`${prefix}/nested/safe-link`)).toMatchObject({ type: "2", linkname: "../ok.txt" });
     expect(byPath.get(`${prefix}/chain-link`)).toMatchObject({ type: "2", linkname: "safe-link" });
-    for (const dropped of ["link", "absolute-link", "nul-link", "escape-chain", "chain-escape", "case.txt"]) {
+    // "chain-drive" follows "drive-link" into a Windows path, which is only unsafe once the
+    // link it reaches is dropped, so it takes a second pass to settle.
+    for (const dropped of [
+      "link",
+      "absolute-link",
+      "drive-link",
+      "chain-drive",
+      "nul-link",
+      "escape-chain",
+      "chain-escape",
+      "case.txt",
+    ]) {
       expect(byPath.has(`${prefix}/${dropped}`), dropped).toBe(false);
     }
 
@@ -595,18 +608,66 @@ describe("GitHub archive redirects", () => {
 
     expect(byPath.get(`${prefix}/safe-variant`)).toMatchObject({ type: "2", linkname: "subdir/safelink" });
     expect(byPath.get(`${prefix}/Amb`)).toMatchObject({ type: "2", linkname: "inside.txt" });
-    for (const dropped of ["SubDir/Link", "evil", "evil-upper", "dup", "via-dup", "amb", "via-amb"]) {
+    // "dup" and "amb" lose the case collision to "Dup" and "Amb", so a chain that spells
+    // either one follows the entry that survives and stays inside the root.
+    expect(byPath.get(`${prefix}/via-dup`)).toMatchObject({ type: "2", linkname: "DUP" });
+    expect(byPath.get(`${prefix}/via-amb`)).toMatchObject({ type: "2", linkname: "AMB" });
+    for (const dropped of ["SubDir/Link", "evil", "evil-upper", "dup", "amb"]) {
       expect(byPath.has(`${prefix}/${dropped}`), dropped).toBe(false);
     }
     expect(byPath.get(`${prefix}/Dup`)).toMatchObject({ type: "0" });
 
     const zip = readZipball(await archiveDownload(app, "zipball", "case-chain"));
-    for (const dropped of ["SubDir/Link", "evil", "evil-upper", "dup", "via-dup", "amb", "via-amb"]) {
+    for (const dropped of ["SubDir/Link", "evil", "evil-upper", "dup", "amb"]) {
       expect(
         zip.some((entry) => entry.name === `${prefix}/${dropped}`),
         dropped,
       ).toBe(false);
     }
+  });
+
+  it("drops a symlink whose chain only stays inside through a colliding entry", async () => {
+    const { prefix } = await commitTree(app, store, "case-prune", [
+      blobEntry(store, "ok.txt"),
+      blobEntry(store, "Sub/keep.txt"),
+      linkEntry(store, "sub", "a/b/c"),
+      linkEntry(store, "safe", "Sub/keep.txt"),
+      linkEntry(store, "escape", "SUB/../../etc/passwd"),
+    ]);
+
+    const entries = readTarball(await archiveDownload(app, "tarball", "case-prune"));
+    const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+
+    // "sub" loses the case collision to "Sub", so SUB holds no link to follow and the
+    // chain climbs two levels above the archive root. The link has to go with it.
+    expect(byPath.has(`${prefix}/sub`)).toBe(false);
+    expect(byPath.get(`${prefix}/Sub/keep.txt`)).toBeDefined();
+    expect(byPath.has(`${prefix}/escape`)).toBe(false);
+    expect(byPath.get(`${prefix}/safe`)).toMatchObject({ type: "2", linkname: "Sub/keep.txt" });
+
+    const zip = readZipball(await archiveDownload(app, "zipball", "case-prune"));
+    expect(zip.map((entry) => entry.name)).toEqual(entries.map((entry) => entry.path));
+  });
+
+  it("omits symlink targets past the length and segment budgets", async () => {
+    const huge = Array.from({ length: 4_000 }, (_, index) => `d${index}`).join("/");
+    const many = Array.from({ length: 65 }, (_, index) => `c${index}`).join("/");
+    const { prefix } = await commitTree(app, store, "bounded-links", [
+      blobEntry(store, "ok.txt"),
+      linkEntry(store, "huge", huge),
+      linkEntry(store, "many", many),
+      linkEntry(store, "safe", "ok.txt"),
+    ]);
+
+    const started = performance.now();
+    const entries = readTarball(await archiveDownload(app, "tarball", "bounded-links"));
+    const elapsed = performance.now() - started;
+    const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+
+    expect(byPath.has(`${prefix}/huge`)).toBe(false);
+    expect(byPath.has(`${prefix}/many`)).toBe(false);
+    expect(byPath.get(`${prefix}/safe`)).toMatchObject({ type: "2", linkname: "ok.txt" });
+    expect(elapsed).toBeLessThan(1_000);
   });
 
   it("clamps commit timestamps that fall outside the tar and zip ranges", async () => {

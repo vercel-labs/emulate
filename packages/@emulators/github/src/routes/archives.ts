@@ -40,6 +40,12 @@ const MAX_ARCHIVE_DEPTH = 64;
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 /** A chain of symlinks counts as a loop once it runs this long, which mirrors the kernel. */
 const SYMLINK_HOP_LIMIT = 40;
+/** Largest link target the archive follows, in UTF-8 bytes. */
+const MAX_SYMLINK_TARGET_BYTES = 1024;
+/** Largest number of path segments a link target may hold. */
+const MAX_SYMLINK_COMPONENTS = 64;
+/** Segments one chain may walk, so a target of many segments cannot cost more than this to resolve. */
+const MAX_SYMLINK_STEPS = 256;
 
 const ENTRY_BUDGET_MESSAGE = `Repository tree has more than ${MAX_ARCHIVE_ENTRIES} archive entries, so it cannot be archived`;
 const DEPTH_BUDGET_MESSAGE = `Repository tree is deeper than ${MAX_ARCHIVE_DEPTH} directories, so it cannot be archived`;
@@ -82,20 +88,20 @@ interface SymlinkTargets {
   folded: Map<string, string>;
   /** Lowercased paths that two links claim with different targets, so neither is followed. */
   ambiguous: Set<string>;
+  /** Lowercased paths of links that were dropped, so a chain cannot lean on one of them. */
+  omitted: Set<string>;
 }
 
 /**
- * Indexes every symlink in the tree. The folded map lets a chain follow a link whose
- * path is spelled in another case, which is how extractors on case-insensitive
- * filesystems resolve it.
+ * Indexes the links that are still in the archive. The folded map lets a chain follow a link
+ * whose path is spelled in another case, which is how extractors on a case-insensitive
+ * filesystem resolve it, and the omitted set tells a chain that the link it reached was
+ * dropped and would leave the chain dangling.
  */
-function indexSymlinkTargets(entries: Map<string, ArchiveEntry>): SymlinkTargets {
-  const targets: SymlinkTargets = { exact: new Map(), folded: new Map(), ambiguous: new Set() };
-  for (const entry of entries.values()) {
-    if (entry.kind !== "symlink") continue;
-    const target = entry.data.toString("utf8");
-    targets.exact.set(entry.path, target);
-    const key = entry.path.toLowerCase();
+function indexSymlinkTargets(links: Map<string, string>, omitted: Set<string>): SymlinkTargets {
+  const targets: SymlinkTargets = { exact: new Map(links), folded: new Map(), ambiguous: new Set(), omitted };
+  for (const [path, target] of links) {
+    const key = path.toLowerCase();
     if (targets.ambiguous.has(key)) continue;
     const seen = targets.folded.get(key);
     if (seen === undefined) {
@@ -109,58 +115,122 @@ function indexSymlinkTargets(entries: Map<string, ArchiveEntry>): SymlinkTargets
 }
 
 /**
- * Resolves a symlink target the way an extractor would, following chained links in
- * the archive, and returns the archive path it lands on. Returns undefined when the
- * target climbs above the archive root or the chain runs past the hop limit.
+ * Resolves a symlink target the way an extractor would, following chained links in the
+ * archive, and returns the archive path it lands on. A case-sensitive filesystem follows a
+ * link only at its exact spelling, which is what `caseFolded` switches. Returns undefined
+ * when the target climbs above the archive root, walks past the step budget, follows a chain
+ * past the hop limit, or reaches a link that was dropped.
  */
-function resolveSymlinkPath(linkPath: string, target: string, targets: SymlinkTargets): string | undefined {
+function resolveSymlinkPath(
+  linkPath: string,
+  target: string,
+  targets: SymlinkTargets,
+  caseFolded: boolean,
+): string | undefined {
   const resolved = linkPath.split("/");
   // Start in the directory that holds the link, never above the archive root entry.
   resolved.pop();
-  let pending = target.split("/");
+  // Keep the joined path in step with the segments, so a target of many segments costs one
+  // concatenation per segment instead of a rebuild of the whole path.
+  let prefix = resolved.join("/");
+  // Read the target from the front by popping a reversed copy, so every segment costs the same.
+  const pending = target.split("/").reverse();
   let hops = 0;
+  let steps = 0;
 
   while (pending.length > 0) {
-    const segment = pending.shift()!;
+    if (++steps > MAX_SYMLINK_STEPS) return undefined;
+    const segment = pending.pop()!;
     if (segment === "" || segment === ".") continue;
     if (segment === "..") {
       if (resolved.length <= 1) return undefined;
-      resolved.pop();
+      const leaving = resolved.pop()!;
+      prefix = prefix.slice(0, prefix.length - leaving.length - 1);
       continue;
     }
     resolved.push(segment);
-    const path = resolved.join("/");
-    const key = path.toLowerCase();
-    // A path two links claim under one casing has no single target on a filesystem
-    // that ignores case, so a chain through it cannot be shown to stay inside the root.
-    if (targets.ambiguous.has(key)) return undefined;
-    const chained = targets.exact.get(path) ?? targets.folded.get(key);
+    prefix = `${prefix}/${segment}`;
+    const key = prefix.toLowerCase();
+    // A chain that reaches a path whose link was dropped would dangle, so it goes too.
+    if (targets.omitted.has(key)) return undefined;
+    // A path two links claim under one casing has no single target on a filesystem that
+    // ignores case, so a chain through it cannot be shown to stay inside the root.
+    const chained = caseFolded
+      ? targets.ambiguous.has(key)
+        ? undefined
+        : (targets.exact.get(prefix) ?? targets.folded.get(key))
+      : targets.exact.get(prefix);
     if (chained === undefined) continue;
     if (++hops > SYMLINK_HOP_LIMIT) return undefined;
     resolved.pop();
-    pending = [...chained.split("/"), ...pending];
+    prefix = prefix.slice(0, prefix.length - segment.length - 1);
+    const chainedSegments = chained.split("/");
+    for (let index = chainedSegments.length - 1; index >= 0; index -= 1) pending.push(chainedSegments[index]);
   }
 
-  return resolved.join("/");
+  return prefix;
 }
 
 /**
- * Drops the symlinks that would write outside the extracted directory: absolute
- * targets, targets carrying control characters, and targets that resolve outside
- * the archive root, including through a chain of symlinks. A chain is resolved
- * against every link in the tree, under any casing, so a link that points at an
- * escaping link goes too. Relative links that stay inside the root are kept, as
- * GitHub keeps them.
+ * A link is safe only when both extractors stay inside the archive root: the one on a
+ * case-sensitive filesystem, which follows the exact spelling, and the one on a
+ * case-insensitive filesystem, which follows any casing the archive holds.
  */
-function dropEscapingSymlinks(entries: Map<string, ArchiveEntry>): void {
-  const targets = indexSymlinkTargets(entries);
+function staysInsideArchive(linkPath: string, target: string, targets: SymlinkTargets): boolean {
+  return (
+    resolveSymlinkPath(linkPath, target, targets, false) !== undefined &&
+    resolveSymlinkPath(linkPath, target, targets, true) !== undefined
+  );
+}
 
-  const escaping: string[] = [];
-  for (const [path, target] of targets.exact) {
-    if (!isArchiveRelativeTarget(target) || resolveSymlinkPath(path, target, targets) === undefined)
-      escaping.push(path);
+/**
+ * Reads a link target, or returns undefined when it is past the byte or segment budget. The
+ * byte check runs on the stored bytes first, so a target over the budget is never decoded.
+ */
+function symlinkTarget(data: Buffer): string | undefined {
+  if (data.byteLength > MAX_SYMLINK_TARGET_BYTES) return undefined;
+  const target = data.toString("utf8");
+  // Invalid UTF-8 decodes to replacement characters, which take more bytes than they replace.
+  if (Buffer.byteLength(target, "utf8") > MAX_SYMLINK_TARGET_BYTES) return undefined;
+  if (target.split("/").length > MAX_SYMLINK_COMPONENTS) return undefined;
+  return target;
+}
+
+/**
+ * Drops the symlinks that would write outside the extracted directory: absolute targets,
+ * targets carrying control characters, targets past the byte or segment budget, and targets
+ * that resolve outside the archive root under either casing, including through a chain of
+ * symlinks. It runs on the entries that survive case collision pruning, so every chain is
+ * judged against the links the archive really holds, and it repeats until the surviving set
+ * stops changing, because dropping a link can strand the links that reach through it.
+ * Relative links that stay inside the root are kept, as GitHub keeps them.
+ */
+function dropEscapingSymlinks(entries: ArchiveEntry[]): ArchiveEntry[] {
+  const links = new Map<string, string>();
+  const omitted = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== "symlink") continue;
+    const target = symlinkTarget(entry.data);
+    if (target === undefined) omitted.add(entry.path.toLowerCase());
+    else links.set(entry.path, target);
   }
-  for (const path of escaping) entries.delete(path);
+
+  // Every pass drops at least one link, and a chain reaches at most SYMLINK_HOP_LIMIT links,
+  // so the loop settles in at most SYMLINK_HOP_LIMIT + 1 passes.
+  for (;;) {
+    const targets = indexSymlinkTargets(links, omitted);
+    const escaping: string[] = [];
+    for (const [path, target] of links) {
+      if (!isArchiveRelativeTarget(target) || !staysInsideArchive(path, target, targets)) escaping.push(path);
+    }
+    if (escaping.length === 0) break;
+    for (const path of escaping) {
+      links.delete(path);
+      omitted.add(path.toLowerCase());
+    }
+  }
+
+  return entries.filter((entry) => entry.kind !== "symlink" || links.has(entry.path));
 }
 
 /** A tree entry that ends up as a file, a symlink, or a submodule in the archive. */
@@ -253,14 +323,23 @@ function collectEntries(gh: GitHubStore, repo: GitHubRepo, commit: GitHubCommit,
     assertBudget();
   }
 
-  dropEscapingSymlinks(entries);
-  return sanitizeEntries([...entries.values()]);
+  // A path pair that collides on a case-insensitive filesystem cannot both be extracted, so
+  // the survivor is settled first: a link that only stays inside the root through a colliding
+  // spelling must not outlive the entry it leaned on.
+  const pruned = dropCaseCollisions(sortEntries([...entries.values()]));
+  return dropSymlinkChildren(sanitizeEntries(dropEscapingSymlinks(pruned)));
+}
+
+/** Sorts entries by the byte order of their paths, which keeps collision winners stable. */
+function sortEntries(entries: ArchiveEntry[]): ArchiveEntry[] {
+  return entries.sort((left, right) => Buffer.compare(Buffer.from(left.path), Buffer.from(right.path)));
 }
 
 /**
- * Drops entries that would extract through a symlink or overwrite a file with a
- * directory. Git cannot represent either shape, but the emulator's tree API
- * accepts flat paths, so the archive enforces it.
+ * Drops the entries that would overwrite a file with a directory. Git cannot represent that
+ * shape, but the emulator's tree API accepts flat paths, so the archive enforces it. It runs
+ * after symlink validation, so a link that leaves the archive does not shadow the directory
+ * of the same name.
  */
 function sanitizeEntries(entries: ArchiveEntry[]): ArchiveEntry[] {
   const parents = new Set<string>();
@@ -269,9 +348,7 @@ function sanitizeEntries(entries: ArchiveEntry[]): ArchiveEntry[] {
     for (let index = 1; index < segments.length; index++) parents.add(segments.slice(0, index).join("/"));
   }
 
-  // A path that holds other paths wins over a file of the same name. A symlink
-  // keeps its own entry and its children are dropped below, because extracting
-  // through a symlink could write outside the archive.
+  // A path that holds other paths wins over a file of the same name.
   const shadows = new Set(
     entries
       .filter((entry) => entry.kind === "file" && parents.has(entry.path.replace(/\/$/, "")))
@@ -282,21 +359,30 @@ function sanitizeEntries(entries: ArchiveEntry[]): ArchiveEntry[] {
       .filter((entry) => entry.kind !== "directory" && !shadows.has(entry.path.replace(/\/$/, "")))
       .map((entry) => entry.path.replace(/\/$/, "")),
   );
-  const symlinks = new Set(entries.filter((entry) => entry.kind === "symlink").map((entry) => entry.path));
 
   const kept = entries.filter((entry) => {
     const path = entry.path.replace(/\/$/, "");
     if (entry.kind !== "directory" && shadows.has(path)) return false;
     if (entry.kind === "directory" && files.has(path)) return false;
-    const segments = path.split("/");
+    return true;
+  });
+  return sortEntries(kept);
+}
+
+/**
+ * Drops the entries that would extract through a symlink, since extracting through a link
+ * could write outside the archive even when the link itself stays inside. A symlink keeps
+ * its own entry, so it has to be settled after the links that survive validation.
+ */
+function dropSymlinkChildren(entries: ArchiveEntry[]): ArchiveEntry[] {
+  const symlinks = new Set(entries.filter((entry) => entry.kind === "symlink").map((entry) => entry.path));
+  return entries.filter((entry) => {
+    const segments = entry.path.replace(/\/$/, "").split("/");
     for (let index = 1; index < segments.length; index++) {
       if (symlinks.has(segments.slice(0, index).join("/"))) return false;
     }
     return true;
   });
-  return dropCaseCollisions(
-    kept.sort((left, right) => Buffer.compare(Buffer.from(left.path), Buffer.from(right.path))),
-  );
 }
 
 /**
