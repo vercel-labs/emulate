@@ -220,35 +220,40 @@ export function flattenTree(gh: GitHubStore, repoId: number, treeSha: string): F
     }
   };
 
-  const walk = (sha: string, prefix: string, prefixBytes: number, prefixComponents: number, ancestors: Set<string>) => {
+  const ancestors = new Set<string>();
+  const walk = (sha: string, prefix: string, prefixBytes: number, prefixComponents: number) => {
     if (ancestors.has(sha)) return;
     const tree = gh.trees.findBy("repo_id", repoId).find((t) => t.sha === sha);
     if (!tree) return;
-    const nextAncestors = new Set(ancestors).add(sha);
-    for (const e of tree.tree) {
-      const measured = measurePath(e.path);
-      if (measured.longestComponent > MAX_PATH_COMPONENT_BYTES) throw new ApiError(422, WALK_COMPONENT_MESSAGE);
-      const entryBytes = prefix ? prefixBytes + 1 + measured.bytes : measured.bytes;
-      if (entryBytes > MAX_PATH_BYTES) throw new ApiError(422, WALK_PATH_MESSAGE);
-      // A flat entry carries slashes of its own, so the depth of the whole path is known before
-      // the path is joined, not only from the number of subtree frames walked.
-      const components = prefixComponents + measured.depth + 1;
-      if (components > MAX_EXPANDED_DEPTH) throw new ApiError(422, WALK_DEPTH_MESSAGE);
-      const path = prefix ? `${prefix}/${e.path}` : e.path;
-      if (e.type !== "tree") {
-        if (!blobs.has(path)) chargeEntry(entryBytes);
-        blobs.set(path, { mode: e.mode, type: e.type, sha: e.sha, size: e.size });
-        registerParentDirs(path);
-      } else {
-        if (!dirs.has(path)) chargeEntry(entryBytes + 1);
-        dirs.set(path, e.sha);
-        registerParentDirs(path);
-        walk(e.sha, path, entryBytes, components, nextAncestors);
+    ancestors.add(sha);
+    try {
+      for (const e of tree.tree) {
+        const measured = measurePath(e.path);
+        if (measured.longestComponent > MAX_PATH_COMPONENT_BYTES) throw new ApiError(422, WALK_COMPONENT_MESSAGE);
+        const entryBytes = prefix ? prefixBytes + 1 + measured.bytes : measured.bytes;
+        if (entryBytes > MAX_PATH_BYTES) throw new ApiError(422, WALK_PATH_MESSAGE);
+        // A flat entry carries slashes of its own, so the depth of the whole path is known before
+        // the path is joined, not only from the number of subtree frames walked.
+        const components = prefixComponents + measured.depth + 1;
+        if (components > MAX_EXPANDED_DEPTH) throw new ApiError(422, WALK_DEPTH_MESSAGE);
+        const path = prefix ? `${prefix}/${e.path}` : e.path;
+        if (e.type !== "tree") {
+          if (!blobs.has(path)) chargeEntry(entryBytes);
+          blobs.set(path, { mode: e.mode, type: e.type, sha: e.sha, size: e.size });
+          registerParentDirs(path);
+        } else {
+          if (!dirs.has(path)) chargeEntry(entryBytes + 1);
+          dirs.set(path, e.sha);
+          registerParentDirs(path);
+          walk(e.sha, path, entryBytes, components);
+        }
       }
+    } finally {
+      ancestors.delete(sha);
     }
   };
 
-  walk(treeSha, "", 0, 0, new Set());
+  walk(treeSha, "", 0, 0);
   return { blobs, dirs };
 }
 

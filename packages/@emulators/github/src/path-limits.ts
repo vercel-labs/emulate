@@ -229,10 +229,11 @@ export interface PendingTreeDirectory {
  */
 export function assertExpandedTreeBudget(root: PendingTreeDirectory, readTree: BudgetTreeReader): void {
   const directories = new Set<string>();
+  const ancestors = new Set<string>();
   let files = 0;
   let pathBytes = 0;
 
-  function chargeFile(fullPath: string, bytes: number): void {
+  function chargeFile(bytes: number): void {
     files += 1;
     pathBytes += bytes;
     assertWriterPathBudget(files + directories.size, pathBytes);
@@ -245,10 +246,15 @@ export function assertExpandedTreeBudget(root: PendingTreeDirectory, readTree: B
     assertWriterPathBudget(files + directories.size, pathBytes);
   }
 
-  function chargeParents(fullPath: string): void {
-    for (let slash = fullPath.indexOf("/"); slash !== -1; slash = fullPath.indexOf("/", slash + 1)) {
-      const parent = fullPath.slice(0, slash);
-      chargeDirectory(parent, utf8Bytes(parent));
+  function chargeFlatParents(prefix: string, prefixBytes: number, name: string): void {
+    let dirBytes = prefixBytes;
+    let start = 0;
+    for (let slash = name.indexOf("/"); slash !== -1; slash = name.indexOf("/", start)) {
+      const seg = name.slice(start, slash);
+      dirBytes += (dirBytes > 0 ? 1 : 0) + utf8Bytes(seg);
+      const dirPath = prefix ? `${prefix}/${name.slice(0, slash)}` : name.slice(0, slash);
+      chargeDirectory(dirPath, dirBytes);
+      start = slash + 1;
     }
   }
 
@@ -256,30 +262,47 @@ export function assertExpandedTreeBudget(root: PendingTreeDirectory, readTree: B
     return prefix ? `${prefix}/${name}` : name;
   }
 
-  function entryBytes(prefix: string, prefixBytes: number, name: string): number {
-    return prefixBytes + (prefix ? 1 : 0) + measurePath(name).bytes;
+  function checkDepth(prefixComponents: number, depth: number): number {
+    const components = prefixComponents + depth + 1;
+    if (components > MAX_EXPANDED_DEPTH) {
+      throw new ApiError(422, `Tree path is deeper than ${MAX_EXPANDED_DEPTH} directories`);
+    }
+    return components;
   }
 
-  function visitFile(name: string, prefix: string, prefixBytes: number): void {
-    const fullPath = joined(prefix, name);
-    chargeFile(fullPath, entryBytes(prefix, prefixBytes, name));
-    chargeParents(fullPath);
+  function visitFile(name: string, prefix: string, prefixBytes: number, prefixComponents: number): void {
+    const measured = measurePath(name);
+    checkDepth(prefixComponents, measured.depth);
+    const bytes = prefixBytes + (prefix ? 1 : 0) + measured.bytes;
+    chargeFile(bytes);
+    if (measured.depth > 0) chargeFlatParents(prefix, prefixBytes, name);
   }
 
-  function visitStoredEntry(entry: BudgetTreeEntry, prefix: string, prefixBytes: number, ancestors: Set<string>): void {
+  function visitStoredEntry(
+    entry: BudgetTreeEntry,
+    prefix: string,
+    prefixBytes: number,
+    prefixComponents: number,
+  ): void {
     if (entry.type !== "tree") {
-      visitFile(entry.path, prefix, prefixBytes);
+      visitFile(entry.path, prefix, prefixBytes, prefixComponents);
       return;
     }
-    const bytes = entryBytes(prefix, prefixBytes, entry.path);
+    const measured = measurePath(entry.path);
+    const components = checkDepth(prefixComponents, measured.depth);
+    const bytes = prefixBytes + (prefix ? 1 : 0) + measured.bytes;
     const fullPath = joined(prefix, entry.path);
     chargeDirectory(fullPath, bytes);
-    chargeParents(fullPath);
+    if (measured.depth > 0) chargeFlatParents(prefix, prefixBytes, entry.path);
     if (ancestors.has(entry.sha)) return;
     const children = readTree(entry.sha);
     if (!children) return;
-    const next = new Set(ancestors).add(entry.sha);
-    for (const child of children) visitStoredEntry(child, fullPath, bytes, next);
+    ancestors.add(entry.sha);
+    try {
+      for (const child of children) visitStoredEntry(child, fullPath, bytes, components);
+    } finally {
+      ancestors.delete(entry.sha);
+    }
   }
 
   function visitPendingDirectory(
@@ -287,25 +310,32 @@ export function assertExpandedTreeBudget(root: PendingTreeDirectory, readTree: B
     child: PendingTreeDirectory,
     prefix: string,
     prefixBytes: number,
-    ancestors: Set<string>,
+    prefixComponents: number,
   ): void {
-    const bytes = entryBytes(prefix, prefixBytes, name);
+    const measured = measurePath(name);
+    const components = checkDepth(prefixComponents, measured.depth);
+    const bytes = prefixBytes + (prefix ? 1 : 0) + measured.bytes;
     const fullPath = joined(prefix, name);
     chargeDirectory(fullPath, bytes);
-    chargeParents(fullPath);
+    if (measured.depth > 0) chargeFlatParents(prefix, prefixBytes, name);
     if (child.baseSha) {
       if (ancestors.has(child.baseSha)) return;
-      walkDirectory(child, fullPath, bytes, new Set(ancestors).add(child.baseSha));
+      ancestors.add(child.baseSha);
+      try {
+        walkDirectory(child, fullPath, bytes, components);
+      } finally {
+        ancestors.delete(child.baseSha);
+      }
       return;
     }
-    walkDirectory(child, fullPath, bytes, ancestors);
+    walkDirectory(child, fullPath, bytes, components);
   }
 
   function walkDirectory(
     pending: PendingTreeDirectory,
     prefix: string,
     prefixBytes: number,
-    ancestors: Set<string>,
+    prefixComponents: number,
   ): void {
     if (pending.baseSha) {
       const base = readTree(pending.baseSha);
@@ -314,17 +344,17 @@ export function assertExpandedTreeBudget(root: PendingTreeDirectory, readTree: B
           if (pending.deletions.has(entry.path) || pending.files.has(entry.path) || pending.dirs.has(entry.path)) {
             continue;
           }
-          visitStoredEntry(entry, prefix, prefixBytes, ancestors);
+          visitStoredEntry(entry, prefix, prefixBytes, prefixComponents);
         }
       }
     }
     for (const [name, child] of pending.dirs) {
-      visitPendingDirectory(name, child, prefix, prefixBytes, ancestors);
+      visitPendingDirectory(name, child, prefix, prefixBytes, prefixComponents);
     }
     for (const [name] of pending.files) {
-      visitFile(name, prefix, prefixBytes);
+      visitFile(name, prefix, prefixBytes, prefixComponents);
     }
   }
 
-  walkDirectory(root, "", 0, new Set());
+  walkDirectory(root, "", 0, 0);
 }

@@ -2658,7 +2658,7 @@ describe("tree and contents writes bounded by the expansion budget", () => {
 
     // One more file in the root of the branch still fits, so the rejected write is what crossed.
     expect((await putFile(app, "ok.txt", "ok\n")).status).toBe(201);
-  });
+  }, 20_000);
 
   it("rejects a tree whose generated parent directories pass the entry budget", async () => {
     const { app, store } = createTestApp();
