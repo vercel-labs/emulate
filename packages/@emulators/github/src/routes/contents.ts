@@ -24,12 +24,31 @@ import {
   resolveRefToCommit,
   type FlatTree,
 } from "../git-helpers.js";
+import {
+  assertPathByteLimits,
+  assertPathDepthLimit,
+  assertWriterPathBudget,
+  hasInvalidPathSegment,
+  measurePath,
+  utf8Bytes,
+} from "../path-limits.js";
 
-function normalizePath(raw: string): string {
+/**
+ * Normalizes the path a contents route names. The path is measured once, before it is split, so
+ * the component and full path limits apply before any segment array exists. A writer also
+ * rejects a path deeper than a walk could expand, since its persistence routines build the
+ * directory chain from the path.
+ */
+function normalizePath(raw: string, options: { writable?: boolean } = {}): string {
   const path = raw.replace(/^\/+|\/+$/g, "");
-  if (path.includes("\0") || path.split("/").some((part) => part === "" || part === "." || part === "..")) {
+  const measured = measurePath(path);
+  if (path.includes("\0") || hasInvalidPathSegment(path)) {
     throw new ApiError(422, "path is invalid");
   }
+  // A contents path names tree entries, so it carries the same component and full path limits
+  // every tree writer applies.
+  assertPathByteLimits(measured);
+  if (options.writable) assertPathDepthLimit(measured);
   return path;
 }
 
@@ -379,6 +398,12 @@ interface PendingTree {
 }
 
 function persistTree(gh: GitHubStore, repoId: number, entries: Map<string, FileTreeEntry>): GitHubTree {
+  // Bound the pending paths before the hierarchy allocates or hashes anything. Every path here
+  // came through flattenTree or a contents writer, so the per path limits already hold.
+  let pathBytes = 0;
+  for (const path of entries.keys()) pathBytes += utf8Bytes(path);
+  assertWriterPathBudget(entries.size, pathBytes);
+
   const root: PendingTree = { files: new Map(), dirs: new Map() };
 
   for (const [path, entry] of entries) {
@@ -610,7 +635,7 @@ export function contentsRoutes({ app, store, webhooks, baseUrl }: RouteContext):
   app.put("/repos/:owner/:repo/contents/:path{.+}", async (c) => {
     const owner = c.req.param("owner")!;
     const repoName = c.req.param("repo")!;
-    const path = normalizePath(c.req.param("path")!);
+    const path = normalizePath(c.req.param("path")!, { writable: true });
     const repo = lookupRepo(gh, owner, repoName);
     if (!repo) throw notFoundResponse();
     const authUser = c.get("authUser");
@@ -729,7 +754,7 @@ export function contentsRoutes({ app, store, webhooks, baseUrl }: RouteContext):
   app.delete("/repos/:owner/:repo/contents/:path{.+}", async (c) => {
     const owner = c.req.param("owner")!;
     const repoName = c.req.param("repo")!;
-    const path = normalizePath(c.req.param("path")!);
+    const path = normalizePath(c.req.param("path")!, { writable: true });
     const repo = lookupRepo(gh, owner, repoName);
     if (!repo) throw notFoundResponse();
     const authUser = c.get("authUser");

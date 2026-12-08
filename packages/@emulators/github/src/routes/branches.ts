@@ -35,6 +35,19 @@ import {
   formatGitCommit,
   resolveRefToCommit,
 } from "../git-helpers.js";
+import {
+  assertPathByteLimits,
+  assertPathDepthLimit,
+  assertWriterPathBudget,
+  hasInvalidPathSegment,
+  MAX_EXPANDED_DEPTH,
+  MAX_EXPANDED_ENTRIES,
+  MAX_EXPANDED_METADATA_BYTES,
+  MAX_PATH_BYTES,
+  MAX_PATH_COMPONENT_BYTES,
+  measurePath,
+  utf8Bytes,
+} from "../path-limits.js";
 
 function findBranchByName(gh: GitHubStore, repoId: number, name: string) {
   return gh.branches.findBy("repo_id", repoId).find((b) => b.name === name);
@@ -142,29 +155,61 @@ function deleteBranchForHeadRef(gh: GitHubStore, repoId: number, fullRef: string
   if (b) gh.branches.delete(b.id);
 }
 
+/**
+ * Expands a tree into full paths under the same path budgets the archive walk uses. A tree may
+ * point at the same subtree from several paths, so a recursive listing without a budget can spell
+ * far more paths than the stored trees hold, and a long parent name multiplies the retained path
+ * metadata. Once a budget is reached the rest of the tree is reported as truncated, which is what
+ * GitHub does for a tree it will not list in full.
+ */
 function expandTreeEntries(
   gh: GitHubStore,
   repoId: number,
   entries: GitHubTree["tree"],
   recursive: boolean,
-  prefix = "",
-): GitHubTree["tree"] {
+): { entries: GitHubTree["tree"]; truncated: boolean } {
   const out: GitHubTree["tree"] = [];
-  for (const e of entries) {
-    const path = prefix ? `${prefix}/${e.path}` : e.path;
-    out.push({ ...e, path });
-    if (e.type === "tree" && recursive) {
-      const sub = findTreeBySha(gh, repoId, e.sha);
-      if (sub) {
-        out.push(...expandTreeEntries(gh, repoId, sub.tree, true, path));
+  let truncated = false;
+  let metadataBytes = 0;
+
+  const walk = (nodes: GitHubTree["tree"], at: string, atBytes: number, atComponents: number) => {
+    for (const e of nodes) {
+      const measured = measurePath(e.path);
+      const pathBytes = at ? atBytes + 1 + measured.bytes : measured.bytes;
+      // A flat entry carries slashes of its own, so the components of the whole path are known
+      // before the path is joined.
+      const components = atComponents + measured.depth + 1;
+      metadataBytes += pathBytes;
+      if (
+        out.length >= MAX_EXPANDED_ENTRIES ||
+        metadataBytes > MAX_EXPANDED_METADATA_BYTES ||
+        measured.longestComponent > MAX_PATH_COMPONENT_BYTES ||
+        pathBytes > MAX_PATH_BYTES ||
+        components > MAX_EXPANDED_DEPTH
+      ) {
+        truncated = true;
+        return;
+      }
+      const path = at ? `${at}/${e.path}` : e.path;
+      out.push({ ...e, path });
+      if (e.type === "tree" && recursive) {
+        const sub = findTreeBySha(gh, repoId, e.sha);
+        if (sub) {
+          walk(sub.tree, path, pathBytes, components);
+          if (truncated) return;
+        }
       }
     }
-  }
-  return out.sort((a, b) => a.path.localeCompare(b.path));
+  };
+
+  walk(entries, "", 0, 0);
+  return { entries: out.sort((a, b) => a.path.localeCompare(b.path)), truncated };
 }
 
 type GitTreeEntry = GitHubTree["tree"][number];
 type GitTreeUpdate = Omit<GitTreeEntry, "sha"> & { sha: string | null };
+/** An admitted update with the slash depth measured once, so ordering never splits its path. */
+type MeasuredGitTreeUpdate = GitTreeUpdate & { depth: number };
 
 interface PendingGitTree {
   baseSha?: string;
@@ -178,7 +223,7 @@ function persistGitTreeHierarchy(
   gh: GitHubStore,
   repoId: number,
   baseSha: string | undefined,
-  updates: GitTreeUpdate[],
+  updates: MeasuredGitTreeUpdate[],
 ): GitHubTree {
   const root: PendingGitTree = {
     baseSha,
@@ -193,7 +238,8 @@ function persistGitTreeHierarchy(
     return findTreeBySha(gh, repoId, pending.baseSha)?.tree.find((entry) => entry.path === name);
   };
 
-  const orderedUpdates = [...updates].sort((left, right) => left.path.split("/").length - right.path.split("/").length);
+  // The depth was measured once when the update was admitted, so ordering allocates nothing.
+  const orderedUpdates = [...updates].sort((left, right) => left.depth - right.depth);
   for (const update of orderedUpdates) {
     const parts = update.path.split("/");
     let current = root;
@@ -243,7 +289,13 @@ function persistGitTreeHierarchy(
       });
     } else {
       current.dirs.delete(name);
-      current.files.set(name, { ...update, path: name, sha: update.sha });
+      current.files.set(name, {
+        path: name,
+        mode: update.mode,
+        type: update.type,
+        sha: update.sha,
+        ...(update.size === undefined ? {} : { size: update.size }),
+      });
     }
   }
 
@@ -257,6 +309,10 @@ function persistGitTreeHierarchy(
     if (pending.baseSha) {
       const base = findTreeBySha(gh, repoId, pending.baseSha);
       if (!base) throw new ApiError(422, "Invalid tree");
+      // Bound the stored entries before they are copied into the pending map.
+      let baseBytes = 0;
+      for (const entry of base.tree) baseBytes += utf8Bytes(entry.path);
+      assertWriterPathBudget(base.tree.length, baseBytes);
       for (const entry of base.tree) entries.set(entry.path, entry);
     }
     for (const [name, child] of pending.dirs) {
@@ -265,6 +321,12 @@ function persistGitTreeHierarchy(
     }
     for (const [name, entry] of pending.files) entries.set(name, { ...entry, path: name });
     for (const name of pending.deletions) entries.delete(name);
+
+    // Bound what the hash will encode before it starts, since the entries include everything the
+    // base tree already holds in this directory.
+    let nameBytes = 0;
+    for (const entry of entries.values()) nameBytes += utf8Bytes(entry.path);
+    assertWriterPathBudget(entries.size, nameBytes);
 
     return findOrCreateTree(gh, repoId, [...entries.values()]);
   };
@@ -938,14 +1000,14 @@ export function branchesAndGitRoutes({ app, store, webhooks, baseUrl }: RouteCon
     if (!tree) throw notFoundResponse();
     const recursive = c.req.query("recursive") !== undefined;
     const repoUrl = `${baseUrl}/repos/${repo.full_name}`;
-    const entries = recursive
+    const expanded = recursive
       ? expandTreeEntries(gh, repo.id, tree.tree, true)
-      : tree.tree.filter((e) => !e.path.includes("/"));
+      : { entries: tree.tree.filter((e) => !e.path.includes("/")), truncated: false };
     return c.json({
       sha: tree.sha,
       url: `${repoUrl}/git/trees/${tree.sha}`,
-      tree: entries,
-      truncated: tree.truncated,
+      tree: expanded.entries,
+      truncated: tree.truncated || expanded.truncated,
     });
   });
 
@@ -967,9 +1029,14 @@ export function branchesAndGitRoutes({ app, store, webhooks, baseUrl }: RouteCon
     const baseTreeSha = typeof body.base_tree === "string" ? body.base_tree : undefined;
     if (baseTreeSha && !findTreeBySha(gh, repo.id, baseTreeSha)) throw new ApiError(422, "Invalid base_tree");
 
-    const updates: GitTreeUpdate[] = [];
-
-    for (const raw of items) {
+    // Every later walk expands these paths, so the component, full path, and depth limits are
+    // applied here, before the tree that holds the names is stored. The first pass measures each
+    // path once and bounds the whole request before any content is hashed into a blob.
+    assertWriterPathBudget(items.length, 0);
+    const depths = new Array<number>(items.length);
+    let admittedBytes = 0;
+    for (let index = 0; index < items.length; index += 1) {
+      const raw = items[index];
       if (
         typeof raw.path !== "string" ||
         typeof raw.mode !== "string" ||
@@ -977,28 +1044,38 @@ export function branchesAndGitRoutes({ app, store, webhooks, baseUrl }: RouteCon
       ) {
         throw new ApiError(422, "Each tree entry needs path, mode, type (blob|tree|commit)");
       }
-      if (
-        !raw.path ||
-        raw.path.includes("\0") ||
-        raw.path.split("/").some((part) => part === "" || part === "." || part === "..")
-      ) {
+      if (!raw.path || raw.path.includes("\0") || hasInvalidPathSegment(raw.path)) {
         throw new ApiError(422, "Invalid tree path");
       }
+      const measured = measurePath(raw.path);
+      assertPathByteLimits(measured);
+      assertPathDepthLimit(measured);
+      admittedBytes += measured.bytes;
+      depths[index] = measured.depth;
+      assertWriterPathBudget(index + 1, admittedBytes);
+    }
+
+    const updates: MeasuredGitTreeUpdate[] = [];
+    for (let index = 0; index < items.length; index += 1) {
+      const raw = items[index];
+      const path = raw.path as string;
+      const mode = raw.mode as string;
+      const type = raw.type as "blob" | "tree" | "commit";
       if (raw.sha !== undefined && raw.content !== undefined) {
         throw new ApiError(422, "Cannot pass both sha and content");
       }
       const validMode =
-        (raw.type === "blob" && ["100644", "100755", "120000"].includes(raw.mode)) ||
-        (raw.type === "tree" && raw.mode === "040000") ||
-        (raw.type === "commit" && raw.mode === "160000");
+        (type === "blob" && ["100644", "100755", "120000"].includes(mode)) ||
+        (type === "tree" && mode === "040000") ||
+        (type === "commit" && mode === "160000");
       if (!validMode) {
         throw new ApiError(422, "Invalid mode for tree entry type");
       }
-      if (raw.type !== "blob" && raw.content !== undefined) {
+      if (type !== "blob" && raw.content !== undefined) {
         throw new ApiError(422, "Only blob entries may specify content");
       }
       if (raw.sha === null) {
-        updates.push({ path: raw.path, mode: raw.mode, type: raw.type, sha: null });
+        updates.push({ path, mode, type, sha: null, depth: depths[index] });
         continue;
       }
       let sha = raw.sha;
@@ -1010,16 +1087,16 @@ export function branchesAndGitRoutes({ app, store, webhooks, baseUrl }: RouteCon
         size = blob.size;
       }
       if (typeof sha !== "string") throw new ApiError(422, "sha or content required");
-      if (raw.type === "blob") {
+      if (type === "blob") {
         const blob = findBlobBySha(gh, repo.id, sha);
         if (!blob) throw new ApiError(422, "Invalid blob sha");
         size ??= blob.size;
-      } else if (raw.type === "tree" && !findTreeBySha(gh, repo.id, sha)) {
+      } else if (type === "tree" && !findTreeBySha(gh, repo.id, sha)) {
         throw new ApiError(422, "Invalid tree sha");
-      } else if (raw.type === "commit" && !/^[0-9a-f]{40}$/i.test(sha)) {
+      } else if (type === "commit" && !/^[0-9a-f]{40}$/i.test(sha)) {
         throw new ApiError(422, "Invalid commit sha");
       }
-      updates.push({ path: raw.path, mode: raw.mode, type: raw.type, sha, size });
+      updates.push({ path, mode, type, sha, size, depth: depths[index] });
     }
 
     const saved = persistGitTreeHierarchy(gh, repo.id, baseTreeSha, updates);
