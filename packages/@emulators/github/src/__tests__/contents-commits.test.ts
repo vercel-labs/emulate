@@ -2772,4 +2772,46 @@ describe("tree and contents writes bounded by the expansion budget", () => {
     expect(flat.blobs.size).toBe(3_400);
     expect(flat.dirs.size).toBe(3_400);
   });
+
+  it("charges one stored subtree the update assigns to nested paths", async () => {
+    const { app, store } = createTestApp();
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const blob = findOrCreateBlob(gh, repo.id, Buffer.from("x\n", "utf8"));
+    const entries = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        path: `f${index}.txt`,
+        mode: "100644",
+        type: "blob" as const,
+        sha: blob.sha,
+        size: blob.size,
+      }));
+    // Both directories start from the same stored tree, so it is a copy to charge at each path
+    // rather than a cycle: the tree the update stores at `a` gains `b` and hashes to a new sha.
+    const submit = (sha: string) =>
+      app.request(`${base}/repos/octocat/hello-world/git/trees`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({
+          tree: [
+            { path: "a", mode: "040000", type: "tree", sha },
+            { path: "a/b", mode: "040000", type: "tree", sha },
+          ],
+        }),
+      });
+
+    // 4,000 entries reached from two paths hold 8,002 entries together, which is within budget.
+    const shared = findOrCreateTree(gh, repo.id, entries(4_000));
+    expect((await submit(shared.sha)).status).toBe(201);
+
+    // 5,000 entries at both paths hold 10,002 entries, so the same shape is refused rather than
+    // accepted because the second path was mistaken for a repeat of the first.
+    const larger = findOrCreateTree(gh, repo.id, entries(5_000));
+    const treesBefore = gh.trees.findBy("repo_id", repo.id).length;
+    const rejected = await submit(larger.sha);
+    expect(rejected.status).toBe(422);
+    expect(((await rejected.json()) as { message: string }).message).toContain("more than 10000 entries");
+    // The read-only pass rejected the request before any tree was stored.
+    expect(gh.trees.findBy("repo_id", repo.id).length).toBe(treesBefore);
+  });
 });

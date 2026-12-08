@@ -221,7 +221,9 @@ export interface PendingTreeDirectory {
  * or tree is materialized. The count includes the entries a base tree keeps, every descendant of a
  * tree entry the update keeps or merges in, and every parent a flat path generates. Each distinct
  * directory is charged once, at its full path with the trailing separator a walk adds, so an
- * explicit directory and a parent generated for the same name count once.
+ * explicit directory and a parent generated for the same name count once. A stored tree reached
+ * from two paths is charged at both; only a stored tree that reaches itself inside one walk is
+ * skipped, because every directory an update builds gets a sha of its own.
  *
  * Per path byte and depth limits are not re-applied here. The paths the update names carry them
  * already, and a recursive listing reports a composed path past a per path limit as truncated
@@ -318,19 +320,18 @@ export function assertExpandedTreeBudget(root: PendingTreeDirectory, readTree: B
     const fullPath = joined(prefix, name);
     chargeDirectory(fullPath, bytes);
     if (measured.depth > 0) chargeFlatParents(prefix, prefixBytes, name);
-    if (child.baseSha) {
-      if (ancestors.has(child.baseSha)) return;
-      ancestors.add(child.baseSha);
-      try {
-        walkDirectory(child, fullPath, bytes, components);
-      } finally {
-        ancestors.delete(child.baseSha);
-      }
-      return;
-    }
     walkDirectory(child, fullPath, bytes, components);
   }
 
+  /**
+   * Walks one directory an update builds: the stored entries its base tree keeps, then the
+   * directories and files the update writes. A pending directory is always entered with an empty
+   * stored ancestor path, so its base sha joins that path only while its own entries are read, and
+   * a stored tree that reaches itself through them stops there. The directories below it are not
+   * stored yet and will hash to a new sha, so each one is walked afresh: two of them may start
+   * from the same stored tree without either being a cycle, and skipping the second would leave
+   * every descendant it holds uncharged.
+   */
   function walkDirectory(
     pending: PendingTreeDirectory,
     prefix: string,
@@ -340,11 +341,16 @@ export function assertExpandedTreeBudget(root: PendingTreeDirectory, readTree: B
     if (pending.baseSha) {
       const base = readTree(pending.baseSha);
       if (base) {
-        for (const entry of base) {
-          if (pending.deletions.has(entry.path) || pending.files.has(entry.path) || pending.dirs.has(entry.path)) {
-            continue;
+        ancestors.add(pending.baseSha);
+        try {
+          for (const entry of base) {
+            if (pending.deletions.has(entry.path) || pending.files.has(entry.path) || pending.dirs.has(entry.path)) {
+              continue;
+            }
+            visitStoredEntry(entry, prefix, prefixBytes, prefixComponents);
           }
-          visitStoredEntry(entry, prefix, prefixBytes, prefixComponents);
+        } finally {
+          ancestors.delete(pending.baseSha);
         }
       }
     }
