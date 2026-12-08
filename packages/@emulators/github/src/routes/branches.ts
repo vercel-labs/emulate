@@ -36,6 +36,7 @@ import {
   resolveRefToCommit,
 } from "../git-helpers.js";
 import {
+  assertExpandedTreeBudget,
   assertPathByteLimits,
   assertPathDepthLimit,
   assertWriterPathBudget,
@@ -207,24 +208,34 @@ function expandTreeEntries(
 }
 
 type GitTreeEntry = GitHubTree["tree"][number];
-type GitTreeUpdate = Omit<GitTreeEntry, "sha"> & { sha: string | null };
+type GitTreeUpdate = Omit<GitTreeEntry, "sha"> & { sha: string | null; content?: Buffer };
 /** An admitted update with the slash depth measured once, so ordering never splits its path. */
 type MeasuredGitTreeUpdate = GitTreeUpdate & { depth: number };
+
+interface PendingGitTreeFile extends GitTreeEntry {
+  /** UTF-8 content an inline entry writes, resolved into a blob once the hierarchy is admitted. */
+  content?: Buffer;
+}
 
 interface PendingGitTree {
   baseSha?: string;
   mode: string;
-  files: Map<string, GitTreeEntry>;
+  files: Map<string, PendingGitTreeFile>;
   dirs: Map<string, PendingGitTree>;
   deletions: Set<string>;
 }
 
-function persistGitTreeHierarchy(
+/**
+ * Builds the directory hierarchy an update writes, merging each directory with the stored tree it
+ * starts from, without hashing or storing anything. Deletions and conflicts are resolved here, so
+ * the expansion pass reads the same entries the writer would store.
+ */
+function buildPendingGitTree(
   gh: GitHubStore,
   repoId: number,
   baseSha: string | undefined,
   updates: MeasuredGitTreeUpdate[],
-): GitHubTree {
+): PendingGitTree {
   const root: PendingGitTree = {
     baseSha,
     mode: "040000",
@@ -295,43 +306,68 @@ function persistGitTreeHierarchy(
         type: update.type,
         sha: update.sha,
         ...(update.size === undefined ? {} : { size: update.size }),
+        ...(update.content === undefined ? {} : { content: update.content }),
       });
     }
   }
 
-  const write = (pending: PendingGitTree): GitHubTree => {
-    if (pending.baseSha && pending.files.size === 0 && pending.dirs.size === 0 && pending.deletions.size === 0) {
-      const unchanged = findTreeBySha(gh, repoId, pending.baseSha);
-      if (!unchanged) throw new ApiError(422, "Invalid tree");
-      return unchanged;
-    }
-    const entries = new Map<string, GitTreeEntry>();
-    if (pending.baseSha) {
-      const base = findTreeBySha(gh, repoId, pending.baseSha);
-      if (!base) throw new ApiError(422, "Invalid tree");
-      // Bound the stored entries before they are copied into the pending map.
-      let baseBytes = 0;
-      for (const entry of base.tree) baseBytes += utf8Bytes(entry.path);
-      assertWriterPathBudget(base.tree.length, baseBytes);
-      for (const entry of base.tree) entries.set(entry.path, entry);
-    }
-    for (const [name, child] of pending.dirs) {
-      const subtree = write(child);
-      entries.set(name, { path: name, mode: child.mode, type: "tree", sha: subtree.sha });
-    }
-    for (const [name, entry] of pending.files) entries.set(name, { ...entry, path: name });
-    for (const name of pending.deletions) entries.delete(name);
+  return root;
+}
 
-    // Bound what the hash will encode before it starts, since the entries include everything the
-    // base tree already holds in this directory.
-    let nameBytes = 0;
-    for (const entry of entries.values()) nameBytes += utf8Bytes(entry.path);
-    assertWriterPathBudget(entries.size, nameBytes);
+/** Stores the blobs an admitted update writes inline, now that the hierarchy is known to fit. */
+function materializePendingBlobs(gh: GitHubStore, repoId: number, root: PendingGitTree): void {
+  const stack = [root];
+  while (stack.length) {
+    const pending = stack.pop()!;
+    for (const file of pending.files.values()) {
+      if (file.content === undefined) continue;
+      const blob = findOrCreateBlob(gh, repoId, file.content);
+      file.sha = blob.sha;
+      file.size = blob.size;
+      delete file.content;
+    }
+    for (const child of pending.dirs.values()) stack.push(child);
+  }
+}
 
-    return findOrCreateTree(gh, repoId, [...entries.values()]);
-  };
+function writePendingGitTree(gh: GitHubStore, repoId: number, pending: PendingGitTree): GitHubTree {
+  if (pending.baseSha && pending.files.size === 0 && pending.dirs.size === 0 && pending.deletions.size === 0) {
+    const unchanged = findTreeBySha(gh, repoId, pending.baseSha);
+    if (!unchanged) throw new ApiError(422, "Invalid tree");
+    return unchanged;
+  }
+  const entries = new Map<string, GitTreeEntry>();
+  if (pending.baseSha) {
+    const base = findTreeBySha(gh, repoId, pending.baseSha);
+    if (!base) throw new ApiError(422, "Invalid tree");
+    // Bound the stored entries before they are copied into the pending map.
+    let baseBytes = 0;
+    for (const entry of base.tree) baseBytes += utf8Bytes(entry.path);
+    assertWriterPathBudget(base.tree.length, baseBytes);
+    for (const entry of base.tree) entries.set(entry.path, entry);
+  }
+  for (const [name, child] of pending.dirs) {
+    const subtree = writePendingGitTree(gh, repoId, child);
+    entries.set(name, { path: name, mode: child.mode, type: "tree", sha: subtree.sha });
+  }
+  for (const [name, file] of pending.files) {
+    entries.set(name, {
+      path: name,
+      mode: file.mode,
+      type: file.type,
+      sha: file.sha,
+      ...(file.size === undefined ? {} : { size: file.size }),
+    });
+  }
+  for (const name of pending.deletions) entries.delete(name);
 
-  return write(root);
+  // Bound what the hash will encode before it starts, since the entries include everything the
+  // base tree already holds in this directory.
+  let nameBytes = 0;
+  for (const entry of entries.values()) nameBytes += utf8Bytes(entry.path);
+  assertWriterPathBudget(entries.size, nameBytes);
+
+  return findOrCreateTree(gh, repoId, [...entries.values()]);
 }
 
 function protectionEntityToGitHub(gh: GitHubStore, repo: GitHubRepo, bp: GitHubBranchProtection, baseUrl: string) {
@@ -1080,26 +1116,44 @@ export function branchesAndGitRoutes({ app, store, webhooks, baseUrl }: RouteCon
       }
       let sha = raw.sha;
       let size: number | undefined;
+      let content: Buffer | undefined;
       if (raw.content !== undefined) {
-        const buf = Buffer.from(String(raw.content), "utf8");
-        const blob = findOrCreateBlob(gh, repo.id, buf);
-        sha = blob.sha;
-        size = blob.size;
+        content = Buffer.from(String(raw.content), "utf8");
       }
-      if (typeof sha !== "string") throw new ApiError(422, "sha or content required");
+      if (typeof sha !== "string") {
+        if (content === undefined) throw new ApiError(422, "sha or content required");
+        // Inline content becomes a blob only after the merged hierarchy is admitted.
+        sha = "";
+      }
       if (type === "blob") {
-        const blob = findBlobBySha(gh, repo.id, sha);
-        if (!blob) throw new ApiError(422, "Invalid blob sha");
-        size ??= blob.size;
+        if (content === undefined) {
+          const blob = findBlobBySha(gh, repo.id, sha);
+          if (!blob) throw new ApiError(422, "Invalid blob sha");
+          size = blob.size;
+        }
       } else if (type === "tree" && !findTreeBySha(gh, repo.id, sha)) {
         throw new ApiError(422, "Invalid tree sha");
       } else if (type === "commit" && !/^[0-9a-f]{40}$/i.test(sha)) {
         throw new ApiError(422, "Invalid commit sha");
       }
-      updates.push({ path, mode, type, sha, size, depth: depths[index] });
+      updates.push({
+        path,
+        mode,
+        type,
+        sha,
+        size,
+        depth: depths[index],
+        ...(content === undefined ? {} : { content }),
+      });
     }
 
-    const saved = persistGitTreeHierarchy(gh, repo.id, baseTreeSha, updates);
+    const root = buildPendingGitTree(gh, repo.id, baseTreeSha, updates);
+    // Admit the merged hierarchy, including the entries a base tree keeps and the descendants of
+    // every tree entry merged in, before a blob or tree is stored, so a request a walk could not
+    // expand leaves no blob behind.
+    assertExpandedTreeBudget(root, (treeSha) => findTreeBySha(gh, repo.id, treeSha)?.tree);
+    materializePendingBlobs(gh, repo.id, root);
+    const saved = writePendingGitTree(gh, repo.id, root);
     const repoUrl = `${baseUrl}/repos/${repo.full_name}`;
     return c.json(
       {

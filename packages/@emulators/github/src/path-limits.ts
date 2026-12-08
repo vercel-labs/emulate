@@ -156,3 +156,175 @@ export function assertWriterPathBudget(entries: number, pathBytes: number): void
     );
   }
 }
+
+/**
+ * Rejects a set of pending full paths, together with every distinct parent directory a writer
+ * generates for them, past the entry or path metadata budget. A tree that stores a flat name makes
+ * a directory for each parent inside it, and a walk charges each of those parents as an entry of
+ * its own plus the byte a trailing separator adds, so a writer that counted only the paths it was
+ * given could store a tree that no walk can expand.
+ *
+ * Each distinct parent is charged once, at the full path the writer generates for it. The scan
+ * stops at the first path that passes a budget, so a request naming far more directories than a
+ * walk holds is rejected before the whole set of names is built.
+ */
+export function assertGeneratedPathBudget(paths: Iterable<string>): void {
+  const parents = new Set<string>();
+  let entries = 0;
+  let pathBytes = 0;
+  const charge = () => assertWriterPathBudget(entries + parents.size, pathBytes);
+  for (const path of paths) {
+    entries += 1;
+    pathBytes += utf8Bytes(path);
+    charge();
+    for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+      const parent = path.slice(0, slash);
+      if (parents.has(parent)) continue;
+      parents.add(parent);
+      pathBytes += utf8Bytes(parent) + 1;
+      charge();
+    }
+  }
+}
+
+/** A stored tree entry as the expansion budget reads it. */
+export interface BudgetTreeEntry {
+  path: string;
+  type: string;
+  sha: string;
+}
+
+/** Reads the entries a stored tree holds, or undefined when the store has no tree at that sha. */
+export type BudgetTreeReader = (sha: string) => readonly BudgetTreeEntry[] | undefined;
+
+/**
+ * A directory an update builds, before any of its trees are materialized. The entries the update
+ * writes sit on top of the stored tree `baseSha` points at, so the merged hierarchy is what a walk
+ * would expand.
+ */
+export interface PendingTreeDirectory {
+  /** Stored tree this directory starts from, before the update's own entries and deletions apply. */
+  baseSha?: string;
+  /** Files the update writes here, keyed by the name each one stores. */
+  files: ReadonlyMap<string, { type: string }>;
+  /** Directories the update writes here, keyed by the name each one stores. */
+  dirs: ReadonlyMap<string, PendingTreeDirectory>;
+  /** Names the update deletes here. */
+  deletions: ReadonlySet<string>;
+}
+
+/**
+ * Rejects an update whose merged tree expands past the entry or path metadata budget.
+ *
+ * The pass reads the stored trees the merged hierarchy reaches and retains only the distinct
+ * directory names it charged, so it stops at the first entry a walk could not hold, before a blob
+ * or tree is materialized. The count includes the entries a base tree keeps, every descendant of a
+ * tree entry the update keeps or merges in, and every parent a flat path generates. Each distinct
+ * directory is charged once, at its full path with the trailing separator a walk adds, so an
+ * explicit directory and a parent generated for the same name count once.
+ *
+ * Per path byte and depth limits are not re-applied here. The paths the update names carry them
+ * already, and a recursive listing reports a composed path past a per path limit as truncated
+ * rather than refusing the stored tree.
+ */
+export function assertExpandedTreeBudget(root: PendingTreeDirectory, readTree: BudgetTreeReader): void {
+  const directories = new Set<string>();
+  let files = 0;
+  let pathBytes = 0;
+
+  function chargeFile(fullPath: string, bytes: number): void {
+    files += 1;
+    pathBytes += bytes;
+    assertWriterPathBudget(files + directories.size, pathBytes);
+  }
+
+  function chargeDirectory(fullPath: string, bytes: number): void {
+    if (directories.has(fullPath)) return;
+    directories.add(fullPath);
+    pathBytes += bytes + 1;
+    assertWriterPathBudget(files + directories.size, pathBytes);
+  }
+
+  function chargeParents(fullPath: string): void {
+    for (let slash = fullPath.indexOf("/"); slash !== -1; slash = fullPath.indexOf("/", slash + 1)) {
+      const parent = fullPath.slice(0, slash);
+      chargeDirectory(parent, utf8Bytes(parent));
+    }
+  }
+
+  function joined(prefix: string, name: string): string {
+    return prefix ? `${prefix}/${name}` : name;
+  }
+
+  function entryBytes(prefix: string, prefixBytes: number, name: string): number {
+    return prefixBytes + (prefix ? 1 : 0) + measurePath(name).bytes;
+  }
+
+  function visitFile(name: string, prefix: string, prefixBytes: number): void {
+    const fullPath = joined(prefix, name);
+    chargeFile(fullPath, entryBytes(prefix, prefixBytes, name));
+    chargeParents(fullPath);
+  }
+
+  function visitStoredEntry(entry: BudgetTreeEntry, prefix: string, prefixBytes: number, ancestors: Set<string>): void {
+    if (entry.type !== "tree") {
+      visitFile(entry.path, prefix, prefixBytes);
+      return;
+    }
+    const bytes = entryBytes(prefix, prefixBytes, entry.path);
+    const fullPath = joined(prefix, entry.path);
+    chargeDirectory(fullPath, bytes);
+    chargeParents(fullPath);
+    if (ancestors.has(entry.sha)) return;
+    const children = readTree(entry.sha);
+    if (!children) return;
+    const next = new Set(ancestors).add(entry.sha);
+    for (const child of children) visitStoredEntry(child, fullPath, bytes, next);
+  }
+
+  function visitPendingDirectory(
+    name: string,
+    child: PendingTreeDirectory,
+    prefix: string,
+    prefixBytes: number,
+    ancestors: Set<string>,
+  ): void {
+    const bytes = entryBytes(prefix, prefixBytes, name);
+    const fullPath = joined(prefix, name);
+    chargeDirectory(fullPath, bytes);
+    chargeParents(fullPath);
+    if (child.baseSha) {
+      if (ancestors.has(child.baseSha)) return;
+      walkDirectory(child, fullPath, bytes, new Set(ancestors).add(child.baseSha));
+      return;
+    }
+    walkDirectory(child, fullPath, bytes, ancestors);
+  }
+
+  function walkDirectory(
+    pending: PendingTreeDirectory,
+    prefix: string,
+    prefixBytes: number,
+    ancestors: Set<string>,
+  ): void {
+    if (pending.baseSha) {
+      const base = readTree(pending.baseSha);
+      if (base) {
+        for (const entry of base) {
+          if (pending.deletions.has(entry.path) || pending.files.has(entry.path) || pending.dirs.has(entry.path)) {
+            continue;
+          }
+          visitStoredEntry(entry, prefix, prefixBytes, ancestors);
+        }
+      }
+    }
+    for (const [name, child] of pending.dirs) {
+      visitPendingDirectory(name, child, prefix, prefixBytes, ancestors);
+    }
+    for (const [name] of pending.files) {
+      visitFile(name, prefix, prefixBytes);
+    }
+  }
+
+  walkDirectory(root, "", 0, new Set());
+}

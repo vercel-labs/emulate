@@ -327,7 +327,7 @@ curl -L -o hello-world.tar.gz http://localhost:4001/repos/octocat/hello-world/ta
 curl -L -o hello-world.zip http://localhost:4001/repos/octocat/hello-world/zipball/v1.0.0
 # Trees over 10,000 entries, deeper than 64 directories, holding a path component over 255 bytes
 # or a path over 4,096 bytes, expanding past 32 MiB of path metadata, or larger than 50 MiB
-# answer 422 or 413
+# answer 422 or 413; contents and tree writes count the parent directories they generate too
 
 # Create or update a file and commit the change
 curl -X PUT http://localhost:4001/repos/octocat/hello-world/contents/notes.txt \
@@ -553,6 +553,7 @@ curl "http://localhost:4001/search/repositories?q=language:JavaScript+user:octoc
 curl "http://localhost:4001/search/issues?q=repo:octocat/hello-world+is:open"
 
 # Search users, code, commits, topics, labels
+# Code search sets incomplete_results when a repository's default branch is too large to walk
 ```
 
 ### Actions

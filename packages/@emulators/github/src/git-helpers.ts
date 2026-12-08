@@ -234,12 +234,13 @@ export function flattenTree(gh: GitHubStore, repoId: number, treeSha: string): F
       // the path is joined, not only from the number of subtree frames walked.
       const components = prefixComponents + measured.depth + 1;
       if (components > MAX_EXPANDED_DEPTH) throw new ApiError(422, WALK_DEPTH_MESSAGE);
-      chargeEntry(e.type === "tree" ? entryBytes + 1 : entryBytes);
       const path = prefix ? `${prefix}/${e.path}` : e.path;
       if (e.type !== "tree") {
+        if (!blobs.has(path)) chargeEntry(entryBytes);
         blobs.set(path, { mode: e.mode, type: e.type, sha: e.sha, size: e.size });
         registerParentDirs(path);
       } else {
+        if (!dirs.has(path)) chargeEntry(entryBytes + 1);
         dirs.set(path, e.sha);
         registerParentDirs(path);
         walk(e.sha, path, entryBytes, components, nextAncestors);

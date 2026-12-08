@@ -25,12 +25,11 @@ import {
   type FlatTree,
 } from "../git-helpers.js";
 import {
+  assertGeneratedPathBudget,
   assertPathByteLimits,
   assertPathDepthLimit,
-  assertWriterPathBudget,
   hasInvalidPathSegment,
   measurePath,
-  utf8Bytes,
 } from "../path-limits.js";
 
 /**
@@ -398,11 +397,12 @@ interface PendingTree {
 }
 
 function persistTree(gh: GitHubStore, repoId: number, entries: Map<string, FileTreeEntry>): GitHubTree {
-  // Bound the pending paths before the hierarchy allocates or hashes anything. Every path here
-  // came through flattenTree or a contents writer, so the per path limits already hold.
-  let pathBytes = 0;
-  for (const path of entries.keys()) pathBytes += utf8Bytes(path);
-  assertWriterPathBudget(entries.size, pathBytes);
+  // Bound the pending paths, and every parent directory this hierarchy generates for them, before
+  // the hierarchy allocates or hashes anything. Every path here came through flattenTree or a
+  // contents writer, so the per path limits already hold, but a walk charges each generated parent
+  // as an entry of its own, so a write that counted only the files could store a branch no walk can
+  // expand.
+  assertGeneratedPathBudget(entries.keys());
 
   const root: PendingTree = { files: new Map(), dirs: new Map() };
 
@@ -684,6 +684,11 @@ export function contentsRoutes({ app, store, webhooks, baseUrl }: RouteContext):
         throw new ApiError(422, `${path} conflicts with an existing directory`);
       }
     }
+
+    // The commit writer admits these paths before it stores any tree, but the blob is stored before
+    // the commit is built, so the pending paths are admitted here first: a write a walk could not
+    // expand leaves no blob behind either.
+    assertGeneratedPathBudget(flat ? new Set([...flat.blobs.keys(), path]) : [path]);
 
     const decoded = decodeBodyContent(body.content);
     const bytes = decoded.text !== null ? Buffer.from(decoded.text, "utf8") : Buffer.from(decoded.base64, "base64");

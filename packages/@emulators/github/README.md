@@ -45,6 +45,7 @@ npm install @emulators/github
 - Send `Accept: application/vnd.github.raw` or `application/vnd.github.raw+json` to file Contents and README requests to receive raw bytes; directory and submodule responses remain JSON
 - `GET /:owner/:repo/raw/:ref/:path` — download file content from advertised raw URLs; this is separate from Accept negotiation
 - `PUT/DELETE /repos/:owner/:repo/contents/:path` — create, update, or delete a file and commit the change
+- Contents and tree writes whose paths, with the parent directories they generate, would expand past 10,000 entries or 32 MiB of path metadata answer 422 and leave the branch unchanged
 - `GET /repos/:owner/:repo/commits` — list commits with ref, path, author, and date filters
 - `GET /repos/:owner/:repo/commits/:ref` — get a commit with file diffs and stats
 - `GET /repos/:owner/:repo/compare/:base...:head` — compare two refs
@@ -122,7 +123,7 @@ npm install @emulators/github
 - `GET /search/repositories` — full query syntax (user, org, language, topic, stars, forks, etc.)
 - `GET /search/issues` — issues + PRs (repo, is, author, label, milestone, state, etc.)
 - `GET /search/users` — users + orgs
-- `GET /search/code` — blob content search
+- `GET /search/code` — blob content search, reporting `incomplete_results` when a repository's default branch is past the tree expansion budget and is skipped
 - `GET /search/commits` — commit message search
 - `GET /search/topics` — topic search
 - `GET /search/labels` — label search
