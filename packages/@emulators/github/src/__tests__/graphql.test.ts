@@ -3913,6 +3913,175 @@ describe("POST /graphql hardening", () => {
     }
   });
 
+  it("resolves batched IssueComment ids through the composite parent index at one unit per id", () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const repositories = ["octocat/hello-world", "octocat/secret", "acme/project"].map(
+      (fullName) => gh.repos.findOneBy("full_name", fullName)!,
+    );
+
+    // Every repository stores a deep issue table, so a parent lookup that walked one repository's issues would charge
+    // those rows for each comment id it resolved.
+    const bodies = new Map<number, string>();
+    for (const repo of repositories) {
+      for (let number = 1; number <= 1000; number += 1) {
+        gh.issues.insert({
+          node_id: "",
+          number,
+          repo_id: repo.id,
+          title: `Issue ${number}`,
+          body: null,
+          state: "open",
+          state_reason: null,
+          locked: false,
+          active_lock_reason: null,
+          user_id: owner.id,
+          assignee_ids: [],
+          label_ids: [],
+          milestone_id: null,
+          comments: 0,
+          closed_at: null,
+          closed_by_id: null,
+          is_pull_request: false,
+        });
+      }
+      for (let offset = 1; offset <= 12; offset += 1) {
+        const body = `Comment ${offset} on ${repo.full_name}`;
+        const comment = gh.comments.insert({
+          node_id: "",
+          repo_id: repo.id,
+          issue_number: 1000 - offset,
+          pull_number: null,
+          commit_sha: null,
+          body,
+          user_id: owner.id,
+          in_reply_to_id: null,
+          path: null,
+          position: null,
+          line: null,
+          side: null,
+          subject_type: null,
+          comment_type: "issue",
+          review_id: null,
+        });
+        bodies.set(comment.id, body);
+      }
+    }
+
+    // The parent lookup is served by the registered composite index rather than by a scan or a per-request map.
+    expect(gh.issues.compositeFieldNames).toContainEqual(["repo_id", "number"]);
+
+    const nodeField = githubSchema.query.node!;
+    const nodeId = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+    const context: any = {
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser: { login: "octocat", id: owner.id, scopes: ["repo", "user"] },
+      actor: null,
+      variables: {},
+      cost: 0,
+    };
+
+    for (const [id, body] of bodies) {
+      const before = context.resolverWork ?? 0;
+      const node = nodeField.resolve!(null, { id: nodeId("IssueComment", id) }, context) as Record<string, any> | null;
+      expect(node?.__typename).toBe("IssueComment");
+      expect(node?.body).toBe(body);
+      // One unit for the distinct id, and no charge for the repository rows behind the parent lookup.
+      expect(context.resolverWork).toBe(before + 1);
+    }
+    expect(context.resolverWork).toBe(repositories.length * 12);
+    expect(context.resolverWork).toBeLessThan(MAX_RESOLVER_WORK);
+  });
+
+  it("returns null for private pull request comment ids under an issues-only installation at one unit per id", () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+
+    // Pull requests are stored as issues, and a conversation comment hangs off one through `issue_number`.
+    const commentIds: number[] = [];
+    for (let number = 1; number <= 800; number += 1) {
+      gh.issues.insert({
+        node_id: "",
+        number,
+        repo_id: secret.id,
+        title: `Pull request ${number}`,
+        body: null,
+        state: "open",
+        state_reason: null,
+        locked: false,
+        active_lock_reason: null,
+        user_id: owner.id,
+        assignee_ids: [],
+        label_ids: [],
+        milestone_id: null,
+        comments: 0,
+        closed_at: null,
+        closed_by_id: null,
+        is_pull_request: true,
+      });
+      if (number > 40) continue;
+      const comment = gh.comments.insert({
+        node_id: "",
+        repo_id: secret.id,
+        issue_number: number,
+        pull_number: null,
+        commit_sha: null,
+        body: `Conversation ${number}`,
+        user_id: owner.id,
+        in_reply_to_id: null,
+        path: null,
+        position: null,
+        line: null,
+        side: null,
+        subject_type: null,
+        comment_type: "issue",
+        review_id: null,
+      });
+      commentIds.push(comment.id);
+    }
+
+    const context: any = {
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser: {
+        login: "octocat[bot]",
+        id: 910,
+        scopes: [],
+        installation: {
+          installationId: 21,
+          appId: 557,
+          accountId: owner.id,
+          accountType: "User",
+          permissions: { metadata: "read", issues: "read" },
+          repositoryIds: [secret.id],
+          repositorySelection: "all",
+        },
+      },
+      actor: null,
+      variables: {},
+      cost: 0,
+    };
+
+    const nodeField = githubSchema.query.node!;
+    const nodeId = (id: number) => Buffer.from(`0:IssueComment${id}`).toString("base64").replace(/=+$/, "");
+    for (const id of commentIds) {
+      const before = context.resolverWork ?? 0;
+      // The comment hangs off a pull request, which needs `pull_requests`, so the issues-only installation learns
+      // nothing about it.
+      expect(nodeField.resolve!(null, { id: nodeId(id) }, context)).toBeNull();
+      // The permission check runs after one keyed lookup, so hundreds of stored pull request rows cost nothing.
+      expect(context.resolverWork).toBe(before + 1);
+    }
+    expect(commentIds).toHaveLength(40);
+    expect(context.resolverWork).toBe(commentIds.length);
+  });
+
   it("hides private repository names when node access is denied", async () => {
     const issueResponse = await rest(app, "/repos/octocat/secret/issues", {
       method: "POST",

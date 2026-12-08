@@ -830,19 +830,13 @@ function pullRequestForCommit(ctx: ExecutionContext, commit: GitHubCommit): GitH
 }
 
 /**
- * Resolves the issue a comment hangs off through a per-repository number index without charging work before
- * issue-vs-pull-request permission is verified, so inaccessible PR comment IDs cannot exhaust the work budget.
+ * The issue a comment hangs off, resolved through the composite `(repo_id, number)` index in constant time. The lookup
+ * touches one keyed bucket, scans no other row of the repository, keeps no per-request map, and charges no resolver
+ * work, so an id for a pull request comment never spends budget before `pull_requests` permission is verified.
  */
 function parentIssueOfComment(ctx: ExecutionContext, comment: GitHubComment) {
   if (comment.issue_number === null) return null;
-  const byNumber = cachedLookup(ctx, `issuesByNumber:${comment.repo_id}`, () => {
-    const map = new Map<number, GitHubIssue>();
-    for (const issue of ctx.gh.issues.iterateBy("repo_id", comment.repo_id)) {
-      map.set(issue.number, issue);
-    }
-    return map;
-  });
-  return byNumber.get(comment.issue_number) ?? null;
+  return ctx.gh.issues.findOneByFields({ repo_id: comment.repo_id, number: comment.issue_number }) ?? null;
 }
 
 function nodeById(ctx: ExecutionContext, id: string) {
@@ -913,12 +907,7 @@ function resolveNodeById(ctx: ExecutionContext, type: string, numericId: number)
       // own permissions, so an IssueComment id may only resolve a comment whose parent is an issue or a pull request.
       const comment = gh.comments.get(numericId);
       if (!comment || comment.comment_type !== "issue") return null;
-      // Authorize repository access before scanning parent issues so inaccessible comments incur no work charge.
-      if (comment.pull_number !== null) {
-        if (!repoOf(comment.repo_id, ["pull_requests"])) return null;
-      } else if (!repoOf(comment.repo_id, ["issues"]) && !repoOf(comment.repo_id, ["pull_requests"])) {
-        return null;
-      }
+      // The parent lookup is one keyed read, so it charges no work before the permission that decides the result.
       const parent = parentIssueOfComment(ctx, comment);
       if (!parent) return null;
       // A pull request conversation needs `pull_requests`, not `issues`, even though it is stored as an issue comment.
