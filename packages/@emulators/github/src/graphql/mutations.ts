@@ -6,7 +6,9 @@ import {
   assertBranchUpdateAllowed,
   assertIssueWrite,
   assertRepoContentsWrite,
+  assertRepoWrite,
   canAccessRepo,
+  canAccessRepoWithPermission,
   ownerLoginOf,
 } from "../route-helpers.js";
 import {
@@ -16,7 +18,8 @@ import {
   flattenTree,
   resolveBranchToCommit,
 } from "../git-helpers.js";
-import { formatRepo, formatUser, generateNodeId, getNextIssueNumber, timestamp } from "../helpers.js";
+import { formatRepo, formatUser, generateNodeId, getNextIssueNumber, isWorkflowPath, timestamp } from "../helpers.js";
+import { dispatchIssueCommentWebhook, dispatchIssueWebhook } from "../webhook-events.js";
 import { commentNode, commitNode, decodeNodeId, encodeCursor, issueNode, refNode, findRepo } from "./nodes.js";
 import { truncatedIdentifier } from "./parser.js";
 
@@ -163,6 +166,31 @@ function assertCanWrite(
   try {
     if (permission === "contents") assertRepoContentsWrite(ctx.gh, ctx.authUser, repo);
     else assertIssueWrite(ctx.gh, ctx.authUser, repo);
+  } catch (error) {
+    if (error instanceof ApiError) throw translateApiError(error, description);
+    throw error;
+  }
+  return actor;
+}
+
+/**
+ * The REST contents routes require the Workflows permission on top of Contents write for anything under
+ * `.github/workflows/`, so a commit that adds or removes a workflow file answers the same way there and here.
+ */
+function assertWorkflowWrite(ctx: ExecutionContext, repo: GitHubRepo, paths: string[]): void {
+  if (!paths.some(isWorkflowPath)) return;
+  if (canAccessRepoWithPermission(ctx.gh, ctx.authUser, repo, ["workflows"], "write")) return;
+  throw new GraphQLExecutionError("Resource not accessible by this credential.", "FORBIDDEN");
+}
+
+/**
+ * Commenting on a pull request conversation accepts Issues or Pull Requests write, the pair the REST issue comment
+ * route accepts, so an installation holding only `pull_requests: write` can comment on a pull request.
+ */
+function assertCommentWrite(ctx: ExecutionContext, repo: GitHubRepo, description: string): GitHubUser {
+  const actor = requireActor(ctx);
+  try {
+    assertRepoWrite(ctx.gh, ctx.authUser, repo, ["issues", "pull_requests"]);
   } catch (error) {
     if (error instanceof ApiError) throw translateApiError(error, description);
     throw error;
@@ -345,6 +373,7 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
   const modified: string[] = [];
   const removed: string[] = [];
   const seenPaths = new Set<string>();
+  const changedPaths: string[] = [];
   for (const deletion of deletions) {
     if (!deletion || typeof deletion !== "object" || Array.isArray(deletion)) {
       throw new GraphQLExecutionError("Each deletion must be an object with a path.", "INVALID_ARGUMENT");
@@ -357,6 +386,7 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
       );
     }
     seenPaths.add(path);
+    changedPaths.push(path);
     entries.delete(path);
     if (originalPaths.has(path)) removed.push(path);
   }
@@ -376,9 +406,14 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
     }
     seenPaths.add(path);
     const contents = decodeBase64Contents(record.contents, path);
+    changedPaths.push(path);
     contentsByPath.set(path, contents);
     entries.set(path, { mode: "100644", type: "blob", sha: "", size: contents.byteLength });
   }
+
+  // Adding or removing a workflow file needs the Workflows permission, exactly like the REST contents routes, and the
+  // refusal has to happen before any blob, tree, or commit is persisted.
+  assertWorkflowWrite(ctx, repo, changedPaths);
 
   // Validate the resulting tree and the branch protection rules before any blob or commit is persisted.
   const plan = planTree(entries);
@@ -516,6 +551,17 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     } as Parameters<typeof ctx.gh.comments.insert>[0]);
     ctx.gh.comments.update(comment.id, { node_id: generateNodeId("IssueComment", comment.id) });
     ctx.gh.issues.update(issue.id, { comments: issue.comments + 1 });
+    const stored = ctx.gh.comments.get(comment.id)!;
+    // Publish the persisted issue row, the same snapshot the REST route sends, instead of the pre-update object.
+    void dispatchIssueCommentWebhook(
+      ctx.webhooks,
+      ctx.gh,
+      repo,
+      ctx.gh.issues.get(issue.id)!,
+      stored,
+      actor,
+      ctx.baseUrl,
+    );
     return {
       __typename: "AddCommentPayload",
       clientMutationId: mutationId,
@@ -538,7 +584,7 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
       );
     }
     assertRepoVisible(ctx, repo, nodeDescription);
-    const actor = assertCanWrite(ctx, repo, "issues", nodeDescription);
+    const actor = assertCommentWrite(ctx, repo, nodeDescription);
     const comment = ctx.gh.comments.insert({
       node_id: "",
       repo_id: repo.id,
@@ -558,8 +604,22 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     } as Parameters<typeof ctx.gh.comments.insert>[0]);
     ctx.gh.comments.update(comment.id, { node_id: generateNodeId("IssueComment", comment.id) });
     ctx.gh.pullRequests.update(pr.id, { comments: pr.comments + 1 });
+    const stored = ctx.gh.comments.get(comment.id)!;
     const issueRow = ctx.gh.issues.findBy("repo_id", repo.id).find((candidate) => candidate.number === pr.number);
-    if (issueRow) ctx.gh.issues.update(issueRow.id, { comments: issueRow.comments + 1 });
+    if (issueRow) {
+      ctx.gh.issues.update(issueRow.id, { comments: issueRow.comments + 1 });
+      // The REST issue comment route publishes this comment against the pull request's issue row, so both APIs send
+      // the same issue object in the payload.
+      void dispatchIssueCommentWebhook(
+        ctx.webhooks,
+        ctx.gh,
+        repo,
+        ctx.gh.issues.get(issueRow.id)!,
+        stored,
+        actor,
+        ctx.baseUrl,
+      );
+    }
     return {
       __typename: "AddCommentPayload",
       clientMutationId: mutationId,
@@ -630,6 +690,8 @@ function createIssue(_parent: unknown, args: Record<string, unknown>, ctx: Execu
   } as Parameters<typeof ctx.gh.issues.insert>[0]);
   ctx.gh.issues.update(issue.id, { node_id: generateNodeId("Issue", issue.id) });
   ctx.gh.repos.update(repo.id, { open_issues_count: repo.open_issues_count + 1 });
+  // The REST issue route publishes `issues/opened` for the same change, with the same payload.
+  void dispatchIssueWebhook(ctx.webhooks, ctx.gh, repo, ctx.gh.issues.get(issue.id)!, "opened", actor, ctx.baseUrl);
 
   return {
     __typename: "CreateIssuePayload",
@@ -676,7 +738,7 @@ function setIssueState(state: "open" | "closed") {
       );
     }
     assertRepoVisible(ctx, repo, `node with the global id of "${truncatedIdentifier(issueId)}"`);
-    assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(issueId)}"`);
+    const actor = assertCanWrite(ctx, repo, "issues", `node with the global id of "${truncatedIdentifier(issueId)}"`);
 
     // Closing an issue that is already closed keeps its original closed time and reason, as REST does.
     const alreadyClosed = issue.state === "closed";
@@ -691,6 +753,16 @@ function setIssueState(state: "open" | "closed") {
     if (state !== issue.state) {
       const delta = state === "closed" ? -1 : 1;
       ctx.gh.repos.update(repo.id, { open_issues_count: Math.max(0, repo.open_issues_count + delta) });
+      // The REST issue route publishes `issues/closed` or `issues/reopened` for the same transition.
+      void dispatchIssueWebhook(
+        ctx.webhooks,
+        ctx.gh,
+        repo,
+        ctx.gh.issues.get(updated.id)!,
+        state === "closed" ? "closed" : "reopened",
+        actor,
+        ctx.baseUrl,
+      );
     }
 
     return {

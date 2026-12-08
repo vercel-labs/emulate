@@ -83,6 +83,28 @@ function asNumber(value: unknown, fieldName: string): number | undefined {
   return value;
 }
 
+/** Values the schema accepts for the `PullRequestReviewState` enum. */
+const PULL_REQUEST_REVIEW_STATES = new Set(["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"]);
+
+/**
+ * Reads a `[PullRequestReviewState!]` filter. The executor leaves an enum literal as a plain string and does not apply
+ * list coercion, so a singleton argument arrives unwrapped; accept it the way GraphQL input coercion would and
+ * validate every element instead of casting the list.
+ */
+function asReviewStates(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  const values = Array.isArray(value) ? value : [value];
+  return values.map((state) => {
+    if (typeof state !== "string" || !PULL_REQUEST_REVIEW_STATES.has(state.toUpperCase())) {
+      throw new GraphQLExecutionError(
+        'Argument "states" must be a list of PullRequestReviewState values.',
+        "INVALID_ARGUMENT",
+      );
+    }
+    return state.toUpperCase();
+  });
+}
+
 function sortedByDate<T>(items: T[], getDate: (item: T) => string | null, direction: "ASC" | "DESC"): T[] {
   const factor = direction === "ASC" ? 1 : -1;
   return [...items].sort((left, right) => {
@@ -169,15 +191,17 @@ function resolveObjectExpression(gh: GitHubStore, repo: GitHubRepo, expression: 
     return root ? treeNode(root, repo) : null;
   }
 
-  if (path.endsWith("/")) {
-    const flat = flattenTree(gh, repo.id, commit.tree_sha);
-    const treeSha = flat.dirs.get(path.slice(0, -1));
-    if (!treeSha) return null;
-    const tree = gh.trees.findBy("repo_id", repo.id).find((candidate) => candidate.sha === treeSha);
+  const flat = flattenTree(gh, repo.id, commit.tree_sha);
+  // A directory resolves to its Tree with or without the trailing slash, so `main:src` and `main:src/` name the tree
+  // its contents live in, while a path to a file stays a Blob. A trailing slash never names a file.
+  const directory = path.endsWith("/") ? path.slice(0, -1) : path;
+  const directorySha = directory ? flat.dirs.get(directory) : undefined;
+  if (directorySha) {
+    const tree = gh.trees.findBy("repo_id", repo.id).find((candidate) => candidate.sha === directorySha);
     return tree ? treeNode(tree, repo) : null;
   }
+  if (path.endsWith("/")) return null;
 
-  const flat = flattenTree(gh, repo.id, commit.tree_sha);
   const entry = flat.blobs.get(path);
   if (!entry || entry.type !== "blob") return null;
   const blob = gh.blobs.findBy("repo_id", repo.id).find((candidate) => candidate.sha === entry.sha);
@@ -206,6 +230,17 @@ function authorNode(gh: GitHubStore, userId: number) {
 }
 
 /**
+ * A cursor over the pull requests whose head is stored in one repository. `iterator` walks the shared index one row at
+ * a time, `readable` remembers the rows already known to be readable in discovery order, and `done` marks the end of
+ * the index, so a later lookup replays the discovered rows and then resumes the index where the earlier lookup stopped.
+ */
+type ReadablePullRequestCursor = {
+  iterator: IterableIterator<GitHubPullRequest>;
+  readable: GitHubPullRequest[];
+  done: boolean;
+};
+
+/**
  * Request-scoped caches for node identity and pull request commit graphs. Repeating an id, reusing a pull request's
  * commit list, or walking history a second pull request already walked costs no extra resolver work.
  */
@@ -215,6 +250,8 @@ type NodeLookupCache = {
   reachableCommits: Map<string, Set<string>>;
   commitIdsByPullRequest: Map<number, Set<number>>;
   pullRequestByCommit: Map<number, GitHubPullRequest | null>;
+  readablePullRequestsByHeadRepo: Map<number, ReadablePullRequestCursor>;
+  readablePullRequestRepos: Map<number, boolean>;
   pullRequestCommitNodes: Map<number, Array<Record<string, unknown>>>;
 };
 
@@ -229,6 +266,8 @@ function nodeLookups(ctx: ExecutionContext): NodeLookupCache {
     reachableCommits: new Map(),
     commitIdsByPullRequest: new Map(),
     pullRequestByCommit: new Map(),
+    readablePullRequestsByHeadRepo: new Map(),
+    readablePullRequestRepos: new Map(),
     pullRequestCommitNodes: new Map(),
   };
   nodeLookupCaches.set(ctx, created);
@@ -384,22 +423,73 @@ function pullRequestCommitNodes(ctx: ExecutionContext, pr: GitHubPullRequest): A
 }
 
 /**
+ * Whether the caller may read pull requests in `repo`, decided once per request. Candidate rows in several
+ * head-repository buckets can point at the same pull request repository, so the permission check is shared.
+ */
+function canReadPullRequests(ctx: ExecutionContext, repo: GitHubRepo): boolean {
+  const cache = nodeLookups(ctx);
+  const cached = cache.readablePullRequestRepos.get(repo.id);
+  if (cached !== undefined) return cached;
+  const readable = canReadRepoResource(ctx, repo, ["pull_requests"]);
+  cache.readablePullRequestRepos.set(repo.id, readable);
+  return readable;
+}
+
+/**
+ * The pull requests whose head is stored in `headRepoId` and that the caller may read, discovered lazily and shared
+ * across every lookup in the request. Candidate rows share a head-repository index, but membership is authorized
+ * against each pull request's own repository, so the index can mix readable and unreadable rows in any order. Each row
+ * is pulled from the index only when a consumer asks for it, unreadable rows are skipped without charging work while
+ * staying readable from the cached repo map, and every readable row is remembered as it is yielded. A consumer that
+ * matches an early row, or that runs out of budget, stops before the rest of the index is touched, and a later lookup
+ * replays the rows already found before it resumes the index after the last row the earlier lookup pulled.
+ */
+function* iterateReadablePullRequestsForHeadRepo(
+  ctx: ExecutionContext,
+  headRepoId: number,
+): IterableIterator<GitHubPullRequest> {
+  const cache = nodeLookups(ctx);
+  let cursor = cache.readablePullRequestsByHeadRepo.get(headRepoId);
+  if (!cursor) {
+    cursor = { iterator: ctx.gh.pullRequests.iterateBy("head_repo_id", headRepoId), readable: [], done: false };
+    cache.readablePullRequestsByHeadRepo.set(headRepoId, cursor);
+  }
+
+  // Replay what an earlier lookup in this head repository already proved readable. The count is read once so rows
+  // another consumer appends while this generator is suspended are left for it to pull, not yielded twice.
+  const replayed = cursor.readable.length;
+  for (let index = 0; index < replayed; index += 1) yield cursor.readable[index]!;
+
+  while (!cursor.done) {
+    const next = cursor.iterator.next();
+    if (next.done) {
+      cursor.done = true;
+      return;
+    }
+    const pr = next.value;
+    const prRepo = ctx.gh.repos.get(pr.repo_id);
+    if (!prRepo || !canReadPullRequests(ctx, prRepo)) continue;
+    cursor.readable.push(pr);
+    yield pr;
+  }
+}
+
+/**
  * The pull request whose commit list includes `commit`, or null. Membership is authorized against the pull request's
  * own repository, which is the same policy the pull request connection applies, so a commit id resolves for exactly
- * the callers who can read the pull request that lists it. The head repository only supplies the stored commit, and
- * membership results are shared within the request.
+ * the callers who can read the pull request that lists it. The head repository only supplies the stored commit.
+ * Candidates the caller cannot read are never charged, so an id whose candidate pull requests are all unreadable
+ * answers null without a budget error that only such an id could reach. Readable candidates are charged one by one
+ * against the request-wide work bound as the shared cursor yields them, so a match stops the walk immediately and the
+ * rows it skipped are not visited again by a later lookup in the same head repository.
  */
 function pullRequestForCommit(ctx: ExecutionContext, commit: GitHubCommit): GitHubPullRequest | null {
   const cache = nodeLookups(ctx);
   if (cache.pullRequestByCommit.has(commit.id)) return cache.pullRequestByCommit.get(commit.id)!;
 
   let member: GitHubPullRequest | null = null;
-  // Iterate the indexed candidates lazily and charge each one before it is examined, so a large bucket of unrelated
-  // pull requests is never materialized ahead of the budget.
-  for (const pr of ctx.gh.pullRequests.iterateBy("head_repo_id", commit.repo_id)) {
+  for (const pr of iterateReadablePullRequestsForHeadRepo(ctx, commit.repo_id)) {
     chargeResolverWork(ctx, 1);
-    const prRepo = ctx.gh.repos.get(pr.repo_id);
-    if (!prRepo || !canReadRepoResource(ctx, prRepo, ["pull_requests"])) continue;
     if (!pullRequestCommitIds(ctx, pr).has(commit.id)) continue;
     member = pr;
     break;
@@ -1166,7 +1256,11 @@ const types: Record<string, TypeDefinition> = {
         "PullRequestReviewConnection",
         (parent, args, ctx) => {
           const pr = parent.entity as GitHubPullRequest;
-          const nodes = pullRequestReviews(ctx.gh, pr).map(reviewNode);
+          const states = asReviewStates(args.states);
+          const reviews = pullRequestReviews(ctx.gh, pr).filter(
+            (review) => states.length === 0 || states.includes(review.state),
+          );
+          const nodes = reviews.map(reviewNode);
           return buildConnection("PullRequestReviewConnection", "PullRequestReviewEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, states: { type: "[PullRequestReviewState!]" } },

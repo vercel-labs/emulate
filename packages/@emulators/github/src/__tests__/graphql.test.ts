@@ -1,6 +1,6 @@
 import { AddressInfo } from "node:net";
 import { createServer } from "node:http";
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   Hono,
   Store,
@@ -1122,6 +1122,151 @@ describe("POST /graphql queries", () => {
     expect(response.status).toBe(413);
     expect(response.body.message).toBe("Request body is too large");
   });
+  it("filters pull request reviews by the requested states", async () => {
+    const created = createTestApp();
+    app = created.app;
+    const pr = await createPullRequest(app);
+
+    for (const event of ["APPROVE", "COMMENT", "REQUEST_CHANGES"]) {
+      const response = await rest(app, `/repos/octocat/hello-world/pulls/${pr.number}/reviews`, {
+        method: "POST",
+        body: JSON.stringify({ event, body: `${event} review` }),
+      });
+      expect(response.status).toBe(201);
+    }
+
+    const query = `
+      query Reviews($number: Int!, $state: PullRequestReviewState!) {
+        repository(owner: "octocat", name: "hello-world") {
+          pullRequest(number: $number) {
+            all: reviews(first: 10) {
+              totalCount
+              nodes {
+                state
+              }
+            }
+            approved: reviews(first: 10, states: [APPROVED]) {
+              totalCount
+              nodes {
+                state
+              }
+            }
+            approvedLiteral: reviews(first: 10, states: APPROVED) {
+              totalCount
+              nodes {
+                state
+              }
+            }
+            approvedVariable: reviews(first: 10, states: $state) {
+              totalCount
+              nodes {
+                state
+              }
+            }
+            changesRequested: reviews(first: 10, states: [CHANGES_REQUESTED]) {
+              totalCount
+              nodes {
+                state
+              }
+            }
+          }
+        }
+      }
+    `;
+    const response = await graphql(app, query, { number: pr.number, state: "APPROVED" }, { operationName: "Reviews" });
+    expectNoErrors(response);
+    const pullRequest = (response.body.data as Record<string, any>).repository.pullRequest;
+    expect(pullRequest.all.totalCount).toBe(3);
+    expect(pullRequest.all.nodes.map((node: { state: string }) => node.state).sort()).toEqual([
+      "APPROVED",
+      "CHANGES_REQUESTED",
+      "COMMENTED",
+    ]);
+    expect(pullRequest.approved).toEqual({ totalCount: 1, nodes: [{ state: "APPROVED" }] });
+    expect(pullRequest.approvedLiteral).toEqual(pullRequest.approved);
+    expect(pullRequest.approvedVariable).toEqual(pullRequest.approved);
+    expect(pullRequest.changesRequested).toEqual({ totalCount: 1, nodes: [{ state: "CHANGES_REQUESTED" }] });
+  });
+
+  it("rejects a review state filter element that is not a PullRequestReviewState", async () => {
+    const created = createTestApp();
+    app = created.app;
+    const pr = await createPullRequest(app);
+
+    const response = await graphql(
+      app,
+      `
+        query InvalidStates($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) {
+              reviews(first: 10, states: [NOT_A_STATE]) {
+                totalCount
+              }
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "InvalidStates" },
+    );
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors).toHaveLength(1);
+    expect(response.body.errors![0]!.type).toBe("INVALID_ARGUMENT");
+  });
+
+  it("resolves a directory expression with and without a trailing slash", async () => {
+    const created = createTestApp();
+    app = created.app;
+    const nested = await rest(app, "/repos/octocat/hello-world/contents/src/nested.md", {
+      method: "PUT",
+      body: JSON.stringify({
+        message: "Add nested file",
+        content: Buffer.from("# nested\n", "utf8").toString("base64"),
+      }),
+    });
+    expect(nested.status).toBe(201);
+
+    const query = `
+      query Directory($expression: String!) {
+        repository(owner: "octocat", name: "hello-world") {
+          object(expression: $expression) {
+            __typename
+            oid
+            ... on Tree {
+              entries {
+                name
+                type
+              }
+            }
+            ... on Blob {
+              text
+            }
+          }
+        }
+      }
+    `;
+    const object = async (expression: string) => {
+      const response = await graphql(app, query, { expression }, { operationName: "Directory" });
+      expectNoErrors(response);
+      return (response.body.data as Record<string, any>).repository.object;
+    };
+
+    const plain = await object("main:src");
+    expect(plain.__typename).toBe("Tree");
+    expect(plain.oid).toMatch(/^[0-9a-f]{40}$/);
+    expect(plain.entries).toEqual([{ name: "nested.md", type: "blob" }]);
+
+    const slashed = await object("main:src/");
+    expect(slashed.__typename).toBe("Tree");
+    expect(slashed.oid).toBe(plain.oid);
+
+    const file = await object("main:src/nested.md");
+    expect(file.__typename).toBe("Blob");
+    expect(file.text).toBe("# nested\n");
+
+    expect(await object("main:src/missing")).toBeNull();
+    expect(await object("main:missing/")).toBeNull();
+  });
 });
 
 describe("POST /graphql createCommitOnBranch", () => {
@@ -1336,6 +1481,176 @@ describe("POST /graphql createCommitOnBranch", () => {
     expect(response.body.errors?.length).toBeGreaterThan(0);
     expect(response.body.data).toBeNull();
     expect(await branchHead(app, "octocat", "hello-world", "main")).toBe(head);
+  });
+
+  it("requires workflows write permission for commit changes under .github/workflows", async () => {
+    const created = createTestApp();
+    app = created.app;
+    const gh = getGitHubStore(created.store);
+    const project = gh.repos.findOneBy("full_name", "acme/project")!;
+    const acme = gh.orgs.findOneBy("login", "acme")!;
+    const installation = {
+      installationId: 51,
+      appId: 570,
+      accountId: acme.id,
+      accountType: "Organization" as const,
+      permissions: { metadata: "read", contents: "write" },
+      repositoryIds: [project.id],
+      repositorySelection: "all" as const,
+    };
+    created.tokenMap.set("contents-only-token", { login: "contents[bot]", id: 950, scopes: [], installation });
+    created.tokenMap.set("workflow-writer-token", {
+      login: "workflow[bot]",
+      id: 951,
+      scopes: [],
+      installation: {
+        ...installation,
+        installationId: 52,
+        permissions: { metadata: "read", contents: "write", workflows: "write" },
+      },
+    });
+
+    const commit = (token: string, expectedHeadOid: string, headline: string, fileChanges: Record<string, unknown>) =>
+      graphql(
+        app,
+        `
+          mutation WorkflowCommit($input: CreateCommitOnBranchInput!) {
+            createCommitOnBranch(input: $input) {
+              commit {
+                oid
+              }
+            }
+          }
+        `,
+        {
+          input: {
+            branch: { repositoryNameWithOwner: "acme/project", branchName: "main" },
+            expectedHeadOid,
+            message: { headline },
+            fileChanges,
+          },
+        },
+        { token, operationName: "WorkflowCommit" },
+      );
+
+    const workflowFile = {
+      path: ".github/workflows/ci.yml",
+      contents: Buffer.from("name: CI\n", "utf8").toString("base64"),
+    };
+
+    const head = await branchHead(app, "acme", "project", "main");
+    const deniedAdd = await commit("contents-only-token", head, "Add workflow", { additions: [workflowFile] });
+    expect(deniedAdd.body.data).toBeNull();
+    expect(deniedAdd.body.errors).toHaveLength(1);
+    expect(deniedAdd.body.errors![0]!.type).toBe("FORBIDDEN");
+    expect(deniedAdd.body.errors![0]!.message).toBe("Resource not accessible by this credential.");
+    expect(await branchHead(app, "acme", "project", "main")).toBe(head);
+
+    // Paths outside .github/workflows only need Contents write.
+    const ordinary = await commit("contents-only-token", head, "Add ordinary file", {
+      additions: [{ path: "ordinary.txt", contents: Buffer.from("ok\n", "utf8").toString("base64") }],
+    });
+    expectNoErrors(ordinary);
+    const afterOrdinary = await branchHead(app, "acme", "project", "main");
+
+    const added = await commit("workflow-writer-token", afterOrdinary, "Add workflow", { additions: [workflowFile] });
+    expectNoErrors(added);
+    const afterAdded = await branchHead(app, "acme", "project", "main");
+    const stored = await rest(app, "/repos/acme/project/contents/.github/workflows/ci.yml?ref=main");
+    expect(stored.status).toBe(200);
+
+    // Deleting a workflow file needs the same permission as adding one.
+    const deniedDelete = await commit("contents-only-token", afterAdded, "Delete workflow", {
+      deletions: [{ path: ".github/workflows/ci.yml" }],
+    });
+    expect(deniedDelete.body.data).toBeNull();
+    expect(deniedDelete.body.errors).toHaveLength(1);
+    expect(deniedDelete.body.errors![0]!.type).toBe("FORBIDDEN");
+    expect(deniedDelete.body.errors![0]!.message).toBe("Resource not accessible by this credential.");
+    expect(await branchHead(app, "acme", "project", "main")).toBe(afterAdded);
+
+    const deleted = await commit("workflow-writer-token", afterAdded, "Delete workflow", {
+      deletions: [{ path: ".github/workflows/ci.yml" }],
+    });
+    expectNoErrors(deleted);
+    const gone = await rest(app, "/repos/acme/project/contents/.github/workflows/ci.yml?ref=main");
+    expect(gone.status).toBe(404);
+  });
+
+  it("answers alike for a private repository outside the installation scope and a missing one", async () => {
+    const created = createTestApp();
+    app = created.app;
+    const gh = getGitHubStore(created.store);
+    const acme = gh.orgs.findOneBy("login", "acme")!;
+    const project = gh.repos.findOneBy("full_name", "acme/project")!;
+    created.tokenMap.set("scoped-token", {
+      login: "scoped[bot]",
+      id: 960,
+      scopes: [],
+      installation: {
+        installationId: 61,
+        appId: 571,
+        accountId: acme.id,
+        accountType: "Organization" as const,
+        permissions: { metadata: "read", contents: "write" },
+        repositoryIds: [project.id],
+        repositorySelection: "all" as const,
+      },
+    });
+
+    const secretResponse = await rest(app, "/repos/octocat/secret");
+    const secret = (await secretResponse.json()) as { node_id: string };
+    const missingRepositoryId = Buffer.from("0:Repository999999").toString("base64").replace(/=+$/, "");
+
+    const attempt = (branch: Record<string, unknown>) =>
+      graphql(
+        app,
+        `
+          mutation ScopedCommit($input: CreateCommitOnBranchInput!) {
+            createCommitOnBranch(input: $input) {
+              commit {
+                oid
+              }
+            }
+          }
+        `,
+        {
+          input: {
+            branch,
+            expectedHeadOid: "0".repeat(40),
+            message: { headline: "Scoped attempt" },
+            fileChanges: { additions: [] },
+          },
+        },
+        { token: "scoped-token", operationName: "ScopedCommit" },
+      );
+
+    // repositoryNameWithOwner: a repository outside the installation scope answers like a missing name.
+    const hiddenName = await attempt({ repositoryNameWithOwner: "octocat/secret", branchName: "main" });
+    const missingName = await attempt({ repositoryNameWithOwner: "octocat/missing", branchName: "main" });
+    for (const [response, name] of [
+      [hiddenName, "octocat/secret"],
+      [missingName, "octocat/missing"],
+    ] as const) {
+      expect(response.body.data).toBeNull();
+      expect(response.body.errors).toHaveLength(1);
+      expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
+      expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the name "${name}".`);
+    }
+
+    // repositoryId: the same rule, keyed by the caller's own global id.
+    const hiddenId = await attempt({ repositoryId: secret.node_id, branchName: "main" });
+    const missingId = await attempt({ repositoryId: missingRepositoryId, branchName: "main" });
+    for (const [response, id] of [
+      [hiddenId, secret.node_id],
+      [missingId, missingRepositoryId],
+    ] as const) {
+      expect(response.body.data).toBeNull();
+      expect(response.body.errors).toHaveLength(1);
+      expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
+      expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the global id '${id}'.`);
+      expect(response.body.errors![0]!.message).not.toContain("octocat/secret");
+    }
   });
 });
 
@@ -1586,6 +1901,79 @@ describe("POST /graphql mutations", () => {
 
     const listed = await rest(app, "/repos/octocat/hello-world/issues");
     expect(listed.status).toBe(404);
+  });
+
+  it("accepts Pull Requests write for a pull request comment", async () => {
+    const created = createTestApp();
+    app = created.app;
+    const gh = getGitHubStore(created.store);
+    const hello = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const octocat = gh.users.findOneBy("login", "octocat")!;
+    const pr = await createPullRequest(app);
+    const installation = {
+      installationId: 71,
+      appId: 580,
+      accountId: octocat.id,
+      accountType: "User" as const,
+      permissions: { metadata: "read", pull_requests: "write" },
+      repositoryIds: [hello.id],
+      repositorySelection: "all" as const,
+    };
+    created.tokenMap.set("pull-requests-write-token", { login: "octocat[bot]", id: 970, scopes: [], installation });
+    created.tokenMap.set("pull-requests-read-token", {
+      login: "octocat[bot]",
+      id: 971,
+      scopes: [],
+      installation: { ...installation, installationId: 72, permissions: { metadata: "read", pull_requests: "read" } },
+    });
+
+    const subject = await graphql(
+      app,
+      `
+        query Subject($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) {
+              id
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "Subject" },
+    );
+    const subjectId = (subject.body.data as Record<string, any>).repository.pullRequest.id as string;
+
+    const comment = (token: string) =>
+      graphql(
+        app,
+        `
+          mutation Comment($input: AddCommentInput!) {
+            addComment(input: $input) {
+              commentEdge {
+                node {
+                  body
+                }
+              }
+            }
+          }
+        `,
+        { input: { subjectId, body: "Pull request comment" } },
+        { token, operationName: "Comment" },
+      );
+
+    const allowed = await comment("pull-requests-write-token");
+    expectNoErrors(allowed);
+    expect((allowed.body.data as Record<string, any>).addComment.commentEdge.node.body).toBe("Pull request comment");
+
+    const listed = await rest(app, `/repos/octocat/hello-world/issues/${pr.number}/comments`);
+    expect(listed.status).toBe(200);
+    const comments = (await listed.json()) as Array<{ body: string }>;
+    expect(comments.map((row) => row.body)).toContain("Pull request comment");
+
+    const denied = await comment("pull-requests-read-token");
+    expect(denied.body.data).toBeNull();
+    expect(denied.body.errors).toHaveLength(1);
+    expect(denied.body.errors![0]!.type).toBe("FORBIDDEN");
   });
 });
 
@@ -2933,6 +3321,212 @@ describe("POST /graphql hardening", () => {
     expect(context.resolverWork).toBe(workAfterFirst);
   });
 
+  it("resolves a pull request commit past an unreadable prefix without charging the skipped rows", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const mainHead = await branchHead(app, "octocat", "hello-world", "main");
+
+    // A private repository owned by another user feeds candidates into the head-repository index while staying hidden
+    // from this caller, so every one of its rows is a candidate that can only ever be skipped.
+    const hiddenResponse = await rest(
+      app,
+      "/user/repos",
+      { method: "POST", body: JSON.stringify({ name: "hidden", private: true }) },
+      "outsider-token",
+    );
+    expect(hiddenResponse.status).toBe(201);
+    const hidden = gh.repos.findOneBy("full_name", "outsider/hidden")!;
+    const outsider = gh.users.findOneBy("login", "outsider")!;
+    const hiddenPr = {
+      node_id: "",
+      title: "Hidden",
+      body: null,
+      state: "open" as const,
+      locked: false,
+      user_id: outsider.id,
+      assignee_ids: [],
+      label_ids: [],
+      milestone_id: null,
+      head_ref: "hidden",
+      head_repo_id: repo.id,
+      base_ref: "main",
+      base_repo_id: hidden.id,
+      merged: false,
+      merged_at: null,
+      merged_by_id: null,
+      merge_commit_sha: null,
+      mergeable: null,
+      mergeable_state: "clean",
+      comments: 0,
+      review_comments: 0,
+      commits: 0,
+      additions: 0,
+      deletions: 0,
+      changed_files: 0,
+      draft: false,
+      requested_reviewer_ids: [],
+      requested_team_ids: [],
+      closed_at: null,
+      auto_merge: null,
+    };
+    for (let index = 0; index < 300; index += 1) {
+      gh.pullRequests.insert({
+        ...hiddenPr,
+        number: 3000 + index,
+        repo_id: hidden.id,
+        head_sha: `hidden-head-${index}`,
+        base_sha: `hidden-base-${index}`,
+      });
+    }
+
+    // The one readable pull request lands at the end of the bucket, behind the unreadable prefix.
+    await createPullRequestFrom(app, "octocat", "hello-world", "readable-after-hidden");
+    const head = await branchHead(app, "octocat", "hello-world", "readable-after-hidden");
+    const workCommit = gh.commits.findBy("repo_id", repo.id).find((commit) => commit.sha === head)!;
+    const id = Buffer.from(`0:PullRequestCommit${workCommit.id}`).toString("base64").replace(/=+$/, "");
+
+    // Count the rows the lookup pulls from the head-repository index. An eager scan leaves that count at the whole
+    // bucket even though it charges no resolver work, so the count shows whether rows are actually pulled on demand.
+    let pulled = 0;
+    const iterate = gh.pullRequests.iterateBy.bind(gh.pullRequests);
+    const spy = vi.spyOn(gh.pullRequests, "iterateBy").mockImplementation(((field: any, value: any) => {
+      const rows = iterate(field, value);
+      return {
+        next() {
+          const next = rows.next();
+          if (!next.done) pulled += 1;
+          return next;
+        },
+        [Symbol.iterator]() {
+          return this;
+        },
+      };
+    }) as any);
+
+    const context: any = {
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser: { login: "octocat", id: 1, scopes: ["repo", "user"] },
+      actor: null,
+      variables: {},
+      cost: 0,
+    };
+
+    const resolved = (await githubSchema.query.node!.resolve!(null, { id }, context)) as any;
+    // The unreadable prefix never hides the later readable pull request.
+    expect(resolved?.__typename).toBe("PullRequestCommit");
+    // Only the readable candidates are charged, so the work stays far below the 300 skipped rows.
+    expect(context.resolverWork).toBeLessThan(50);
+    // The prefix and the match are pulled once each, and the walk stops at the match.
+    expect(pulled).toBe(301);
+
+    // A later probe resumes the cursor where the match stopped it instead of walking the skipped prefix again.
+    const baseCommit = gh.commits.findBy("repo_id", repo.id).find((commit) => commit.sha === mainHead)!;
+    const unrelatedId = Buffer.from(`0:PullRequestCommit${baseCommit.id}`).toString("base64").replace(/=+$/, "");
+    const probeWork = context.resolverWork;
+    const unrelated = (await githubSchema.query.node!.resolve!(null, { id: unrelatedId }, context)) as any;
+    expect(unrelated).toBeNull();
+    expect(context.resolverWork - probeWork).toBeLessThanOrEqual(2);
+    expect(pulled).toBe(301);
+    spy.mockRestore();
+  });
+
+  it("stops at the first readable match in a large head-repository bucket", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const owner = gh.users.findOneBy("login", "octocat")!;
+
+    // The matching pull request is inserted first, so it is the first candidate in the head-repository bucket.
+    await createPullRequestFrom(app, "octocat", "hello-world", "early-match");
+    const head = await branchHead(app, "octocat", "hello-world", "early-match");
+
+    const unrelatedPr = {
+      node_id: "",
+      repo_id: repo.id,
+      title: "Unrelated",
+      body: null,
+      state: "open" as const,
+      locked: false,
+      user_id: owner.id,
+      assignee_ids: [],
+      label_ids: [],
+      milestone_id: null,
+      head_ref: "unrelated",
+      head_repo_id: repo.id,
+      base_ref: "main",
+      base_sha: head,
+      base_repo_id: repo.id,
+      merged: false,
+      merged_at: null,
+      merged_by_id: null,
+      merge_commit_sha: null,
+      mergeable: null,
+      mergeable_state: "clean",
+      comments: 0,
+      review_comments: 0,
+      commits: 0,
+      additions: 0,
+      deletions: 0,
+      changed_files: 0,
+      draft: false,
+      requested_reviewer_ids: [],
+      requested_team_ids: [],
+      closed_at: null,
+      auto_merge: null,
+    };
+    for (let index = 0; index < 300; index += 1) {
+      gh.pullRequests.insert({ ...unrelatedPr, number: 4000 + index, head_sha: `missing-head-${index}` });
+    }
+
+    const workCommit = gh.commits.findBy("repo_id", repo.id).find((commit) => commit.sha === head)!;
+    const id = Buffer.from(`0:PullRequestCommit${workCommit.id}`).toString("base64").replace(/=+$/, "");
+
+    // Count the rows pulled from the head-repository index, so an eager scan of the readable bucket is visible even
+    // though it charges no resolver work.
+    let pulled = 0;
+    const iterate = gh.pullRequests.iterateBy.bind(gh.pullRequests);
+    const spy = vi.spyOn(gh.pullRequests, "iterateBy").mockImplementation(((field: any, value: any) => {
+      const rows = iterate(field, value);
+      return {
+        next() {
+          const next = rows.next();
+          if (!next.done) pulled += 1;
+          return next;
+        },
+        [Symbol.iterator]() {
+          return this;
+        },
+      };
+    }) as any);
+
+    const context: any = {
+      gh,
+      store,
+      webhooks,
+      baseUrl: base,
+      authUser: { login: "octocat", id: 1, scopes: ["repo", "user"] },
+      actor: null,
+      variables: {},
+      cost: 0,
+    };
+
+    const resolved = (await githubSchema.query.node!.resolve!(null, { id }, context)) as any;
+    expect(resolved?.__typename).toBe("PullRequestCommit");
+    // The first candidate matches, so only it is pulled and charged, and the 300 readable rows behind it stay untouched.
+    expect(pulled).toBe(1);
+    expect(context.resolverWork).toBeLessThan(50);
+
+    // Repeating the same Relay lookup reuses the cached membership and charges no additional work.
+    const workAfterFirst = context.resolverWork;
+    const again = (await githubSchema.query.node!.resolve!(null, { id }, context)) as any;
+    expect(again?.__typename).toBe("PullRequestCommit");
+    expect(context.resolverWork).toBe(workAfterFirst);
+    expect(pulled).toBe(1);
+    spy.mockRestore();
+  });
+
   it("lists only the commits a pull request adds over a diverged base", async () => {
     const root = await branchHead(app, "octocat", "hello-world", "main");
     const branch = await rest(app, "/repos/octocat/hello-world/git/refs", {
@@ -3634,5 +4228,531 @@ describe("POST /graphql hardening", () => {
       fileChanges: { additions: [{ path: "upper.txt", contents: Buffer.from("upper\n").toString("base64") }] },
     });
     expectNoErrors(response);
+  });
+});
+
+describe("POST /graphql issue webhooks", () => {
+  let app: Hono;
+  let webhooks: WebhookDispatcher;
+  let store: Store;
+
+  beforeEach(() => {
+    const created = createTestApp();
+    app = created.app;
+    webhooks = created.webhooks;
+    store = created.store;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("{}", { status: 200 })),
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function registerHook() {
+    webhooks.register({
+      url: "https://hooks.example/receiver",
+      events: ["issues", "issue_comment"],
+      active: true,
+      owner: "octocat",
+      repo: "hello-world",
+    });
+  }
+
+  async function helloWorldRepositoryId(): Promise<string> {
+    const response = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            id
+          }
+        }
+      `,
+    );
+    return (response.body.data as Record<string, any>).repository.id as string;
+  }
+
+  /** Lets the deliveries started by a mutation reach their recorded state. */
+  async function flushDeliveries() {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  it("dispatches the issues and issue_comment webhooks the REST routes dispatch", async () => {
+    registerHook();
+    const repositoryId = await helloWorldRepositoryId();
+
+    const created = await graphql(
+      app,
+      `
+        mutation NewIssue($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            issue {
+              id
+              number
+            }
+          }
+        }
+      `,
+      { input: { repositoryId, title: "Webhook issue", body: "Webhook body" } },
+      { operationName: "NewIssue" },
+    );
+    expectNoErrors(created);
+    const issue = (created.body.data as Record<string, any>).createIssue.issue;
+
+    const commented = await graphql(
+      app,
+      `
+        mutation Comment($input: AddCommentInput!) {
+          addComment(input: $input) {
+            commentEdge {
+              node {
+                body
+              }
+            }
+          }
+        }
+      `,
+      { input: { subjectId: issue.id, body: "Webhook comment" } },
+      { operationName: "Comment" },
+    );
+    expectNoErrors(commented);
+
+    const closed = await graphql(
+      app,
+      `
+        mutation CloseIssue($input: CloseIssueInput!) {
+          closeIssue(input: $input) {
+            issue {
+              state
+            }
+          }
+        }
+      `,
+      { input: { issueId: issue.id } },
+      { operationName: "CloseIssue" },
+    );
+    expectNoErrors(closed);
+
+    const reopened = await graphql(
+      app,
+      `
+        mutation ReopenIssue($input: ReopenIssueInput!) {
+          reopenIssue(input: $input) {
+            issue {
+              state
+            }
+          }
+        }
+      `,
+      { input: { issueId: issue.id } },
+      { operationName: "ReopenIssue" },
+    );
+    expectNoErrors(reopened);
+    await flushDeliveries();
+
+    const deliveries = webhooks.getDeliveries();
+    expect(deliveries.map((delivery) => `${delivery.event}:${delivery.action}`)).toEqual([
+      "issues:opened",
+      "issue_comment:created",
+      "issues:closed",
+      "issues:reopened",
+    ]);
+
+    const [opened, commentDelivery, closedDelivery, reopenedDelivery] = deliveries;
+    const openedPayload = opened!.payload as Record<string, any>;
+    expect(openedPayload).toEqual(
+      expect.objectContaining({
+        action: "opened",
+        repository: expect.objectContaining({ full_name: "octocat/hello-world" }),
+        sender: expect.objectContaining({ login: "octocat" }),
+        issue: expect.objectContaining({ number: issue.number, title: "Webhook issue", state: "open" }),
+      }),
+    );
+    expect(commentDelivery!.payload).toEqual(
+      expect.objectContaining({
+        action: "created",
+        comment: expect.objectContaining({ body: "Webhook comment" }),
+        issue: expect.objectContaining({ number: issue.number }),
+      }),
+    );
+    expect(closedDelivery!.payload).toEqual(
+      expect.objectContaining({
+        action: "closed",
+        issue: expect.objectContaining({ number: issue.number, state: "closed" }),
+      }),
+    );
+    expect(reopenedDelivery!.payload).toEqual(
+      expect.objectContaining({
+        action: "reopened",
+        issue: expect.objectContaining({ number: issue.number, state: "open" }),
+      }),
+    );
+
+    // The REST route publishes the same shape, so a subscriber cannot tell the two APIs apart.
+    webhooks.clear();
+    registerHook();
+    const restCreated = await rest(app, "/repos/octocat/hello-world/issues", {
+      method: "POST",
+      body: JSON.stringify({ title: "REST webhook issue" }),
+    });
+    expect(restCreated.status).toBe(201);
+    await flushDeliveries();
+    const restPayload = webhooks.getDeliveries()[0]!.payload as Record<string, any>;
+    expect(Object.keys(restPayload).sort()).toEqual(Object.keys(openedPayload).sort());
+    expect(Object.keys(restPayload.issue).sort()).toEqual(Object.keys(openedPayload.issue).sort());
+  });
+
+  it("dispatches an issue_comment webhook for a pull request comment", async () => {
+    registerHook();
+    const pr = await createPullRequest(app);
+    const subject = await graphql(
+      app,
+      `
+        query Subject($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) {
+              id
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "Subject" },
+    );
+    const subjectId = (subject.body.data as Record<string, any>).repository.pullRequest.id as string;
+
+    const commented = await graphql(
+      app,
+      `
+        mutation Comment($input: AddCommentInput!) {
+          addComment(input: $input) {
+            commentEdge {
+              node {
+                body
+              }
+            }
+          }
+        }
+      `,
+      { input: { subjectId, body: "Pull request webhook comment" } },
+      { operationName: "Comment" },
+    );
+    expectNoErrors(commented);
+    await flushDeliveries();
+
+    const deliveries = webhooks.getDeliveries();
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]!.event).toBe("issue_comment");
+    expect(deliveries[0]!.action).toBe("created");
+    const payload = deliveries[0]!.payload as Record<string, any>;
+    expect(payload.issue.number).toBe(pr.number);
+    expect(payload.comment.body).toBe("Pull request webhook comment");
+    expect(payload.comment.user.login).toBe("octocat");
+  });
+
+  it("publishes the persisted issue snapshot for each comment route", async () => {
+    const gh = getGitHubStore(store);
+    const repositoryId = await helloWorldRepositoryId();
+    const issueRowOf = (number: number) => {
+      const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+      return gh.issues.findBy("repo_id", repo.id).find((issue) => issue.number === number)!;
+    };
+    const commentMutation = `
+      mutation Comment($input: AddCommentInput!) {
+        addComment(input: $input) {
+          commentEdge {
+            node {
+              body
+            }
+          }
+        }
+      }
+    `;
+    const lastIssuePayload = () => webhooks.getDeliveries().at(-1)!.payload as Record<string, any>;
+
+    // GraphQL ordinary issue.
+    registerHook();
+    const created = await graphql(
+      app,
+      `
+        mutation NewIssue($input: CreateIssueInput!) {
+          createIssue(input: $input) {
+            issue {
+              id
+              number
+            }
+          }
+        }
+      `,
+      { input: { repositoryId, title: "GraphQL snapshot issue" } },
+      { operationName: "NewIssue" },
+    );
+    expectNoErrors(created);
+    const graphqlIssue = (created.body.data as Record<string, any>).createIssue.issue;
+    const graphqlComment = await graphql(
+      app,
+      commentMutation,
+      { input: { subjectId: graphqlIssue.id, body: "GraphQL issue comment" } },
+      { operationName: "Comment" },
+    );
+    expectNoErrors(graphqlComment);
+    await flushDeliveries();
+    let payload = lastIssuePayload();
+    expect(payload.issue.comments).toBe(1);
+    expect(payload.issue.comments).toBe(issueRowOf(graphqlIssue.number).comments);
+    expect(payload.issue.updated_at).toBe(issueRowOf(graphqlIssue.number).updated_at);
+
+    // GraphQL pull request.
+    webhooks.clear();
+    registerHook();
+    const pr = await createPullRequest(app);
+    const subject = await graphql(
+      app,
+      `
+        query Subject($number: Int!) {
+          repository(owner: "octocat", name: "hello-world") {
+            pullRequest(number: $number) {
+              id
+            }
+          }
+        }
+      `,
+      { number: pr.number },
+      { operationName: "Subject" },
+    );
+    expectNoErrors(subject);
+    const subjectId = (subject.body.data as Record<string, any>).repository.pullRequest.id as string;
+    const prComment = await graphql(
+      app,
+      commentMutation,
+      { input: { subjectId, body: "GraphQL PR comment" } },
+      { operationName: "Comment" },
+    );
+    expectNoErrors(prComment);
+    await flushDeliveries();
+    payload = lastIssuePayload();
+    expect(payload.issue.comments).toBe(1);
+    expect(payload.issue.comments).toBe(issueRowOf(pr.number).comments);
+    expect(payload.issue.updated_at).toBe(issueRowOf(pr.number).updated_at);
+
+    // REST ordinary issue.
+    webhooks.clear();
+    registerHook();
+    const restIssue = await rest(app, "/repos/octocat/hello-world/issues", {
+      method: "POST",
+      body: JSON.stringify({ title: "REST snapshot issue" }),
+    });
+    const restIssueBody = (await restIssue.json()) as { number: number };
+    const restComment = await rest(app, `/repos/octocat/hello-world/issues/${restIssueBody.number}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body: "REST issue comment" }),
+    });
+    expect(restComment.status).toBe(201);
+    await flushDeliveries();
+    payload = lastIssuePayload();
+    expect(payload.issue.comments).toBe(1);
+    expect(payload.issue.comments).toBe(issueRowOf(restIssueBody.number).comments);
+    expect(payload.issue.updated_at).toBe(issueRowOf(restIssueBody.number).updated_at);
+
+    // REST pull request comment, through the same issue comment route.
+    webhooks.clear();
+    registerHook();
+    const restPrComment = await rest(app, `/repos/octocat/hello-world/issues/${pr.number}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body: "REST PR comment" }),
+    });
+    expect(restPrComment.status).toBe(201);
+    await flushDeliveries();
+    payload = lastIssuePayload();
+    // The GraphQL comment above already counted once, so the persisted row now reports two comments.
+    expect(payload.issue.comments).toBe(2);
+    expect(payload.issue.comments).toBe(issueRowOf(pr.number).comments);
+    expect(payload.issue.updated_at).toBe(issueRowOf(pr.number).updated_at);
+  });
+});
+
+describe("POST /graphql hidden commit budgets", () => {
+  let app: Hono;
+  let store: Store;
+
+  beforeEach(() => {
+    const created = createTestApp();
+    app = created.app;
+    store = created.store;
+  });
+
+  const nodeIdOf = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+  const manyNodes = `
+    query ManyNodes($ids: [ID!]!) {
+      nodes(ids: $ids) {
+        __typename
+      }
+    }
+  `;
+
+  /** Fills a repository with pull requests whose heads contain no commits, so scanning them only costs work. */
+  function seedPullRequests(repoId: number, userId: number, baseSha: string, count: number, headRepoId = repoId) {
+    const gh = getGitHubStore(store);
+    for (let index = 0; index < count; index += 1) {
+      gh.pullRequests.insert({
+        node_id: "",
+        number: 6000 + index,
+        repo_id: repoId,
+        title: `Seeded ${index}`,
+        body: null,
+        state: "open",
+        locked: false,
+        user_id: userId,
+        assignee_ids: [],
+        label_ids: [],
+        milestone_id: null,
+        head_ref: `seeded-${index}`,
+        head_sha: `seeded-head-${index}`,
+        head_repo_id: headRepoId,
+        base_ref: "main",
+        base_sha: baseSha,
+        base_repo_id: repoId,
+        merged: false,
+        merged_at: null,
+        merged_by_id: null,
+        merge_commit_sha: null,
+        mergeable: null,
+        mergeable_state: "clean",
+        comments: 0,
+        review_comments: 0,
+        commits: 0,
+        additions: 0,
+        deletions: 0,
+        changed_files: 0,
+        draft: false,
+        requested_reviewer_ids: [],
+        requested_team_ids: [],
+        closed_at: null,
+        auto_merge: null,
+      });
+    }
+  }
+
+  it("answers alike for a hidden pull request commit id and a missing one", async () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+
+    const mainSha = await branchHead(app, "octocat", "secret", "main");
+    seedPullRequests(secret.id, owner.id, mainSha, 6000);
+    await createPullRequestFrom(app, "octocat", "secret", "hidden-work");
+    const head = await branchHead(app, "octocat", "secret", "hidden-work");
+    const hiddenCommit = gh.commits.findBy("repo_id", secret.id).find((commit) => commit.sha === head)!;
+
+    // Padding a nodes batch to the resolver work limit must not let a hidden commit id spend the last unit of budget.
+    const padding = Array.from({ length: 4999 }, (_, index) => nodeIdOf("PullRequestCommit", 700000 + index));
+    const hidden = await graphql(
+      app,
+      manyNodes,
+      { ids: [...padding, nodeIdOf("PullRequestCommit", hiddenCommit.id)] },
+      { token: "outsider-token", operationName: "ManyNodes" },
+    );
+    const missing = await graphql(
+      app,
+      manyNodes,
+      { ids: [...padding, nodeIdOf("PullRequestCommit", 799999)] },
+      { token: "outsider-token", operationName: "ManyNodes" },
+    );
+
+    expect(hidden.status).toBe(200);
+    expect(hidden.body.errors).toBeUndefined();
+    expect(hidden.body).toEqual(missing.body);
+    const nodes = (hidden.body.data as Record<string, any>).nodes as unknown[];
+    expect(nodes).toHaveLength(5000);
+    expect(new Set(nodes)).toEqual(new Set([null]));
+  });
+
+  it("keeps charging candidate scans for pull requests the caller can read", async () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const hello = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+
+    const mainSha = await branchHead(app, "octocat", "hello-world", "main");
+    seedPullRequests(hello.id, owner.id, mainSha, 6000);
+    const mainCommit = gh.commits.findBy("repo_id", hello.id).find((commit) => commit.sha === mainSha)!;
+
+    const response = await graphql(
+      app,
+      manyNodes,
+      { ids: [nodeIdOf("PullRequestCommit", mainCommit.id)] },
+      { operationName: "ManyNodes" },
+    );
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors).toHaveLength(1);
+    expect(response.body.errors![0]!.type).toBe("MAX_RESOLVER_WORK_EXCEEDED");
+  });
+
+  it("finds a readable pull request commit behind unreadable head-repository candidates", async () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const hello = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+
+    const mainSha = await branchHead(app, "octocat", "hello-world", "main");
+    // Thousands of unreadable pull requests are indexed before the readable one, but they store their heads in the same
+    // repository as it. The unreadable prefix must not stop the scan before the readable pull request is reached.
+    seedPullRequests(secret.id, owner.id, mainSha, 6000, hello.id);
+    await createPullRequestFrom(app, "octocat", "hello-world", "readable-work");
+    const head = await branchHead(app, "octocat", "hello-world", "readable-work");
+    const commit = gh.commits.findBy("repo_id", hello.id).find((candidate) => candidate.sha === head)!;
+
+    const response = await graphql(
+      app,
+      manyNodes,
+      { ids: [nodeIdOf("PullRequestCommit", commit.id)] },
+      { token: "outsider-token", operationName: "ManyNodes" },
+    );
+    expectNoErrors(response);
+    expect((response.body.data as Record<string, any>).nodes).toEqual([{ __typename: "PullRequestCommit" }]);
+  });
+
+  it("reuses the readable candidate selection for distinct commits in one head repository", async () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const hello = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+
+    const mainSha = await branchHead(app, "octocat", "hello-world", "main");
+    seedPullRequests(secret.id, owner.id, mainSha, 6000, hello.id);
+
+    // A readable pull request with two commits, both stored in the same head repository.
+    await rest(app, "/repos/octocat/hello-world/git/refs", {
+      method: "POST",
+      body: JSON.stringify({ ref: "refs/heads/multi-work", sha: mainSha }),
+    });
+    await commitFile(app, "octocat", "hello-world", "multi-work", "README.md", "# multi work\n");
+    await commitFile(app, "octocat", "hello-world", "multi-work", "README.md", "# multi work\n\nsecond commit\n");
+    const created = await rest(app, "/repos/octocat/hello-world/pulls", {
+      method: "POST",
+      body: JSON.stringify({ title: "Multi work", head: "multi-work", base: "main" }),
+    });
+    expect(created.status).toBe(201);
+
+    const head = await branchHead(app, "octocat", "hello-world", "multi-work");
+    const headCommit = gh.commits.findBy("repo_id", hello.id).find((candidate) => candidate.sha === head)!;
+    const parentCommit = gh.commits
+      .findBy("repo_id", hello.id)
+      .find((candidate) => candidate.sha === headCommit.parent_shas[0])!;
+    expect(parentCommit.id).not.toBe(headCommit.id);
+
+    const response = await graphql(
+      app,
+      manyNodes,
+      { ids: [nodeIdOf("PullRequestCommit", headCommit.id), nodeIdOf("PullRequestCommit", parentCommit.id)] },
+      { token: "outsider-token", operationName: "ManyNodes" },
+    );
+    expectNoErrors(response);
+    expect((response.body.data as Record<string, any>).nodes).toEqual([
+      { __typename: "PullRequestCommit" },
+      { __typename: "PullRequestCommit" },
+    ]);
   });
 });
