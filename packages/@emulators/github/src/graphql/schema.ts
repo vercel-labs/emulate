@@ -20,6 +20,7 @@ import type {
   GitHubComment,
   GitHubCommit,
   GitHubIssue,
+  GitHubLabel,
   GitHubPullRequest,
   GitHubRef,
   GitHubRepo,
@@ -142,6 +143,105 @@ function orderDirection(args: Record<string, unknown>): "ASC" | "DESC" {
   return orderBy?.direction === "ASC" ? "ASC" : "DESC";
 }
 
+type OrderDirection = "ASC" | "DESC";
+
+/** The order fields `repository.issues` and `repository.pullRequests` accept. */
+const ISSUE_ORDER_FIELDS = ["CREATED_AT", "UPDATED_AT", "COMMENTS"] as const;
+/** The order fields label connections accept. */
+const LABEL_ORDER_FIELDS = ["NAME", "CREATED_AT"] as const;
+const ORDER_DIRECTIONS = ["ASC", "DESC"] as const;
+
+/** Reads a connection's `orderBy` input object, if one was provided. */
+function orderByObject(args: Record<string, unknown>): Record<string, unknown> | undefined {
+  const value = args.orderBy;
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new GraphQLExecutionError('Argument "orderBy" must be an input object.', "INVALID_ARGUMENT");
+  }
+  return value as Record<string, unknown>;
+}
+
+/** Reads one enum member of an `orderBy` input, falling back when the member is omitted. */
+function orderEnumValue<T extends string>(
+  orderBy: Record<string, unknown> | undefined,
+  key: string,
+  allowed: readonly T[],
+  fallback: T,
+): T {
+  const value = orderBy?.[key];
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "string" || !allowed.includes(value as T)) {
+    throw new GraphQLExecutionError(
+      `Argument "orderBy.${key}" must be one of ${allowed.join(", ")}.`,
+      "INVALID_ARGUMENT",
+    );
+  }
+  return value as T;
+}
+
+/** Compares two sort keys, ordering numbers numerically and everything else as strings. */
+function compareSortKeys(left: string | number, right: string | number): number {
+  if (typeof left === "number" && typeof right === "number") return left - right;
+  const a = String(left);
+  const b = String(right);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Sorts a copy of `items` by a derived key in `direction`. Equal keys break by the row id, so the order is
+ * deterministic even when GitHub's second-granular timestamps collide.
+ */
+function sortedByKey<T>(items: T[], getKey: (item: T) => string | number, direction: OrderDirection): T[] {
+  const factor = direction === "ASC" ? 1 : -1;
+  return [...items].sort((left, right) => {
+    const byKey = compareSortKeys(getKey(left), getKey(right));
+    if (byKey !== 0) return byKey * factor;
+    const idA = (left as { id?: number }).id ?? 0;
+    const idB = (right as { id?: number }).id ?? 0;
+    if (idA === idB) return 0;
+    return (idA < idB ? -1 : 1) * factor;
+  });
+}
+
+/** Orders issues or pull requests by the requested issue order field and direction. */
+function sortedByIssueOrder<T extends { created_at: string; updated_at: string; comments: number }>(
+  items: T[],
+  field: (typeof ISSUE_ORDER_FIELDS)[number],
+  direction: OrderDirection,
+): T[] {
+  const getKey =
+    field === "CREATED_AT"
+      ? (item: T) => item.created_at
+      : field === "UPDATED_AT"
+        ? (item: T) => item.updated_at
+        : (item: T) => item.comments;
+  return sortedByKey(items, getKey, direction);
+}
+
+/**
+ * Orders labels the way GitHub lists them: by name ascending by default, comparing case-insensitively so `Apple` and
+ * `apple` stay together, with `CREATED_AT` available through `orderBy`.
+ */
+function sortedByLabelOrder(
+  labels: GitHubLabel[],
+  field: (typeof LABEL_ORDER_FIELDS)[number],
+  direction: OrderDirection,
+): GitHubLabel[] {
+  const factor = direction === "ASC" ? 1 : -1;
+  return [...labels].sort((left, right) => {
+    let result: number;
+    if (field === "NAME") {
+      const a = left.name.toLowerCase();
+      const b = right.name.toLowerCase();
+      result = a < b ? -1 : a > b ? 1 : left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+    } else {
+      result = compareSortKeys(left.created_at, right.created_at);
+    }
+    if (result !== 0) return result * factor;
+    return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+  });
+}
+
 type CallerContext = { gh: GitHubStore; authUser?: Parameters<typeof canAccessRepo>[1] };
 
 function visibleRepos(ctx: CallerContext, repos: GitHubRepo[]) {
@@ -202,32 +302,31 @@ function objectOidOf(value: string): string | null {
   return /^(?:[0-9a-f]{40}|[0-9a-f]{4,39})$/i.test(value) ? value.toLowerCase() : null;
 }
 
-/** Looks up one tree row by exact sha through the sha index, charging only rows owned by this repository. */
+/**
+ * Looks up one tree row by exact sha through the composite (repo_id, sha) index, so rows stored in other repositories
+ * are never examined or charged.
+ */
 function treeBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubTree | undefined {
-  for (const candidate of ctx.gh.trees.iterateBy("sha", sha)) {
-    if (candidate.repo_id !== repoId) continue;
-    chargeResolverWork(ctx, 1);
-    return candidate;
-  }
-  return undefined;
-}
-
-/** Looks up one blob row by exact sha through the sha index, charging only rows owned by this repository. */
-function blobBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubBlob | undefined {
-  for (const candidate of ctx.gh.blobs.iterateBy("sha", sha)) {
-    if (candidate.repo_id !== repoId) continue;
-    chargeResolverWork(ctx, 1);
-    return candidate;
-  }
-  return undefined;
+  const tree = ctx.gh.trees.findOneByFields({ repo_id: repoId, sha });
+  if (tree) chargeResolverWork(ctx, 1);
+  return tree;
 }
 
 /**
- * Finds the stored tree or blob named by `oid` in this repository. A full OID uses the collection sha index, so only
- * the rows stored under that OID are examined. An abbreviated OID scans this repository's rows in insertion order,
- * and every examined row is charged against the resolver work budget, which bounds how far a prefix scan can run
- * before the standard limit error is raised. The repository check runs before charging work so objects owned by
- * another repository neither resolve here nor affect this request's work count.
+ * Looks up one blob row by exact sha through the composite (repo_id, sha) index, so rows stored in other repositories
+ * are never examined or charged.
+ */
+function blobBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubBlob | undefined {
+  const blob = ctx.gh.blobs.findOneByFields({ repo_id: repoId, sha });
+  if (blob) chargeResolverWork(ctx, 1);
+  return blob;
+}
+
+/**
+ * Finds the stored tree or blob named by `oid` in this repository. A full OID resolves through the composite
+ * (repo_id, sha) index, so neither the lookup nor its charge can touch a row owned by another repository. An
+ * abbreviated OID scans this repository's rows in insertion order, and every examined row is charged against the
+ * resolver work budget, which bounds how far a prefix scan can run before the standard limit error is raised.
  */
 function objectByOid<T extends Entity & { sha: string; repo_id: number }>(
   ctx: ExecutionContext,
@@ -235,11 +334,14 @@ function objectByOid<T extends Entity & { sha: string; repo_id: number }>(
   repoId: number,
   oid: string,
 ): T | undefined {
-  const candidates = oid.length === 40 ? rows.iterateBy("sha", oid) : rows.iterateBy("repo_id", repoId);
-  for (const candidate of candidates) {
-    if (candidate.repo_id !== repoId) continue;
+  if (oid.length === 40) {
+    const match = rows.findOneByFields({ repo_id: repoId, sha: oid } as Partial<T>);
+    if (match) chargeResolverWork(ctx, 1);
+    return match;
+  }
+  for (const candidate of rows.iterateBy("repo_id", repoId)) {
     chargeResolverWork(ctx, 1);
-    if (candidate.sha.startsWith(oid)) return candidate;
+    if (candidate.repo_id === repoId && candidate.sha.startsWith(oid)) return candidate;
   }
   return undefined;
 }
@@ -603,21 +705,16 @@ function cachedLookup<T>(ctx: ExecutionContext, key: string, build: () => T): T 
 }
 
 /**
- * Looks up one commit by sha inside a repository through the sha index, so a walk touches only the commits it visits
- * instead of indexing every commit stored in the repository. Results are cached for the rest of the request.
+ * Looks up one commit by sha inside a repository through the composite (repo_id, sha) index, so a walk touches only
+ * the commits it visits and can never scan or charge rows stored in another repository. Results are cached for the
+ * rest of the request.
  */
 function commitBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubCommit | undefined {
   const cache = nodeLookups(ctx);
   const key = `${ctx.mutationStep ?? 0}:${repoId}:${sha}`;
   if (cache.commits.has(key)) return cache.commits.get(key);
-  let commit: GitHubCommit | undefined;
-  for (const candidate of ctx.gh.commits.iterateBy("sha", sha)) {
-    chargeResolverWork(ctx, 1);
-    if (candidate.repo_id === repoId) {
-      commit = candidate;
-      break;
-    }
-  }
+  const commit = ctx.gh.commits.findOneByFields({ repo_id: repoId, sha });
+  if (commit) chargeResolverWork(ctx, 1);
   cache.commits.set(key, commit);
   return commit;
 }
@@ -694,11 +791,10 @@ function reviewDecisionOf(ctx: ExecutionContext, pr: GitHubPullRequest): "APPROV
   });
 }
 
-function issueLabels(gh: GitHubStore, issue: GitHubIssue) {
+function issueLabels(gh: GitHubStore, issue: GitHubIssue): GitHubLabel[] {
   return issue.label_ids
     .map((id) => gh.labels.get(id))
-    .filter((label): label is NonNullable<typeof label> => Boolean(label))
-    .map(labelNode);
+    .filter((label): label is NonNullable<typeof label> => Boolean(label));
 }
 
 function issueComments(ctx: ExecutionContext, repo: GitHubRepo, issueNumber: number): GitHubComment[] {
@@ -982,12 +1078,15 @@ const gitObjectFields: Record<string, FieldDefinition> = {
   ...nodeInterfaceFields,
   oid: field("GitObjectID!"),
   abbreviatedOid: field("String!"),
-  commitResourcePath: field("URI!", (parent, _args, ctx) => gitObjectPathOf(ctx, parent)),
-  commitUrl: field("URI!", (parent, _args, ctx) => {
+  // These fields carry the storage repository of a Git object, which a pull request commit may keep in a private fork
+  // the caller cannot read. They are nullable so a redacted value stays a null in the response instead of a non-null
+  // violation, while a readable repository still resolves every field.
+  commitResourcePath: field("URI", (parent, _args, ctx) => gitObjectPathOf(ctx, parent)),
+  commitUrl: field("URI", (parent, _args, ctx) => {
     const path = gitObjectPathOf(ctx, parent);
     return path === null ? null : `${ctx.baseUrl}${path}`;
   }),
-  repository: field("Repository!", (parent, _args, ctx) => {
+  repository: field("Repository", (parent, _args, ctx) => {
     const repo = readableCommitRepo(ctx, parent);
     return repo ? repositoryNode(repo) : null;
   }),
@@ -1219,16 +1318,22 @@ const types: Record<string, TypeDefinition> = {
             return buildConnection("IssueConnection", "IssueEdge", [], connectionArgs(args));
           }
           const states = asEnumFilter(args.states, ISSUE_STATES, "states", "IssueState");
-          const direction = orderDirection(args);
-          const nodes = filteredNodes(ctx, filteredNodesKey(`issues:${direction}`, repo.id, states), () => {
-            const scoped = ctx.gh.issues.findBy("repo_id", repo.id);
-            // Charge the scan before it runs, so a filtered connection cannot traverse the issue store for free.
-            chargeResolverWork(ctx, scoped.length);
-            const issues = scoped
-              .filter((issue) => !issue.is_pull_request)
-              .filter((issue) => states.size === 0 || states.has(issue.state.toUpperCase()));
-            return sortedByDate(issues, (issue) => issue.created_at, direction).map((issue) => issueNode(issue, repo));
-          });
+          const orderBy = orderByObject(args);
+          const orderField = orderEnumValue(orderBy, "field", ISSUE_ORDER_FIELDS, "CREATED_AT");
+          const direction = orderEnumValue(orderBy, "direction", ORDER_DIRECTIONS, "DESC");
+          const nodes = filteredNodes(
+            ctx,
+            filteredNodesKey(`issues:${orderField}:${direction}`, repo.id, states),
+            () => {
+              const scoped = ctx.gh.issues.findBy("repo_id", repo.id);
+              // Charge the scan before it runs, so a filtered connection cannot traverse the issue store for free.
+              chargeResolverWork(ctx, scoped.length);
+              const issues = scoped
+                .filter((issue) => !issue.is_pull_request)
+                .filter((issue) => states.size === 0 || states.has(issue.state.toUpperCase()));
+              return sortedByIssueOrder(issues, orderField, direction).map((issue) => issueNode(issue, repo));
+            },
+          );
           return buildConnection("IssueConnection", "IssueEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, states: { type: "[IssueState!]" }, orderBy: { type: "IssueOrder" } },
@@ -1257,18 +1362,24 @@ const types: Record<string, TypeDefinition> = {
             return buildConnection("PullRequestConnection", "PullRequestEdge", [], connectionArgs(args));
           }
           const states = asEnumFilter(args.states, PULL_REQUEST_STATES, "states", "PullRequestState");
-          const direction = orderDirection(args);
-          const nodes = filteredNodes(ctx, filteredNodesKey(`pullRequests:${direction}`, repo.id, states), () => {
-            const scoped = ctx.gh.pullRequests.findBy("repo_id", repo.id);
-            // Charge the scan before it runs, so a filtered connection cannot traverse the pull request store for free.
-            chargeResolverWork(ctx, scoped.length);
-            const prs = scoped.filter((pr) => {
-              if (states.size === 0) return true;
-              const prState = pr.merged ? "MERGED" : pr.state === "closed" ? "CLOSED" : "OPEN";
-              return states.has(prState);
-            });
-            return sortedByDate(prs, (pr) => pr.created_at, direction).map((pr) => pullRequestNode(pr, repo));
-          });
+          const orderBy = orderByObject(args);
+          const orderField = orderEnumValue(orderBy, "field", ISSUE_ORDER_FIELDS, "CREATED_AT");
+          const direction = orderEnumValue(orderBy, "direction", ORDER_DIRECTIONS, "DESC");
+          const nodes = filteredNodes(
+            ctx,
+            filteredNodesKey(`pullRequests:${orderField}:${direction}`, repo.id, states),
+            () => {
+              const scoped = ctx.gh.pullRequests.findBy("repo_id", repo.id);
+              // Charge the scan before it runs, so a filtered connection cannot traverse the pull request store for free.
+              chargeResolverWork(ctx, scoped.length);
+              const prs = scoped.filter((pr) => {
+                if (states.size === 0) return true;
+                const prState = pr.merged ? "MERGED" : pr.state === "closed" ? "CLOSED" : "OPEN";
+                return states.has(prState);
+              });
+              return sortedByIssueOrder(prs, orderField, direction).map((pr) => pullRequestNode(pr, repo));
+            },
+          );
           return buildConnection("PullRequestConnection", "PullRequestEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, states: { type: "[PullRequestState!]" }, orderBy: { type: "IssueOrder" } },
@@ -1280,10 +1391,13 @@ const types: Record<string, TypeDefinition> = {
           if (!canReadRepoResource(ctx, repo, ["issues", "pull_requests"])) {
             return buildConnection("LabelConnection", "LabelEdge", [], connectionArgs(args));
           }
-          const labels = cachedLookup(ctx, `repoLabels:${repo.id}`, () => {
+          const orderBy = orderByObject(args);
+          const orderField = orderEnumValue(orderBy, "field", LABEL_ORDER_FIELDS, "NAME");
+          const direction = orderEnumValue(orderBy, "direction", ORDER_DIRECTIONS, "ASC");
+          const labels = cachedLookup(ctx, `repoLabels:${repo.id}:${orderField}:${direction}`, () => {
             const scoped = ctx.gh.labels.findBy("repo_id", repo.id);
             chargeResolverWork(ctx, scoped.length);
-            return scoped.sort((left, right) => left.id - right.id);
+            return sortedByLabelOrder(scoped, orderField, direction);
           });
           return buildConnection("LabelConnection", "LabelEdge", labels.map(labelNode), connectionArgs(args));
         },
@@ -1357,7 +1471,9 @@ const types: Record<string, TypeDefinition> = {
         const commit = parent.entity as GitHubCommit;
         return gitActor(commit.committer_name, commit.committer_email, commit.committer_date);
       }),
-      url: field("URI!", (parent, _args, ctx) => {
+      // Nullable for the same reason as the Git object fields: a pull request commit can live in a private head
+      // repository the caller cannot read, and the redacted value is a null rather than a non-null violation.
+      url: field("URI", (parent, _args, ctx) => {
         const repo = readableCommitRepo(ctx, parent);
         if (!repo) return null;
         return `${repoUrl(ctx, repo)}/commit/${(parent.entity as GitHubCommit).sha}`;
@@ -1392,7 +1508,7 @@ const types: Record<string, TypeDefinition> = {
         },
         paginationArgs,
       ),
-      repository: field("Repository!", (parent, _args, ctx) => {
+      repository: field("Repository", (parent, _args, ctx) => {
         const repo = readableCommitRepo(ctx, parent);
         return repo ? repositoryNode(repo) : null;
       }),
@@ -1519,7 +1635,14 @@ const types: Record<string, TypeDefinition> = {
       labels: field(
         "LabelConnection",
         (parent, args, ctx) => {
-          const nodes = issueLabels(ctx.gh, parent.entity as GitHubIssue);
+          const orderBy = orderByObject(args);
+          const orderField = orderEnumValue(orderBy, "field", LABEL_ORDER_FIELDS, "NAME");
+          const direction = orderEnumValue(orderBy, "direction", ORDER_DIRECTIONS, "ASC");
+          const nodes = sortedByLabelOrder(
+            issueLabels(ctx.gh, parent.entity as GitHubIssue),
+            orderField,
+            direction,
+          ).map(labelNode);
           return buildConnection("LabelConnection", "LabelEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, orderBy: { type: "LabelOrder" } },
@@ -1610,10 +1733,13 @@ const types: Record<string, TypeDefinition> = {
         "LabelConnection",
         (parent, args, ctx) => {
           const pr = parent.entity as GitHubPullRequest;
-          const nodes = pr.label_ids
+          const orderBy = orderByObject(args);
+          const orderField = orderEnumValue(orderBy, "field", LABEL_ORDER_FIELDS, "NAME");
+          const direction = orderEnumValue(orderBy, "direction", ORDER_DIRECTIONS, "ASC");
+          const labels = pr.label_ids
             .map((id) => ctx.gh.labels.get(id))
-            .filter((label): label is NonNullable<typeof label> => Boolean(label))
-            .map(labelNode);
+            .filter((label): label is NonNullable<typeof label> => Boolean(label));
+          const nodes = sortedByLabelOrder(labels, orderField, direction).map(labelNode);
           return buildConnection("LabelConnection", "LabelEdge", nodes, connectionArgs(args));
         },
         { ...paginationArgs, orderBy: { type: "LabelOrder" } },

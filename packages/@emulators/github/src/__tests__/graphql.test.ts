@@ -11,10 +11,16 @@ import {
 } from "@emulators/core";
 import type { AuthUser, TokenMap } from "@emulators/core";
 import { getGitHubStore, githubPlugin, seedFromConfig } from "../index.js";
-import { findOrCreateBlob, findOrCreateTree } from "../git-helpers.js";
+import { findOrCreateBlob, findOrCreateCommit, findOrCreateTree } from "../git-helpers.js";
 import { githubSchema } from "../graphql/schema.js";
-import type { ObjectTypeDefinition } from "../graphql/executor.js";
-import { MAX_RESOLVER_WORK, MAX_RESPONSE_BYTES, RESPONSE_ENVELOPE_BYTES } from "../graphql/executor.js";
+import type {
+  ExecutionContext,
+  FieldDefinition,
+  GraphQLResult,
+  ObjectTypeDefinition,
+  Schema,
+} from "../graphql/executor.js";
+import { execute, MAX_RESOLVER_WORK, MAX_RESPONSE_BYTES, RESPONSE_ENVELOPE_BYTES } from "../graphql/executor.js";
 import { MAX_CLIENT_MUTATION_ID_BYTES } from "../graphql/mutations.js";
 import { parseDocument } from "../graphql/parser.js";
 import type { FieldNode, InlineFragmentNode } from "../graphql/ast.js";
@@ -165,6 +171,17 @@ function aliasSelections(fieldName: string, valueBytes: number): string {
 
 function expectNoErrors(response: GraphQLResponse) {
   expect(response.body.errors ?? []).toEqual([]);
+}
+
+/**
+ * A failing nullable root mutation field keeps `data` and reports that field as null, so the response holds exactly one
+ * null field next to its error instead of a null `data`.
+ */
+function expectSingleNullField(data: Record<string, unknown> | null | undefined) {
+  expect(data).not.toBeNull();
+  const entries = Object.entries(data as Record<string, unknown>);
+  expect(entries).toHaveLength(1);
+  expect(entries[0]![1]).toBeNull();
 }
 
 describe("POST /graphql authentication", () => {
@@ -1212,9 +1229,11 @@ describe("POST /graphql queries", () => {
       { number: pr.number },
       { operationName: "InvalidStates" },
     );
-    expect(response.body.data).toBeNull();
+    // An invalid filter value fails only the field that carries it, so the surrounding query still resolves.
+    expect(response.body.data).toEqual({ repository: { pullRequest: { reviews: null } } });
     expect(response.body.errors).toHaveLength(1);
     expect(response.body.errors![0]!.type).toBe("INVALID_ARGUMENT");
+    expect(response.body.errors![0]!.path).toEqual(["repository", "pullRequest", "reviews"]);
   });
 
   it("resolves a directory expression with and without a trailing slash", async () => {
@@ -1387,6 +1406,65 @@ describe("POST /graphql createCommitOnBranch", () => {
     expect(contents.status).toBe(200);
   });
 
+  it("keeps earlier mutation results and runs later ones when a resolver rejects its input", async () => {
+    const repository = await rest(app, "/repos/octocat/hello-world");
+    const repositoryId = ((await repository.json()) as { node_id: string }).node_id;
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+
+    const response = await graphql(
+      app,
+      `
+        mutation Chained($repositoryId: ID!) {
+          first: createIssue(input: { repositoryId: $repositoryId, title: "First mutation" }) {
+            issue {
+              number
+              title
+            }
+          }
+          failing: createCommitOnBranch(
+            input: {
+              branch: { repositoryNameWithOwner: "octocat/hello-world", branchName: "main" }
+              expectedHeadOid: "not-a-hex-oid"
+              message: { headline: "Invalid head" }
+            }
+          ) {
+            commit {
+              oid
+            }
+          }
+          last: createIssue(input: { repositoryId: $repositoryId, title: "Last mutation" }) {
+            issue {
+              number
+              title
+            }
+          }
+        }
+      `,
+      { repositoryId },
+      { operationName: "Chained" },
+    );
+
+    // The rejected resolver input belongs to one field, so the sibling mutation results survive and the field reports
+    // its own path instead of aborting the request.
+    expect(response.status).toBe(200);
+    const data = response.body.data as Record<string, any>;
+    expect(data.first.issue.title).toBe("First mutation");
+    expect(data.failing).toBeNull();
+    expect(data.last.issue.title).toBe("Last mutation");
+    expect(response.body.errors).toHaveLength(1);
+    expect(response.body.errors![0]).toEqual({
+      message: "expectedHeadOid must be a 40 character hexadecimal commit OID.",
+      type: "INVALID_ARGUMENT",
+      path: ["failing"],
+    });
+
+    // Both issue mutations were stored, and the rejected commit left the branch where it was.
+    const issues = await rest(app, "/repos/octocat/hello-world/issues");
+    const titles = ((await issues.json()) as Array<{ title: string }>).map((issue) => issue.title).sort();
+    expect(titles).toEqual(["First mutation", "Last mutation"]);
+    expect(await branchHead(app, "octocat", "hello-world", "main")).toBe(head);
+  });
+
   it("rejects path traversal and absolute paths", async () => {
     const head = await branchHead(app, "octocat", "hello-world", "main");
     for (const path of ["../escape.txt", "/etc/passwd", "src/../../escape.txt"]) {
@@ -1482,7 +1560,7 @@ describe("POST /graphql createCommitOnBranch", () => {
       { token: "outsider-token" },
     );
     expect(response.body.errors?.length).toBeGreaterThan(0);
-    expect(response.body.data).toBeNull();
+    expectSingleNullField(response.body.data);
     expect(await branchHead(app, "octocat", "hello-world", "main")).toBe(head);
   });
 
@@ -1543,7 +1621,7 @@ describe("POST /graphql createCommitOnBranch", () => {
 
     const head = await branchHead(app, "acme", "project", "main");
     const deniedAdd = await commit("contents-only-token", head, "Add workflow", { additions: [workflowFile] });
-    expect(deniedAdd.body.data).toBeNull();
+    expect(deniedAdd.body.data).toEqual({ createCommitOnBranch: null });
     expect(deniedAdd.body.errors).toHaveLength(1);
     expect(deniedAdd.body.errors![0]!.type).toBe("FORBIDDEN");
     expect(deniedAdd.body.errors![0]!.message).toBe("Resource not accessible by this credential.");
@@ -1566,7 +1644,7 @@ describe("POST /graphql createCommitOnBranch", () => {
     const deniedDelete = await commit("contents-only-token", afterAdded, "Delete workflow", {
       deletions: [{ path: ".github/workflows/ci.yml" }],
     });
-    expect(deniedDelete.body.data).toBeNull();
+    expect(deniedDelete.body.data).toEqual({ createCommitOnBranch: null });
     expect(deniedDelete.body.errors).toHaveLength(1);
     expect(deniedDelete.body.errors![0]!.type).toBe("FORBIDDEN");
     expect(deniedDelete.body.errors![0]!.message).toBe("Resource not accessible by this credential.");
@@ -1635,7 +1713,7 @@ describe("POST /graphql createCommitOnBranch", () => {
       [hiddenName, "octocat/secret"],
       [missingName, "octocat/missing"],
     ] as const) {
-      expect(response.body.data).toBeNull();
+      expect(response.body.data).toEqual({ createCommitOnBranch: null });
       expect(response.body.errors).toHaveLength(1);
       expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
       expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the name "${name}".`);
@@ -1648,7 +1726,7 @@ describe("POST /graphql createCommitOnBranch", () => {
       [hiddenId, secret.node_id],
       [missingId, missingRepositoryId],
     ] as const) {
-      expect(response.body.data).toBeNull();
+      expect(response.body.data).toEqual({ createCommitOnBranch: null });
       expect(response.body.errors).toHaveLength(1);
       expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
       expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the global id '${id}'.`);
@@ -1899,7 +1977,7 @@ describe("POST /graphql mutations", () => {
       { input: { repositoryId, title: "Disabled issues" } },
       { operationName: "NewIssue" },
     );
-    expect(response.body.data).toBeNull();
+    expect(response.body.data).toEqual({ createIssue: null });
     expect(response.body.errors?.[0]?.message).toBe("Issues are disabled for this repository");
 
     const listed = await rest(app, "/repos/octocat/hello-world/issues");
@@ -1974,7 +2052,7 @@ describe("POST /graphql mutations", () => {
     expect(comments.map((row) => row.body)).toContain("Pull request comment");
 
     const denied = await comment("pull-requests-read-token");
-    expect(denied.body.data).toBeNull();
+    expect(denied.body.data).toEqual({ addComment: null });
     expect(denied.body.errors).toHaveLength(1);
     expect(denied.body.errors![0]!.type).toBe("FORBIDDEN");
   });
@@ -2278,8 +2356,9 @@ describe("POST /graphql hardening", () => {
       { input: { repositoryId, title: "Oversized id", clientMutationId: `${atLimit}m` } },
     );
     expect(rejected.status).toBe(200);
-    expect(rejected.body.data).toBeNull();
+    expectSingleNullField(rejected.body.data);
     expect(rejected.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(rejected.body.errors?.[0]?.path).toEqual(["createIssue"]);
     expect(rejected.body.errors?.[0]?.message).toBe(
       `The clientMutationId exceeds the maximum allowed length of ${MAX_CLIENT_MUTATION_ID_BYTES} bytes.`,
     );
@@ -2347,7 +2426,7 @@ describe("POST /graphql hardening", () => {
       { input: { repositoryId, title: "Number id", clientMutationId: 7 } },
     );
     expect(nonString.status).toBe(200);
-    expect(nonString.body.data).toBeNull();
+    expectSingleNullField(nonString.body.data);
     expect(nonString.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
     expect(nonString.body.errors?.[0]?.message).toBe("The clientMutationId must be a string.");
 
@@ -2393,7 +2472,7 @@ describe("POST /graphql hardening", () => {
       `,
       { input: { repositoryId, title: "Multibyte id over limit", clientMutationId: `${multibyte}\u00e9` } },
     );
-    expect(rejected.body.data).toBeNull();
+    expectSingleNullField(rejected.body.data);
     expect(rejected.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
     expect(rejected.body.errors?.[0]?.message).toBe(
       `The clientMutationId exceeds the maximum allowed length of ${MAX_CLIENT_MUTATION_ID_BYTES} bytes.`,
@@ -2403,7 +2482,7 @@ describe("POST /graphql hardening", () => {
       app,
       `mutation { createIssue(input: { repositoryId: "${repositoryId}", title: "Enum id", clientMutationId: FOO }) { clientMutationId } }`,
     );
-    expect(enumLiteral.body.data).toBeNull();
+    expectSingleNullField(enumLiteral.body.data);
     expect(enumLiteral.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
     expect(enumLiteral.body.errors?.[0]?.message).toBe("The clientMutationId must be a string.");
   });
@@ -2421,7 +2500,7 @@ describe("POST /graphql hardening", () => {
       `,
     );
     expect(response.status).toBe(200);
-    expect(response.body.data).toBeNull();
+    expectSingleNullField(response.body.data);
     expect(response.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
     expect(response.body.errors?.[0]?.message).toBe("The clientMutationId must be a string.");
 
@@ -2453,7 +2532,7 @@ describe("POST /graphql hardening", () => {
       `,
     );
     expect(rejected.status).toBe(200);
-    expect(rejected.body.data).toBeNull();
+    expectSingleNullField(rejected.body.data);
     expect(rejected.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
     expect(rejected.body.errors?.[0]?.message).toBe("The clientMutationId must be a string.");
 
@@ -3803,7 +3882,7 @@ describe("POST /graphql hardening", () => {
       [hiddenResponse, secretId],
       [missingResponse, missingId],
     ] as const) {
-      expect(response.body.data).toBeNull();
+      expectSingleNullField(response.body.data);
       expect(response.body.errors).toHaveLength(1);
       expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
       expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the global id '${id}'.`);
@@ -3811,14 +3890,14 @@ describe("POST /graphql hardening", () => {
 
     // An installation that can see the repository keeps the forbidden answer when it lacks issues write permission.
     const readOnlyResponse = await createIssue("read-only-installation", secretId);
-    expect(readOnlyResponse.body.data).toBeNull();
+    expect(readOnlyResponse.body.data).toEqual({ createIssue: null });
     expect(readOnlyResponse.body.errors).toHaveLength(1);
     expect(readOnlyResponse.body.errors![0]!.type).toBe("FORBIDDEN");
     expect(readOnlyResponse.body.errors![0]!.message).toBe("Resource not accessible by this credential.");
 
     // Only a caller that may write issues learns that issues are disabled for the visible repository.
     const writerResponse = await createIssue("issue-writer-installation", secretId);
-    expect(writerResponse.body.data).toBeNull();
+    expect(writerResponse.body.data).toEqual({ createIssue: null });
     expect(writerResponse.body.errors).toHaveLength(1);
     expect(writerResponse.body.errors![0]!.message).toBe("Issues are disabled for this repository");
   });
@@ -4102,7 +4181,7 @@ describe("POST /graphql hardening", () => {
       },
       "outsider-token",
     );
-    expect(denied.body.data).toBeNull();
+    expect(denied.body.data).toEqual({ createCommitOnBranch: null });
     expect(denied.body.errors?.[0]?.message).toBe(
       `Could not resolve to a Repository with the global id '${secret.node_id}'.`,
     );
@@ -4177,7 +4256,7 @@ describe("POST /graphql hardening", () => {
       [deniedSecret, secretId],
       [deniedMissing, missingRepositoryId],
     ] as const) {
-      expect(response.body.data).toBeNull();
+      expectSingleNullField(response.body.data);
       expect(response.body.errors).toHaveLength(1);
       expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
       expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the global id '${id}'.`);
@@ -4206,7 +4285,7 @@ describe("POST /graphql hardening", () => {
       [deniedIssueComment, issue.node_id],
       [deniedMissingComment, missingIssueId],
     ] as const) {
-      expect(response.body.data).toBeNull();
+      expectSingleNullField(response.body.data);
       expect(response.body.errors).toHaveLength(1);
       expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
       expect(response.body.errors![0]!.message).toBe(`Could not resolve to a node with the global id of "${id}".`);
@@ -4237,7 +4316,7 @@ describe("POST /graphql hardening", () => {
       },
       { token: "outsider-token" },
     );
-    expect(deniedCommit.body.data).toBeNull();
+    expect(deniedCommit.body.data).toEqual({ createCommitOnBranch: null });
     expect(deniedCommit.body.errors![0]!.type).toBe("NOT_FOUND");
     expect(deniedCommit.body.errors![0]!.message).toBe(
       `Could not resolve to a Repository with the global id '${secretId}'.`,
@@ -4259,7 +4338,7 @@ describe("POST /graphql hardening", () => {
       `,
       { input: { repositoryId: secretId, title: "Authorized" } },
     );
-    expect(authorized.body.data).toBeNull();
+    expect(authorized.body.data).toEqual({ createIssue: null });
     expect(authorized.body.errors![0]!.message).toBe("Issues are disabled for this repository");
   });
 
@@ -5097,7 +5176,7 @@ describe("POST /graphql regressions", () => {
     ];
     for (const [operationName, mutation, variables] of attempts) {
       const response = await graphql(app, mutation, variables, { operationName });
-      expect(response.body.data).toBeNull();
+      expectSingleNullField(response.body.data);
       expect(response.body.errors).toHaveLength(1);
       expect(response.body.errors![0]!.message).toBe("Issues are disabled for this repository");
       expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
@@ -5337,8 +5416,9 @@ describe("POST /graphql regressions", () => {
         reviews(states: [${oversized}]) { totalCount }
       } } }`,
     );
-    expect(rejected.body.data).toBeNull();
+    expect(rejected.body.data).toEqual({ repository: { pullRequest: { reviews: null } } });
     expect(rejected.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(rejected.body.errors?.[0]?.path).toEqual(["repository", "pullRequest", "reviews"]);
 
     // Issue and pull request state filters validate their values the same way instead of silently ignoring them.
     const invalidIssueState = await graphql(
@@ -5353,8 +5433,11 @@ describe("POST /graphql regressions", () => {
         }
       `,
     );
-    expect(invalidIssueState.body.data).toBeNull();
+    // `issues` and `pullRequests` are non-null connections, so a rejected filter value nulls the repository that holds
+    // them while the rest of the response still resolves.
+    expect(invalidIssueState.body.data).toEqual({ repository: null });
     expect(invalidIssueState.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(invalidIssueState.body.errors?.[0]?.path).toEqual(["repository", "issues"]);
     const invalidPullState = await graphql(
       app,
       `
@@ -5367,8 +5450,9 @@ describe("POST /graphql regressions", () => {
         }
       `,
     );
-    expect(invalidPullState.body.data).toBeNull();
+    expect(invalidPullState.body.data).toEqual({ repository: null });
     expect(invalidPullState.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(invalidPullState.body.errors?.[0]?.path).toEqual(["repository", "pullRequests"]);
   });
 
   it("resolves hundreds of aliased commit actors through one user index build", async () => {
@@ -5914,7 +5998,7 @@ describe("POST /graphql node and issue REST parity", () => {
         { input: { repositoryId: nodeId("Repository", repo.id), title: "Rejected relations", ...rejection } },
         { operationName: "Create" },
       );
-      expect(response.body.data).toBeNull();
+      expect(response.body.data).toEqual({ createIssue: null });
       expect(response.body.errors).toHaveLength(1);
       expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
       expect(response.body.errors![0]!.message).toContain("Could not resolve to a node with the global id");
@@ -5932,7 +6016,7 @@ describe("POST /graphql node and issue REST parity", () => {
       { operationName: "Create", token: "outsider-token" },
     );
     labelLookup.mockRestore();
-    expect(denied.body.data).toBeNull();
+    expect(denied.body.data).toEqual({ createIssue: null });
     expect(denied.body.errors![0]!.type).toBe("NOT_FOUND");
     expect(labelLookup).not.toHaveBeenCalled();
   });
@@ -5970,7 +6054,7 @@ describe("POST /graphql node and issue REST parity", () => {
       { input: { issueId: backingId } },
       { operationName: "Close" },
     );
-    expect(closed.body.data).toBeNull();
+    expect(closed.body.data).toEqual({ closeIssue: null });
     expect(closed.body.errors).toHaveLength(1);
     expect(closed.body.errors![0]!.type).toBe("NOT_FOUND");
     expect(closed.body.errors![0]!.message).toContain("Could not resolve to a node with the global id");
@@ -5996,7 +6080,7 @@ describe("POST /graphql node and issue REST parity", () => {
       { input: { issueId: backingId } },
       { operationName: "Reopen" },
     );
-    expect(reopened.body.data).toBeNull();
+    expect(reopened.body.data).toEqual({ reopenIssue: null });
     expect(reopened.body.errors).toHaveLength(1);
     expect(reopened.body.errors![0]!.type).toBe("NOT_FOUND");
     expect(gh.issues.get(row.id)!.state).toBe(rowAfterRestClose);
@@ -6264,5 +6348,477 @@ describe("POST /graphql node and issue REST parity", () => {
     expect(() => objectField.resolve!(parent, { expression: "abcdef" }, exhausted)).toThrowError(
       /exceeds the maximum allowed amount/,
     );
+  });
+});
+
+describe("POST /graphql error propagation and ordering", () => {
+  let app: Hono;
+  let store: Store;
+
+  beforeEach(() => {
+    const created = createTestApp();
+    app = created.app;
+    store = created.store;
+  });
+
+  const nodeIdOf = (type: string, id: number) => Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
+
+  /** Numbers returned by a repository issue or pull request connection, in response order. */
+  async function connectionNumbers(connection: "issues" | "pullRequests", orderBy?: string): Promise<number[]> {
+    const selection = orderBy ? `first: 10, orderBy: { ${orderBy} }` : "first: 10";
+    const response = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { ${connection}(${selection}) { nodes { number } } } }`,
+    );
+    expectNoErrors(response);
+    const nodes = (response.body.data as Record<string, any>).repository[connection].nodes as Array<{ number: number }>;
+    return nodes.map((node) => node.number);
+  }
+
+  it("keeps the earlier mutation result when a later root mutation fails", async () => {
+    const gh = getGitHubStore(store);
+    const repositoryId = nodeIdOf("Repository", gh.repos.findOneBy("full_name", "octocat/hello-world")!.id);
+    const mutation = `
+      mutation TwoMutations($ok: CreateIssueInput!, $bad: CreateIssueInput!) {
+        first: createIssue(input: $ok) { issue { number title } }
+        second: createIssue(input: $bad) { issue { number } }
+      }
+    `;
+
+    const forward = await graphql(
+      app,
+      mutation,
+      {
+        ok: { repositoryId, title: "Applied first" },
+        bad: { repositoryId: nodeIdOf("Repository", 999999), title: "Fails second" },
+      },
+      { operationName: "TwoMutations" },
+    );
+    const forwardData = forward.body.data as Record<string, any>;
+    expect(forwardData.first.issue.title).toBe("Applied first");
+    expect(forwardData.second).toBeNull();
+    expect(forward.body.errors).toHaveLength(1);
+    expect(forward.body.errors![0]!.type).toBe("NOT_FOUND");
+    expect(forward.body.errors![0]!.path).toEqual(["second"]);
+
+    // Root mutation fields run in document order, so a failure in the first field still lets the second one apply.
+    const failingFirst = await graphql(
+      app,
+      `
+        mutation FailingFirst($bad: CreateIssueInput!, $ok: CreateIssueInput!) {
+          first: createIssue(input: $bad) {
+            issue {
+              number
+            }
+          }
+          second: createIssue(input: $ok) {
+            issue {
+              number
+              title
+            }
+          }
+        }
+      `,
+      {
+        bad: { repositoryId: nodeIdOf("Repository", 999999), title: "Fails first" },
+        ok: { repositoryId, title: "Applied second" },
+      },
+      { operationName: "FailingFirst" },
+    );
+    const failingFirstData = failingFirst.body.data as Record<string, any>;
+    expect(failingFirstData.first).toBeNull();
+    expect(failingFirstData.second.issue.title).toBe("Applied second");
+    expect(failingFirst.body.errors).toHaveLength(1);
+    expect(failingFirst.body.errors![0]!.path).toEqual(["first"]);
+
+    const listed = await rest(app, "/repos/octocat/hello-world/issues");
+    const issues = (await listed.json()) as Array<{ title: string }>;
+    expect(issues.map((issue) => issue.title).sort()).toEqual(["Applied first", "Applied second"]);
+  });
+
+  it("resolves commits and objects when foreign repositories store a sha first", async () => {
+    const gh = getGitHubStore(store);
+    const hello = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const project = gh.repos.findOneBy("full_name", "acme/project")!;
+    const seededSha = await branchHead(app, "octocat", "hello-world", "main");
+    const templateCommit = gh.commits.findOneByFields({ repo_id: hello.id, sha: seededSha })!;
+    const headTree = gh.trees.findOneByFields({ repo_id: hello.id, sha: templateCommit.tree_sha })!;
+    const blob = findOrCreateBlob(gh, hello.id, Buffer.from("shared object\n", "utf8"));
+
+    const withoutRowMetadata = <T extends { id: number; created_at: string; updated_at: string }>(row: T) => {
+      const { id: _id, created_at: _createdAt, updated_at: _updatedAt, ...rest } = row;
+      return rest;
+    };
+    const commitTemplate = withoutRowMetadata(templateCommit);
+    const treeTemplate = withoutRowMetadata(headTree);
+    const blobTemplate = withoutRowMetadata(blob);
+
+    // Other repositories can store the same commit shas before this repository stores its own rows, so the sha-index
+    // prefix for a parent commit must never be scanned or charged by this repository's lookup.
+    const parentSha = "a".repeat(40);
+    const headSha = "b".repeat(40);
+    for (let index = 0; index < 5001; index += 1) {
+      gh.commits.insert({ ...commitTemplate, repo_id: project.id, sha: parentSha, parent_shas: [] });
+      gh.trees.insert({ ...treeTemplate, repo_id: project.id });
+      gh.blobs.insert({ ...blobTemplate, repo_id: project.id });
+    }
+    gh.commits.insert({ ...commitTemplate, sha: parentSha, parent_shas: [] });
+    gh.commits.insert({ ...commitTemplate, sha: headSha, parent_shas: [parentSha] });
+    gh.refs.update(gh.refs.findBy("repo_id", hello.id).find((ref) => ref.ref === "refs/heads/main")!.id, {
+      sha: headSha,
+    });
+    gh.branches.update(gh.branches.findBy("repo_id", hello.id).find((branch) => branch.name === "main")!.id, {
+      sha: headSha,
+    });
+
+    const commitResponse = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            object(expression: "${headSha}") {
+              ... on Commit {
+                oid
+                tree {
+                  oid
+                }
+                parents(first: 5) {
+                  totalCount
+                  nodes {
+                    oid
+                  }
+                }
+              }
+            }
+          }
+        }
+      `,
+    );
+    expectNoErrors(commitResponse);
+    const resolvedCommit = (commitResponse.body.data as Record<string, any>).repository.object;
+    expect(resolvedCommit.oid).toBe(headSha);
+    expect(resolvedCommit.tree.oid).toBe(templateCommit.tree_sha);
+    expect(resolvedCommit.parents.totalCount).toBe(1);
+    expect(resolvedCommit.parents.nodes[0].oid).toBe(parentSha);
+
+    const blobResponse = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            object(expression: "${blob.sha}") {
+              ... on Blob {
+                oid
+              }
+            }
+          }
+        }
+      `,
+    );
+    expectNoErrors(blobResponse);
+    expect((blobResponse.body.data as Record<string, any>).repository.object.oid).toBe(blob.sha);
+  });
+
+  it("preserves an existing executable mode when createCommitOnBranch updates the file", async () => {
+    const gh = getGitHubStore(store);
+    const hello = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const blob = findOrCreateBlob(gh, hello.id, Buffer.from("#!/bin/sh\necho old\n", "utf8"));
+    const tree = findOrCreateTree(gh, hello.id, [
+      { path: "run.sh", mode: "100755", type: "blob", sha: blob.sha, size: blob.size },
+    ]);
+    const now = new Date().toISOString();
+    const seeded = findOrCreateCommit(gh, hello.id, {
+      message: "Add executable",
+      author_name: "The Octocat",
+      author_email: "octocat@example.com",
+      author_date: now,
+      committer_name: "GitHub",
+      committer_email: "noreply@github.com",
+      committer_date: now,
+      tree_sha: tree.sha,
+      parent_shas: [],
+      user_id: owner.id,
+    });
+    gh.refs.update(gh.refs.findBy("repo_id", hello.id).find((ref) => ref.ref === "refs/heads/main")!.id, {
+      sha: seeded.sha,
+    });
+    gh.branches.update(gh.branches.findBy("repo_id", hello.id).find((branch) => branch.name === "main")!.id, {
+      sha: seeded.sha,
+    });
+
+    const response = await graphql(
+      app,
+      `
+        mutation UpdateExecutable($input: CreateCommitOnBranchInput!) {
+          createCommitOnBranch(input: $input) {
+            commit {
+              oid
+            }
+          }
+        }
+      `,
+      {
+        input: {
+          branch: { repositoryNameWithOwner: "octocat/hello-world", branchName: "main" },
+          expectedHeadOid: seeded.sha,
+          message: { headline: "Update executable" },
+          fileChanges: {
+            additions: [
+              { path: "run.sh", contents: Buffer.from("#!/bin/sh\necho new\n", "utf8").toString("base64") },
+              { path: "plain.txt", contents: Buffer.from("plain\n", "utf8").toString("base64") },
+            ],
+          },
+        },
+      },
+      { operationName: "UpdateExecutable" },
+    );
+    expectNoErrors(response);
+    const head = (response.body.data as Record<string, any>).createCommitOnBranch.commit.oid as string;
+    const headCommit = gh.commits.findOneByFields({ repo_id: hello.id, sha: head })!;
+    const headTree = gh.trees.findOneByFields({ repo_id: hello.id, sha: headCommit.tree_sha })!;
+    const modes = new Map(headTree.tree.map((entry) => [entry.path, entry.mode]));
+    expect(modes.get("run.sh")).toBe("100755");
+    expect(modes.get("plain.txt")).toBe("100644");
+  });
+
+  it("rejects a deletion for a path that is missing from the base tree", async () => {
+    const gh = getGitHubStore(store);
+    const hello = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const commitsBefore = gh.commits.findBy("repo_id", hello.id).length;
+
+    const response = await graphql(
+      app,
+      `
+        mutation DeleteMissing($input: CreateCommitOnBranchInput!) {
+          createCommitOnBranch(input: $input) {
+            commit {
+              oid
+            }
+          }
+        }
+      `,
+      {
+        input: {
+          branch: { repositoryNameWithOwner: "octocat/hello-world", branchName: "main" },
+          expectedHeadOid: head,
+          message: { headline: "Delete missing" },
+          fileChanges: { deletions: [{ path: "missing.txt" }] },
+        },
+      },
+      { operationName: "DeleteMissing" },
+    );
+
+    expect(response.body.data).toEqual({ createCommitOnBranch: null });
+    expect(response.body.errors).toHaveLength(1);
+    expect(response.body.errors![0]!.message).toContain("does not exist in the tree at expectedHeadOid");
+    expect(gh.commits.findBy("repo_id", hello.id)).toHaveLength(commitsBefore);
+    expect(await branchHead(app, "octocat", "hello-world", "main")).toBe(head);
+  });
+
+  it("orders issues and pull requests by orderBy.field and orderBy.direction", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2024-01-01T00:00:00.000Z"));
+      const firstIssue = await createIssueRest(app, "Older creation");
+      vi.setSystemTime(new Date("2024-01-02T00:00:00.000Z"));
+      const secondIssue = await createIssueRest(app, "Newer creation");
+      // A comment bumps the second issue's own updated_at.
+      await rest(app, `/repos/octocat/hello-world/issues/${secondIssue.number}/comments`, {
+        method: "POST",
+        body: JSON.stringify({ body: "One comment" }),
+      });
+      // Editing the first issue makes it the most recently updated one, so UPDATED_AT order differs from CREATED_AT.
+      vi.setSystemTime(new Date("2024-01-04T00:00:00.000Z"));
+      const edited = await rest(app, `/repos/octocat/hello-world/issues/${firstIssue.number}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: "Older creation, edited" }),
+      });
+      expect(edited.status).toBe(200);
+
+      expect(await connectionNumbers("issues", "field: CREATED_AT, direction: ASC")).toEqual([
+        firstIssue.number,
+        secondIssue.number,
+      ]);
+      expect(await connectionNumbers("issues", "field: UPDATED_AT, direction: ASC")).toEqual([
+        secondIssue.number,
+        firstIssue.number,
+      ]);
+      expect(await connectionNumbers("issues", "field: UPDATED_AT, direction: DESC")).toEqual([
+        firstIssue.number,
+        secondIssue.number,
+      ]);
+      expect(await connectionNumbers("issues", "field: COMMENTS, direction: ASC")).toEqual([
+        firstIssue.number,
+        secondIssue.number,
+      ]);
+
+      vi.setSystemTime(new Date("2024-02-01T00:00:00.000Z"));
+      const firstPull = await createPullRequestFrom(app, "octocat", "hello-world", "order-one");
+      vi.setSystemTime(new Date("2024-02-02T00:00:00.000Z"));
+      const secondPull = await createPullRequestFrom(app, "octocat", "hello-world", "order-two");
+      vi.setSystemTime(new Date("2024-02-04T00:00:00.000Z"));
+      const editedPull = await rest(app, `/repos/octocat/hello-world/pulls/${firstPull.number}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: "order-one edited" }),
+      });
+      expect(editedPull.status).toBe(200);
+
+      expect(await connectionNumbers("pullRequests", "field: CREATED_AT, direction: ASC")).toEqual([
+        firstPull.number,
+        secondPull.number,
+      ]);
+      expect(await connectionNumbers("pullRequests", "field: UPDATED_AT, direction: ASC")).toEqual([
+        secondPull.number,
+        firstPull.number,
+      ]);
+      expect(await connectionNumbers("pullRequests", "field: UPDATED_AT, direction: DESC")).toEqual([
+        firstPull.number,
+        secondPull.number,
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sorts repository labels by name ascending by default and honors orderBy", async () => {
+    const gh = getGitHubStore(store);
+    const create = async (name: string) => {
+      const response = await rest(app, "/repos/octocat/hello-world/labels", {
+        method: "POST",
+        body: JSON.stringify({ name, color: "ededed" }),
+      });
+      expect(response.status).toBe(201);
+      return (await response.json()) as { id: number; name: string };
+    };
+    const zebra = await create("zebra");
+    const apple = await create("apple");
+    const mango = await create("Mango");
+    gh.labels.update(zebra.id, { created_at: "2024-01-01T00:00:00.000Z" });
+    gh.labels.update(apple.id, { created_at: "2024-01-02T00:00:00.000Z" });
+    gh.labels.update(mango.id, { created_at: "2024-01-03T00:00:00.000Z" });
+
+    const labelNames = async (orderBy?: string): Promise<string[]> => {
+      const selection = orderBy ? `first: 10, orderBy: { ${orderBy} }` : "first: 10";
+      const response = await graphql(
+        app,
+        `{ repository(owner: "octocat", name: "hello-world") { labels(${selection}) { nodes { name } } } }`,
+      );
+      expectNoErrors(response);
+      const nodes = (response.body.data as Record<string, any>).repository.labels.nodes as Array<{ name: string }>;
+      return nodes.map((node) => node.name);
+    };
+
+    expect(await labelNames()).toEqual(["apple", "Mango", "zebra"]);
+    expect(await labelNames("field: NAME, direction: ASC")).toEqual(["apple", "Mango", "zebra"]);
+    expect(await labelNames("field: NAME, direction: DESC")).toEqual(["zebra", "Mango", "apple"]);
+    expect(await labelNames("field: CREATED_AT, direction: ASC")).toEqual(["zebra", "apple", "Mango"]);
+    expect(await labelNames("field: CREATED_AT, direction: DESC")).toEqual(["Mango", "apple", "zebra"]);
+  });
+});
+
+describe("GraphQL executor non-null propagation", () => {
+  function run(query: string, schema: Schema): Promise<GraphQLResult> {
+    return execute({
+      schema,
+      document: parseDocument(query),
+      ctx: { variables: {}, actor: null } as unknown as ExecutionContext,
+    });
+  }
+
+  /** Runs a query while keeping the execution context, so a test can inspect the response bytes it charged. */
+  async function runTracked(query: string, schema: Schema): Promise<{ ctx: ExecutionContext; result: GraphQLResult }> {
+    const ctx = { variables: {}, actor: null } as unknown as ExecutionContext;
+    const result = await execute({ schema, document: parseDocument(query), ctx });
+    return { ctx, result };
+  }
+
+  it("nulls the response when a non-null root field resolves to undefined", async () => {
+    const schema: Schema = {
+      query: { alias: { type: "String!", resolve: () => undefined } },
+      mutation: {},
+      types: {},
+    };
+
+    const result = await run("{ alias }", schema);
+
+    expect(result.data).toBeNull();
+    expect(result.errors).toEqual([
+      { message: 'Cannot return null for non-nullable field "alias".', type: "INTERNAL", path: ["alias"] },
+    ]);
+  });
+
+  it("nulls a list that holds a null non-null element and reports the element path", async () => {
+    const schema: Schema = {
+      query: {
+        alias: { type: "[String!]", resolve: () => ["ok", null] },
+        sibling: { type: "String", resolve: () => "kept" },
+      },
+      mutation: {},
+      types: {},
+    };
+
+    const result = await run("{ alias sibling }", schema);
+
+    expect(result.data).toEqual({ alias: null, sibling: "kept" });
+    expect(result.errors).toEqual([
+      { message: 'Cannot return null for non-nullable field "alias.1".', type: "INTERNAL", path: ["alias", 1] },
+    ]);
+  });
+
+  it("charges a replacement null and its field error against the response size budget", async () => {
+    const schema: Schema = {
+      query: {
+        alias: {
+          type: "String",
+          resolve: () => {
+            throw new Error("boom");
+          },
+        },
+      },
+      mutation: {},
+      types: {},
+    };
+
+    const { ctx, result } = await runTracked("{ alias }", schema);
+
+    expect(result.data).toEqual({ alias: null });
+    expect(result.errors).toEqual([{ message: "boom", type: "INTERNAL", path: ["alias"] }]);
+    // The budget mirrors the serialized response, so the null that replaced the failed field and the error payload
+    // that explains it are both charged.
+    expect(ctx.responseBytes).toBe(Buffer.byteLength(JSON.stringify(result), "utf8"));
+  });
+
+  it("stops at the response size budget and answers with one bounded error when many fields fail", async () => {
+    const failingFields: Record<string, FieldDefinition> = {};
+    for (let index = 0; index < 200; index += 1) {
+      failingFields[`f${index}`] = {
+        type: "String",
+        resolve: () => {
+          throw new Error("boom");
+        },
+      };
+    }
+    const schema: Schema = {
+      query: {
+        alias: {
+          type: "[Thing]",
+          resolve: () => Array.from({ length: 500 }, () => ({ __typename: "Thing" })),
+        },
+      },
+      mutation: {},
+      types: { Thing: { kind: "object", fields: failingFields } },
+    };
+    const selection = Object.keys(failingFields).join(" ");
+
+    const { ctx, result } = await runTracked(`{ alias { ${selection} } }`, schema);
+
+    expect(result.data).toBeNull();
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]!.type).toBe("MAX_RESPONSE_SIZE_EXCEEDED");
+    expect(ctx.responseBytes).toBeGreaterThan(MAX_RESPONSE_BYTES);
+    // The accumulated field errors are replaced by the single budget error, so the response stays far below the cap.
+    expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeLessThan(1024);
   });
 });

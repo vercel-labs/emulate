@@ -46,6 +46,8 @@ export interface ExecutionContext {
   invalidClientMutationIdEnum?: boolean;
   /** Incremented before each root Mutation field so read caches do not return pre-mutation lists. */
   mutationStep?: number;
+  /** Field errors collected while the rest of the request continues, following the error propagation rules. */
+  errors?: GraphQLErrorPayload[];
 }
 
 /** Maximum number of objects a single GraphQL request may resolve. */
@@ -129,6 +131,39 @@ function namedTypeOf(type: string): string {
 
 function isNonNull(type: string): boolean {
   return type.endsWith("!");
+}
+
+/** The element type of a list type such as `[IssueEdge!]`, or null for any other type. */
+function listItemType(type: string): string | null {
+  if (!type.startsWith("[") || !type.endsWith("]")) return null;
+  return type.slice(1, -1);
+}
+
+/**
+ * Errors that describe the request rather than one field: the resolver work, node, and response budgets. They stop the
+ * whole request instead of nulling a single position.
+ *
+ * An `INVALID_ARGUMENT` error is deliberately absent. The executor reports argument and validation problems before any
+ * field resolves, so those already fail the request, while a resolver that rejects its own input (for example a
+ * `createCommitOnBranch` call whose `expectedHeadOid` is not a 40 character hex OID) describes only that field and
+ * follows the field error rules.
+ */
+const REQUEST_ERROR_TYPES = new Set([
+  "MAX_RESOLVER_WORK_EXCEEDED",
+  "MAX_NODE_LIMIT_EXCEEDED",
+  "MAX_RESPONSE_SIZE_EXCEEDED",
+]);
+
+function isRequestError(error: unknown): boolean {
+  return error instanceof GraphQLExecutionError && REQUEST_ERROR_TYPES.has(error.type);
+}
+
+/**
+ * Carries a recorded field error toward the nearest nullable parent. The error is recorded once, where the field
+ * failed, and every non-null position it crosses replaces its own value with null without adding the error again.
+ */
+class NonNullPropagation {
+  constructor(readonly payload: GraphQLErrorPayload) {}
 }
 
 function typeDefinition(schema: Schema, name: string): TypeDefinition | undefined {
@@ -663,8 +698,100 @@ function chargeResponseValue(ctx: ExecutionContext, value: unknown, path: Array<
   chargeResponseBytes(ctx, jsonStringByteLength(value, remaining), path);
 }
 
+/**
+ * Bytes the serialized `errors` array adds around its first payload: the comma that follows `data`, `"errors":`, and
+ * the two brackets. Every later payload adds only its separating comma.
+ */
+const ERROR_ARRAY_FRAMING_BYTES = 12;
+
+/**
+ * Charges one recorded field error against the response budget. A request with many failing fields serializes the same
+ * per-error bytes as any other response value, so the message, type, and path plus their JSON punctuation are measured
+ * once, where the error is recorded, and a request that keeps failing stops at the same budget as one that keeps
+ * resolving values.
+ */
+function chargeErrorPayload(ctx: ExecutionContext, payload: GraphQLErrorPayload, path: Array<string | number>): void {
+  const framing = (ctx.errors?.length ?? 0) === 0 ? ERROR_ARRAY_FRAMING_BYTES : 1;
+  chargeResponseBytes(ctx, framing + serializedByteLength(payload), path);
+}
+
+/**
+ * Records the failure of a non-null position that resolved to `null` or `undefined` and starts it bubbling toward the
+ * nearest nullable ancestor. The error names the exact position, so a null list element is reported at its own index.
+ */
+function nonNullViolation(ctx: ExecutionContext, path: Array<string | number>): never {
+  const payload: GraphQLErrorPayload = {
+    message: `Cannot return null for non-nullable field "${path.join(".")}".`,
+    type: "INTERNAL",
+    path,
+  };
+  chargeErrorPayload(ctx, payload, path);
+  (ctx.errors ??= []).push(payload);
+  throw new NonNullPropagation(payload);
+}
+
+/** The payload for a field failure, using the path recorded where the field failed. */
+function fieldErrorPayload(error: unknown, path: Array<string | number>): GraphQLErrorPayload {
+  if (error instanceof GraphQLExecutionError) {
+    return {
+      message: error.message,
+      type: error.type,
+      ...(error.path && error.path.length > 0 ? { path: error.path } : { path }),
+    };
+  }
+  return {
+    message: error instanceof Error ? error.message : String(error),
+    type: "INTERNAL",
+    path,
+  };
+}
+
+/**
+ * Records a field failure and applies the error propagation rules to the position that holds the field: a request
+ * error is rethrown, a nullable position becomes null, and a non-null position lets the recorded failure bubble.
+ */
+function applyFieldFailure(ctx: ExecutionContext, type: string, error: unknown, path: Array<string | number>): null {
+  if (error instanceof NonNullPropagation) {
+    if (isNonNull(type)) throw error;
+    // The failed position still emits a null in the response, so it is charged like any other null value.
+    chargeResponseBytes(ctx, 4, path);
+    return null;
+  }
+  if (isRequestError(error)) throw error;
+  const payload = fieldErrorPayload(error, path);
+  chargeErrorPayload(ctx, payload, path);
+  (ctx.errors ??= []).push(payload);
+  if (isNonNull(type)) throw new NonNullPropagation(payload);
+  // A nullable position absorbs the failure as a replacement null, which the response emits and the budget charges.
+  chargeResponseBytes(ctx, 4, path);
+  return null;
+}
+
+/**
+ * Resolves and completes one field value following the GraphQL error propagation rules: a nullable position absorbs a
+ * failure as null and records the error, while a non-null position lets the recorded failure bubble toward the nearest
+ * nullable ancestor. Request level errors stop the whole request instead.
+ */
+async function completeField(
+  schema: Schema,
+  type: string,
+  produce: () => unknown,
+  selectionSet: SelectionNode[] | null,
+  ctx: ExecutionContext,
+  document: DocumentNode,
+  path: Array<string | number>,
+): Promise<unknown> {
+  try {
+    const value = await produce();
+    return await completeValue(schema, type, value, selectionSet, ctx, document, path);
+  } catch (error) {
+    return applyFieldFailure(ctx, type, error, path);
+  }
+}
+
 async function completeValue(
   schema: Schema,
+  type: string,
   value: unknown,
   selectionSet: SelectionNode[] | null,
   ctx: ExecutionContext,
@@ -672,16 +799,30 @@ async function completeValue(
   path: Array<string | number>,
 ): Promise<unknown> {
   if (value === null || value === undefined) {
+    // A non-null position cannot hold the null: record the failure here, before any null value is returned, so a
+    // non-null field or a `[String!]` element reports its own path and bubbles to the nearest nullable ancestor.
+    if (isNonNull(type)) nonNullViolation(ctx, path);
     chargeResponseBytes(ctx, 4, path);
     return null;
   }
 
-  if (Array.isArray(value)) {
+  if (isNonNull(type)) {
+    return completeValue(schema, type.slice(0, -1), value, selectionSet, ctx, document, path);
+  }
+
+  const itemType = listItemType(type);
+  if (itemType !== null) {
+    if (!Array.isArray(value)) {
+      throw new GraphQLExecutionError(`Expected a list for "${path.join(".")}"`, "INTERNAL", path);
+    }
     chargeResponseBytes(ctx, 2, path);
     const results: unknown[] = [];
     for (let index = 0; index < value.length; index += 1) {
       if (index > 0) chargeResponseBytes(ctx, 1, [...path, index]);
-      results.push(await completeValue(schema, value[index], selectionSet, ctx, document, [...path, index]));
+      // A failed non-null element rethrows here and nulls the whole list, which the position holding the list handles.
+      results.push(
+        await completeField(schema, itemType, () => value[index], selectionSet, ctx, document, [...path, index]),
+      );
     }
     return results;
   }
@@ -767,27 +908,28 @@ async function executeSelectionSet(
       ctx.rawVariables ?? {},
     );
 
-    let value: unknown;
     if (typeName === "Mutation") {
       ctx.mutationStep = (ctx.mutationStep ?? 0) + 1;
     }
-    try {
-      if (definition.resolve) {
-        value = await definition.resolve(parent, args, ctx);
-      } else {
+    const produce = async (): Promise<unknown> => {
+      try {
+        if (definition.resolve) return await definition.resolve(parent, args, ctx);
         const property = definition.property ?? node.name;
-        value = parent === null || parent === undefined ? undefined : (parent as Record<string, unknown>)[property];
+        return parent === null || parent === undefined ? undefined : (parent as Record<string, unknown>)[property];
+      } finally {
+        ctx.invalidClientMutationIdEnum = undefined;
       }
-    } finally {
-      ctx.invalidClientMutationIdEnum = undefined;
-    }
+    };
 
-    try {
-      result[responseKey] = await completeValue(schema, value, node.selectionSet, ctx, document, fieldPath);
-    } catch (error) {
-      if (error instanceof GraphQLExecutionError) throw error;
-      throw new GraphQLExecutionError(error instanceof Error ? error.message : String(error), "INTERNAL", fieldPath);
-    }
+    result[responseKey] = await completeField(
+      schema,
+      definition.type,
+      produce,
+      node.selectionSet,
+      ctx,
+      document,
+      fieldPath,
+    );
   }
 
   return result;
@@ -871,6 +1013,7 @@ export async function execute({ schema, document, ctx, operationName }: ExecuteO
   const validationErrors = validateOperation(schema, document, operation);
   if (validationErrors.length > 0) return { data: null, errors: validationErrors };
 
+  ctx.errors = [];
   try {
     chargeResponseBytes(ctx, RESPONSE_ENVELOPE_BYTES, []);
     const data = await executeSelectionSet(
@@ -882,9 +1025,14 @@ export async function execute({ schema, document, ctx, operationName }: ExecuteO
       document,
       [],
     );
-    return { data, errors: [] };
+    return { data, errors: ctx.errors };
   } catch (error) {
-    return { data: null, errors: [toErrorPayload(error)] };
+    // A failure at a non-null root field nulls the whole response; the error was already recorded where it failed.
+    if (error instanceof NonNullPropagation) return { data: null, errors: ctx.errors };
+    // A request budget error stops the whole request. The field errors collected so far are dropped, so a request that
+    // overruns a budget answers with the single error that stopped it instead of an unbounded error list.
+    if (isRequestError(error)) return { data: null, errors: [toErrorPayload(error)] };
+    return { data: null, errors: [...ctx.errors, toErrorPayload(error)] };
   }
 }
 

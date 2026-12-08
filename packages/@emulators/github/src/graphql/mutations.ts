@@ -387,8 +387,16 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
     }
     seenPaths.add(path);
     changedPaths.push(path);
+    // A deletion must name a path in the base tree, so a missing path is rejected instead of silently ignored while
+    // the branch still moves to a new commit.
+    if (!originalPaths.has(path)) {
+      throw new GraphQLExecutionError(
+        `File path "${truncatedIdentifier(path)}" does not exist in the tree at expectedHeadOid.`,
+        "UNPROCESSABLE",
+      );
+    }
     entries.delete(path);
-    if (originalPaths.has(path)) removed.push(path);
+    removed.push(path);
   }
 
   const contentsByPath = new Map<string, Buffer>();
@@ -408,7 +416,11 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
     const contents = decodeBase64Contents(record.contents, path);
     changedPaths.push(path);
     contentsByPath.set(path, contents);
-    entries.set(path, { mode: "100644", type: "blob", sha: "", size: contents.byteLength });
+    // Updating an existing entry keeps its mode, so an executable or symlink stays one, while a new file starts as a
+    // regular non-executable blob, matching the REST contents route.
+    const existing = entries.get(path);
+    const mode = existing && existing.type === "blob" ? existing.mode : "100644";
+    entries.set(path, { mode, type: "blob", sha: "", size: contents.byteLength });
   }
 
   // Adding or removing a workflow file needs the Workflows permission, exactly like the REST contents routes, and the
