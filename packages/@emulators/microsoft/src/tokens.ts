@@ -96,18 +96,15 @@ export function revokeAccessToken(store: Store, token: string): void {
 }
 
 /**
- * App roles for a client credentials token: the roles registered on the client plus any
- * mail role the token request asked for. An unregistered client gets no roles at all.
+ * App roles for a client credentials token: only the roles registered on the client.
+ * A mail scope named in the token request never grants a role, so an unregistered client
+ * or one whose registration omits `app_roles` receives no mail access at all.
  */
-export function mailRolesForClient(client: MicrosoftOAuthClient | undefined, requestedScope: string): string[] {
+export function mailRolesForClient(client: MicrosoftOAuthClient | undefined): string[] {
   if (!client) return [];
   const roles = new Map<string, string>();
   for (const role of client.app_roles ?? []) {
     const canonical = canonicalMailRole(role);
-    if (canonical) roles.set(canonical.toLowerCase(), canonical);
-  }
-  for (const scope of requestedScope.split(/\s+/)) {
-    const canonical = canonicalMailRole(scope);
     if (canonical) roles.set(canonical.toLowerCase(), canonical);
   }
   return [...roles.values()];

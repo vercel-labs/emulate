@@ -525,7 +525,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         clientId: client_id,
         tenantId: client?.tenant_id ?? DEFAULT_TENANT_ID,
         scopes,
-        roles: mailRolesForClient(client, scope),
+        roles: mailRolesForClient(client),
       });
 
       debug("microsoft.oauth", `[Microsoft client_credentials] issued token for ${client_id}`);

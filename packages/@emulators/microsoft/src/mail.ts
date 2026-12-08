@@ -262,7 +262,6 @@ export function parseSkip(raw: string | null | undefined): number {
 export type MailFilter = (message: MicrosoftMessage) => boolean;
 
 const CLAUSE_PATTERN = /^([A-Za-z][A-Za-z0-9_.]*)\s+(eq|ne|ge|gt|le|lt)\s+([\s\S]+)$/;
-const QUOTED_VALUE = /^'([\s\S]*)'$/;
 const BOOLEAN_VALUE = /^(true|false)$/i;
 const NUMBER_VALUE = /^-?\d+(?:\.\d+)?$/;
 const DATE_VALUE = /^\d{4}-\d{2}-\d{2}/;
@@ -294,17 +293,34 @@ function splitFilterClauses(filter: string): string[] {
   return clauses;
 }
 
+/**
+ * Reads an OData string literal, where a doubled single quote escapes one quote and a
+ * lone single quote closes the literal. Anything after the closing quote is invalid.
+ */
+function parseStringLiteral(value: string): string {
+  let body = "";
+  for (let index = 1; index < value.length; index += 1) {
+    const char = value[index];
+    if (char !== "'") {
+      body += char;
+      continue;
+    }
+    if (value[index + 1] === "'") {
+      body += "'";
+      index += 1;
+      continue;
+    }
+    const trailing = value.slice(index + 1).trim();
+    if (trailing) throw new MailQueryError(`Unsupported text '${trailing}' after a string literal.`);
+    return body;
+  }
+  throw new MailQueryError("Unterminated string literal.");
+}
+
 function parseLiteral(raw: string): string | boolean {
   const value = raw.trim();
   if (!value) throw new MailQueryError("Missing comparison value.");
-  if (value.startsWith("'")) {
-    const match = QUOTED_VALUE.exec(value);
-    if (!match) throw new MailQueryError("Unterminated string literal.");
-    const body = match[1];
-    const unescaped = body.replace(/''/g, "'");
-    if (unescaped.includes("'")) throw new MailQueryError("Unterminated string literal.");
-    return unescaped;
-  }
+  if (value.startsWith("'")) return parseStringLiteral(value);
   if (BOOLEAN_VALUE.test(value)) return value.toLowerCase() === "true";
   if (NUMBER_VALUE.test(value)) return value;
   if (DATE_VALUE.test(value)) return value;

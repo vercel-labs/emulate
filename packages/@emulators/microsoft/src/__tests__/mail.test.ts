@@ -622,6 +622,36 @@ describe("Microsoft Graph mail", () => {
     expect(ghostList.res.status).toBe(403);
   });
 
+  it("grants client credentials tokens only the mail app roles registered on the client", async () => {
+    const ms = getMicrosoftStore(store);
+    const user = ms.users.findOneBy("email", "testuser@example.com")!;
+    const requested = "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send";
+
+    const sendAsToken = (token: string) =>
+      app.request(`${base}/v1.0/users/${user.oid}/sendMail`, {
+        method: "POST",
+        headers: authHeaders(token, true),
+        body: JSON.stringify({
+          message: {
+            subject: "Requested scope only",
+            body: { contentType: "text", content: "x" },
+            toRecipients: selfRecipient(),
+          },
+        }),
+      });
+
+    const noRole = await clientCredentialsToken(app, "norole-client", "norole-secret", requested);
+    const noRoleList = await getJson(app, `/v1.0/users/${user.oid}/mailFolders`, noRole);
+    expect(noRoleList.res.status).toBe(403);
+    expect((noRoleList.body.error as Record<string, any>).code).toBe("ErrorAccessDenied");
+    expect((await sendAsToken(noRole)).status).toBe(403);
+
+    const readOnly = await clientCredentialsToken(app, "readonly-client", "readonly-secret", requested);
+    const readAllowed = await getJson(app, `/v1.0/users/${user.oid}/mailFolders`, readOnly);
+    expect(readAllowed.res.status).toBe(200);
+    expect((await sendAsToken(readOnly)).status).toBe(403);
+  });
+
   it("pages a frozen delta snapshot after a page-one message is deleted", async () => {
     const token = await accessTokenFor(app, "testuser@example.com");
     for (const subject of ["First", "Second", "Third"]) {
@@ -800,6 +830,42 @@ describe("Microsoft Graph mail", () => {
     const prototypeSelect = await getJson(app, "/v1.0/me/mailFolders/inbox/messages?$select=constructor", token);
     const selected = (prototypeSelect.body.value as Array<Record<string, any>>)[0];
     expect(Object.keys(selected)).toEqual(["id"]);
+  });
+
+  it("unescapes doubled single quotes inside $filter string literals", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const sent = await sendMail(app, token, {
+      subject: "O'Brien",
+      body: { contentType: "text", content: "apostrophe" },
+      toRecipients: selfRecipient(),
+    });
+    expect(sent.status).toBe(202);
+
+    const escaped = await getJson(
+      app,
+      `/v1.0/me/mailFolders/inbox/messages?$filter=${encodeURIComponent("subject eq 'O''Brien'")}`,
+      token,
+    );
+    expect(escaped.res.status).toBe(200);
+    expect((escaped.body.value as Array<Record<string, any>>).map((message) => message.subject)).toEqual(["O'Brien"]);
+
+    const conjunction = await getJson(
+      app,
+      `/v1.0/me/mailFolders/inbox/messages?$filter=${encodeURIComponent("subject eq 'O''Brien' and isRead eq false")}`,
+      token,
+    );
+    expect(conjunction.res.status).toBe(200);
+    expect(conjunction.body.value).toHaveLength(1);
+
+    for (const filter of ["subject eq 'O'Brien", "subject eq 'O''", "subject eq 'O''Brien' extra"]) {
+      const invalid = await getJson(
+        app,
+        `/v1.0/me/mailFolders/inbox/messages?$filter=${encodeURIComponent(filter)}`,
+        token,
+      );
+      expect(invalid.res.status).toBe(400);
+      expect((invalid.body.error as Record<string, any>).code).toBe("BadRequest");
+    }
   });
 
   it("strips Bcc from recipient copies and takes From from the authenticated mailbox", async () => {
