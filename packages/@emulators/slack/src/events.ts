@@ -142,6 +142,9 @@ function queueAppSync(repo: string, task: () => Promise<void>): Promise<void> {
  * concurrent delete or replacement retires this snapshot instead of registering an endpoint that is no longer
  * configured. The reads and the registration stay in one synchronous block inside the per-app queue, which
  * makes the comparison atomic with the write.
+ *
+ * `recheck` marks the reconciliation an explicit save asked for. It is queued behind every reconciliation that
+ * started earlier, so it looks the endpoint up again instead of reusing a result those settled after the save.
  */
 async function reconcileAppSubscription(
   store: Store,
@@ -150,6 +153,7 @@ async function reconcileAppSubscription(
   snapshot: SlackEventSubscription,
   allowedOrigins: readonly string[],
   egress: WebhookEgressPolicy,
+  recheck = false,
 ): Promise<void> {
   const appId = repo.slice(SLACK_APP_SUBSCRIPTION_REPO_PREFIX.length);
 
@@ -163,8 +167,9 @@ async function reconcileAppSubscription(
 
   const revision = appSubscriptionRevision(desired, allowedOrigins);
   // This revision was already settled, as a registered receiver, an empty event list, or a refused endpoint,
-  // so neither subscription updates nor DNS lookups repeat until the configuration changes.
-  if (appRevisionSettled(store, repo, revision)) return;
+  // so neither subscription updates nor DNS lookups repeat until the configuration changes. An explicit save
+  // asked for this reconciliation, so it checks the endpoint itself instead of trusting a settled result.
+  if (!recheck && appRevisionSettled(store, repo, revision)) return;
 
   const events = normalizeSlackBotEvents(desired.bot_events) ?? [];
   const secret = desired.signing_secret?.trim() || undefined;
@@ -218,6 +223,10 @@ async function reconcileAppSubscription(
 /**
  * Settles one app's configuration: an endpoint that cannot be used or an empty event list removes its
  * subscriptions without a lookup, and an unchanged revision is not looked up again.
+ *
+ * `recheck` drops this app's settled revision inside the per-app queue and reconciles the stored configuration
+ * again, so an explicit save is never answered by a result that a reconciliation already in flight settled after
+ * the save passed its own checks.
  */
 async function syncAppSubscription(
   store: Store,
@@ -226,25 +235,40 @@ async function syncAppSubscription(
   subscription: SlackEventSubscription,
   allowedOrigins: readonly string[],
   egress: WebhookEgressPolicy,
+  recheck = false,
 ): Promise<void> {
   const repo = appSubscriptionRepo(appId);
   const rawRevision = appSubscriptionRevision(subscription, allowedOrigins);
   const requestUrl = parseSlackRequestUrl(subscription.request_url, allowedOrigins);
   const events = normalizeSlackBotEvents(subscription.bot_events) ?? [];
   if (!requestUrl || events.length === 0) {
-    if (appRevisionSettled(store, repo, rawRevision)) return;
+    if (!recheck && appRevisionSettled(store, repo, rawRevision)) return;
     unregisterAppSubscriptions(webhooks, repo);
     markAppRevisionSettled(store, repo, rawRevision);
     return;
   }
   const normalized = { ...subscription, request_url: requestUrl };
-  if (appRevisionSettled(store, repo, appSubscriptionRevision(normalized, allowedOrigins))) return;
+  if (!recheck && appRevisionSettled(store, repo, appSubscriptionRevision(normalized, allowedOrigins))) return;
 
-  await queueAppSync(repo, () => reconcileAppSubscription(store, webhooks, repo, normalized, allowedOrigins, egress));
+  await queueAppSync(repo, async () => {
+    // The invalidation runs after every reconciliation queued earlier, so none of them can settle this revision
+    // again behind the save, and the reconciliation this save queued owns the result it settles.
+    if (recheck) clearAppRevision(store, repo);
+    await reconcileAppSubscription(store, webhooks, repo, normalized, allowedOrigins, egress, recheck);
+  });
+}
+
+/** Options for a sync. `recheckAppId` reconciles that app again even when its revision was already settled. */
+export interface SlackEventSubscriptionSyncOptions {
+  recheckAppId?: string;
 }
 
 /** Keeps the dispatcher's app subscriptions in sync with seeded and control-route config. */
-export async function syncSlackEventSubscriptions(store: Store, webhooks: WebhookDispatcher): Promise<void> {
+export async function syncSlackEventSubscriptions(
+  store: Store,
+  webhooks: WebhookDispatcher,
+  options: SlackEventSubscriptionSyncOptions = {},
+): Promise<void> {
   const allowedOrigins = slackAllowedEventOrigins(store);
   // Each registered subscription carries the address policy its deliveries are checked against.
   const egress = slackEventEgressPolicy(allowedOrigins);
@@ -255,7 +279,17 @@ export async function syncSlackEventSubscriptions(store: Store, webhooks: Webhoo
 
   await Promise.all(
     apps.map(({ app, subscription }) =>
-      app.app_id ? syncAppSubscription(store, webhooks, app.app_id, subscription, allowedOrigins, egress) : undefined,
+      app.app_id
+        ? syncAppSubscription(
+            store,
+            webhooks,
+            app.app_id,
+            subscription,
+            allowedOrigins,
+            egress,
+            app.app_id === options.recheckAppId,
+          )
+        : undefined,
     ),
   );
 }

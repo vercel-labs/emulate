@@ -422,6 +422,92 @@ describe("Slack app event egress", () => {
     expect(counted.calls).toEqual(["blocked.example", "blocked.example"]);
   });
 
+  it("registers a re-saved subscription once its hostname answers publicly", async () => {
+    const answers: Record<string, string[]> = { "moved.example": ["169.254.169.254"] };
+    const counted = countingResolver(answers);
+    const capture = captureTransport();
+    const setup = createSlackTestApp(base, { resolver: counted.resolver, transport: capture.transport });
+    seedEventApp(setup, { request_url: "https://moved.example/slack", bot_events: ["message.channels"] });
+    const ss = getSlackStore(setup.store);
+    const general = ss.channels.findOneBy("name", "general")!;
+    await post(setup, "api/conversations.invite", { channel: general.channel_id, users: botUserId });
+
+    // The rejected endpoint settles once, so the events that follow repeat no lookup.
+    for (const text of ["first", "second"]) {
+      await post(setup, "api/chat.postMessage", { channel: general.channel_id, text });
+    }
+    expect(counted.calls).toEqual(["moved.example"]);
+    expect(setup.webhooks.getSubscriptions("slack")).toEqual([]);
+    expect(setup.webhooks.getDeliveries()).toEqual([]);
+
+    // The same hostname now answers with a public address, and saving the identical subscription reconciles it.
+    answers["moved.example"] = ["203.0.113.10"];
+    const saved = await post(setup, `_slack/apps/${appId}/event-subscriptions`, {
+      request_url: "https://moved.example/slack",
+      bot_events: ["message.channels"],
+    });
+    expect(saved).toMatchObject({ ok: true });
+
+    const registered = setup.webhooks.getSubscriptions("slack");
+    expect(registered).toHaveLength(1);
+    expect(registered[0]!.active).toBe(true);
+    expect(registered[0]!.url).toBe("https://moved.example/slack");
+
+    await post(setup, "api/chat.postMessage", { channel: general.channel_id, text: "delivered" });
+    expect(capture.requests.map((request) => request.url.toString())).toEqual(["https://moved.example/slack"]);
+    expect(setup.webhooks.getDeliveries()).toMatchObject([{ success: true }]);
+  });
+
+  it("registers a re-saved subscription while an earlier reconciliation still awaits its lookup", async () => {
+    let entered!: () => void;
+    let savedLookup!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const savedPreflight = new Promise<void>((resolve) => {
+      savedLookup = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const calls: string[] = [];
+    // The reconciliation that started first keeps its refused answer; every later lookup sees the public one.
+    const resolver: WebhookAddressResolver = async (hostname) => {
+      calls.push(hostname);
+      if (calls.length === 1) {
+        entered();
+        await gate;
+        return [{ address: "169.254.169.254", family: 4 }];
+      }
+      if (calls.length === 2) savedLookup();
+      return [{ address: "203.0.113.10", family: 4 }];
+    };
+    const setup = createSlackTestApp(base, { resolver });
+    seedEventApp(setup, { request_url: "https://race.example/slack", bot_events: ["message.channels"] });
+
+    const passive = syncSlackEventSubscriptions(setup.store, setup.webhooks);
+    await started;
+
+    // Saving the identical subscription passes its own check and queues behind the suspended reconciliation.
+    const posted = post(setup, `_slack/apps/${appId}/event-subscriptions`, {
+      request_url: "https://race.example/slack",
+      bot_events: ["message.channels"],
+    });
+    await savedPreflight;
+    // Run the save through its stored update and its queued sync before the earlier lookup answers.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    release();
+    const [saved] = await Promise.all([posted, passive]);
+
+    expect(saved).toMatchObject({ ok: true });
+    const registered = setup.webhooks.getSubscriptions("slack").filter((subscription) => subscription.active);
+    expect(registered).toHaveLength(1);
+    expect(registered[0]!.url).toBe("https://race.example/slack");
+    // The save looked the endpoint up itself instead of reusing the refused result of the earlier reconciliation.
+    expect(calls).toEqual(["race.example", "race.example", "race.example"]);
+  });
+
   it("does not look up addresses for an app that is not subscribed to the emitted event", async () => {
     const counted = countingResolver({ "events.example": ["203.0.113.10"] });
     const capture = captureTransport();

@@ -48,7 +48,8 @@ export function eventSubscriptionRoutes({ app, store, webhooks }: RouteContext):
   }
 
   app.post("/_slack/apps/:appId/event-subscriptions", async (c) => {
-    const managed = manage(c, c.req.param("appId"));
+    const appId = c.req.param("appId");
+    const managed = manage(c, appId);
     if (managed instanceof Response) return managed;
 
     const body = await parseSlackBody(c);
@@ -84,7 +85,9 @@ export function eventSubscriptionRoutes({ app, store, webhooks }: RouteContext):
     if (blocked) return slackError(c, "invalid_request_url");
 
     ss().oauthApps.update(managed.target.id, { event_subscriptions: subscription });
-    await syncSlackEventSubscriptions(store, webhooks);
+    // An explicit save reconciles the stored configuration again, so re-saving the identical subscription after a
+    // hostname change registers the receiver instead of reusing the result of an earlier attempt.
+    await syncSlackEventSubscriptions(store, webhooks, { recheckAppId: appId });
     return slackOk(c, { event_subscriptions: formatSlackEventSubscription(subscription) });
   });
 
