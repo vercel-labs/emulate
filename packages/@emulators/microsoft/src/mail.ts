@@ -880,15 +880,195 @@ export function parseMessageInput(body: Record<string, unknown>): MessageInput {
   };
 }
 
+/** Graph truncates `bodyPreview` to this many characters. */
+export const MAX_PREVIEW_LENGTH = 255;
+/** Preview extraction reads at most this many leading characters of a body. */
+export const MAX_PREVIEW_SCAN_CHARS = 64 * 1024;
+
+/** Named character references common in message bodies. */
+const PREVIEW_ENTITIES = new Map<string, string>([
+  ["amp", "&"],
+  ["apos", "'"],
+  ["gt", ">"],
+  ["lt", "<"],
+  ["nbsp", " "],
+  ["quot", '"'],
+]);
+
+/** Elements whose character data is markup rather than prose. */
+const PREVIEW_SKIPPED_ELEMENTS = new Set(["script", "style"]);
+
+const MAX_ENTITY_NAME_CHARS = 10;
+const MAX_TAG_NAME_CHARS = 16;
+const DECIMAL_DIGITS = /^[0-9]+$/;
+const HEX_DIGITS = /^[0-9a-fA-F]+$/;
+
+/** Matches the code points `\s` covers, without running a regular expression per character. */
+function isPreviewWhitespace(code: number): boolean {
+  return (
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0x20 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+function isTagNameChar(code: number): boolean {
+  return (
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x2d ||
+    code === 0x3a
+  );
+}
+
+/** True when the `<` at `index` opens markup rather than sitting in prose. */
+function isTagOpening(content: string, index: number, end: number): boolean {
+  if (index + 1 >= end) return false;
+  const code = content.charCodeAt(index + 1);
+  if (code === 0x2f || code === 0x21 || code === 0x3f) return true;
+  return (code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a);
+}
+
+/** Resolves one `&...;` reference body. Names and numeric forms are length capped by the caller. */
+function decodePreviewEntity(name: string): string | undefined {
+  if (name.length < 2) return undefined;
+  if (name[0] !== "#") return PREVIEW_ENTITIES.get(name);
+  const hex = name[1] === "x" || name[1] === "X";
+  const digits = name.slice(hex ? 2 : 1);
+  if (digits.length === 0 || digits.length > 8) return undefined;
+  if (!(hex ? HEX_DIGITS : DECIMAL_DIGITS).test(digits)) return undefined;
+  const code = Number.parseInt(digits, hex ? 16 : 10);
+  if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return undefined;
+  if (code >= 0xd800 && code <= 0xdfff) return undefined;
+  return String.fromCodePoint(code);
+}
+
+/** Reads an entity reference at `start`, bounded to the name length, or returns null. */
+function readPreviewEntity(content: string, start: number, end: number): { value: string; next: number } | null {
+  const stop = Math.min(end, start + MAX_ENTITY_NAME_CHARS + 2);
+  for (let index = start + 1; index < stop; index += 1) {
+    const code = content.charCodeAt(index);
+    if (code === 0x3b) {
+      const value = decodePreviewEntity(content.slice(start + 1, index));
+      return value === undefined ? null : { value, next: index + 1 };
+    }
+    if (code === 0x26 || code === 0x3c || isPreviewWhitespace(code)) return null;
+  }
+  return null;
+}
+
+/**
+ * Builds the `bodyPreview` value for a message body. HTML is reduced to text by one linear
+ * scan: tags are dropped, `<style>` and `<script>` content is skipped, common entities are
+ * decoded, runs of whitespace collapse to a single space, and the scan stops after the first
+ * 255 preview characters or 64 KiB of input, whichever comes first. Nothing here backtracks,
+ * so a body of unclosed or unbalanced tags costs the same as plain text.
+ */
 export function previewBody(contentType: "text" | "html", content: string): string {
-  const text =
-    contentType === "html"
-      ? content
-          .replace(/<style[\s\S]*?<\/style>/gi, " ")
-          .replace(/<script[\s\S]*?<\/script>/gi, " ")
-          .replace(/<[^>]+>/g, " ")
-      : content;
-  return text.replace(/\s+/g, " ").trim().slice(0, 255);
+  const html = contentType === "html";
+  const limit = Math.min(content.length, MAX_PREVIEW_SCAN_CHARS);
+  const preview: string[] = [];
+  let previewLength = 0;
+  let pendingSpace = false;
+  let inTag = false;
+  let tagName = "";
+  let tagNameDone = true;
+  let tagClosing = false;
+  let tagSelfClosing = false;
+  let skippingElement: string | null = null;
+
+  const appendText = (text: string): void => {
+    for (const ch of text) {
+      if (isPreviewWhitespace(ch.charCodeAt(0))) {
+        if (previewLength > 0) pendingSpace = true;
+        continue;
+      }
+      if (previewLength + (pendingSpace ? 1 : 0) + ch.length > MAX_PREVIEW_LENGTH) return;
+      if (pendingSpace) {
+        preview.push(" ");
+        previewLength += 1;
+      }
+      pendingSpace = false;
+      preview.push(ch);
+      previewLength += ch.length;
+    }
+  };
+
+  for (let index = 0; index < limit; index += 1) {
+    if (previewLength >= MAX_PREVIEW_LENGTH) break;
+    const code = content.codePointAt(index) ?? 0;
+    const ch = code > 0xffff ? content.slice(index, index + 2) : content[index];
+    if (code > 0xffff) index += 1;
+
+    if (inTag) {
+      if (ch === ">") {
+        inTag = false;
+        const name = tagName.toLowerCase();
+        if (skippingElement === null) {
+          if (previewLength > 0) pendingSpace = true;
+          if (!tagClosing && !tagSelfClosing && PREVIEW_SKIPPED_ELEMENTS.has(name)) {
+            skippingElement = name;
+          }
+        } else if (tagClosing && name === skippingElement) {
+          skippingElement = null;
+          if (previewLength > 0) pendingSpace = true;
+        }
+        tagName = "";
+        tagNameDone = true;
+        tagClosing = false;
+        tagSelfClosing = false;
+        continue;
+      }
+      if (!tagNameDone && tagName.length === 0 && !tagClosing && ch === "/") {
+        tagClosing = true;
+        continue;
+      }
+      if (!tagNameDone) {
+        if (!isTagNameChar(ch.charCodeAt(0))) {
+          tagNameDone = true;
+        } else if (tagName.length < MAX_TAG_NAME_CHARS) {
+          tagName += ch;
+          tagSelfClosing = false;
+          continue;
+        }
+      }
+      tagSelfClosing = ch === "/";
+      continue;
+    }
+
+    if (html && ch === "<" && isTagOpening(content, index, limit)) {
+      inTag = true;
+      tagName = "";
+      tagNameDone = false;
+      tagClosing = false;
+      tagSelfClosing = false;
+      continue;
+    }
+
+    if (skippingElement !== null) continue;
+
+    if (html && ch === "&") {
+      const entity = readPreviewEntity(content, index, limit);
+      if (entity) {
+        appendText(entity.value);
+        index = entity.next - 1;
+        continue;
+      }
+    }
+
+    appendText(ch);
+  }
+
+  return preview.join("");
 }
 
 export function cloneAttachments(attachments: MicrosoftAttachment[]): MicrosoftAttachment[] {
@@ -966,6 +1146,27 @@ export function moveMessage(
     graph_id: message.graph_id,
   });
   return updateMessage(ms, store, message, { folder_id: destination.folder_id });
+}
+
+/**
+ * Stamps a message as sent and files it in the given folder. The sent copy always carries
+ * the mailbox owner as `from` and `sender`, so a draft can never go out under another
+ * seeded user's identity, and the returned record is marked as no longer a draft.
+ */
+export function sendDraft(
+  ms: MicrosoftStore,
+  store: Store,
+  user: MicrosoftUser,
+  destination: MicrosoftMailFolder,
+  message: MicrosoftMessage,
+): MicrosoftMessage {
+  const settled = updateMessage(ms, store, message, {
+    from_name: user.name,
+    from_address: user.email,
+    is_draft: false,
+    sent_at: new Date().toISOString(),
+  });
+  return moveMessage(ms, store, settled, destination);
 }
 
 export function removeMessage(ms: MicrosoftStore, store: Store, message: MicrosoftMessage): void {

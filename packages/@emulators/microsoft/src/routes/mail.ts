@@ -35,6 +35,7 @@ import {
   parseTop,
   previewBody,
   removeMessage,
+  sendDraft,
   sortMessages,
   updateMessage,
   type DeltaSnapshot,
@@ -628,6 +629,9 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       if (!message) {
         return graphError(c, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
       }
+      if (!message.is_draft) {
+        return graphError(c, 400, "ErrorInvalidRequest", "Message is not a draft.");
+      }
       if (!hasRecipients(message)) {
         return graphError(c, 400, "ErrorInvalidRecipients", "The message has no recipients.");
       }
@@ -637,9 +641,7 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
         return graphError(c, 404, "ErrorItemNotFound", "The Sent Items folder was not found in the store.");
       }
 
-      const sentAt = new Date().toISOString();
-      const moved = moveMessage(ms, store, message, sentItems);
-      const sent = updateMessage(ms, store, moved, { is_draft: false, sent_at: sentAt });
+      const sent = sendDraft(ms, store, user, sentItems, message);
       deliverMessage(ms, store, sent);
 
       return c.body(null, 202);

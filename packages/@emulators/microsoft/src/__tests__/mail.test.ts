@@ -2,7 +2,14 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { Hono } from "@emulators/core";
 import { Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
 import { microsoftPlugin, seedFromConfig, getMicrosoftStore } from "../index.js";
-import { MAX_ATTACHMENT_BYTES, MAX_TOMBSTONES, currentDeltaSeq, encodeDeltaToken, recordTombstone } from "../mail.js";
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_TOMBSTONES,
+  currentDeltaSeq,
+  encodeDeltaToken,
+  previewBody,
+  recordTombstone,
+} from "../mail.js";
 
 const base = "http://localhost:4000";
 const DEFAULT_SCOPE = "openid email profile Mail.ReadWrite Mail.Send";
@@ -528,6 +535,82 @@ describe("Microsoft Graph mail", () => {
     expect(delivered.map((message) => message.subject)).toEqual(["Draft subject"]);
   });
 
+  it("rejects sending a message that is not a draft", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+
+    const seeded = await sendMail(app, token, {
+      subject: "Already sent",
+      body: { contentType: "text", content: "Mail sent once" },
+      toRecipients: selfRecipient(),
+    });
+    expect(seeded.status).toBe(202);
+
+    const inbox = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token);
+    const received = inbox.body.value as Array<Record<string, any>>;
+    expect(received).toHaveLength(1);
+    expect(received[0].isDraft).toBe(false);
+
+    const replay = await app.request(`${base}/v1.0/me/messages/${received[0].id}/send`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    expect(replay.status).toBe(400);
+    const replayBody = (await replay.json()) as Record<string, any>;
+    expect(replayBody.error.code).toBe("ErrorInvalidRequest");
+    expect(replayBody.error.message).toBe("Message is not a draft.");
+
+    const sentItems = await getJson(app, "/v1.0/me/mailFolders/sentitems/messages", token);
+    expect((sentItems.body.value as Array<Record<string, any>>).map((message) => message.subject)).toEqual([
+      "Already sent",
+    ]);
+
+    const inboxAfter = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token);
+    expect(inboxAfter.body.value as Array<Record<string, any>>).toHaveLength(1);
+
+    const untouched = await getJson(app, `/v1.0/me/messages/${received[0].id}`, token);
+    expect(untouched.res.status).toBe(200);
+    expect(untouched.body.parentFolderId).toBe(received[0].parentFolderId);
+    expect(untouched.body.isDraft).toBe(false);
+  });
+
+  it("sends a draft as the mailbox owner even when the stored draft claims another sender", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const ms = getMicrosoftStore(store);
+    const other = ms.users.findOneBy("email", "other@example.com")!;
+
+    const created = await app.request(`${base}/v1.0/me/messages`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({
+        subject: "Claimed sender",
+        body: { contentType: "text", content: "Body" },
+        toRecipients: selfRecipient(),
+      }),
+    });
+    expect(created.status).toBe(201);
+    const draft = (await created.json()) as Record<string, any>;
+
+    const stored = ms.messages.findOneBy("graph_id", draft.id)!;
+    ms.messages.update(stored.id, { from_name: other.name, from_address: other.email });
+
+    const send = await app.request(`${base}/v1.0/me/messages/${draft.id}/send`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    expect(send.status).toBe(202);
+
+    const sentItems = await getJson(app, "/v1.0/me/mailFolders/sentitems/messages", token);
+    const sent = (sentItems.body.value as Array<Record<string, any>>).find((message) => message.id === draft.id);
+    expect(sent?.from.emailAddress).toEqual({ name: "Test User", address: "testuser@example.com" });
+    expect(sent?.sender.emailAddress).toEqual({ name: "Test User", address: "testuser@example.com" });
+    expect(sent?.isDraft).toBe(false);
+
+    const inbox = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token);
+    const delivered = inbox.body.value as Array<Record<string, any>>;
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0].from.emailAddress.address).toBe("testuser@example.com");
+  });
+
   it("rejects bearer tokens that only the core fallback principal recognizes", async () => {
     const fallbackApp = createTestApp({ fallback: true });
 
@@ -1039,5 +1122,33 @@ describe("Microsoft Graph mail", () => {
     expect(oddRaw.status).toBe(200);
     const oddText = await oddRaw.text();
     expect(oddText).toContain("filename*=UTF-8''bad%EF%BF%BDname.txt");
+  });
+});
+
+describe("Microsoft Graph mail body previews", () => {
+  it("strips markup, skips style and script content, and decodes entities", () => {
+    expect(previewBody("text", "  Plain   text\n body  ")).toBe("Plain text body");
+    expect(previewBody("html", "<p>Hello <b>world</b></p>")).toBe("Hello world");
+    expect(previewBody("html", "<style>p{color:red}</style><script>alert(1)</script><p>Visible</p>")).toBe("Visible");
+    expect(previewBody("html", "<p>Fish &amp; chips &#38; more&nbsp;text</p>")).toBe("Fish & chips & more text");
+    expect(previewBody("html", "a < b and 3 < 4")).toBe("a < b and 3 < 4");
+    expect(previewBody("html", `<p>${"x".repeat(400)}</p>`)).toHaveLength(255);
+    const words = previewBody("html", `<p>${"word ".repeat(200)}</p>`);
+    expect(words.length).toBeLessThanOrEqual(255);
+    expect(words.endsWith(" ")).toBe(false);
+    const astral = previewBody("html", "x".repeat(254) + "😀 rest");
+    expect(astral).toBe("x".repeat(254));
+    expect(previewBody("html", `<SCRIPT>var x = 1 < 2;</SCRIPT>After`)).toBe("After");
+  });
+
+  it("builds a preview for pathological unclosed markup without quadratic work", () => {
+    const body = "<a ".repeat(100_000);
+
+    const started = performance.now();
+    const preview = previewBody("html", body);
+    const elapsed = performance.now() - started;
+
+    expect(preview).toBe("");
+    expect(elapsed).toBeLessThan(50);
   });
 });
