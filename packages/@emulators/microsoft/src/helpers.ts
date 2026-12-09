@@ -311,14 +311,23 @@ export function formatGraphMessage(msg: MicrosoftTeamsMessage): Record<string, u
         },
         user: null,
       }
-    : {
-        user: {
-          id: msg.from_user_oid ?? "",
-          displayName: msg.from_display_name,
-          userIdentityType: "aadUser",
-        },
-        application: null,
-      };
+    : msg.from_app_id
+      ? {
+          application: {
+            id: msg.from_app_id,
+            displayName: msg.from_display_name,
+            applicationIdentityType: "aadApplication",
+          },
+          user: null,
+        }
+      : {
+          user: {
+            id: msg.from_user_oid ?? "",
+            displayName: msg.from_display_name,
+            userIdentityType: "aadUser",
+          },
+          application: null,
+        };
 
   return {
     id: msg.message_id,
@@ -436,6 +445,7 @@ export function insertTeamsMessage(ms: MicrosoftStore, fields: TeamsMessageField
     body: fields.body,
     ...(fields.from_user_oid !== undefined ? { from_user_oid: fields.from_user_oid } : {}),
     ...(fields.from_bot_id !== undefined ? { from_bot_id: fields.from_bot_id } : {}),
+    ...(fields.from_app_id !== undefined ? { from_app_id: fields.from_app_id } : {}),
     from_display_name: fields.from_display_name,
     attachments: fields.attachments,
     mentions: fields.mentions,

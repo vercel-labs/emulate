@@ -175,6 +175,7 @@ export interface MicrosoftTeamsMessage extends Entity {
   };
   from_user_oid?: string;
   from_bot_id?: string;
+  from_app_id?: string;
   from_display_name: string;
   attachments: Array<Record<string, unknown>>;
   mentions: Array<Record<string, unknown>>;
