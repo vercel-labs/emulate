@@ -2,14 +2,75 @@ import type { Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getMicrosoftStore } from "./store.js";
 import { generateOid, DEFAULT_TENANT_ID } from "./helpers.js";
+import { microsoftAuthMiddleware } from "./auth.js";
 import { oauthRoutes } from "./routes/oauth.js";
 import { mailRoutes } from "./routes/mail.js";
 
 export { getMicrosoftStore, type MicrosoftStore } from "./store.js";
 export * from "./entities.js";
 
+export interface MicrosoftSeedTeam {
+  id?: string;
+  display_name: string;
+  description?: string;
+  visibility?: "public" | "private";
+  tenant_id?: string;
+  members?: Array<string | { email: string; roles?: string[] }>;
+  channels?: Array<{
+    id?: string;
+    display_name: string;
+    description?: string;
+    membership_type?: "standard" | "private" | "shared";
+    incoming_webhooks?: Array<{
+      id?: string;
+      name?: string;
+    }>;
+  }>;
+}
+
+export interface MicrosoftSeedChat {
+  id?: string;
+  chat_type?: "oneOnOne" | "group" | "meeting";
+  topic?: string;
+  members: string[];
+  messages?: Array<{
+    from?: string;
+    content: string;
+    content_type?: "text" | "html";
+  }>;
+}
+
+export interface MicrosoftSeedMessage {
+  team?: string;
+  channel?: string;
+  chat?: string;
+  from?: string;
+  subject?: string;
+  content: string;
+  content_type?: "text" | "html";
+  reply_to_id?: string;
+}
+
+export interface MicrosoftSeedBot {
+  app_id: string;
+  app_secret: string;
+  name: string;
+  messaging_endpoint?: string;
+  tenant_id?: string;
+}
+
+export interface MicrosoftSeedIncomingWebhook {
+  id?: string;
+  team?: string;
+  channel: string;
+  name?: string;
+}
+
 export interface MicrosoftSeedConfig {
+  strict_scopes?: boolean;
+  allowed_callback_hosts?: string[];
   users?: Array<{
+    oid?: string;
     email: string;
     name?: string;
     given_name?: string;
@@ -27,6 +88,11 @@ export interface MicrosoftSeedConfig {
     /** App roles granted to client credentials tokens, for example `Mail.ReadWrite` */
     app_roles?: string[];
   }>;
+  teams?: MicrosoftSeedTeam[];
+  chats?: MicrosoftSeedChat[];
+  messages?: MicrosoftSeedMessage[];
+  bots?: MicrosoftSeedBot[];
+  incoming_webhooks?: MicrosoftSeedIncomingWebhook[];
 }
 
 function seedDefaults(store: Store, _baseUrl: string): void {
@@ -44,8 +110,13 @@ function seedDefaults(store: Store, _baseUrl: string): void {
   });
 }
 
+/** Seeds Microsoft users and OAuth clients from config. */
 export function seedFromConfig(store: Store, _baseUrl: string, config: MicrosoftSeedConfig): void {
   const ms = getMicrosoftStore(store);
+
+  if (config.strict_scopes !== undefined) {
+    store.setData("microsoft.strict_scopes", config.strict_scopes);
+  }
 
   if (config.users) {
     for (const u of config.users) {
@@ -58,7 +129,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
 
       const nameParts = (u.name ?? "").split(/\s+/);
       ms.users.insert({
-        oid: generateOid(),
+        oid: u.oid ?? generateOid(),
         email: u.email,
         name: u.name ?? u.email.split("@")[0],
         given_name: u.given_name ?? nameParts[0] ?? "",
@@ -91,6 +162,7 @@ export const microsoftPlugin: ServicePlugin = {
   name: "microsoft",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
+    app.use("*", microsoftAuthMiddleware(app, store));
     oauthRoutes(ctx);
     mailRoutes(ctx);
   },
