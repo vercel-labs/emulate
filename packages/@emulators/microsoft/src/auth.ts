@@ -93,24 +93,45 @@ const TEAM_OP = graphScopes("Team.ReadBasic.All", "Team.Create", "TeamSettings.R
 const TEAM_MEMBER_WRITE = graphScopes("TeamMember.ReadWrite.All");
 const CHANNEL_READ = graphScopes("Channel.ReadBasic.All", "ChannelSettings.Read.All");
 const CHANNEL_MEMBER_WRITE = graphScopes("ChannelMember.ReadWrite.All");
-const CHANNEL_MSG_READ = graphScopes("ChannelMessage.Read.All");
+const CHANNEL_MSG_READ = graphScopes("ChannelMessage.Read.All", "ChannelMessage.Read.Group");
 const CHANNEL_MSG_SEND = graphScopes("ChannelMessage.Send", "Group.ReadWrite.All");
 const CHANNEL_MSG_EDIT = graphScopes(
   "ChannelMessage.ReadWrite",
   "ChannelMessage.UpdatePolicyViolation.All",
   "Group.ReadWrite.All",
 );
-const CHAT_READ = graphScopes("Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic");
-const CHAT_MEMBER_WRITE = graphScopes("ChatMember.ReadWrite", "Chat.ReadWrite");
-const CHAT_MSG_READ = graphScopes("ChatMessage.Read", "Chat.Read", "Chat.ReadWrite");
+const CHAT_READ = graphScopes(
+  "Chat.Read",
+  "Chat.ReadWrite",
+  "Chat.ReadBasic",
+  "Chat.ReadBasic.All",
+  "Chat.Read.All",
+  "Chat.ReadWrite.All",
+);
+const CHAT_MEMBER_WRITE = graphScopes(
+  "ChatMember.ReadWrite",
+  "Chat.ReadWrite",
+  "ChatMember.ReadWrite.All",
+  "Chat.ReadWrite.All",
+);
+const CHAT_MSG_READ = graphScopes(
+  "ChatMessage.Read",
+  "Chat.Read",
+  "Chat.ReadWrite",
+  "Chat.Read.All",
+  "Chat.ReadWrite.All",
+  "ChatMessage.Read.Chat",
+);
 const CHAT_MSG_SEND = graphScopes("ChatMessage.Send", "Chat.ReadWrite", "Group.ReadWrite.All");
 const CHAT_MSG_EDIT = graphScopes("Chat.ReadWrite", "Chat.UpdatePolicyViolation.All", "Chat.ReadWrite.All");
 const SUB_SCOPES = graphScopes(
   "ChannelMessage.Read.All",
+  "ChannelMessage.Read.Group",
   "Chat.Read.All",
   "Chat.ReadWrite.All",
   "Chat.Read",
   "Chat.ReadWrite",
+  "ChatMessage.Read.Chat",
 );
 
 const ROUTE_SCOPES: Record<string, string[]> = {
@@ -127,17 +148,23 @@ const ROUTE_SCOPES: Record<string, string[]> = {
   "GET /v1.0/teams/:teamId/operations/:operationId": TEAM_OP,
   "GET /v1.0/teams/:teamId/members": graphScopes("TeamMember.Read.All", "TeamMember.ReadWrite.All"),
   "POST /v1.0/teams/:teamId/members": TEAM_MEMBER_WRITE,
+  "PATCH /v1.0/teams/:teamId/members/:membershipId": TEAM_MEMBER_WRITE,
   "DELETE /v1.0/teams/:teamId/members/:membershipId": TEAM_MEMBER_WRITE,
   "GET /v1.0/teams/:teamId/channels": CHANNEL_READ,
   "POST /v1.0/teams/:teamId/channels": graphScopes("Channel.Create", "ChannelSettings.ReadWrite.All"),
   "GET /v1.0/teams/:teamId/channels/:channelId": CHANNEL_READ,
   "PATCH /v1.0/teams/:teamId/channels/:channelId": graphScopes("ChannelSettings.ReadWrite.All"),
-  "DELETE /v1.0/teams/:teamId/channels/:channelId": graphScopes("Channel.Delete.All", "ChannelSettings.ReadWrite.All"),
+  "DELETE /v1.0/teams/:teamId/channels/:channelId": graphScopes(
+    "Channel.Delete.All",
+    "Channel.Delete.Group",
+    "ChannelSettings.ReadWrite.All",
+  ),
   "GET /v1.0/teams/:teamId/channels/:channelId/members": graphScopes(
     "ChannelMember.Read.All",
     "ChannelMember.ReadWrite.All",
   ),
   "POST /v1.0/teams/:teamId/channels/:channelId/members": CHANNEL_MEMBER_WRITE,
+  "PATCH /v1.0/teams/:teamId/channels/:channelId/members/:membershipId": CHANNEL_MEMBER_WRITE,
   "DELETE /v1.0/teams/:teamId/channels/:channelId/members/:membershipId": CHANNEL_MEMBER_WRITE,
   "GET /v1.0/teams/:teamId/channels/:channelId/messages": CHANNEL_MSG_READ,
   "POST /v1.0/teams/:teamId/channels/:channelId/messages": CHANNEL_MSG_SEND,
@@ -152,14 +179,18 @@ const ROUTE_SCOPES: Record<string, string[]> = {
   "GET /v1.0/me/chats": CHAT_READ,
   "GET /v1.0/users/:userId/chats": CHAT_READ,
   "GET /v1.0/chats": CHAT_READ,
-  "POST /v1.0/chats": graphScopes("Chat.Create", "Chat.ReadWrite"),
+  "POST /v1.0/chats": graphScopes("Chat.Create", "Chat.ReadWrite", "Chat.ReadWrite.All"),
   "GET /v1.0/chats/:chatId": CHAT_READ,
-  "PATCH /v1.0/chats/:chatId": graphScopes("Chat.ReadWrite"),
+  "PATCH /v1.0/chats/:chatId": graphScopes("Chat.ReadWrite", "Chat.ReadWrite.All"),
   "GET /v1.0/chats/:chatId/members": graphScopes(
     "ChatMember.Read",
     "ChatMember.ReadWrite",
+    "ChatMember.Read.All",
+    "ChatMember.ReadWrite.All",
     "Chat.Read",
     "Chat.ReadWrite",
+    "Chat.Read.All",
+    "Chat.ReadWrite.All",
   ),
   "POST /v1.0/chats/:chatId/members": CHAT_MEMBER_WRITE,
   "DELETE /v1.0/chats/:chatId/members/:membershipId": CHAT_MEMBER_WRITE,
@@ -280,13 +311,10 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
             "Delegated user token is required for this operation.",
           );
         }
-        hasScope =
-          issued.roles.length > 0
-            ? allowsAny(
-                issued.roles,
-                required.filter((scope) => canonicalScope(scope) !== canonicalScope(GRAPH_DEFAULT_SCOPE)),
-              )
-            : required.some((scope) => grantedScopes.has(canonicalScope(scope)));
+        hasScope = allowsAny(
+          issued.roles,
+          required.filter((scope) => canonicalScope(scope) !== canonicalScope(GRAPH_DEFAULT_SCOPE)),
+        );
       } else {
         hasScope = required.some((scope) => grantedScopes.has(canonicalScope(scope)));
       }

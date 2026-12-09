@@ -332,6 +332,7 @@ describe("Microsoft Teams auth model", () => {
       oauth_clients: [
         oauthClient("directory-app", "directory-secret", "Directory App", ["User.Read.All"]),
         oauthClient("mail-role-app", "mail-role-secret", "Mail Role App", ["Mail.Read"]),
+        oauthClient("no-role-app", "no-role-secret", "No Role App"),
       ],
     });
 
@@ -352,6 +353,16 @@ describe("Microsoft Teams auth model", () => {
     });
     expect(denied.status).toBe(403);
     expect(denied.data.error.code).toBe("Authorization_RequestDenied");
+
+    const noRoleToken = await issueClientCredentialsToken(app, "no-role-app", "no-role-secret", GRAPH_DEFAULT_SCOPE);
+    expect(noRoleToken.status).toBe(200);
+    for (const path of ["/v1.0/users", "/v1.0/users/testuser@outlook.com"]) {
+      const noRoleDenied = await apiJson<{ error: { code: string } }>(app, "GET", path, {
+        token: noRoleToken.access_token,
+      });
+      expect(noRoleDenied.status, path).toBe(403);
+      expect(noRoleDenied.data.error.code, path).toBe("Authorization_RequestDenied");
+    }
   });
 
   it("keeps a bot secret on a shared app ID from minting a Graph token", async () => {
