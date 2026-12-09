@@ -18,7 +18,7 @@ Follow-up PRs will cover slash commands and interactions, webhooks, and Gateway 
 npx emulate start --service discord
 ```
 
-The Discord emulator uses port `4016` when started from the default multi-service config order.
+The Discord emulator uses port `4018` when started from the default multi-service config order.
 
 ## Seed Config
 

@@ -36,6 +36,13 @@ export {
   type WebhookDelivery,
   type WebhookHeaderContext,
   type WebhookHeaderFactory,
+  type WebhookDispatcherOptions,
+  type WebhookEgressPolicy,
+  type WebhookResolvedAddress,
+  type WebhookAddressResolver,
+  type WebhookTransport,
+  type WebhookTransportRequest,
+  type WebhookTransportResponse,
 } from "./webhooks.js";
 export {
   errorHandler,

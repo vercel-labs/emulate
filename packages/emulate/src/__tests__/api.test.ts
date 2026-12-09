@@ -2,6 +2,7 @@ import { generateKeyPairSync, sign } from "crypto";
 import { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeAll, describe, it, expect, vi } from "vitest";
+import { createVirtualAuthenticator } from "@emulators/webauthn";
 import { createEmulator, type Emulator, type EmulatorOptions } from "../api.js";
 import { SERVICE_REGISTRY } from "../registry.js";
 
@@ -382,6 +383,49 @@ describe("createEmulator", () => {
     } finally {
       load.mockRestore();
     }
+  });
+
+  it("completes registration and discoverable sign-in for webauthn", async () => {
+    const webauthn = await createEmulator({ service: "webauthn", port: 0 });
+    expect(webauthn.url.startsWith("http://localhost:")).toBe(true);
+
+    const authenticator = createVirtualAuthenticator(webauthn.url);
+    const optionsRes = await fetch(`${webauthn.url}/register/options`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "ada" }),
+    });
+    expect(optionsRes.status).toBe(200);
+    const creationOptions = (await optionsRes.json()) as Parameters<typeof authenticator.create>[0];
+    const registration = await authenticator.create(creationOptions);
+
+    const registerRes = await fetch(`${webauthn.url}/register/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(registration),
+    });
+    expect(registerRes.status).toBe(200);
+    expect(await registerRes.json()).toMatchObject({ username: "ada", sign_count: 0 });
+
+    const authOptionsRes = await fetch(`${webauthn.url}/authenticate/options`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(authOptionsRes.status).toBe(200);
+    const requestOptions = (await authOptionsRes.json()) as Parameters<typeof authenticator.get>[0];
+    expect(requestOptions.allowCredentials).toEqual([]);
+    const assertion = await authenticator.get(requestOptions);
+
+    const authenticateRes = await fetch(`${webauthn.url}/authenticate/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(assertion),
+    });
+    expect(authenticateRes.status).toBe(200);
+    expect(await authenticateRes.json()).toMatchObject({ username: "ada", sign_count: 0 });
+
+    await webauthn.close();
   });
 
   it("throws on unknown service", async () => {

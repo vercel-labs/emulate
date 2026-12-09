@@ -287,6 +287,42 @@ describe("Google method scope requirements", () => {
     ).toBe(403);
   });
 
+  it("requires Gmail read scopes for the mailbox profile and rejects other users", async () => {
+    const { grant, request } = fixture(true);
+    const metadata = await grant(scope("gmail.metadata"));
+    const response = await request("/gmail/v1/users/me/profile", metadata.access_token);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      emailAddress: string;
+      messagesTotal: number;
+      threadsTotal: number;
+      historyId: string;
+    };
+    expect(body.emailAddress).toBe("alice@example.com");
+    expect(body.messagesTotal).toBe(1);
+    expect(body.threadsTotal).toBe(1);
+    expect(BigInt(body.historyId)).toBeGreaterThan(0n);
+
+    expect((await request("/gmail/v1/users/alice@example.com/profile", metadata.access_token)).status).toBe(200);
+    for (const userId of ["bob@example.com", "nobody@example.com"]) {
+      expect((await request(`/gmail/v1/users/${userId}/profile`, metadata.access_token)).status).toBe(404);
+    }
+
+    const drive = await grant(scope("drive.readonly"));
+    expect((await request("/gmail/v1/users/me/profile", drive.access_token)).status).toBe(403);
+  });
+
+  it("accepts a gmail.compose-only token for the mailbox profile", async () => {
+    const { grant, request } = fixture(true);
+    const compose = await grant(scope("gmail.compose"));
+    const response = await request("/gmail/v1/users/me/profile", compose.access_token);
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { emailAddress: string }).emailAddress).toBe("alice@example.com");
+
+    const unrelated = await grant(scope("drive.readonly"));
+    expect((await request("/gmail/v1/users/me/profile", unrelated.access_token)).status).toBe(403);
+  });
+
   it("separates label and settings permissions from mailbox writes", async () => {
     const { grant, request } = fixture(true);
     const labels = await grant(scope("gmail.labels"));

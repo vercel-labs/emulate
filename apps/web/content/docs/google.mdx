@@ -19,6 +19,7 @@ Google authentication is permissive by default for local bearer-token workflows.
 
 ## Gmail
 
+- `GET /gmail/v1/users/:userId/profile` - mailbox profile (`emailAddress`, `messagesTotal`, `threadsTotal`, current `historyId`)
 - `GET /gmail/v1/users/:userId/messages` - list messages (`q`, `labelIds`, `maxResults`, `pageToken`)
 - `GET /gmail/v1/users/:userId/messages/:id` - get message (`full`, `metadata`, `minimal`, `raw` formats)
 - `GET /gmail/v1/users/:userId/messages/:messageId/attachments/:id` - get attachment

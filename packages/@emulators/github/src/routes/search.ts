@@ -868,6 +868,7 @@ export function searchRoutes({ app, store, baseUrl }: RouteContext): void {
       score: number;
       repo: GitHubRepo;
     }> = [];
+    let incompleteResults = false;
 
     for (const repo of gh.repos.all()) {
       if (!canReadRepoContents(gh, authUser, repo)) continue;
@@ -885,7 +886,19 @@ export function searchRoutes({ app, store, baseUrl }: RouteContext): void {
 
       const head = resolveBranchToCommit(gh, repo, repo.default_branch);
       if (!head) continue;
-      for (const [path, entry] of flattenTree(gh, repo.id, head.tree_sha).blobs) {
+      let tree: ReturnType<typeof flattenTree>;
+      try {
+        tree = flattenTree(gh, repo.id, head.tree_sha);
+      } catch (error) {
+        // One repository whose tree is past the expansion budget must not abort a search that
+        // spans every repository, so it is skipped and the response reports the gap.
+        if (error instanceof ApiError && error.status === 422) {
+          incompleteResults = true;
+          continue;
+        }
+        throw error;
+      }
+      for (const [path, entry] of tree.blobs) {
         const blob = gh.blobs.findBy("repo_id", repo.id).find((candidate) => candidate.sha === entry.sha);
         if (!blob) continue;
         const base = path.split("/").pop() ?? path;
@@ -937,7 +950,7 @@ export function searchRoutes({ app, store, baseUrl }: RouteContext): void {
 
     return c.json({
       total_count: total,
-      incomplete_results: false,
+      incomplete_results: incompleteResults,
       items,
     });
   });
