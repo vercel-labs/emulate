@@ -22,6 +22,7 @@ import {
   issueUserToken,
   patchMessage,
   revokeAccessToken,
+  seedBot,
   startRawServer,
   startReceiver,
 } from "./test-helpers.js";
@@ -50,6 +51,7 @@ interface GraphTeam {
 
 const TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad";
 const GRAPH_SCOPE = "https://graph.microsoft.com/.default";
+const BOT_SCOPE = "https://api.botframework.com/.default";
 const ALICE = { email: "alice@contoso.com", name: "Alice" };
 const BOB = { email: "bob@contoso.com", name: "Bob" };
 
@@ -1051,6 +1053,80 @@ describe("Microsoft Teams emulation", () => {
     const notification = receiver.received.find((request) => !request.url.includes("validationToken"))!;
     const payload = JSON.parse(notification.body) as { value: Array<{ resourceData: { "@odata.id": string } }> };
     expect(payload.value[0]!.resourceData["@odata.id"]).toContain(`/replies('${reply.data.id}')`);
+  });
+  it.each([true, false])("keeps Bot Framework tokens out of private chats when strict_scopes is %s", async (strict) => {
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: strict,
+      users: [ALICE],
+      oauth_clients: [seedClient("shared-audience-app")],
+      chats: [{ members: ["testuser@outlook.com", "alice@contoso.com"] }],
+    });
+    const ms = getMicrosoftStore(store);
+    seedBot(store, "shared-audience-app", "shared-audience-bot-secret", "Shared Audience Bot");
+    const graphToken = await clientToken(app, "shared-audience-app");
+    const botToken = await issueClientCredentialsToken(
+      app,
+      "shared-audience-app",
+      "shared-audience-bot-secret",
+      BOT_SCOPE,
+    );
+    expect(botToken.status).toBe(200);
+
+    const messagesPath = `${chatPath(ms.chats.all()[0]!.chat_id)}/messages`;
+    const created = await createMessage(app, messagesPath, graphToken, "Private chat message");
+    expect(created.status).toBe(201);
+    const messagePath = `${messagesPath}/${created.data.id}`;
+
+    for (const path of ["/v1.0/chats", messagesPath]) {
+      expect(await status(app, "GET", path, { token: botToken.access_token }), path).toBe(403);
+      expect(await status(app, "GET", path, { token: graphToken }), path).toBe(200);
+    }
+    expect(await editMessage(app, messagePath, botToken.access_token, "Bot edit")).toBe(403);
+    expect(await editMessage(app, messagePath, graphToken, "Application edit")).toBe(200);
+  });
+  it("fails closed on unsupported and delegated team-wide subscription resources", async () => {
+    const receiver = await startValidationReceiver();
+    const { app } = createMicrosoftTestApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [ALICE],
+      oauth_clients: [seedClient("feed-app")],
+      teams: [
+        teamSeed(
+          "feed-team",
+          [{ email: "testuser@outlook.com", roles: ["owner"] }, "alice@contoso.com"],
+          [channelSeed("19:feed@thread.tacv2", "Feed")],
+        ),
+      ],
+    });
+    const notificationUrl = `${receiver.url}/notify`;
+    const teamWide = (token: string) =>
+      subscribe(app, token, "teams/feed-team/channels/getAllMessages", notificationUrl);
+    const chatOnly = await delegatedToken(app, "testuser@outlook.com", "Chat.Read", "feed-app");
+    const chatScopeDenied = await teamWide(chatOnly);
+    expect(chatScopeDenied.status).toBe(403);
+    expect(chatScopeDenied.data.error?.code).toBe("Authorization_RequestDenied");
+    const channelReader = await delegatedToken(
+      app,
+      "testuser@outlook.com",
+      "Chat.Read ChannelMessage.Read.All",
+      "feed-app",
+    );
+    const delegatedDenied = await teamWide(channelReader);
+    expect(delegatedDenied.status).toBe(403);
+    expect(delegatedDenied.data.error?.code).toBe("ErrorAccessDenied");
+    const unsupported = await subscribe(app, chatOnly, "users/me/unknown", notificationUrl);
+    expect(unsupported.status).toBe(400);
+    expect(unsupported.data.error?.code).toBe("InvalidRequest");
+    expect(receiver.received).toHaveLength(0);
+
+    const appToken = await clientToken(app, "feed-app");
+    expect((await teamWide(appToken)).status).toBe(201);
+    const messages = `${channelPath("feed-team", "19:feed@thread.tacv2")}/messages`;
+    expect((await createMessage(app, messages, appToken, "Feed message")).status).toBe(201);
+    await vi.waitFor(() => {
+      expect(receiver.received.filter((request) => !request.url.includes("validationToken"))).toHaveLength(1);
+    });
   });
   it("denies ChannelMessage.Send callers on channel message reads under strict scopes", async () => {
     const { app, store } = createMicrosoftTestApp({
