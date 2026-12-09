@@ -12,10 +12,18 @@ import {
   debug,
 } from "@emulators/core";
 import { getMicrosoftStore } from "../store.js";
-import { DEFAULT_TENANT_ID, formatGraphUser, graphError, odataCollectionResponse, resolveUserRef } from "../helpers.js";
+import {
+  DEFAULT_TENANT_ID,
+  formatGraphUser,
+  graphError,
+  odataCollectionResponse,
+  resolveUserRef,
+  strictBearerToken,
+} from "../helpers.js";
 import { BOT_FRAMEWORK_ISSUER, createMicrosoftIdToken, getMicrosoftPublicJwk } from "../auth.js";
 import {
   audienceForScopes,
+  findAccessToken,
   isBotFrameworkScope,
   mailRolesForClient,
   registerAccessToken,
@@ -675,11 +683,16 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
   });
 
   app.get("/v1.0/users", (c) => {
-    return c.json(odataCollectionResponse(c, baseUrl, "users", ms.users.all(), (user) => formatGraphUser(user)));
+    const token = strictBearerToken(c);
+    const issued = token ? findAccessToken(store, token) : undefined;
+    const users = issued ? ms.users.all().filter((user) => user.tenant_id === issued.tenantId) : ms.users.all();
+    return c.json(odataCollectionResponse(c, baseUrl, "users", users, (user) => formatGraphUser(user)));
   });
 
   app.get("/v1.0/users/:id", (c) => {
     const userId = c.req.param("id");
+    const token = strictBearerToken(c);
+    const issued = token ? findAccessToken(store, token) : undefined;
     const user = resolveUserRef(ms, userId);
     if (!user) {
       return graphError(
@@ -688,6 +701,9 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         "Request_ResourceNotFound",
         `Resource '${userId}' does not exist or one of its queried reference-property objects are not present.`,
       );
+    }
+    if (issued && user.tenant_id !== issued.tenantId) {
+      return graphError(c, 403, "ErrorAccessDenied", "Access to resources in another tenant is denied.");
     }
 
     return c.json(formatGraphUser(user, baseUrl, true));
