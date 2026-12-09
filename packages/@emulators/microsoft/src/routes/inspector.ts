@@ -1,5 +1,6 @@
 import type { InspectorTab, RouteContext } from "@emulators/core";
-import { escapeAttr, escapeHtml, renderInspectorPage, renderJsonDetails } from "@emulators/core";
+import { escapeHtml, renderInspectorPage, renderJsonDetails } from "@emulators/core";
+import { sortMessagesNewestFirst } from "../helpers.js";
 import { getMicrosoftStore } from "../store.js";
 
 const SERVICE_LABEL = "Microsoft";
@@ -25,7 +26,7 @@ function renderSection(title: string, body: string): string {
 function renderTable(headers: string[], rows: string[][], empty: string): string {
   if (rows.length === 0) return `<p class="inspector-empty">${escapeHtml(empty)}</p>`;
 
-  const headerHtml = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("");
+  const headerHtml = headers.map((header) => `<th>${escapeHtml(header)}</th>`).join("");
   const rowsHtml = rows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("\n");
   return `<div class="inspector-scroll"><table class="inspector-table">
   <thead><tr>${headerHtml}</tr></thead>
@@ -39,59 +40,78 @@ function badge(label: string, tone: "granted" | "requested" | "denied" = "reques
   return `<span class="badge badge-${tone}">${escapeHtml(label)}</span>`;
 }
 
+function code(value: string): string {
+  return `<code>${escapeHtml(value)}</code>`;
+}
+
+function sanitizeUrlForDisplay(value: string): string {
+  try {
+    const url = new URL(value);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    const cut = value.search(/[?#]/);
+    return cut === -1 ? value : value.slice(0, cut);
+  }
+}
+
+const DELIVERY_SECRET_KEY = /clientstate|client_state|secret|token|password|authorization|api[-_]?key/i;
+
+function redactDeliveryPayload(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactDeliveryPayload);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) =>
+      DELIVERY_SECRET_KEY.test(key) ? [key, "[redacted]"] : [key, redactDeliveryPayload(item)],
+    ),
+  );
+}
+
 /** Registers the Microsoft Entra ID and Teams inspector UI at GET /. */
 export function inspectorRoutes(ctx: RouteContext): void {
   const { app, store } = ctx;
-  const ms = () => getMicrosoftStore(store);
 
   app.get("/", (c) => {
+    const ms = getMicrosoftStore(store);
     const requestedTab = c.req.query("tab") ?? "messages";
-    const activeTab: InspectorTabId = INSPECTOR_TABS.some((t) => t.id === requestedTab)
+    const activeTab: InspectorTabId = INSPECTOR_TABS.some((tab) => tab.id === requestedTab)
       ? (requestedTab as InspectorTabId)
       : "messages";
 
     let body = "";
 
     if (activeTab === "messages") {
-      const teamsById = new Map(
-        ms()
-          .teams.all()
-          .map((t) => [t.team_id, t.display_name]),
-      );
-      const channelsById = new Map(
-        ms()
-          .channels.all()
-          .map((ch) => [ch.channel_id, ch.display_name]),
-      );
-      const chatsById = new Map(
-        ms()
-          .chats.all()
-          .map((ch) => [ch.chat_id, ch.topic ?? ch.chat_type]),
-      );
+      const teamsById = new Map(ms.teams.all().map((team) => [team.team_id, team.display_name]));
+      const channelsById = new Map(ms.channels.all().map((channel) => [channel.channel_id, channel.display_name]));
+      const chatsById = new Map(ms.chats.all().map((chat) => [chat.chat_id, chat.topic ?? chat.chat_type]));
 
-      const rows = [...ms().teamsMessages.all()]
-        .sort((a, b) => Number(b.message_id) - Number(a.message_id))
+      const rows = sortMessagesNewestFirst(ms.teamsMessages.all())
         .slice(0, 100)
-        .map((m) => {
+        .map((message) => {
           const location =
-            m.scope_type === "channel"
-              ? `${teamsById.get(m.team_id ?? "") ?? m.team_id ?? ""} / #${channelsById.get(m.channel_id ?? "") ?? m.channel_id ?? ""}`
-              : `Chat (${chatsById.get(m.chat_id ?? "") ?? m.chat_id ?? ""})`;
-          const author = m.from_bot_id
-            ? `${escapeHtml(m.from_display_name)} ${badge("bot", "granted")}`
-            : escapeHtml(m.from_display_name);
-          const preview = m.deleted
+            message.scope_type === "channel"
+              ? `${teamsById.get(message.team_id ?? "") ?? message.team_id ?? ""} / #${channelsById.get(message.channel_id ?? "") ?? message.channel_id ?? ""}`
+              : `Chat (${chatsById.get(message.chat_id ?? "") ?? message.chat_id ?? ""})`;
+          const author = message.from_bot_id
+            ? `${escapeHtml(message.from_display_name)} ${badge("bot", "granted")}`
+            : escapeHtml(message.from_display_name);
+          const preview = message.deleted
             ? badge("deleted", "denied")
-            : escapeHtml(m.body.content || (m.attachments.length ? `[${m.attachments.length} attachment(s)]` : ""));
-          const reactions =
-            m.reactions.length > 0 ? m.reactions.map((r) => badge(`${r.reaction_type}`, "granted")).join(" ") : "";
-          const replyBadge = m.reply_to_id ? ` ${badge(`reply:${m.reply_to_id}`, "requested")}` : "";
+            : escapeHtml(
+                message.body.content ||
+                  (message.attachments.length ? `[${message.attachments.length} attachment(s)]` : ""),
+              );
+          const reactions = message.reactions.map((reaction) => badge(reaction.reaction_type, "granted")).join(" ");
+          const reply = message.reply_to_id ? badge(`reply:${message.reply_to_id}`, "requested") : "";
           return [
-            `<code>${escapeHtml(m.message_id)}</code>`,
+            code(message.message_id),
             escapeHtml(location),
             author,
-            `${preview}${replyBadge} ${reactions}`.trim(),
-            escapeHtml(m.created_at),
+            [preview, reply, reactions].filter(Boolean).join(" "),
+            escapeHtml(message.created_at),
           ];
         });
 
@@ -100,33 +120,24 @@ export function inspectorRoutes(ctx: RouteContext): void {
         renderTable(["ID", "Location", "Author", "Content", "Created"], rows, "No messages yet."),
       );
     } else if (activeTab === "teams") {
-      const teamRows = ms()
-        .teams.all()
-        .map((t) => {
-          const memberCount = ms().teamMembers.findBy("team_id", t.team_id).length;
-          const channelCount = ms().channels.findBy("team_id", t.team_id).length;
-          return [
-            `<code>${escapeHtml(t.team_id)}</code>`,
-            escapeHtml(t.display_name),
-            badge(t.visibility, t.visibility === "private" ? "requested" : "granted"),
-            String(channelCount),
-            String(memberCount),
-          ];
-        });
-
-      const teamsById = new Map(
-        ms()
-          .teams.all()
-          .map((t) => [t.team_id, t.display_name]),
-      );
-      const channelRows = ms()
-        .channels.all()
-        .map((ch) => [
-          `<code>${escapeHtml(ch.channel_id)}</code>`,
-          escapeHtml(teamsById.get(ch.team_id) ?? ch.team_id),
-          escapeHtml(ch.display_name),
-          badge(ch.membership_type, "requested"),
-          escapeHtml(ch.description),
+      const teamRows = ms.teams
+        .all()
+        .map((team) => [
+          code(team.team_id),
+          escapeHtml(team.display_name),
+          badge(team.visibility, team.visibility === "private" ? "requested" : "granted"),
+          String(ms.channels.findBy("team_id", team.team_id).length),
+          String(ms.teamMembers.findBy("team_id", team.team_id).length),
+        ]);
+      const teamsById = new Map(ms.teams.all().map((team) => [team.team_id, team.display_name]));
+      const channelRows = ms.channels
+        .all()
+        .map((channel) => [
+          code(channel.channel_id),
+          escapeHtml(teamsById.get(channel.team_id) ?? channel.team_id),
+          escapeHtml(channel.display_name),
+          badge(channel.membership_type, "requested"),
+          escapeHtml(channel.description),
         ]);
 
       body =
@@ -139,42 +150,34 @@ export function inspectorRoutes(ctx: RouteContext): void {
           renderTable(["Channel ID", "Team", "Name", "Membership", "Description"], channelRows, "No channels seeded."),
         );
     } else if (activeTab === "chats") {
-      const chatRows = ms()
-        .chats.all()
-        .map((ch) => {
-          const members = ms()
-            .chatMembers.findBy("chat_id", ch.chat_id)
-            .map((m) => m.display_name);
-          const msgCount = ms().teamsMessages.findBy("chat_id", ch.chat_id).length;
-          return [
-            `<code>${escapeHtml(ch.chat_id)}</code>`,
-            badge(ch.chat_type, "granted"),
-            escapeHtml(ch.topic ?? ""),
-            escapeHtml(members.join(", ")),
-            String(msgCount),
-          ];
-        });
+      const chatRows = ms.chats.all().map((chat) => [
+        code(chat.chat_id),
+        badge(chat.chat_type, "granted"),
+        escapeHtml(chat.topic ?? ""),
+        escapeHtml(
+          ms.chatMembers
+            .findBy("chat_id", chat.chat_id)
+            .map((member) => member.display_name)
+            .join(", "),
+        ),
+        String(ms.teamsMessages.findBy("chat_id", chat.chat_id).length),
+      ]);
 
       body = renderSection(
         "Chats",
         renderTable(["Chat ID", "Type", "Topic", "Members", "Messages"], chatRows, "No chats yet."),
       );
     } else if (activeTab === "users") {
-      const userRows = ms()
-        .users.all()
-        .map((u) => [
-          `<code>${escapeHtml(u.oid)}</code>`,
-          escapeHtml(u.name),
-          escapeHtml(u.email),
-          `<code>${escapeHtml(u.tenant_id)}</code>`,
-        ]);
-      const clientRows = ms()
-        .oauthClients.all()
-        .map((cl) => [
-          `<code>${escapeHtml(cl.client_id)}</code>`,
-          escapeHtml(cl.name),
-          escapeHtml(cl.redirect_uris.join(", ")),
-          `<code>${escapeHtml(cl.tenant_id)}</code>`,
+      const userRows = ms.users
+        .all()
+        .map((user) => [code(user.oid), escapeHtml(user.name), escapeHtml(user.email), code(user.tenant_id)]);
+      const clientRows = ms.oauthClients
+        .all()
+        .map((client) => [
+          code(client.client_id),
+          escapeHtml(client.name),
+          escapeHtml(client.redirect_uris.map(sanitizeUrlForDisplay).join(", ")),
+          code(client.tenant_id),
         ]);
 
       body =
@@ -184,37 +187,31 @@ export function inspectorRoutes(ctx: RouteContext): void {
           renderTable(["Client ID", "Name", "Redirect URIs", "Tenant"], clientRows, "No OAuth clients seeded."),
         );
     } else if (activeTab === "bots") {
-      const botRows = ms()
-        .bots.all()
-        .map((b) => [
-          `<code>${escapeHtml(b.app_id)}</code>`,
-          `<code>${escapeHtml(b.bot_id)}</code>`,
-          escapeHtml(b.name),
-          b.messaging_endpoint ? `<code>${escapeHtml(b.messaging_endpoint)}</code>` : badge("none", "requested"),
+      const botRows = ms.bots
+        .all()
+        .map((bot) => [
+          code(bot.app_id),
+          code(bot.bot_id),
+          escapeHtml(bot.name),
+          bot.messaging_endpoint ? code(sanitizeUrlForDisplay(bot.messaging_endpoint)) : badge("none", "requested"),
         ]);
-
-      const channelsById = new Map(
-        ms()
-          .channels.all()
-          .map((ch) => [ch.channel_id, ch.display_name]),
-      );
-      const webhookRows = ms()
-        .incomingWebhooks.all()
-        .map((wh) => [
-          `<code>${escapeHtml(wh.webhook_id)}</code>`,
-          escapeHtml(wh.name),
-          escapeHtml(channelsById.get(wh.channel_id) ?? wh.channel_id),
-          `<code>${escapeHtml(wh.url)}</code>`,
+      const channelsById = new Map(ms.channels.all().map((channel) => [channel.channel_id, channel.display_name]));
+      const webhookRows = ms.incomingWebhooks
+        .all()
+        .map((webhook) => [
+          code("[redacted]"),
+          escapeHtml(webhook.name),
+          escapeHtml(channelsById.get(webhook.channel_id) ?? webhook.channel_id),
+          code("/webhooks/teams/:webhookId"),
         ]);
-
-      const subRows = ms()
-        .subscriptions.all()
-        .map((s) => [
-          `<code>${escapeHtml(s.subscription_id)}</code>`,
-          `<code>${escapeHtml(s.resource)}</code>`,
-          escapeHtml(s.change_type),
-          `<code>${escapeHtml(s.notification_url)}</code>`,
-          escapeHtml(s.expiration_date_time),
+      const subRows = ms.subscriptions
+        .all()
+        .map((subscription) => [
+          code(subscription.subscription_id),
+          code(subscription.resource),
+          escapeHtml(subscription.change_type),
+          code(sanitizeUrlForDisplay(subscription.notification_url)),
+          escapeHtml(subscription.expiration_date_time),
         ]);
 
       body =
@@ -224,7 +221,7 @@ export function inspectorRoutes(ctx: RouteContext): void {
         ) +
         renderSection(
           "Incoming Webhooks",
-          renderTable(["Webhook ID", "Name", "Channel", "Path"], webhookRows, "No incoming webhooks seeded."),
+          renderTable(["Webhook ID", "Name", "Channel", "Endpoint"], webhookRows, "No incoming webhooks seeded."),
         ) +
         renderSection(
           "Graph Subscriptions",
@@ -235,18 +232,19 @@ export function inspectorRoutes(ctx: RouteContext): void {
           ),
         );
     } else {
-      const deliveryRows = [...ms().deliveries.all()]
+      const deliveryRows = ms.deliveries
+        .all()
         .reverse()
         .slice(0, 100)
-        .map((d) => [
-          badge(d.kind, "requested"),
-          escapeHtml(d.event_type),
-          d.target_url ? `<code>${escapeHtml(d.target_url)}</code>` : "",
-          d.success
-            ? badge(String(d.status_code ?? "ok"), "granted")
-            : badge(String(d.status_code ?? "failed"), "denied"),
-          escapeHtml(d.delivered_at),
-          renderJsonDetails("Payload", d.payload),
+        .map((delivery) => [
+          badge(delivery.kind, "requested"),
+          escapeHtml(delivery.event_type),
+          delivery.target_url ? code(sanitizeUrlForDisplay(delivery.target_url)) : "",
+          delivery.success
+            ? badge(String(delivery.status_code ?? "ok"), "granted")
+            : badge(String(delivery.status_code ?? "failed"), "denied"),
+          escapeHtml(delivery.delivered_at),
+          renderJsonDetails("Payload", redactDeliveryPayload(delivery.payload)),
         ]);
 
       body = renderSection(
@@ -259,9 +257,6 @@ export function inspectorRoutes(ctx: RouteContext): void {
       );
     }
 
-    const html = renderInspectorPage("Microsoft Inspector", INSPECTOR_TABS, activeTab, body, SERVICE_LABEL);
-    return c.html(html);
+    return c.html(renderInspectorPage("Microsoft Inspector", INSPECTOR_TABS, activeTab, body, SERVICE_LABEL));
   });
 }
-
-export { escapeAttr };

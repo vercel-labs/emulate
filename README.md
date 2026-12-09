@@ -1615,12 +1615,14 @@ Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Te
 - `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST/PATCH /v1.0/teams` (`POST` returns `202` with `Location` operation polling), `.../operations/:operationId`, `.../members` - teams and memberships
 - `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`, `.../members` - channels and private/shared memberships
 - `GET/POST/PATCH /v1.0/teams/:teamId/channels/:channelId/messages`, `.../replies`, `.../replies/:replyId/softDelete`, `.../softDelete` - channel messages and thread replies (also accepts OData `('id')` paths)
-- `GET /v1.0/me/chats`, `GET/POST/PATCH /v1.0/chats`, `.../members`, `.../messages`, `.../softDelete` - 1:1 and group chats
+- `GET /v1.0/me/chats`, `GET/POST/PATCH /v1.0/chats`, `.../members`, `.../messages`, `.../softDelete` - 1:1 and group chats (delegated tokens reach only chats they belong to; application tokens reach any chat)
 - `GET/POST/PATCH/DELETE /v1.0/subscriptions` - Graph change notifications with `validationToken` handshake
 - `POST /v3/conversations`, `POST/PUT/DELETE /v3/conversations/:id/activities/:activityId?`, `GET /v3/conversations/:id/members` - Bot Framework v3 Connector API
 - `POST /webhooks/teams/:webhookId` - channel incoming webhooks
 - `POST /_microsoft/simulate/message`, `POST /_microsoft/simulate/invoke`, `POST /_microsoft/simulate/reaction` - inbound Teams activity simulators
 - `GET /` - Microsoft Inspector UI
+
+`POST /v3/conversations` creates a Teams channel thread when `channelData.channel.id` is set and returns `<channelId>;messageid=<activityId>`. The `POST /_microsoft/simulate/*` routes always resolve or create a persisted conversation, so the returned `conversation_id` works with the `/v3/conversations/...` routes. Set `microsoft.allowed_callback_hosts` to allow local or specific hosts for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks; callback response bodies are capped at 64 KiB. Deleting a channel removes its messages, replies, members, incoming webhooks, and subscriptions. The inspector at `GET /` is public and read-only: it redacts incoming webhook IDs and URLs, URL credentials and query strings, and Graph subscription `clientState` values.
 
 Refresh token requests must include the `client_id` and `client_secret` of the client that received the token. Refresh tokens rotate after successful use. Legacy refresh records without a stored client binding remain supported.
 

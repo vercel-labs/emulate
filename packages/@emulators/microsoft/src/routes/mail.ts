@@ -1,6 +1,7 @@
 import type { Context, RouteContext } from "@emulators/core";
 import type { Store } from "@emulators/core";
 import type { MicrosoftMailFolder, MicrosoftMessage, MicrosoftUser } from "../entities.js";
+import { bearerToken, graphError } from "../helpers.js";
 import { getMicrosoftStore } from "../store.js";
 import {
   MAX_REQUEST_BODY_BYTES,
@@ -46,7 +47,6 @@ import {
 import { canonicalScope, findAccessToken, type MicrosoftAccessToken } from "../tokens.js";
 
 type MicrosoftMs = ReturnType<typeof getMicrosoftStore>;
-type GraphErrorStatus = 400 | 401 | 403 | 404 | 410 | 413;
 
 type MailOperation = "read" | "write" | "send";
 
@@ -67,10 +67,6 @@ interface MailAuth {
   user: MicrosoftUser;
 }
 
-function graphError(c: Context, status: GraphErrorStatus, code: string, message: string) {
-  return c.json({ error: { code, message } }, status);
-}
-
 function accessDenied(c: Context, message = "Access is denied. Check credentials and try again.") {
   return graphError(c, 403, "ErrorAccessDenied", message);
 }
@@ -88,12 +84,6 @@ function syncStateNotFound(c: Context, message: string) {
 }
 
 class RequestBodyTooLargeError extends Error {}
-
-function bearerToken(c: Context): string {
-  const header = (c.req.header("Authorization") ?? "").trim();
-  const match = /^(?:Bearer|token)\s+(.+)$/i.exec(header);
-  return match ? match[1].trim() : "";
-}
 
 /**
  * A delegated token reaches a mailbox only when it carries the mail scope the operation
@@ -125,6 +115,9 @@ function authorize(c: Context, ms: MicrosoftMs, store: Store, operation: MailOpe
   const requested = (c.req.param("userId") || "me").trim();
 
   if (token.tokenType === "application") {
+    if (token.audience !== "graph") {
+      return accessDenied(c, "The access token was issued for a resource other than Microsoft Graph.");
+    }
     const client = ms.oauthClients.findOneBy("client_id", token.clientId);
     if (!client) {
       return accessDenied(c, "Application tokens require a registered client with a mail app role.");

@@ -100,6 +100,16 @@ microsoft:
       messaging_endpoint: http://localhost:3000/api/messages
 ```
 
+## Teams, Bot Framework, and Inspector
+
+`POST /v3/conversations` creates a Teams channel thread when `channelData.channel.id` is set and returns `<channelId>;messageid=<activityId>`. The `POST /_microsoft/simulate/*` routes always resolve or create a persisted conversation, so the returned `conversation_id` works with the `/v3/conversations/...` routes.
+
+Delegated tokens reach only chats they belong to on `/v1.0/me/chats`, `/v1.0/users/:userId/chats`, and chat resource routes; application tokens retain cross-user access. Deleting a channel removes its messages, replies, members, incoming webhooks, and subscriptions.
+
+Set `microsoft.allowed_callback_hosts` to allow local or specific hosts for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks. Callback response bodies are capped at 64 KiB.
+
+The inspector at `GET /` is public and read-only. It redacts incoming webhook IDs and URLs, URL credentials and query strings, and Graph subscription `clientState` values.
+
 ## Links
 
 - [Full documentation](https://emulate.dev/microsoft)

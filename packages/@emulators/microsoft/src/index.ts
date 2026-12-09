@@ -8,6 +8,9 @@ import {
   generateMessageId,
   generateOid,
   generateTeamsChannelId,
+  insertChatMember,
+  insertTeamMember,
+  insertTeamsMessage,
   resolveChannelRef,
   resolveTeamRef,
   resolveUserRef,
@@ -135,14 +138,7 @@ function seedDefaults(store: Store, _baseUrl: string): void {
     is_archived: false,
   });
 
-  ms.teamMembers.insert({
-    member_id: randomUUID(),
-    team_id: DEFAULT_TEAM_ID,
-    user_oid: defaultUser.oid,
-    display_name: defaultUser.name,
-    email: defaultUser.email,
-    roles: ["owner"],
-  });
+  insertTeamMember(ms, DEFAULT_TEAM_ID, defaultUser, ["owner"]);
 
   ms.channels.insert({
     channel_id: DEFAULT_GENERAL_CHANNEL_ID,
@@ -151,6 +147,7 @@ function seedDefaults(store: Store, _baseUrl: string): void {
     description: "General team channel",
     membership_type: "standard",
     is_archived: false,
+    is_general: true,
   });
 
   ms.channels.insert({
@@ -260,28 +257,17 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         t.members && t.members.length > 0
           ? t.members
           : allUsers.map((u, i) => ({ email: u.email, roles: i === 0 ? ["owner"] : [] }));
+      const memberOids = new Set(ms.teamMembers.findBy("team_id", team.team_id).map((member) => member.user_oid));
       for (const spec of memberSpecs) {
         const ref = typeof spec === "string" ? spec : spec.email;
-        const roles = typeof spec === "string" ? [] : (spec.roles ?? []);
         const user = resolveUserRef(ms, ref);
-        if (!user) continue;
-        const already = ms.teamMembers.findBy("team_id", team.team_id).some((m) => m.user_oid === user.oid);
-        if (!already) {
-          ms.teamMembers.insert({
-            member_id: randomUUID(),
-            team_id: team.team_id,
-            user_oid: user.oid,
-            display_name: user.name,
-            email: user.email,
-            roles,
-          });
-        }
+        if (!user || memberOids.has(user.oid)) continue;
+        memberOids.add(user.oid);
+        insertTeamMember(ms, team.team_id, user, typeof spec === "string" ? [] : (spec.roles ?? []));
       }
 
-      const channelSpecs =
-        t.channels && t.channels.length > 0
-          ? t.channels
-          : [{ display_name: "General", description: "General channel" }];
+      const configuredChannels = t.channels && t.channels.length > 0 ? t.channels : null;
+      const channelSpecs = configuredChannels ?? [{ display_name: "General", description: "General channel" }];
       for (const ch of channelSpecs) {
         let channel = ch.id
           ? ms.channels.findOneBy("channel_id", ch.id)
@@ -294,6 +280,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
             description: ch.description ?? "",
             membership_type: ch.membership_type ?? "standard",
             is_archived: false,
+            is_general: configuredChannels === null || ch.id === DEFAULT_GENERAL_CHANNEL_ID,
           });
         }
         if (ch.incoming_webhooks) {
@@ -335,36 +322,22 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         last_updated_at: now,
       });
       for (const user of resolved) {
-        ms.chatMembers.insert({
-          member_id: randomUUID(),
-          chat_id: chatId,
-          user_oid: user.oid,
-          display_name: user.name,
-          email: user.email,
-          roles: ["owner"],
-        });
+        insertChatMember(ms, chatId, user, ["owner"]);
       }
       if (ch.messages) {
         for (const msg of ch.messages) {
           const sender = (msg.from ? resolveUserRef(ms, msg.from) : undefined) ?? resolved[0]!;
-          const messageId = generateMessageId();
-          ms.teamsMessages.insert({
-            message_id: messageId,
+          insertTeamsMessage(ms, {
+            message_id: generateMessageId(),
             scope_type: "chat",
             chat_id: chatId,
             reply_to_id: null,
-            message_type: "message",
             subject: null,
             body: { contentType: msg.content_type ?? "text", content: msg.content },
             from_user_oid: sender.oid,
             from_display_name: sender.name,
             attachments: [],
             mentions: [],
-            reactions: [],
-            deleted: false,
-            last_modified_at: null,
-            last_edited_at: null,
-            etag: `"${messageId}"`,
           });
         }
       }
@@ -398,26 +371,18 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
       const channel = msg.channel ? resolveChannelRef(ms, msg.channel, team?.team_id) : undefined;
       const chat = msg.chat ? ms.chats.findOneBy("chat_id", msg.chat) : undefined;
       if (!channel && !chat) continue;
-      const messageId = generateMessageId();
-      ms.teamsMessages.insert({
-        message_id: messageId,
+      insertTeamsMessage(ms, {
+        message_id: generateMessageId(),
         scope_type: channel ? "channel" : "chat",
-        team_id: channel?.team_id,
-        channel_id: channel?.channel_id,
-        chat_id: chat?.chat_id,
+        ...(channel ? { team_id: channel.team_id, channel_id: channel.channel_id } : {}),
+        ...(chat ? { chat_id: chat.chat_id } : {}),
         reply_to_id: msg.reply_to_id ?? null,
-        message_type: "message",
         subject: msg.subject ?? null,
         body: { contentType: msg.content_type ?? "text", content: msg.content },
-        from_user_oid: sender?.oid,
+        ...(sender ? { from_user_oid: sender.oid } : {}),
         from_display_name: sender?.name ?? "System",
         attachments: [],
         mentions: [],
-        reactions: [],
-        deleted: false,
-        last_modified_at: null,
-        last_edited_at: null,
-        etag: `"${messageId}"`,
       });
     }
   }

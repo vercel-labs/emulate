@@ -325,6 +325,8 @@ microsoft:
       messaging_endpoint: http://localhost:3000/api/messages
 ```
 
+`allowed_callback_hosts` applies to Graph `/v1.0/subscriptions` callbacks and Bot Framework `messaging_endpoint` deliveries. Callback response bodies are capped at 64 KiB. Delegated tokens reach only chats they belong to on `/v1.0/chats`, `/v1.0/me/chats`, `/v1.0/users/:userId/chats`, and chat resource routes, while application tokens retain cross-user access; deleting a channel removes its messages, replies, members, incoming webhooks, and subscriptions. `POST /v3/conversations` creates a Teams channel thread when `channelData.channel.id` is set, and the `POST /_microsoft/simulate/*` routes return a persisted `conversation_id` usable with `/v3/conversations/...`. The inspector at `GET /` is public and read-only, and it redacts incoming webhook IDs and URLs, URL credentials and query strings, and Graph subscription `clientState` values.
+
 ## AWS Seed Config
 
 ```yaml

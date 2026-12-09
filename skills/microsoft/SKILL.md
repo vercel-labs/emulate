@@ -161,7 +161,7 @@ microsoft:
 
 Set `xms_edov` on a user to add the `xms_edov` optional claim to their ID tokens. Leave the field out to omit the claim. Seed users whose email already exists, such as the default `testuser@outlook.com`, are skipped, so set the claim on a user of your own.
 
-When no OAuth clients are configured, the emulator accepts any `client_id`. With clients configured, strict validation is enforced for `client_id`, `client_secret`, and `redirect_uri`. Set `microsoft.strict_scopes: true` to reject unissued or revoked tokens with `401` and enforce Microsoft Graph or Bot Framework scopes (`403 Authorization_RequestDenied`). Set `microsoft.allowed_callback_hosts` to explicitly allowlist local or specific hosts for Graph `/v1.0/subscriptions` callbacks (loopback and private IPs are blocked by default, and redirects are disallowed).
+When neither `oauth_clients` nor `bots` are configured, the emulator accepts any `client_id`. With `oauth_clients` configured, strict validation is enforced for `client_id`, `client_secret`, and `redirect_uri`; when only `bots` are configured, `client_credentials` requires a matching bot `app_id` and `app_secret` while `authorization_code` and `refresh_token` still accept any `client_id`. Set `microsoft.strict_scopes: true` to reject unissued or revoked tokens with `401` and enforce Microsoft Graph or Bot Framework scopes (`403 Authorization_RequestDenied`). Set `microsoft.allowed_callback_hosts` to explicitly allowlist local or specific hosts for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks (loopback and private IPs are blocked by default, and redirects are disallowed). Callback response bodies are capped at 64 KiB.
 
 ## API Endpoints
 
@@ -423,6 +423,8 @@ curl -X POST http://localhost:4005/v1.0/chats \
 
 Also supports `POST /v1.0/teams` (`202 Accepted` with pollable `Location` operation URL), `GET /v1.0/teams/:teamId/operations/:operationId`, `PATCH /v1.0/teams/:teamId`, `GET/POST/DELETE /v1.0/teams/:teamId/members`, `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`, `.../members` (for private/shared channels), `PATCH` and `POST .../softDelete` on messages and replies, OData `('id')` resource paths, `GET /v1.0/me/chats`, `GET /v1.0/users/:userId/chats`, `GET/PATCH /v1.0/chats/:chatId`, `.../members`, `.../messages`, and `GET/POST/PATCH/DELETE /v1.0/subscriptions` (with the `?validationToken=` handshake).
 
+Delegated tokens reach only chats they belong to on `/v1.0/me/chats`, `/v1.0/users/:userId/chats`, and chat resource routes; application tokens retain cross-user access. Deleting a channel removes its messages, replies, members, incoming webhooks, and subscriptions.
+
 ### Bot Framework v3, Incoming Webhooks, and Simulators
 
 ```bash
@@ -456,9 +458,11 @@ curl -X POST http://localhost:4005/_microsoft/simulate/reaction \
   -d '{"bot": "bot-app-id", "message_id": "<messageId>", "reaction_type": "like", "action": "add"}'
 ```
 
+`POST /v3/conversations` creates a Teams channel thread when `channelData.channel.id` is set and returns `<channelId>;messageid=<activityId>`. The `POST /_microsoft/simulate/*` routes always resolve or create a persisted conversation, so the returned `conversation_id` works with the `/v3/conversations/...` routes. Set `microsoft.allowed_callback_hosts` to allow local or specific hosts for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks; callback response bodies are capped at 64 KiB.
+
 ### Inspector
 
-Open `GET /` on the Microsoft emulator to inspect Teams messages, teams and channels, chats, users and OAuth clients, bots and incoming webhooks, and outbound webhook deliveries.
+Open `GET /` on the Microsoft emulator to inspect Teams messages, teams and channels, chats, users and OAuth clients, bots and incoming webhooks, and outbound webhook deliveries. The inspector is public and read-only. It redacts incoming webhook IDs and URLs, URL credentials and query strings, and Graph subscription `clientState` values.
 
 ### Logout
 
