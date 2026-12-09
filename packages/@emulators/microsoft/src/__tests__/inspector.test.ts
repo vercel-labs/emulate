@@ -1,161 +1,47 @@
-import { createServer as createHttpServer } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import { Hono, Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
-import { getMicrosoftStore, microsoftPlugin, seedFromConfig, type MicrosoftSeedConfig } from "../index.js";
-
-const base = "http://localhost:4005";
-
-function createTeamsApp(seedConfig?: MicrosoftSeedConfig) {
-  const store = new Store();
-  const webhooks = new WebhookDispatcher();
-  const tokenMap: TokenMap = new Map();
-  const app = new Hono();
-  app.use("*", authMiddleware(tokenMap));
-  microsoftPlugin.register(app as any, store, webhooks, base, tokenMap);
-  microsoftPlugin.seed?.(store, base);
-  if (seedConfig) {
-    seedFromConfig(store, base, seedConfig);
-  }
-  return { app, store, tokenMap };
-}
-
-async function issueDelegatedTokens(
-  app: Hono,
-  email: string,
-  scope: string,
-  clientId = "client-1",
-  clientSecret = "secret-1",
-) {
-  const authRes = await app.request(`${base}/oauth2/v2.0/authorize/callback`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      email,
-      redirect_uri: "http://localhost:3000/callback",
-      scope,
-      state: "s",
-      nonce: "",
-      client_id: clientId,
-      response_mode: "query",
-      code_challenge: "",
-      code_challenge_method: "",
-    }).toString(),
-  });
-  const code = new URL(authRes.headers.get("location")!).searchParams.get("code")!;
-  const tokRes = await app.request(`${base}/oauth2/v2.0/token`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "authorization_code",
-      code,
-      client_id: clientId,
-      client_secret: clientSecret,
-      redirect_uri: "http://localhost:3000/callback",
-    }).toString(),
-  });
-  const body = (await tokRes.json()) as { access_token: string; refresh_token: string };
-  return { accessToken: body.access_token, refreshToken: body.refresh_token };
-}
-
-async function issueUserToken(
-  app: Hono,
-  email: string,
-  scope: string,
-  clientId = "client-1",
-  clientSecret = "secret-1",
-) {
-  return (await issueDelegatedTokens(app, email, scope, clientId, clientSecret)).accessToken;
-}
-
-async function issueClientCredentialsToken(
-  app: Hono,
-  clientId: string,
-  clientSecret: string,
-  scope: string,
-  tenant = "",
-) {
-  const path = tenant ? `/${tenant}/oauth2/v2.0/token` : "/oauth2/v2.0/token";
-  const res = await app.request(`${base}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "client_credentials",
-      client_id: clientId,
-      client_secret: clientSecret,
-      scope,
-    }).toString(),
-  });
-  expect(res.status).toBe(200);
-  return ((await res.json()) as { access_token: string }).access_token;
-}
-
-const activeServers: Array<{ close: () => Promise<void> }> = [];
+import { getMicrosoftStore } from "../index.js";
+import {
+  BASE,
+  DEFAULT_TEAM_ID,
+  GENERAL_CHANNEL_ID,
+  REDIRECT_URI,
+  api,
+  channelPath,
+  chatPath,
+  closeActiveServers,
+  createMicrosoftTestApp,
+  expectTabsRender,
+  issueClientCredentialsToken,
+  issueUserToken,
+  startReceiver,
+} from "./test-helpers.js";
 
 afterEach(async () => {
-  while (activeServers.length > 0) {
-    await activeServers.pop()!.close();
-  }
+  await closeActiveServers();
 });
-
-async function startReceiver(
-  handler: (req: {
-    method: string;
-    url: string;
-    headers: Record<string, string | string[] | undefined>;
-    body: string;
-  }) => {
-    status?: number;
-    headers?: Record<string, string>;
-    body?: string;
-  },
-  host = "127.0.0.1",
-) {
-  const received: Array<{
-    method: string;
-    url: string;
-    headers: Record<string, string | string[] | undefined>;
-    body: string;
-  }> = [];
-  const server = createHttpServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      const entry = {
-        method: req.method ?? "GET",
-        url: req.url ?? "/",
-        headers: req.headers,
-        body: Buffer.concat(chunks).toString("utf8"),
-      };
-      received.push(entry);
-      const out = handler(entry);
-      res.writeHead(out.status ?? 200, out.headers ?? { "Content-Type": "application/json" });
-      res.end(out.body ?? "{}");
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, host, resolve));
-  const port = (server.address() as { port: number }).port;
-  activeServers.push({
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
-  });
-  const formattedHost = host.includes(":") ? `[${host}]` : host;
-  return { url: `http://${formattedHost}:${port}`, port, received };
-}
 
 describe("Microsoft Teams inspector", () => {
   it("renders seeded and created data across every inspector tab", async () => {
     const botReceiver = await startReceiver(() => ({ status: 200, body: JSON.stringify({ ok: true }) }));
-    const { app, store } = createTeamsApp({
+    const { app, store } = createMicrosoftTestApp({
       allowed_callback_hosts: ["127.0.0.1"],
       users: [
         { email: "alice@contoso.com", name: "Alice" },
         { email: "bob@contoso.com", name: "Bob" },
+      ],
+      teams: [
+        {
+          id: DEFAULT_TEAM_ID,
+          display_name: "Engineering",
+          members: ["testuser@outlook.com", "alice@contoso.com"],
+        },
       ],
       oauth_clients: [
         {
           client_id: "inspector-client",
           client_secret: "inspector-secret",
           name: "Inspector App",
-          redirect_uris: ["http://localhost:3000/callback"],
+          redirect_uris: [REDIRECT_URI],
         },
       ],
       bots: [
@@ -178,32 +64,26 @@ describe("Microsoft Teams inspector", () => {
       "inspector-secret",
     );
 
-    const channelMessage = await app.request(
-      `${base}/v1.0/teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ body: { contentType: "text", content: "Inspector channel message" } }),
-      },
-    );
+    const channelMessage = await api(app, "POST", `${channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID)}/messages`, {
+      token,
+      body: { body: { contentType: "text", content: "Inspector channel message" } },
+    });
     expect(channelMessage.status).toBe(201);
 
-    const chatRes = await app.request(`${base}/v1.0/chats`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const chatResponse = await api(app, "POST", "/v1.0/chats", {
+      token,
+      body: {
         chatType: "group",
         topic: "Inspector Chat",
         members: [{ userId: alice.oid }, { userId: bob.oid }],
-      }),
+      },
     });
-    expect(chatRes.status).toBe(201);
-    const chat = (await chatRes.json()) as { id: string };
+    expect(chatResponse.status).toBe(201);
+    const chat = (await chatResponse.json()) as { id: string };
 
-    const chatMessage = await app.request(`${base}/v1.0/chats/${encodeURIComponent(chat.id)}/messages`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ body: { contentType: "text", content: "Inspector chat message" } }),
+    const chatMessage = await api(app, "POST", `${chatPath(chat.id)}/messages`, {
+      token,
+      body: { body: { contentType: "text", content: "Inspector chat message" } },
     });
     expect(chatMessage.status).toBe(201);
 
@@ -213,60 +93,46 @@ describe("Microsoft Teams inspector", () => {
       "inspector-secret",
       "https://api.botframework.com/.default",
     );
-    const simulated = await app.request(`${base}/_microsoft/simulate/message`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${botToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
+    expect(botToken.status).toBe(200);
+    const simulated = await api(app, "POST", "/_microsoft/simulate/message", {
+      token: botToken.access_token,
+      body: {
         bot: "inspector-bot",
-        channel: "19:general@thread.tacv2",
+        channel: GENERAL_CHANNEL_ID,
         text: "Inspector bot activity",
         mention_bot: true,
-      }),
+      },
     });
     expect(simulated.status).toBe(200);
-    const simulatedBody = (await simulated.json()) as { delivery: { success: boolean } };
-    expect(simulatedBody.delivery.success).toBe(true);
+    expect(((await simulated.json()) as { delivery: { success: boolean } }).delivery.success).toBe(true);
 
-    const expectedByTab: Record<string, string[]> = {
+    await expectTabsRender(app, {
       messages: ["Teams Messages", "Inspector channel message", "Inspector chat message"],
       teams: ["Teams", "Channels", "Engineering", "General", "Random"],
       chats: ["Chats", "Inspector Chat"],
       users: ["Users", "OAuth Clients", "alice@contoso.com", "Inspector App"],
       bots: ["Bots", "Incoming Webhooks", "InspectorBot", "Default Incoming Webhook", "/webhooks/teams/:webhookId"],
       deliveries: ["Outbound Deliveries", "bot_activity", `${botReceiver.url}/api/messages`],
-    };
+    });
 
-    for (const [tab, needles] of Object.entries(expectedByTab)) {
-      const htmlRes = await app.request(`${base}/?tab=${tab}`);
-      expect(htmlRes.status).toBe(200);
-      const html = await htmlRes.text();
-      expect(html).toContain("Microsoft Emulator");
-      expect(html).toContain("Microsoft Inspector");
-      for (const needle of needles) {
-        expect(html, `${tab} tab is missing ${needle}`).toContain(needle);
-      }
-    }
-
-    const botsHtml = await (await app.request(`${base}/?tab=bots`)).text();
-    expect(botsHtml).not.toContain("/webhooks/teams/wh_default");
+    const botsHtml = await (await api(app, "GET", "/?tab=bots")).text();
     expect(botsHtml).not.toContain("wh_default");
   });
 
   it("enforces strict_scopes when enabled and renders inspector tabs", async () => {
-    const { app } = createTeamsApp({
+    const { app } = createMicrosoftTestApp({
       strict_scopes: true,
       oauth_clients: [
         {
           client_id: "strict-client",
           client_secret: "strict-secret",
           name: "Strict App",
-          redirect_uris: ["http://localhost:3000/callback"],
+          redirect_uris: [REDIRECT_URI],
         },
       ],
     });
 
-    const noAuth = await app.request(`${base}/v1.0/teams`);
-    expect(noAuth.status).toBe(401);
+    expect((await api(app, "GET", `${BASE}/v1.0/teams`)).status).toBe(401);
 
     const userOnlyToken = await issueUserToken(
       app,
@@ -275,17 +141,11 @@ describe("Microsoft Teams inspector", () => {
       "strict-client",
       "strict-secret",
     );
-    const meOk = await app.request(`${base}/v1.0/me`, {
-      headers: { Authorization: `Bearer ${userOnlyToken}` },
-    });
-    expect(meOk.status).toBe(200);
+    expect((await api(app, "GET", "/v1.0/me", { token: userOnlyToken })).status).toBe(200);
 
-    const teamsDenied = await app.request(`${base}/v1.0/teams`, {
-      headers: { Authorization: `Bearer ${userOnlyToken}` },
-    });
+    const teamsDenied = await api(app, "GET", "/v1.0/teams", { token: userOnlyToken });
     expect(teamsDenied.status).toBe(403);
-    const deniedBody = (await teamsDenied.json()) as { error: { code: string } };
-    expect(deniedBody.error.code).toBe("Authorization_RequestDenied");
+    expect(((await teamsDenied.json()) as { error: { code: string } }).error.code).toBe("Authorization_RequestDenied");
 
     const teamsToken = await issueUserToken(
       app,
@@ -294,32 +154,20 @@ describe("Microsoft Teams inspector", () => {
       "strict-client",
       "strict-secret",
     );
-    const teamsOk = await app.request(`${base}/v1.0/teams`, {
-      headers: { Authorization: `Bearer ${teamsToken}` },
-    });
-    expect(teamsOk.status).toBe(200);
+    expect((await api(app, "GET", "/v1.0/teams", { token: teamsToken })).status).toBe(200);
 
-    const expectedByTab: Record<string, string> = {
+    await expectTabsRender(app, {
       messages: "Teams Messages",
       teams: "Engineering",
       chats: "Chats",
       users: "OAuth Clients",
       bots: "/webhooks/teams/:webhookId",
       deliveries: "Outbound Deliveries",
-    };
-
-    for (const [tab, expected] of Object.entries(expectedByTab)) {
-      const htmlRes = await app.request(`${base}/?tab=${tab}`);
-      expect(htmlRes.status).toBe(200);
-      const html = await htmlRes.text();
-      expect(html).toContain("Microsoft Inspector");
-      expect(html).toContain("Microsoft Emulator");
-      expect(html).toContain(expected);
-    }
+    });
   });
 
   it("never renders webhook credentials, URL credentials, or client state", async () => {
-    const { app, store } = createTeamsApp({
+    const { app, store } = createMicrosoftTestApp({
       strict_scopes: true,
       oauth_clients: [
         {
@@ -340,7 +188,7 @@ describe("Microsoft Teams inspector", () => {
       incoming_webhooks: [
         {
           id: "wh_secret_credential_123",
-          channel: "19:general@thread.tacv2",
+          channel: GENERAL_CHANNEL_ID,
           name: "Credential Hook",
         },
       ],
@@ -349,7 +197,7 @@ describe("Microsoft Teams inspector", () => {
     const now = new Date().toISOString();
     ms.subscriptions.insert({
       subscription_id: "leaky-subscription",
-      resource: "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages",
+      resource: `teams/${DEFAULT_TEAM_ID}/channels/${GENERAL_CHANNEL_ID}/messages`,
       change_type: "created",
       notification_url: "http://sub:subpass@127.0.0.1:9/hook?token=callback-secret",
       client_state: "subscription-client-state",
@@ -380,7 +228,7 @@ describe("Microsoft Teams inspector", () => {
     ];
     const pages: Record<string, string> = {};
     for (const tab of ["messages", "teams", "chats", "users", "bots", "deliveries"]) {
-      const res = await app.request(`${base}/?tab=${tab}`);
+      const res = await api(app, "GET", `/?tab=${tab}`);
       expect(res.status).toBe(200);
       pages[tab] = await res.text();
     }
