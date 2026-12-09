@@ -10,6 +10,7 @@ import {
   MAX_CALLBACK_RESPONSE_BYTES,
   postValidatedCallback,
 } from "../notifications.js";
+import { insertTeamMember } from "../helpers.js";
 import { BASE, closeActiveServers, startRawServer, startReceiver } from "./test-helpers.js";
 
 const dnsLookupMock = vi.hoisted(() => vi.fn());
@@ -368,6 +369,33 @@ describe("Microsoft Graph notifications", () => {
     expect(deliveries).toHaveLength(1);
     expect(deliveries[0]!.success).toBe(true);
     expect(deliveries[0]!.target_url).toBe(`${receiver.url}/notify`);
+
+    const channelId = "19:general@thread.tacv2";
+    ms.channels.insert({
+      channel_id: channelId,
+      team_id: "team-1",
+      display_name: "General",
+      description: "",
+      membership_type: "standard",
+      is_archived: false,
+    });
+    insertTeamMember(ms, "team-1", alice, []);
+    subscribe("sub-nonmember-team-wide", "teams/team-1/channels/getAllMessages", alice.oid);
+
+    const channelMessage = ms.teamsMessages.insert({
+      ...message,
+      message_id: "msg-channel-1",
+      scope_type: "channel",
+      chat_id: undefined,
+      team_id: "team-1",
+      channel_id: channelId,
+      etag: '"msg-channel-1"',
+    });
+    dispatchGraphChangeNotifications(store, channelMessage, "created");
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(receiver.received).toHaveLength(1);
+    expect(ms.deliveries.all()).toHaveLength(1);
   });
 
   it("accepts a callback response body exactly at the size cap", async () => {
