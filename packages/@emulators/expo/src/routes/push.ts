@@ -18,6 +18,8 @@ import { MAX_EXPO_MESSAGES, MAX_EXPO_REQUESTS, getConfig, getExpoStore, nextTick
 interface Recipient {
   token: string;
   message: Record<string, unknown>;
+  /** Original request message, used to lazily memoize payload-size checks once per message. */
+  sourceMessage: Record<string, unknown>;
 }
 
 interface Decision {
@@ -43,22 +45,44 @@ function isAuthorized(c: Context, store: Store): boolean {
   return credential !== null && credential[1] === required;
 }
 
-/** Splits each message into one recipient per token, keeping request order. */
-function expand(messages: Array<Record<string, unknown>>): Recipient[] {
-  const recipients: Recipient[] = [];
-  for (const message of messages) {
-    const to = message.to as string | string[];
-    for (const token of Array.isArray(to) ? to : [to]) {
-      recipients.push({ token, message: { ...message, to: token } });
-    }
-  }
-  return recipients;
-}
-
 /** Bytes the platform counts against the 4096 byte limit; `to` is not part of the payload. */
 function payloadBytes(message: Record<string, unknown>): number {
   const { to: _to, ...payload } = message;
   return Buffer.byteLength(JSON.stringify(payload), "utf8");
+}
+
+/**
+ * Recipients the request addresses, summed from each `to` length without copying a message per recipient.
+ * `validateMessage` has already refused a missing or empty `to`, so a bare token counts as one recipient.
+ */
+function countRecipients(messages: Array<Record<string, unknown>>): number {
+  let total = 0;
+  for (const message of messages) {
+    const to = message.to;
+    total += Array.isArray(to) ? to.length : 1;
+  }
+  return total;
+}
+
+type Expansion = { ok: true; recipients: Recipient[] } | { ok: false; total: number };
+
+/**
+ * Splits each message into one recipient per token, keeping request order. The count is summed first, so a
+ * request over `MAX_RECIPIENTS_PER_REQUEST` is refused before the first `{ ...message, to: token }` copy is
+ * made.
+ */
+function expand(messages: Array<Record<string, unknown>>): Expansion {
+  const total = countRecipients(messages);
+  if (total > MAX_RECIPIENTS_PER_REQUEST) return { ok: false, total };
+
+  const recipients: Recipient[] = [];
+  for (const message of messages) {
+    const to = message.to as string | string[];
+    for (const token of Array.isArray(to) ? to : [to]) {
+      recipients.push({ token, message: { ...message, to: token }, sourceMessage: message });
+    }
+  }
+  return { ok: true, recipients };
 }
 
 export function pushRoutes(ctx: RouteContext): void {
@@ -89,16 +113,17 @@ export function pushRoutes(ctx: RouteContext): void {
       if (violation) return reject(c, 400, "VALIDATION_ERROR", violation);
     }
 
-    const recipients = expand(list as Array<Record<string, unknown>>);
-    if (recipients.length > MAX_RECIPIENTS_PER_REQUEST) {
+    const expanded = expand(list as Array<Record<string, unknown>>);
+    if (!expanded.ok) {
       return reject(
         c,
         400,
         "PUSH_TOO_MANY_NOTIFICATIONS",
-        `You are trying to send ${recipients.length} push notifications in one request. Send ${MAX_RECIPIENTS_PER_REQUEST} or fewer.`,
-        recipients.length,
+        `You are trying to send ${expanded.total} push notifications in one request. Send ${MAX_RECIPIENTS_PER_REQUEST} or fewer.`,
+        expanded.total,
       );
     }
+    const recipients = expanded.recipients;
 
     const byProject = new Map<string, string[]>();
     for (const { token } of recipients) {
@@ -117,11 +142,19 @@ export function pushRoutes(ctx: RouteContext): void {
     }
 
     const config = getConfig(store);
+    const payloadTooBigByMessage = new Map<Record<string, unknown>, boolean>();
+    const isPayloadTooBig = (source: Record<string, unknown>): boolean => {
+      const cached = payloadTooBigByMessage.get(source);
+      if (cached !== undefined) return cached;
+      const tooBig = payloadBytes(source) > MAX_PAYLOAD_BYTES;
+      payloadTooBigByMessage.set(source, tooBig);
+      return tooBig;
+    };
     const decisions: Decision[] = [];
-    for (const { token, message } of recipients) {
+    for (const { token, message, sourceMessage } of recipients) {
       let ticketError: ExpoFault | null = null;
       if (!isExpoPushToken(token)) ticketError = { at: "ticket", error: "DeviceNotRegistered" };
-      else if (payloadBytes(message) > MAX_PAYLOAD_BYTES) ticketError = { at: "ticket", error: "MessageTooBig" };
+      else if (isPayloadTooBig(sourceMessage)) ticketError = { at: "ticket", error: "MessageTooBig" };
 
       const fault = ticketError ?? decideFault(store, config, { token, message });
 

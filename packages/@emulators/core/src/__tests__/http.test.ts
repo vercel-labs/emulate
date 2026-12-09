@@ -48,6 +48,46 @@ describe("HTTP listener", () => {
     }
   });
 
+  it("answers 400 for authority-like request targets that would resolve off-origin", async () => {
+    let calls = 0;
+    const server = serve({
+      fetch: (request) => {
+        calls++;
+        return new Response(new URL(request.url).pathname);
+      },
+      port: 0,
+    });
+    try {
+      await once(server, "listening");
+      const { port } = server.address() as AddressInfo;
+      const socket = connect(port, "127.0.0.1");
+      let received = "";
+      socket.on("data", (chunk) => (received += chunk));
+      const send = (target: string) => socket.write(`GET ${target} HTTP/1.1\r\nHost: localhost:${port}\r\n\r\n`);
+      const responses = async (count: number) => {
+        while ((received.match(/HTTP\/1\.1 \d/g) ?? []).length < count) await new Promise((r) => setTimeout(r, 10));
+      };
+
+      send("//attacker.example?tab=try");
+      send("/\\attacker.example?tab=try");
+      send("http://attacker.example/?tab=try");
+      send("/ok");
+      await responses(4);
+      socket.destroy();
+
+      const statuses = [...received.matchAll(/HTTP\/1\.1 (\d+)/g)].map((m) => m[1]);
+      expect(statuses).toEqual(["400", "400", "400", "200"]);
+      expect(received).toContain("Invalid request target");
+      expect(received).toContain("/ok");
+      expect(calls).toBe(1);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+        server.closeAllConnections();
+      });
+    }
+  });
+
   it.each([
     { hostname: undefined, address: "127.0.0.1" },
     { hostname: "0.0.0.0", address: "0.0.0.0" },

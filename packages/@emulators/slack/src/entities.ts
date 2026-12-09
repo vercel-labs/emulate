@@ -169,6 +169,12 @@ export interface SlackBot extends Entity {
   icons: { image_48: string };
 }
 
+export interface SlackEventSubscription {
+  request_url: string;
+  bot_events: string[];
+  signing_secret?: string;
+}
+
 export interface SlackOAuthApp extends Entity {
   app_id?: string;
   client_id: string;
@@ -181,6 +187,7 @@ export interface SlackOAuthApp extends Entity {
   bot_user_id?: string;
   bot_name?: string;
   interactivity_url?: string;
+  event_subscriptions?: SlackEventSubscription;
 }
 
 export interface SlackInstallation extends Entity {

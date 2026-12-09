@@ -39,6 +39,8 @@ export const docsSections: NavSection[] = [
       { name: "Stripe", href: "/docs/stripe" },
       { name: "AI Responses", label: "AI", href: "/docs/ai" },
       { name: "Expo Push", href: "/docs/expo" },
+      { name: "WebAuthn", href: "/docs/webauthn" },
+      { name: "Shopify Storefront API", label: "Shopify", href: "/docs/shopify" },
     ],
   },
   {

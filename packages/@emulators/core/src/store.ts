@@ -255,10 +255,16 @@ export class Store {
   private _data = new Map<string, unknown>();
   private writeCount = 0;
   private trackedContainers = new WeakSet<object>();
+  private _generation = 0;
 
   /** Counts every write: collection writes, `setData`, resets, restores, and changes to tracked Maps and Sets. */
   get writes(): number {
     return this.writeCount;
+  }
+
+  /** Monotonic counter incremented on reset and restore, excluded from snapshots. */
+  get generation(): number {
+    return this._generation;
   }
 
   collection<T extends Entity>(name: string, indexFields: (keyof T)[] = []): Collection<T> {
@@ -317,6 +323,7 @@ export class Store {
   }
 
   reset(): void {
+    this._generation += 1;
     for (const collection of this.collections.values()) {
       collection.clear();
     }
@@ -337,6 +344,7 @@ export class Store {
   }
 
   restore(snap: StoreSnapshot): void {
+    this._generation += 1;
     const snapshotNames = new Set(Object.keys(snap.collections));
     for (const name of this.collections.keys()) {
       if (!snapshotNames.has(name)) {

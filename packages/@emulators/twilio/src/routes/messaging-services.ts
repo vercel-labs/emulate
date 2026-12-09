@@ -1,9 +1,12 @@
 import type { Context, RouteContext } from "@emulators/core";
+import type { TwilioMessagingService } from "../entities.js";
 import { twilioSid } from "../ids.js";
 import { formatMessagingService, formatMessagingServicePhoneNumber } from "../formatters.js";
 import { getTwilioStore } from "../store.js";
 import {
+  bodyNullableString,
   bodyString,
+  normalizeMethod,
   normalizePhoneNumber,
   parseTwilioBody,
   requireTwilioAuth,
@@ -32,6 +35,8 @@ export function messagingServiceRoutes({ app, store }: RouteContext): void {
       account_sid: account.sid,
       friendly_name: friendlyName,
       inbound_request_url: bodyString(body, "InboundRequestUrl") ?? null,
+      fallback_url: bodyNullableString(body, "FallbackUrl") ?? null,
+      fallback_method: normalizeMethod(bodyString(body, "FallbackMethod")),
       status_callback: bodyString(body, "StatusCallback") ?? null,
     });
     return c.json(formatMessagingService(service), 201);
@@ -47,11 +52,21 @@ export function messagingServiceRoutes({ app, store }: RouteContext): void {
     const service = authenticatedService(c);
     if (service instanceof Response) return service;
     const body = await parseTwilioBody(c);
-    const updated = ts.messagingServices.update(service.id, {
-      friendly_name: bodyString(body, "FriendlyName") ?? service.friendly_name,
-      inbound_request_url: bodyString(body, "InboundRequestUrl") ?? service.inbound_request_url,
-      status_callback: bodyString(body, "StatusCallback") ?? service.status_callback,
-    })!;
+    // Write only the fields the form actually carries. Copying the record read before the
+    // body was parsed into an absent field would overwrite a concurrent update with stale
+    // data, so an absent parameter leaves its column untouched.
+    const changes: Partial<TwilioMessagingService> = {};
+    const friendlyName = bodyString(body, "FriendlyName");
+    if (friendlyName !== undefined) changes.friendly_name = friendlyName;
+    const inboundRequestUrl = bodyString(body, "InboundRequestUrl");
+    if (inboundRequestUrl !== undefined) changes.inbound_request_url = inboundRequestUrl;
+    const fallbackUrl = bodyNullableString(body, "FallbackUrl");
+    if (fallbackUrl !== undefined) changes.fallback_url = fallbackUrl;
+    const fallbackMethod = bodyString(body, "FallbackMethod");
+    if (fallbackMethod) changes.fallback_method = normalizeMethod(fallbackMethod);
+    const statusCallback = bodyString(body, "StatusCallback");
+    if (statusCallback !== undefined) changes.status_callback = statusCallback;
+    const updated = ts.messagingServices.update(service.id, changes)!;
     return c.json(formatMessagingService(updated));
   });
 
@@ -88,10 +103,12 @@ export function messagingServiceRoutes({ app, store }: RouteContext): void {
     if (!phoneNumber || phoneNumber.account_sid !== service.account_sid) {
       return twilioError(c, 404, "Phone number was not found", 20404);
     }
-    const existing = ts.messagingServicePhoneNumbers
-      .findBy("service_sid", service.sid)
-      .find((assignment) => assignment.phone_number_sid === phoneNumber.sid);
-    if (existing) return c.json(formatMessagingServicePhoneNumber(existing, phoneNumber), 200);
+    // A number can send for one Messaging Service at a time. Twilio answers a repeat add,
+    // whether for this Service or another one, with 409 and error 21710.
+    const existing = ts.messagingServicePhoneNumbers.findOneBy("phone_number_sid", phoneNumber.sid);
+    if (existing) {
+      return twilioError(c, 409, "Phone Number is already associated with a Messaging Service", 21710);
+    }
     const assignment = ts.messagingServicePhoneNumbers.insert({
       sid: twilioSid("PN"),
       account_sid: service.account_sid,
