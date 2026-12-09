@@ -36,7 +36,6 @@ import {
   resolveTeamRef,
   resolveUserRef,
   sortMessagesNewestFirst,
-  strictBearerToken,
 } from "../helpers.js";
 import {
   dispatchGraphChangeNotifications,
@@ -1075,6 +1074,11 @@ export function teamsRoutes(ctx: RouteContext): void {
         : graphError(c, 404, "NotFound", `User '${resolved.unknownUserRef}' not found.`);
     }
     const members = resolved.members;
+    if (caller.tokenType === "delegated" && !members.some((member) => member.user.oid === caller.user.oid)) {
+      return graphError(c, 403, "ErrorAccessDenied", "The signed-in user must be included in the chat members.");
+    }
+    const tenantId =
+      caller.clientId !== "__permissive__" ? caller.tenantId : (members[0]?.user.tenant_id ?? DEFAULT_TENANT_ID);
     if (chatType === "oneOnOne" && members.length !== 2) {
       return graphError(c, 400, "BadRequest", "A oneOnOne chat requires exactly two distinct members.");
     }
@@ -1086,11 +1090,18 @@ export function teamsRoutes(ctx: RouteContext): void {
           const chatMembers = ms().chatMembers.findBy("chat_id", chat.chat_id);
           return (
             chat.chat_type === "oneOnOne" &&
+            !chat.bot_app_id &&
+            chat.tenant_id === tenantId &&
             chatMembers.length === 2 &&
             chatMembers.every((member) => targetOids.has(member.user_oid))
           );
         });
-      if (existing) return odataEntity(c, baseUrl, "chats/$entity", formatGraphChat(existing), 201);
+      if (existing) {
+        if (caller.tokenType === "delegated" && !isChatMember(ms(), existing, caller.user.oid)) {
+          return graphError(c, 403, "ErrorAccessDenied", "The signed-in user must be included in the chat members.");
+        }
+        return odataEntity(c, baseUrl, "chats/$entity", formatGraphChat(existing), 201);
+      }
     }
     const chat = ms().chats.insert({
       chat_id: generateChatId(
@@ -1099,8 +1110,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       ),
       chat_type: chatType,
       topic: chatType === "oneOnOne" ? null : topic,
-      tenant_id:
-        caller.clientId !== "__permissive__" ? caller.tenantId : (members[0]?.user.tenant_id ?? DEFAULT_TENANT_ID),
+      tenant_id: tenantId,
       last_updated_at: new Date().toISOString(),
     });
     for (const { user, roles } of members) insertChatMember(ms(), chat.chat_id, user, roles);
@@ -1295,7 +1305,7 @@ function updateMessageRecord(
 }
 
 function patchMessageResponse(c: Context, store: Store, updated: MicrosoftTeamsMessage) {
-  const token = strictBearerToken(c);
+  const token = bearerToken(c);
   const issued = token ? findAccessToken(store, token) : undefined;
   if (issued?.tokenType === "application" && issued.audience === "graph" && !issued.botAppId) {
     return c.json(formatGraphMessage(updated));
