@@ -1,6 +1,6 @@
 import type { Store } from "@emulators/core";
 import { defaultEvents, estimateUsage, eventText, eventTokens, strictMissFailure, toolCallPrefix } from "./defaults.js";
-import { matchRule, ruleEvents } from "./rules.js";
+import { matchRule, ruleEvents, variantIndex } from "./rules.js";
 import { getAiState, nextId, type AiState } from "./state.js";
 import type {
   AIRequest,
@@ -121,14 +121,6 @@ function replyOf(request: AIRequest, events: ReplyEvent[], finish?: FinishReason
   return limited.ending.kind === "stop_sequence" ? { ...reply, stopSequence: limited.ending.sequence } : reply;
 }
 
-function hashText(value: string): number {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash = Math.imul(hash ^ value.charCodeAt(index), 0x01000193) >>> 0;
-  }
-  return hash;
-}
-
 /**
  * Builds the rule body for one hit, folding its seeded variant over the rule-level defaults.
  * Each rule counts its own hits, so interleaved calls still rotate through the shuffled order.
@@ -155,20 +147,6 @@ function applyVariant(rule: Rule, state: AiState): Rule {
     ...(timing === undefined ? {} : { timing }),
     ...(fault === undefined ? {} : { fault }),
   };
-}
-
-function variantIndex(seed: number, ruleId: string, hit: number, length: number): number {
-  if (length <= 1) return 0;
-  let state = (seed ^ hashText(ruleId)) >>> 0;
-  const order = Array.from({ length }, (_, index) => index);
-  for (let index = length - 1; index > 0; index -= 1) {
-    state = (Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) + 0x297a2d39) >>> 0;
-    const swap = state % (index + 1);
-    const value = order[index];
-    order[index] = order[swap];
-    order[swap] = value;
-  }
-  return order[hit % length];
 }
 
 function idFactory(state: AiState): (prefix: string) => string {

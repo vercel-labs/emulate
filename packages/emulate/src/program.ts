@@ -26,6 +26,8 @@ Framework adapters:
 
 MCP:
   Run 'npx emulate mcp' for stdio tools backed by CLI commands.
+  Supports protocol 2026-07-28 and legacy versions. Stop runs immediately,
+  list runs alongside a pending start, and other commands queue in order.
 
 Networking:
   Built-in and custom listeners bind to 127.0.0.1 by default.
@@ -115,6 +117,13 @@ Resend API coverage:
   Rejected batches create no emails or webhooks. Validated sends record resend.send_attempts in saved state.
   Idempotency replays and malformed requests do not add attempts; rejected sends can be retried with the same key.
 
+Expo Push API coverage:
+  POST /--/api/v2/push/send takes one message or an array, to as a token or an array, gzip and deflate bodies included.
+  POST /--/api/v2/push/getReceipts returns receipts by ticket id. Ticket ids repeat for the same expo.seed.
+  Failure rules in expo.failures inject ticket, receipt, and whole-request errors; a list of faults cycles
+  in a seed-shuffled order. Set EXPO_BASE_URL to the emulator URL before importing expo-server-sdk.
+  Sent messages at GET /_expo/messages; rules, devices, and reset at /_expo/*; inbox at /inbox.
+
 AI API coverage:
   Serves OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent, unary and streamed.
   Rules script text, structured output, tool calls, reasoning, refusals, errors, and stream faults.
@@ -134,6 +143,27 @@ AI API coverage:
   Control calls, rules, and reset at /_ai/calls, /_ai/rules, and /_ai/reset; inspect at /.
   In a project config with services, the seed goes under services.<name>.seed, not a top-level ai block.
   Docs: https://emulate.dev/docs/ai
+
+WebAuthn coverage:
+  Serves passkey registration with POST /register/options and POST /register/verify using "none" attestation.
+  Supports ES256 and RS256 credentials and enforces single-use challenges plus origin checks against rp_id.
+  Signs in with POST /authenticate/options and POST /authenticate/verify, scoped by username or discoverable with {}.
+  Lists stored passkeys at GET /credentials and removes one with DELETE /credentials/:id.
+  Inspect and try passkeys in a browser at / (?tab=credentials and ?tab=try).
+  Set webauthn.rp_id to a domain such as localhost; IP literals and cross-origin payloads are rejected.
+  Use http://localhost:<port>, not 127.0.0.1, because WebAuthn rejects IP relying party IDs.
+  Test headless flows with createVirtualAuthenticator from @emulators/webauthn.
+
+Shopify Storefront API coverage:
+  Serves the full 2026-10 Shopify Storefront GraphQL schema at POST /api/:version/graphql.json (and /api/graphql.json).
+  Supports @inContext localization, products, variants, v1_ encoded variant existence/availability, collections,
+  faceted ProductFilter filtering, search, predictiveSearch, cart CRUD and discount codes, menus, pages, blogs,
+  articles, sitemap, metafields, metaobjects, deterministic PNG placeholders at /cdn/shop/files/*, and a local
+  checkout page at /cart/c/:token that decrements tracked inventory and completes the cart.
+  Tokenless access, X-Shopify-Storefront-Access-Token, and Shopify-Storefront-Private-Token are accepted by default;
+  set shopify.strict_tokens, shopify.strict_scopes, or shopify.strict_coverage to enforce strict validation.
+  Use 'npx emulate --service shopify --portless' for https://shopify.emulate.localhost with SDKs that require HTTPS.
+  Docs: https://emulate.dev/docs/shopify
 
 Microsoft OAuth coverage:
   Refresh tokens are bound to the issuing client and require its client_id and client_secret, or client_secret_basic.
@@ -155,7 +185,9 @@ Configuration:
   --generated-secrets-file <path>.
 
 Twilio API coverage:
-  Accounts, API keys, phone numbers, Messaging, Verify, Voice, Conversations, webhooks, simulators, and inspector.
+  Accounts, API keys, phone numbers, available phone number search, Messaging, Verify, Voice, Conversations, webhooks,
+  simulators, and inspector. Search numbers to buy with GET
+  /2010-04-01/Accounts/{AccountSid}/AvailablePhoneNumbers/{CountryCode}/{Local|Mobile|TollFree}.json.
 
 Slack interactivity:
   Configure slack.oauth_apps[].interactivity_url and slack.signing_secret for signed button and modal callbacks.

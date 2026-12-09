@@ -41,6 +41,9 @@ const SERVICE_NAME_LIST = [
   "linear",
   "twilio",
   "ai",
+  "expo",
+  "webauthn",
+  "shopify",
 ] as const;
 export type ServiceName = (typeof SERVICE_NAME_LIST)[number];
 export const SERVICE_NAMES: readonly ServiceName[] = SERVICE_NAME_LIST;
@@ -583,7 +586,7 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
   twilio: {
     label: "Twilio API emulator",
     endpoints:
-      "accounts, API keys, phone numbers, Programmable Messaging, Messaging Services, Verify, Voice, webhooks, simulator, inspector",
+      "accounts, API keys, phone numbers, available phone number search, Programmable Messaging, Messaging Services, Verify, Voice, webhooks, simulator, inspector",
     async load() {
       const mod = await import("@emulators/twilio");
       return { plugin: mod.twilioPlugin, seedFromConfig: mod.seedFromConfig };
@@ -661,6 +664,102 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
             reply: [{ type: "text", text: "Hello from the emulate AI service." }],
           },
         ],
+      },
+    },
+  },
+  expo: {
+    label: "Expo Push Service emulator",
+    endpoints:
+      "push send (single, batch, gzip), tickets, receipts, injectable failures, seeded variants, sent-message record, inbox",
+    async load() {
+      const mod = await import("@emulators/expo");
+      return { plugin: mod.expoPlugin, seedFromConfig: mod.seedFromConfig };
+    },
+    defaultFallback() {
+      return { login: "expo_test", id: 1, scopes: [] };
+    },
+    initConfig: {
+      expo: {
+        seed: 1,
+        devices: [{ token: "ExponentPushToken[test-device]", project: "@acme/app", platform: "ios" }],
+        failures: [
+          {
+            id: "gone",
+            match: { token: "ExponentPushToken[gone]" },
+            fail: { at: "receipt", error: "DeviceNotRegistered" },
+          },
+        ],
+      },
+    },
+  },
+
+  webauthn: {
+    label: "WebAuthn passkey emulator",
+    endpoints: "passkey registration, scoped and discoverable authentication, credential management",
+    async load() {
+      const mod = await import("@emulators/webauthn");
+      return { plugin: mod.webauthnPlugin, seedFromConfig: mod.seedFromConfig };
+    },
+    defaultFallback() {
+      return { login: "webauthn_test", id: 1, scopes: [] };
+    },
+    initConfig: {
+      webauthn: {
+        rp_id: "localhost",
+      },
+    },
+  },
+
+  shopify: {
+    label: "Shopify Storefront GraphQL API emulator",
+    endpoints:
+      "Storefront GraphQL (/api/:version/graphql.json), @inContext localization, products, variants, encoded variant matrix, collections, filters, search, predictiveSearch, cart mutations, local checkout UI, menus, pages, blogs, articles, sitemap, metafields, metaobjects, PNG placeholder CDN, inspector",
+    async load() {
+      const mod = await import("@emulators/shopify");
+      return { plugin: mod.shopifyPlugin, seedFromConfig: mod.seedFromConfig };
+    },
+    defaultFallback() {
+      return { login: "shopify_storefront", id: 1, scopes: [] };
+    },
+    initConfig: {
+      shopify: {
+        shop: {
+          name: "My Local Store",
+          currency: "USD",
+        },
+        products: [
+          {
+            title: "Classic Hoodie",
+            handle: "classic-hoodie",
+            vendor: "Acme",
+            product_type: "Apparel",
+            tags: ["hoodie", "apparel"],
+            options: [
+              { name: "Color", values: ["Black", "Gray"] },
+              { name: "Size", values: ["S", "M", "L"] },
+            ],
+            price: "68.00",
+            inventory_quantity: 10,
+          },
+          {
+            title: "Everyday Cap",
+            handle: "everyday-cap",
+            vendor: "Acme",
+            product_type: "Accessories",
+            tags: ["hat", "accessories"],
+            price: "28.00",
+            inventory_quantity: 15,
+          },
+        ],
+        collections: [
+          {
+            title: "All Products",
+            handle: "all",
+            product_handles: ["classic-hoodie", "everyday-cap"],
+          },
+        ],
+        discounts: [{ code: "SAVE10", kind: "PERCENTAGE", value: 10 }],
+        storefront_tokens: [{ token: "shptka_emulate_public", kind: "sf_public" }],
       },
     },
   },

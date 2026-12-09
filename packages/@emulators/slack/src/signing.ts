@@ -5,9 +5,10 @@ export function slackRequestHeaders(
   store: Store,
   body: string,
   contentType = "application/json",
+  signingSecret?: string,
 ): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": contentType };
-  const secret = store.getData<string>("slack.signing_secret");
+  const secret = signingSecret?.trim() || store.getData<string>("slack.signing_secret");
   if (secret) {
     const timestamp = Math.floor(Date.now() / 1000);
     headers["X-Slack-Request-Timestamp"] = String(timestamp);

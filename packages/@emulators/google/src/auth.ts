@@ -8,6 +8,8 @@ import { getGoogleStore } from "./store.js";
 const googleScopes = (...names: string[]) => names.map((name) => `https://www.googleapis.com/auth/${name}`);
 const mail = "https://mail.google.com/";
 const gmailRead = [mail, ...googleScopes("gmail.readonly", "gmail.modify", "gmail.metadata")];
+// users.getProfile also accepts gmail.compose, unlike the message and thread reads.
+const gmailProfile = [mail, ...googleScopes("gmail.readonly", "gmail.modify", "gmail.metadata", "gmail.compose")];
 const gmailBody = [mail, ...googleScopes("gmail.readonly", "gmail.modify")];
 const gmailModify = [mail, ...googleScopes("gmail.modify")];
 const gmailDraftRead = [mail, ...googleScopes("gmail.readonly", "gmail.modify", "gmail.compose")];
@@ -53,6 +55,7 @@ const routeScopes: Record<string, string[]> = {
     "calendar.events.freebusy",
   ),
   "GET /gmail/v1/users/:userId/messages": gmailRead,
+  "GET /gmail/v1/users/:userId/profile": gmailProfile,
   "GET /gmail/v1/users/:userId/messages/:id": gmailRead,
   "GET /gmail/v1/users/:userId/messages/:messageId/attachments/:id": gmailBody,
   "POST /gmail/v1/users/:userId/messages": gmailInsert,

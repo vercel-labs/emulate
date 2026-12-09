@@ -1,6 +1,6 @@
 ---
 name: google
-description: Emulated Google OAuth 2.0, OpenID Connect, Gmail, Calendar, and Drive for local development and testing. Use when the user needs to test Google sign-in locally, emulate OIDC discovery, handle Google token exchange, configure Google OAuth clients, work with Gmail messages/drafts/threads/labels, manage Calendar events, upload or list Drive files, or work with Google userinfo without hitting real Google APIs. Triggers include "Google OAuth", "emulate Google", "mock Google login", "test Google sign-in", "OIDC emulator", "Google OIDC", "Gmail API", "Google Calendar", "Google Drive", "local Google auth", or any task requiring a local Google API.
+description: Emulated Google OAuth 2.0, OpenID Connect, Gmail, Calendar, and Drive for local development and testing. Use when the user needs to test Google sign-in locally, emulate OIDC discovery, handle Google token exchange, configure Google OAuth clients, read the Gmail mailbox profile, work with Gmail messages/drafts/threads/labels, manage Calendar events, upload or list Drive files, or work with Google userinfo without hitting real Google APIs. Triggers include "Google OAuth", "emulate Google", "mock Google login", "test Google sign-in", "OIDC emulator", "Google OIDC", "Gmail API", "Gmail profile", "Google Calendar", "Google Drive", "local Google auth", or any task requiring a local Google API.
 allowed-tools: Bash(npx emulate:*), Bash(curl:*)
 ---
 
@@ -277,6 +277,25 @@ curl -X POST http://localhost:4002/oauth2/revoke \
 ## Gmail API
 
 All Gmail endpoints are under `/gmail/v1/users/:userId/...` where `:userId` is `me` or the authenticated user's email.
+
+### Profile
+
+```bash
+# Mailbox profile with message/thread totals and the current historyId
+curl http://localhost:4002/gmail/v1/users/me/profile \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{
+  "emailAddress": "testuser@gmail.com",
+  "messagesTotal": 4,
+  "threadsTotal": 3,
+  "historyId": "17672256000001234"
+}
+```
+
+`messagesTotal` and `threadsTotal` count mailbox messages and unique threads, ignoring trashed and spam messages. `historyId` matches the value `users.history.list` reports, so it can be passed directly as `startHistoryId` to pick up changes from this point.
 
 ### Messages
 

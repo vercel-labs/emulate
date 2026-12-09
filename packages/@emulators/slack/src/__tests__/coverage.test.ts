@@ -32,7 +32,7 @@ describe("Slack coverage matrix", () => {
 
     for (const entry of currentEntries) {
       for (const route of entryRoutes(entry)) {
-        expect(route).toMatch(/^(GET|POST) /);
+        expect(route).toMatch(/^(GET|POST|DELETE) /);
       }
       expect(entry.testedBy.length, entry.method).toBeGreaterThan(0);
     }

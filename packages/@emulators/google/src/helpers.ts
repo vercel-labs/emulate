@@ -844,6 +844,10 @@ export function formatSendAsResource(entry: GoogleSendAs) {
   };
 }
 
+export function isMailboxMessage(message: GoogleMessage): boolean {
+  return !message.label_ids.includes("TRASH") && !message.label_ids.includes("SPAM");
+}
+
 export function listMessagesForUser(
   gs: GoogleStore,
   userEmail: string,
@@ -856,9 +860,7 @@ export function listMessagesForUser(
   let messages = gs.messages.findBy("user_email", userEmail);
 
   if (!options?.includeSpamTrash) {
-    messages = messages.filter(
-      (message) => !message.label_ids.includes("TRASH") && !message.label_ids.includes("SPAM"),
-    );
+    messages = messages.filter(isMailboxMessage);
   }
 
   if (options?.labelIds?.length) {
@@ -910,12 +912,26 @@ export function getThreadMessages(
   let messages = gs.messages.findBy("user_email", userEmail).filter((message) => message.thread_id === threadId);
 
   if (!options?.includeSpamTrash) {
-    messages = messages.filter(
-      (message) => !message.label_ids.includes("TRASH") && !message.label_ids.includes("SPAM"),
-    );
+    messages = messages.filter(isMailboxMessage);
   }
 
   return sortMessagesByDateAsc(messages);
+}
+
+export function countMailboxMessages(
+  gs: GoogleStore,
+  userEmail: string,
+): { messagesTotal: number; threadsTotal: number } {
+  const threadIds = new Set<string>();
+  let messagesTotal = 0;
+
+  for (const message of gs.messages.findBy("user_email", userEmail)) {
+    if (!isMailboxMessage(message)) continue;
+    messagesTotal += 1;
+    threadIds.add(message.thread_id);
+  }
+
+  return { messagesTotal, threadsTotal: threadIds.size };
 }
 
 export function formatMessageResource(

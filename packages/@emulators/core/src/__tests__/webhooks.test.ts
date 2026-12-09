@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createHmac } from "crypto";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { WebhookDispatcher } from "../webhooks.js";
 
 describe("WebhookDispatcher", () => {
@@ -546,5 +548,197 @@ describe("WebhookDispatcher", () => {
         }).id,
       ).toBe(2);
     });
+  });
+});
+
+describe("WebhookDispatcher egress policies", () => {
+  async function listen(server: Server): Promise<number> {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    return (server.address() as AddressInfo).port;
+  }
+
+  async function close(server: Server): Promise<void> {
+    if (!server.listening) return;
+    const closed = new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    // A kept-alive socket would otherwise hold the server open until it times out.
+    server.closeAllConnections();
+    await closed;
+  }
+
+  it("connects to the resolved address while keeping the subscription host", async () => {
+    const received: Array<{ host?: string; url?: string }> = [];
+    const server = createServer((req, res) => {
+      received.push({ host: req.headers.host, url: req.url });
+      res.writeHead(200).end("ok");
+    });
+    const port = await listen(server);
+    try {
+      const dispatcher = new WebhookDispatcher({ resolver: async () => [{ address: "127.0.0.1", family: 4 }] });
+      dispatcher.register({
+        url: `http://rebind.example:${port}/hook?x=1`,
+        events: ["push"],
+        active: true,
+        owner: "o",
+        egress: { allowsAddress: () => true },
+      });
+
+      await dispatcher.dispatch("push", undefined, { ref: "main" }, "o");
+
+      expect(received).toEqual([{ host: `rebind.example:${port}`, url: "/hook?x=1" }]);
+      expect(dispatcher.getDeliveries()[0]).toMatchObject({ status_code: 200, success: true });
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("opens no connection when a resolved address is refused", async () => {
+    let connections = 0;
+    const server = createServer((_req, res) => {
+      connections++;
+      res.writeHead(200).end("ok");
+    });
+    const port = await listen(server);
+    try {
+      const dispatcher = new WebhookDispatcher({ resolver: async () => [{ address: "127.0.0.1", family: 4 }] });
+      dispatcher.register({
+        url: `http://receivers.example:${port}/hook`,
+        events: ["push"],
+        active: true,
+        owner: "o",
+        egress: { allowsAddress: (_url, address) => address !== "127.0.0.1" },
+      });
+
+      await dispatcher.dispatch("push", undefined, {}, "o");
+
+      expect(connections).toBe(0);
+      expect(dispatcher.getDeliveries()[0]).toMatchObject({ status_code: null, success: false });
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("revalidates a followed redirect hop", async () => {
+    const received: string[] = [];
+    const server = createServer((req, res) => {
+      received.push(String(req.url));
+      res.writeHead(302, { Location: "http://blocked.example/metadata" }).end();
+    });
+    const port = await listen(server);
+    try {
+      const dispatcher = new WebhookDispatcher({
+        resolver: async (hostname) =>
+          hostname === "blocked.example"
+            ? [{ address: "169.254.169.254", family: 4 }]
+            : [{ address: "127.0.0.1", family: 4 }],
+      });
+      dispatcher.register({
+        url: `http://receivers.example:${port}/hook`,
+        events: ["push"],
+        active: true,
+        owner: "o",
+        egress: { allowsAddress: (_url, address) => address !== "169.254.169.254" },
+      });
+
+      await dispatcher.dispatch("push", undefined, {}, "o");
+
+      expect(received).toEqual(["/hook"]);
+      expect(dispatcher.getDeliveries()[0]).toMatchObject({ status_code: null, success: false });
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("opens a fresh connection for each delivery so the validated address is always used", async () => {
+    let connections = 0;
+    const received: string[] = [];
+    const server = createServer((req, res) => {
+      received.push(String(req.url));
+      res.writeHead(200).end("ok");
+    });
+    server.on("connection", () => {
+      connections++;
+    });
+    const port = await listen(server);
+    try {
+      const dispatcher = new WebhookDispatcher({ resolver: async () => [{ address: "127.0.0.1", family: 4 }] });
+      dispatcher.register({
+        url: `http://reuse.example:${port}/hook`,
+        events: ["push"],
+        active: true,
+        owner: "o",
+        egress: { allowsAddress: () => true },
+      });
+
+      await dispatcher.dispatch("push", undefined, {}, "o");
+      await dispatcher.dispatch("push", undefined, {}, "o");
+
+      expect(connections).toBe(2);
+      expect(received).toEqual(["/hook", "/hook"]);
+      expect(dispatcher.getDeliveries().map((delivery) => delivery.success)).toEqual([true, true]);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("reaches an arbitrary .localhost receiver without system DNS", async () => {
+    const received: string[] = [];
+    const server = createServer((req, res) => {
+      received.push(String(req.url));
+      res.writeHead(200).end("ok");
+    });
+    const port = await listen(server);
+    try {
+      // RFC 6761 names are answered directly, because system resolvers report ENOTFOUND for them.
+      const dispatcher = new WebhookDispatcher();
+      dispatcher.register({
+        url: `http://callback.localhost:${port}/hook`,
+        events: ["push"],
+        active: true,
+        owner: "o",
+        egress: { allowsAddress: () => true },
+      });
+
+      await dispatcher.dispatch("push", undefined, {}, "o");
+
+      expect(received).toEqual(["/hook"]);
+      expect(dispatcher.getDeliveries()[0]).toMatchObject({ status_code: 200, success: true });
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("falls back to the next validated address when the first family refuses the connection", async () => {
+    const received: string[] = [];
+    const server = createServer((req, res) => {
+      received.push(String(req.url));
+      res.writeHead(200).end("ok");
+    });
+    const port = await listen(server);
+    try {
+      // The receiver listens on IPv4 only, while the name answers with IPv6 first.
+      const dispatcher = new WebhookDispatcher({
+        resolver: async () => [
+          { address: "::1", family: 6 },
+          { address: "127.0.0.1", family: 4 },
+        ],
+      });
+      dispatcher.register({
+        url: `http://dualstack.example:${port}/hook`,
+        events: ["push"],
+        active: true,
+        owner: "o",
+        egress: { allowsAddress: () => true },
+      });
+
+      await dispatcher.dispatch("push", undefined, {}, "o");
+
+      expect(received).toEqual(["/hook"]);
+      expect(dispatcher.getDeliveries()[0]).toMatchObject({ status_code: 200, success: true });
+    } finally {
+      await close(server);
+    }
   });
 });

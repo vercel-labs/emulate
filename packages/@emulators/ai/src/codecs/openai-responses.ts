@@ -11,6 +11,7 @@ import type {
   ResponseInProgressEvent,
   ResponseIncompleteEvent,
   FunctionTool,
+  NamespaceTool,
   ResponseOutputItem,
   ResponseOutputItemAddedEvent,
   ResponseOutputItemDoneEvent,
@@ -79,9 +80,17 @@ type WireInProgressEvent = WireResponseEvent<ResponseInProgressEvent>;
 type WireCompletedEvent = WireResponseEvent<ResponseCompletedEvent>;
 type WireIncompleteEvent = WireResponseEvent<ResponseIncompleteEvent>;
 
+/** Where a namespace member's calls go on the wire: the member name under the namespace that declared it. */
+interface NamespacedTool {
+  name: string;
+  namespace: string;
+}
+
 interface ResponsesExtras {
   instructions?: string;
   tools: Tool[];
+  /** Canonical tool name to the member name and namespace its calls carry. Top-level functions are omitted. */
+  toolTargets: ReadonlyMap<string, NamespacedTool>;
   toolChoice: WireToolChoice;
   temperature: number | null;
   topP: number | null;
@@ -263,44 +272,154 @@ function notFound(id: string): HttpFailure {
   };
 }
 
-function decodeTools(raw: unknown): { tools: Tool[]; definitions: ToolDefinition[] } {
-  if (raw === undefined || raw === null) return { tools: [], definitions: [] };
-  if (!Array.isArray(raw)) invalid("Expected an array of tools for 'tools'.", "tools");
-  const tools: Tool[] = [];
-  const definitions: ToolDefinition[] = [];
-  raw.forEach((tool, index) => {
-    const path = `tools[${index}]`;
-    if (!isRecord(tool)) invalid(`Expected an object for '${path}'.`, path);
-    if (tool.type !== "function") {
-      const name = typeof tool.type === "string" ? tool.type : "unknown";
-      unsupported(`tool type "${name}"`, `${path}.type`);
+function decodeFunctionTool(
+  tool: Record<string, unknown>,
+  path: string,
+): { wire: FunctionTool; definition: ToolDefinition } {
+  const name = requireString(tool.name, `${path}.name`, true);
+  const description = optionalString(tool.description, `${path}.description`);
+  let parameters: JsonSchema | undefined;
+  if (tool.parameters !== undefined && tool.parameters !== null) {
+    if (typeof tool.parameters !== "boolean" && !isRecord(tool.parameters)) {
+      invalid(`Expected a JSON Schema object for '${path}.parameters'.`, `${path}.parameters`);
     }
-    const name = requireString(tool.name, `${path}.name`, true);
-    const description = optionalString(tool.description, `${path}.description`);
-    let parameters: JsonSchema | undefined;
-    if (tool.parameters !== undefined && tool.parameters !== null) {
-      if (typeof tool.parameters !== "boolean" && !isRecord(tool.parameters)) {
-        invalid(`Expected a JSON Schema object for '${path}.parameters'.`, `${path}.parameters`);
-      }
-      parameters = tool.parameters as JsonSchema;
-    }
-    const strict =
-      tool.strict === undefined || tool.strict === null ? false : requireBoolean(tool.strict, `${path}.strict`);
-    tools.push({
+    parameters = tool.parameters as JsonSchema;
+  }
+  const strict =
+    tool.strict === undefined || tool.strict === null ? false : requireBoolean(tool.strict, `${path}.strict`);
+  return {
+    wire: {
       type: "function",
       name,
       ...(description === undefined ? {} : { description }),
       parameters: (parameters ?? { type: "object" }) as FunctionTool["parameters"],
       strict,
-    });
-    definitions.push({
+    },
+    definition: {
       name,
       ...(description === undefined ? {} : { description }),
       ...(parameters === undefined ? {} : { parameters }),
       ...(strict ? { strict: true } : {}),
+    },
+  };
+}
+
+/** A namespace only groups function tools. Calls use the member name plus `namespace`, not a flattened name. */
+function decodeNamespaceTool(
+  tool: Record<string, unknown>,
+  path: string,
+): { wire: NamespaceTool; members: Array<{ definition: ToolDefinition; parametersPath: string }> } {
+  const name = requireString(tool.name, `${path}.name`, true);
+  const description = optionalString(tool.description, `${path}.description`) ?? "";
+  if (!Array.isArray(tool.tools)) invalid(`Expected an array of tools for '${path}.tools'.`, `${path}.tools`);
+  const nested: NamespaceTool["tools"] = [];
+  const members: Array<{ definition: ToolDefinition; parametersPath: string }> = [];
+  tool.tools.forEach((child, index) => {
+    const childPath = `${path}.tools[${index}]`;
+    if (!isRecord(child)) invalid(`Expected an object for '${childPath}'.`, childPath);
+    if (child.type !== "function") {
+      const childType = typeof child.type === "string" ? child.type : "unknown";
+      unsupported(`tool type "${childType}"`, `${childPath}.type`);
+    }
+    const decoded = decodeFunctionTool(child, childPath);
+    nested.push(decoded.wire);
+    members.push({ definition: decoded.definition, parametersPath: `${childPath}.parameters` });
+  });
+  return {
+    wire: { type: "namespace", name, description, tools: nested },
+    members,
+  };
+}
+
+/**
+ * The name rules and tool choices use for a declared tool: the bare name while it is unique, or
+ * `namespace.member` once another declaration shares it, so every declared tool stays addressable.
+ */
+function canonicalToolName(bare: string, namespace: string, shared: ReadonlySet<string>): string {
+  return shared.has(bare) ? `${namespace}.${bare}` : bare;
+}
+
+function decodeTools(raw: unknown): {
+  tools: Tool[];
+  definitions: ToolDefinition[];
+  parameterParams: string[];
+  toolTargets: Map<string, NamespacedTool>;
+} {
+  if (raw === undefined || raw === null) {
+    return { tools: [], definitions: [], parameterParams: [], toolTargets: new Map() };
+  }
+  if (!Array.isArray(raw)) invalid("Expected an array of tools for 'tools'.", "tools");
+  type Declared =
+    | { kind: "function"; wire: Tool; definition: ToolDefinition; parametersPath: string }
+    | {
+        kind: "namespace";
+        wire: Tool;
+        namespace: string;
+        members: Array<{ definition: ToolDefinition; parametersPath: string }>;
+      };
+  const declared: Declared[] = [];
+  raw.forEach((tool, index) => {
+    const path = `tools[${index}]`;
+    if (!isRecord(tool)) invalid(`Expected an object for '${path}'.`, path);
+    if (tool.type === "namespace") {
+      const decoded = decodeNamespaceTool(tool, path);
+      declared.push({ kind: "namespace", wire: decoded.wire, namespace: decoded.wire.name, members: decoded.members });
+      return;
+    }
+    if (tool.type !== "function") {
+      const name = typeof tool.type === "string" ? tool.type : "unknown";
+      unsupported(`tool type "${name}"`, `${path}.type`);
+    }
+    const decoded = decodeFunctionTool(tool, path);
+    declared.push({
+      kind: "function",
+      wire: decoded.wire,
+      definition: decoded.definition,
+      parametersPath: `${path}.parameters`,
     });
   });
-  return { tools, definitions };
+
+  const uses = new Map<string, number>();
+  const countUse = (name: string) => {
+    uses.set(name, (uses.get(name) ?? 0) + 1);
+  };
+  for (const entry of declared) {
+    if (entry.kind === "function") countUse(entry.definition.name);
+    else for (const member of entry.members) countUse(member.definition.name);
+  }
+  const shared = new Set([...uses].filter(([, count]) => count > 1).map(([name]) => name));
+
+  const tools: Tool[] = [];
+  const definitions: ToolDefinition[] = [];
+  const parameterParams: string[] = [];
+  const topLevel = new Set<string>();
+  const toolTargets = new Map<string, NamespacedTool>();
+  for (const entry of declared) {
+    tools.push(entry.wire);
+    if (entry.kind === "function") {
+      definitions.push(entry.definition);
+      parameterParams.push(entry.parametersPath);
+      topLevel.add(entry.definition.name);
+      continue;
+    }
+    for (const member of entry.members) {
+      const name = canonicalToolName(member.definition.name, entry.namespace, shared);
+      definitions.push(name === member.definition.name ? member.definition : { ...member.definition, name });
+      parameterParams.push(member.parametersPath);
+      if (!toolTargets.has(name)) toolTargets.set(name, { name: member.definition.name, namespace: entry.namespace });
+    }
+  }
+  // A reply that names a shared member without its namespace keeps reaching the first declaration that
+  // used it, so existing rules stay valid; the qualified name addresses every other declaration.
+  for (const entry of declared) {
+    if (entry.kind !== "namespace") continue;
+    for (const member of entry.members) {
+      const bare = member.definition.name;
+      if (!shared.has(bare) || topLevel.has(bare) || toolTargets.has(bare)) continue;
+      toolTargets.set(bare, { name: bare, namespace: entry.namespace });
+    }
+  }
+  return { tools, definitions, parameterParams, toolTargets };
 }
 
 function decodeToolChoice(raw: unknown): { choice: AiToolChoice; wire: WireToolChoice } {
@@ -420,12 +539,18 @@ function decodeMessageItem(item: Record<string, unknown>, path: string): Message
   return { role, parts };
 }
 
+/** A namespaced call keeps its namespace as `namespace.member`, so a replayed call still names the tool it targeted. */
+function namespacedCallName(name: string, namespace: unknown, path: string): string {
+  const declared = optionalString(namespace, `${path}.namespace`);
+  return declared === undefined || declared.length === 0 ? name : `${declared}.${name}`;
+}
+
 function decodeFunctionCall(
   item: Record<string, unknown>,
   path: string,
 ): { message: Message; callId: string; name: string } {
   const callId = requireString(item.call_id, `${path}.call_id`, true);
-  const name = requireString(item.name, `${path}.name`, true);
+  const name = namespacedCallName(requireString(item.name, `${path}.name`, true), item.namespace, path);
   const args = requireString(item.arguments, `${path}.arguments`);
   return {
     message: { role: "assistant", parts: [{ type: "tool_call", id: callId, name, arguments: args }] },
@@ -488,13 +613,14 @@ function storedOutputMessages(items: Json[]): Message[] {
       }
       messages.push({ role: "assistant", parts });
     } else if (item.type === "function_call") {
+      const bare = typeof item.name === "string" ? item.name : "";
       messages.push({
         role: "assistant",
         parts: [
           {
             type: "tool_call",
             id: typeof item.call_id === "string" ? item.call_id : "",
-            name: typeof item.name === "string" ? item.name : "",
+            name: typeof item.namespace === "string" && item.namespace.length > 0 ? `${item.namespace}.${bare}` : bare,
             arguments: textOf(item.arguments),
           },
         ],
@@ -631,8 +757,8 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
     invalid("Expected a non-negative integer for 'max_output_tokens'.", "max_output_tokens");
   }
 
-  const { tools, definitions } = decodeTools(raw.tools);
-  assertToolsSupported(model, definitions, (index) => `tools[${index}].parameters`);
+  const { tools, definitions, parameterParams, toolTargets } = decodeTools(raw.tools);
+  assertToolsSupported(model, definitions, (index) => parameterParams[index] ?? `tools[${index}].parameters`);
   const { choice, wire: toolChoiceWire } = decodeToolChoice(raw.tool_choice);
   const parallelToolCalls =
     raw.parallel_tool_calls === undefined || raw.parallel_tool_calls === null
@@ -816,6 +942,7 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
   const extras: ResponsesExtras = {
     ...(instructions === undefined ? {} : { instructions }),
     tools,
+    toolTargets,
     toolChoice: toolChoiceWire,
     temperature: optionalDecimal(raw.temperature, "temperature", 0, 2) ?? 1,
     topP: optionalDecimal(raw.top_p, "top_p", 0, 1) ?? 1,
@@ -847,6 +974,7 @@ function itemStatus(finish: FinishReason): ResponseOutputMessage["status"] {
 function buildOutput(
   reply: Reply,
   ctx: CodecContext,
+  toolTargets: ReadonlyMap<string, NamespacedTool>,
 ): { output: ResponseOutputItem[]; structured: Set<ResponseOutputText> } {
   const output: ResponseOutputItem[] = [];
   const structured = new Set<ResponseOutputText>();
@@ -894,17 +1022,20 @@ function buildOutput(
         kind = "object";
         text.push(JSON.stringify(event.value));
         break;
-      case "tool_call":
+      case "tool_call": {
         flushText();
+        const target = toolTargets.get(event.name);
         output.push({
           id: ctx.makeId("fc"),
           type: "function_call",
           status: itemStatus(reply.finish),
           call_id: event.id,
-          name: event.name,
+          name: target?.name ?? event.name,
           arguments: event.arguments,
+          ...(target === undefined ? {} : { namespace: target.namespace }),
         });
         break;
+      }
       case "refusal":
         flushText();
         output.push({
@@ -977,7 +1108,7 @@ function preparedFor(reply: Reply, decoded: Decoded, ctx: CodecContext): Prepare
   if (existing) return existing;
   const id = ctx.makeId("resp");
   const createdAt = CREATED_AT;
-  const { output, structured } = buildOutput(reply, ctx);
+  const { output, structured } = buildOutput(reply, ctx, extrasOf(decoded).toolTargets);
   const response = buildResponse(reply, decoded, id, createdAt, output);
   const prepared: PreparedReply = { id, createdAt, output, structured, response };
   cache.prepared = prepared;
