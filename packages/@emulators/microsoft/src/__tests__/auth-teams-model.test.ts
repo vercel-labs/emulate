@@ -313,21 +313,65 @@ describe("Microsoft Teams auth model", () => {
     }
   });
 
+  it("rejects client_credentials scopes other than a single /.default resource", async () => {
+    const { app } = createMicrosoftTestApp({
+      oauth_clients: [oauthClient("scope-rule-app", "scope-rule-secret", "Scope Rule App")],
+    });
+
+    for (const scope of ["User.Read.All", "ChannelMessage.Send"]) {
+      const res = await issueClientCredentialsToken(app, "scope-rule-app", "scope-rule-secret", scope);
+      expect(res.status, scope).toBe(400);
+      expect(res.body.error, scope).toBe("invalid_scope");
+      expect(res.access_token, scope).toBe("");
+    }
+  });
+
+  it("restricts Graph application tokens to the app roles on the OAuth client", async () => {
+    const { app } = createMicrosoftTestApp({
+      strict_scopes: true,
+      oauth_clients: [
+        oauthClient("directory-app", "directory-secret", "Directory App", ["User.Read.All"]),
+        oauthClient("mail-role-app", "mail-role-secret", "Mail Role App", ["Mail.Read"]),
+      ],
+    });
+
+    const directoryToken = await issueClientCredentialsToken(
+      app,
+      "directory-app",
+      "directory-secret",
+      GRAPH_DEFAULT_SCOPE,
+    );
+    expect(directoryToken.status).toBe(200);
+    const users = await api(app, "GET", "/v1.0/users", { token: directoryToken.access_token });
+    expect(users.status).toBe(200);
+
+    const mailToken = await issueClientCredentialsToken(app, "mail-role-app", "mail-role-secret", GRAPH_DEFAULT_SCOPE);
+    expect(mailToken.status).toBe(200);
+    const denied = await apiJson<{ error: { code: string } }>(app, "GET", "/v1.0/users", {
+      token: mailToken.access_token,
+    });
+    expect(denied.status).toBe(403);
+    expect(denied.data.error.code).toBe("Authorization_RequestDenied");
+  });
+
   it("keeps a bot secret on a shared app ID from minting a Graph token", async () => {
     const { app, store } = createMicrosoftTestApp({
       oauth_clients: [oauthClient("shared-bot-app", "graph-only-secret", "Shared Bot App")],
     });
     seedBot(store, "shared-bot-app", "shared-bot-secret", "Shared Bot");
 
-    for (const scope of [GRAPH_DEFAULT_SCOPE, "ChannelMessage.Send"]) {
-      const res = await issueClientCredentialsToken(app, "shared-bot-app", "shared-bot-secret", scope);
-      expect(res.status, scope).toBe(401);
-      expect(res.body.error, scope).toBe("invalid_client");
-      expect(res.access_token, scope).toBe("");
-    }
+    const botSecretOnGraph = await issueClientCredentialsToken(
+      app,
+      "shared-bot-app",
+      "shared-bot-secret",
+      GRAPH_DEFAULT_SCOPE,
+    );
+    expect(botSecretOnGraph.status).toBe(401);
+    expect(botSecretOnGraph.body.error).toBe("invalid_client");
+    expect(botSecretOnGraph.access_token).toBe("");
 
     seedBot(store, "bot-only-app", "bot-only-secret", "Bot Only");
-    const botOnly = await issueClientCredentialsToken(app, "bot-only-app", "bot-only-secret", "ChannelMessage.Send");
+    const botOnly = await issueClientCredentialsToken(app, "bot-only-app", "bot-only-secret", GRAPH_DEFAULT_SCOPE);
     expect(botOnly.status).toBe(401);
     expect(botOnly.body.error).toBe("invalid_client");
     expect(botOnly.access_token).toBe("");
@@ -347,11 +391,12 @@ describe("Microsoft Teams auth model", () => {
           name: "Tenant A App",
           redirect_uris: [REDIRECT_URI],
           tenant_id: "tenant-a",
+          app_roles: ["User.Read.All"],
         },
       ],
     });
 
-    const token = await issueClientCredentialsToken(app, "tenant-a-app", "tenant-a-secret", "User.Read.All");
+    const token = await issueClientCredentialsToken(app, "tenant-a-app", "tenant-a-secret", GRAPH_DEFAULT_SCOPE);
     expect(token.status).toBe(200);
 
     const users = await apiJson<UsersPage>(app, "GET", "/v1.0/users", { token: token.access_token });
@@ -376,6 +421,7 @@ describe("Microsoft Teams auth model", () => {
           name: "Tenant A App",
           redirect_uris: [REDIRECT_URI],
           tenant_id: "tenant-a",
+          app_roles: ["User.Read.All"],
         },
       ],
     });
@@ -383,7 +429,7 @@ describe("Microsoft Teams auth model", () => {
       permissiveApp,
       "tenant-a-app",
       "tenant-a-secret",
-      "User.Read.All",
+      GRAPH_DEFAULT_SCOPE,
     );
     const tokenSchemeRes = await permissiveApp.request("/v1.0/users/bob@tenant-b.example", {
       headers: { Authorization: `token ${permissiveToken.access_token}` },

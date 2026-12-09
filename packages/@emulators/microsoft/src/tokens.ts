@@ -138,6 +138,11 @@ export function revokeAccessToken(store: Store, token: string): void {
   if (tokens.delete(token)) store.setData(ACCESS_TOKENS_KEY, tokens);
 }
 
+/** Returns the non-empty app roles configured on a client, keeping their registered names. */
+export function appRolesForClient(client: MicrosoftOAuthClient | undefined): string[] {
+  return (client?.app_roles ?? []).map((role) => role.trim()).filter(Boolean);
+}
+
 /**
  * App roles for a client credentials token: only the roles registered on the client.
  * A mail scope named in the token request never grants a role, so an unregistered client

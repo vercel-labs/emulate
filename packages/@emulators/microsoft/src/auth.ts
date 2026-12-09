@@ -94,7 +94,7 @@ const TEAM_MEMBER_WRITE = graphScopes("TeamMember.ReadWrite.All");
 const CHANNEL_READ = graphScopes("Channel.ReadBasic.All", "ChannelSettings.Read.All");
 const CHANNEL_MEMBER_WRITE = graphScopes("ChannelMember.ReadWrite.All");
 const CHANNEL_MSG_READ = graphScopes("ChannelMessage.Read.All");
-const CHANNEL_MSG_SEND = graphScopes("ChannelMessage.Send", "ChannelMessage.ReadWrite");
+const CHANNEL_MSG_SEND = graphScopes("ChannelMessage.Send", "Group.ReadWrite.All");
 const CHANNEL_MSG_EDIT = graphScopes(
   "ChannelMessage.ReadWrite",
   "ChannelMessage.UpdatePolicyViolation.All",
@@ -103,9 +103,15 @@ const CHANNEL_MSG_EDIT = graphScopes(
 const CHAT_READ = graphScopes("Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic");
 const CHAT_MEMBER_WRITE = graphScopes("ChatMember.ReadWrite", "Chat.ReadWrite");
 const CHAT_MSG_READ = graphScopes("ChatMessage.Read", "Chat.Read", "Chat.ReadWrite");
-const CHAT_MSG_SEND = graphScopes("ChatMessage.Send", "Chat.ReadWrite");
+const CHAT_MSG_SEND = graphScopes("ChatMessage.Send", "Chat.ReadWrite", "Group.ReadWrite.All");
 const CHAT_MSG_EDIT = graphScopes("Chat.ReadWrite", "Chat.UpdatePolicyViolation.All", "Chat.ReadWrite.All");
-const SUB_SCOPES = graphScopes("ChannelMessage.Read.All", "Chat.Read", "Chat.ReadWrite");
+const SUB_SCOPES = graphScopes(
+  "ChannelMessage.Read.All",
+  "Chat.Read.All",
+  "Chat.ReadWrite.All",
+  "Chat.Read",
+  "Chat.ReadWrite",
+);
 
 const ROUTE_SCOPES: Record<string, string[]> = {
   "GET /v1.0/me": graphScopes("User.Read", "User.Read.All"),
@@ -162,6 +168,8 @@ const ROUTE_SCOPES: Record<string, string[]> = {
   "GET /v1.0/chats/:chatId/messages/:messageId": CHAT_MSG_READ,
   "PATCH /v1.0/chats/:chatId/messages/:messageId": CHAT_MSG_EDIT,
   "POST /v1.0/chats/:chatId/messages/:messageId/softDelete": CHAT_MSG_EDIT,
+  "POST /v1.0/users/:userId/chats/:chatId/messages/:messageId/softDelete": CHAT_MSG_EDIT,
+  "POST /v1.0/me/chats/:chatId/messages/:messageId/softDelete": CHAT_MSG_EDIT,
   "GET /v1.0/subscriptions": SUB_SCOPES,
   "POST /v1.0/subscriptions": SUB_SCOPES,
   "PATCH /v1.0/subscriptions/:id": SUB_SCOPES,
@@ -180,6 +188,22 @@ const ROUTE_SCOPES: Record<string, string[]> = {
 };
 
 const USER_DELEGATED_ONLY_PATHS = new Set(["/v1.0/me", "/v1.0/me/joinedTeams", "/v1.0/me/chats"]);
+
+const APPLICATION_DELEGATED_ONLY_ROUTES = new Set([
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages",
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies",
+  "POST /v1.0/chats/:chatId/messages",
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/softDelete",
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete",
+  "POST /v1.0/chats/:chatId/messages/:messageId/softDelete",
+  "POST /v1.0/users/:userId/chats/:chatId/messages/:messageId/softDelete",
+  "POST /v1.0/me/chats/:chatId/messages/:messageId/softDelete",
+]);
+
+function allowsAny(granted: string[], allowed: string[]): boolean {
+  const canonical = new Set(granted.map(canonicalScope));
+  return allowed.some((scope) => canonical.has(canonicalScope(scope)));
+}
 
 function requiresStrictMicrosoftAuth(path: string): boolean {
   return (
@@ -245,7 +269,27 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
         );
       }
       const grantedScopes = new Set(issued.scopes.map(canonicalScope));
-      const hasScope = required.some((scope) => grantedScopes.has(canonicalScope(scope)));
+      const isGraphApplicationToken = issued.tokenType === "application" && route.path.startsWith("/v1.0/");
+      let hasScope: boolean;
+      if (isGraphApplicationToken) {
+        if (route.path.startsWith("/v1.0/me") || APPLICATION_DELEGATED_ONLY_ROUTES.has(routeKey)) {
+          return graphError(
+            c,
+            403,
+            "Authorization_RequestDenied",
+            "Delegated user token is required for this operation.",
+          );
+        }
+        hasScope =
+          issued.roles.length > 0
+            ? allowsAny(
+                issued.roles,
+                required.filter((scope) => canonicalScope(scope) !== canonicalScope(GRAPH_DEFAULT_SCOPE)),
+              )
+            : required.some((scope) => grantedScopes.has(canonicalScope(scope)));
+      } else {
+        hasScope = required.some((scope) => grantedScopes.has(canonicalScope(scope)));
+      }
       if (!hasScope) {
         return graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
       }
