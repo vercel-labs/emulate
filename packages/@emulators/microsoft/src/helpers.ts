@@ -62,11 +62,12 @@ export async function readJsonObject(c: Context): Promise<Record<string, unknown
   return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
 }
 
-/** Reads the bearer value from the Authorization header, accepting the `Bearer` and `token` schemes. */
+/** Reads the authenticated token from the request context or Authorization header, matching core authMiddleware. */
 export function bearerToken(c: Context): string {
-  const header = (c.req.header("Authorization") ?? "").trim();
-  const match = /^(?:Bearer|token)\s+(.+)$/i.exec(header);
-  return match ? match[1].trim() : "";
+  const ctxToken = c.get("authToken");
+  if (typeof ctxToken === "string" && ctxToken.trim()) return ctxToken.trim();
+  const authHeader = c.req.header("Authorization");
+  return authHeader ? authHeader.replace(/^(Bearer|token)\s+/i, "").trim() : "";
 }
 
 /** Reads a strictly formatted `Bearer <token>` value from the Authorization header. */
