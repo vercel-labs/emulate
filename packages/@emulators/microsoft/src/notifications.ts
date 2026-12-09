@@ -567,12 +567,19 @@ export function dispatchGraphChangeNotifications(
 ): void {
   const ms = getMicrosoftStore(store);
   const now = Date.now();
+  const messageTenantId =
+    message.scope_type === "channel" && message.team_id
+      ? ms.teams.findOneBy("team_id", message.team_id)?.tenant_id
+      : message.scope_type === "chat" && message.chat_id
+        ? ms.chats.findOneBy("chat_id", message.chat_id)?.tenant_id
+        : undefined;
 
   const matching = ms.subscriptions.all().filter((sub) => {
     const exp = Date.parse(sub.expiration_date_time);
     if (Number.isFinite(exp) && exp <= now) return false;
     const types = sub.change_type.split(",").map((t) => t.trim().toLowerCase());
     if (!types.includes(changeType)) return false;
+    if (sub.tenant_id && messageTenantId && sub.tenant_id !== messageTenantId) return false;
     if (!matchesSubscriptionResource(sub.resource, message)) return false;
     if (!sub.creator_oid) return true;
     if (isAggregateSubscription(sub.resource)) return false;

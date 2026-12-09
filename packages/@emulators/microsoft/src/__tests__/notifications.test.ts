@@ -398,6 +398,100 @@ describe("Microsoft Graph notifications", () => {
     expect(ms.deliveries.all()).toHaveLength(1);
   });
 
+  it("keeps notifications inside the tenant that owns the message", async () => {
+    const receiver = await startReceiver(() => ({ status: 202, body: "" }));
+    const store = createStore({
+      allowed_callback_hosts: [`127.0.0.1:${receiver.port}`],
+    });
+    const ms = getMicrosoftStore(store);
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const notificationUrl = `${receiver.url}/notify`;
+    const teamId = "team-tenant-b";
+    const channelId = "19:tenant-b@thread.tacv2";
+    const chatId = "19:tenant-b-chat@thread.v2";
+
+    ms.teams.insert({
+      team_id: teamId,
+      display_name: "Tenant B Team",
+      description: "",
+      visibility: "private",
+      tenant_id: "tenant-b",
+      is_archived: false,
+    });
+    ms.chats.insert({
+      chat_id: chatId,
+      chat_type: "group",
+      topic: null,
+      tenant_id: "tenant-b",
+      last_updated_at: new Date().toISOString(),
+    });
+
+    for (const [subscriptionId, resource, tenantId] of [
+      ["sub-a-teams", "teams/getAllMessages", "tenant-a"],
+      ["sub-a-chats", "chats/getAllMessages", "tenant-a"],
+      ["sub-b-teams", "teams/getAllMessages", "tenant-b"],
+      ["sub-b-chats", "chats/getAllMessages", "tenant-b"],
+    ] as const) {
+      ms.subscriptions.insert({
+        subscription_id: subscriptionId,
+        resource,
+        change_type: "created",
+        notification_url: notificationUrl,
+        expiration_date_time: expires,
+        tenant_id: tenantId,
+      });
+    }
+
+    const messageFields = {
+      message_type: "message" as const,
+      subject: null,
+      from_user_oid: "user-1",
+      from_display_name: "Bob",
+      attachments: [],
+      mentions: [],
+      reactions: [],
+      deleted: false,
+      last_modified_at: null,
+      last_edited_at: null,
+    };
+
+    dispatchGraphChangeNotifications(
+      store,
+      ms.teamsMessages.insert({
+        ...messageFields,
+        message_id: "msg-tenant-b-channel",
+        scope_type: "channel",
+        team_id: teamId,
+        channel_id: channelId,
+        reply_to_id: null,
+        body: { contentType: "text", content: "tenant b channel" },
+        etag: '"msg-tenant-b-channel"',
+      }),
+      "created",
+    );
+    dispatchGraphChangeNotifications(
+      store,
+      ms.teamsMessages.insert({
+        ...messageFields,
+        message_id: "msg-tenant-b-chat",
+        scope_type: "chat",
+        chat_id: chatId,
+        reply_to_id: null,
+        body: { contentType: "text", content: "tenant b chat" },
+        etag: '"msg-tenant-b-chat"',
+      }),
+      "created",
+    );
+
+    await vi.waitFor(() => {
+      expect(receiver.received).toHaveLength(2);
+    });
+    const subscriptionIds = receiver.received
+      .map((entry) => (JSON.parse(entry.body) as { value: Array<{ subscriptionId: string }> }).value[0]!.subscriptionId)
+      .sort();
+    expect(subscriptionIds).toEqual(["sub-b-chats", "sub-b-teams"]);
+  });
+
   it("accepts a callback response body exactly at the size cap", async () => {
     const store = createStore({ allowed_callback_hosts: ["127.0.0.1"] });
     const exact = await startReceiver(() => ({ status: 200, body: "12345678" }));
