@@ -246,4 +246,56 @@ describe("Microsoft Teams inspector", () => {
     expect(pages.deliveries).toContain("[redacted]");
     expect(pages.users).toContain("http://localhost:3000/cb");
   });
+
+  it("redacts credentials and query secrets from malformed URLs", async () => {
+    const { app } = createMicrosoftTestApp({
+      oauth_clients: [
+        {
+          client_id: "malformed-client",
+          client_secret: "malformed-secret",
+          name: "Malformed App",
+          redirect_uris: [
+            "http://user:pass@host:bad/cb?token=secret",
+            "http://a@b:topsecret@host:bad/cb",
+            "user:pass@host:bad/cb",
+            "http://user:pass@host:bad\\cb",
+          ],
+        },
+      ],
+      bots: [
+        {
+          app_id: "malformed-bot",
+          app_secret: "malformed-bot-secret",
+          name: "MalformedBot",
+          messaging_endpoint: "http://bot:botpass@host:bad/api/messages?code=bot-secret",
+        },
+      ],
+    });
+
+    const pages: Record<string, string> = {};
+    for (const tab of ["users", "bots", "deliveries"]) {
+      const res = await api(app, "GET", `/?tab=${tab}`);
+      expect(res.status, tab).toBe(200);
+      pages[tab] = await res.text();
+    }
+
+    for (const [tab, html] of Object.entries(pages)) {
+      for (const secret of [
+        "user:pass",
+        "pass",
+        "topsecret",
+        "token=secret",
+        "botpass",
+        "bot-secret",
+        "malformed-secret",
+      ]) {
+        expect(html, `${tab} leaked ${secret}`).not.toContain(secret);
+      }
+    }
+
+    expect(pages.users).toContain("http://host:bad/cb");
+    expect(pages.users).toContain("http://host:bad\\cb");
+    expect(pages.users).toContain("host:bad/cb");
+    expect(pages.bots).toContain("http://host:bad/api/messages");
+  });
 });

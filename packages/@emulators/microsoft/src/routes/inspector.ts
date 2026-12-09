@@ -44,17 +44,30 @@ function code(value: string): string {
   return `<code>${escapeHtml(value)}</code>`;
 }
 
+function stripUrlSecrets(value: string): string {
+  const withoutQuery = value.trim().split(/[?#]/, 1)[0] ?? "";
+  const schemeEnd = withoutQuery.indexOf("://");
+  const schemePrefix = schemeEnd === -1 ? "" : withoutQuery.slice(0, schemeEnd + 3);
+  const rest = schemeEnd === -1 ? withoutQuery : withoutQuery.slice(schemeEnd + 3);
+  const authorityEnd = rest.search(/[/\\]/);
+  const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+  const pathPart = authorityEnd === -1 ? "" : rest.slice(authorityEnd);
+  const at = authority.lastIndexOf("@");
+  const host = at === -1 ? authority : authority.slice(at + 1);
+  return `${schemePrefix}${host}${pathPart}`;
+}
+
 function sanitizeUrlForDisplay(value: string): string {
   try {
     const url = new URL(value);
+    if (!url.host && url.pathname.includes("@")) return stripUrlSecrets(value);
     url.username = "";
     url.password = "";
     url.search = "";
     url.hash = "";
     return url.toString();
   } catch {
-    const cut = value.search(/[?#]/);
-    return cut === -1 ? value : value.slice(0, cut);
+    return stripUrlSecrets(value);
   }
 }
 
