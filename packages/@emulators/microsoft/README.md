@@ -102,7 +102,7 @@ microsoft:
 
 ## Teams, Bot Framework, and Inspector
 
-`POST /v3/conversations` creates a Teams channel thread when `channelData.channel.id` is set and returns `<channelId>;messageid=<activityId>`. The `POST /_microsoft/simulate/*` routes always resolve or create a persisted conversation, so the returned `conversation_id` works with the `/v3/conversations/...` routes.
+`POST /v3/conversations` targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`.
 
 Delegated tokens reach only chats they belong to on `/v1.0/me/chats`, `/v1.0/users/:userId/chats`, and chat resource routes; application tokens retain cross-user access. Deleting a channel removes its messages, replies, members, incoming webhooks, and subscriptions.
 
