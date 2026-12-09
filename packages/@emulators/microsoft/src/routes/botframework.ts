@@ -9,6 +9,7 @@ import type {
 } from "../entities.js";
 import { authed, resolveActingUser } from "../auth.js";
 import {
+  bearerToken,
   DEFAULT_TENANT_ID,
   channelMembersFor,
   generateChatId,
@@ -22,7 +23,6 @@ import {
   resolveChannelRef,
   resolveTeamRef,
   resolveUserRef,
-  strictBearerToken,
 } from "../helpers.js";
 import { dispatchBotActivity, dispatchGraphChangeNotifications } from "../notifications.js";
 import { getMicrosoftStore, isMicrosoftStrictScopes, type MicrosoftStore } from "../store.js";
@@ -114,7 +114,7 @@ function resolveBotKey(c: Context, ms: MicrosoftStore, explicitBotRef?: string):
 
 /** Resolves the bot behind a Connector request, rejecting delegated tokens and unregistered bot clients. */
 function resolveConnectorBot(c: Context, store: Store, ms: MicrosoftStore): ConnectorCaller | Response {
-  const token = strictBearerToken(c);
+  const token = bearerToken(c);
   const issued = token ? findAccessToken(store, token) : undefined;
   if (issued) {
     const bot =
@@ -280,7 +280,7 @@ function resolveSimulatorContext(
   body: Record<string, unknown>,
   message?: MicrosoftTeamsMessage,
 ): SimulatorContext | Response {
-  const token = strictBearerToken(c);
+  const token = bearerToken(c);
   const issued = token ? findAccessToken(store, token) : undefined;
   const callerTenantId = issued ? issued.tenantId : undefined;
   const requestedUser = text(body.user);
