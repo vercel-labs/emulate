@@ -334,13 +334,13 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!team) return graphError(c, 404, "NotFound", "Team not found.");
     const body = await readJsonObject(c);
     if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
-    const updated = ms().teams.update(team.id, {
+    ms().teams.update(team.id, {
       display_name: typeof body.displayName === "string" ? body.displayName : team.display_name,
       description: typeof body.description === "string" ? body.description : team.description,
       visibility: body.visibility === "private" || body.visibility === "public" ? body.visibility : team.visibility,
       is_archived: typeof body.isArchived === "boolean" ? body.isArchived : team.is_archived,
     });
-    return c.json(formatGraphTeam(updated!));
+    return c.body(null, 204);
   });
 
   app.get("/v1.0/teams/:teamId/members", (c) => {
@@ -471,11 +471,11 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     const body = await readJsonObject(c);
     if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
-    const updated = ms().channels.update(channel.id, {
+    ms().channels.update(channel.id, {
       display_name: typeof body.displayName === "string" ? body.displayName : channel.display_name,
       description: typeof body.description === "string" ? body.description : channel.description,
     });
-    return c.json(formatGraphChannel(updated!));
+    return c.body(null, 204);
   });
 
   app.delete("/v1.0/teams/:teamId/channels/:channelId", (c) => {

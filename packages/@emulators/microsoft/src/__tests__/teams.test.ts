@@ -1517,4 +1517,53 @@ describe("Microsoft Teams emulation", () => {
     });
     expect(pollBySettings.status).toBe(200);
   });
+
+  it("returns 204 No Content when updating teams and channels", async () => {
+    const { app } = createTeamsApp();
+    const token = await issueUserToken(
+      app,
+      "testuser@outlook.com",
+      "TeamSettings.ReadWrite.All ChannelSettings.ReadWrite.All",
+    );
+    const teamId = "00000000-0000-4000-8000-000000000001";
+    const channelId = "19:general@thread.tacv2";
+
+    const patchTeam = await app.request(`${base}/v1.0/teams/${teamId}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ displayName: "Platform", description: "Platform engineering" }),
+    });
+    expect(patchTeam.status).toBe(204);
+    expect(await patchTeam.text()).toBe("");
+
+    const fetchedTeam = (await (
+      await app.request(`${base}/v1.0/teams/${teamId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { displayName: string; description: string };
+    expect(fetchedTeam.displayName).toBe("Platform");
+    expect(fetchedTeam.description).toBe("Platform engineering");
+
+    const patchChannel = await app.request(`${base}/v1.0/teams/${teamId}/channels/${channelId}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ displayName: "Announcements", description: "Team announcements" }),
+    });
+    expect(patchChannel.status).toBe(204);
+    expect(await patchChannel.text()).toBe("");
+
+    const fetchedChannel = (await (
+      await app.request(`${base}/v1.0/teams/${teamId}/channels/${channelId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { displayName: string; description: string };
+    expect(fetchedChannel.displayName).toBe("Announcements");
+    expect(fetchedChannel.description).toBe("Team announcements");
+  });
 });
