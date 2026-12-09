@@ -651,7 +651,7 @@ curl -s $BASE/graphql \
 - Mutations: `createCommitOnBranch`, `addComment`, `createIssue`, `closeIssue`, `reopenIssue`.
 - Variables, aliases, named and inline fragments, and `@skip`/`@include` work as they do on GitHub.
 - Requests without a token return `401 {"message":"Bad credentials"}`. Bodies are capped at 1 MiB, queries at a depth of 12 and 2000 selected fields, and one request at 5000 resolved objects. Fragment cycles and documents nested deeper than 64 levels are rejected.
-- GraphQL errors return HTTP 200 with an `errors[]` array. `createCommitOnBranch` reports a stale head as `STALE_DATA`, a missing repository or branch as `NOT_FOUND`, and a credential without write access as `FORBIDDEN`.
+- GraphQL errors return HTTP 200 with an `errors[]` array, except a body over 1 MiB, which returns HTTP 413 with the same `errors[]` entry. `createCommitOnBranch` takes `branch` as `{ repositoryNameWithOwner, branchName }` or as `{ id }` with the branch Ref node id. `createCommitOnBranch` reports a stale head as `STALE_DATA`, a missing repository or branch as `NOT_FOUND`, and a credential without write access as `FORBIDDEN`.
 
 ## Common Patterns
 

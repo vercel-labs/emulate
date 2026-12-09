@@ -600,3 +600,31 @@ describe("InsertInput", () => {
 afterEach(() => {
   vi.useRealTimers();
 });
+
+describe("Store index reconciliation", () => {
+  interface Pull extends Entity {
+    repo_id: number;
+    head_repo_id: number;
+  }
+
+  it("restores a snapshot whose index fields predate the current schema, in either order", () => {
+    const old = new Store();
+    old.collection<Pull>("pulls", ["repo_id"]).insert({ repo_id: 1, head_repo_id: 7 });
+    const snapshot = old.snapshot();
+
+    const schemaFirst = new Store();
+    schemaFirst.collection<Pull>("pulls", ["repo_id", "head_repo_id"]);
+    expect(() => schemaFirst.restore(snapshot)).not.toThrow();
+    const pullsA = schemaFirst.collection<Pull>("pulls", ["repo_id", "head_repo_id"]);
+    expect(pullsA.fieldNames).toEqual(["head_repo_id", "repo_id"]);
+    expect(pullsA.findBy("head_repo_id", 7)).toHaveLength(1);
+
+    const restoreFirst = new Store();
+    restoreFirst.restore(snapshot);
+    const pullsB = restoreFirst.collection<Pull>("pulls", ["repo_id", "head_repo_id"]);
+    expect(pullsB.findBy("head_repo_id", 7)).toHaveLength(1);
+    pullsB.insert({ repo_id: 2, head_repo_id: 7 });
+    expect(pullsB.findBy("head_repo_id", 7)).toHaveLength(2);
+    expect(pullsB.findBy("repo_id", 2)).toHaveLength(1);
+  });
+});

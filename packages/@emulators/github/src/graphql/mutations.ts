@@ -1,7 +1,7 @@
 import { ApiError } from "@emulators/core";
 import type { FieldDefinition, ObjectTypeDefinition } from "./executor.js";
 import { chargeResolverWork, GraphQLExecutionError, type ExecutionContext } from "./executor.js";
-import type { GitHubIssue, GitHubIssueEvent, GitHubRef, GitHubRepo, GitHubUser } from "../entities.js";
+import type { GitHubComment, GitHubIssue, GitHubIssueEvent, GitHubRef, GitHubRepo, GitHubUser } from "../entities.js";
 import {
   assertBranchUpdateAllowed,
   assertIssueWrite,
@@ -20,7 +20,16 @@ import {
 } from "../git-helpers.js";
 import { formatRepo, formatUser, generateNodeId, getNextIssueNumber, isWorkflowPath, timestamp } from "../helpers.js";
 import { dispatchIssueCommentWebhook, dispatchIssueWebhook } from "../webhook-events.js";
-import { commentNode, commitNode, decodeNodeId, encodeCursor, issueNode, refNode, findRepo } from "./nodes.js";
+import {
+  commentNode,
+  commitNode,
+  decodeNodeId,
+  encodeCursor,
+  issueNode,
+  pullRequestNode,
+  refNode,
+  findRepo,
+} from "./nodes.js";
 import { truncatedIdentifier } from "./parser.js";
 
 interface TreeEntry {
@@ -253,6 +262,9 @@ function decodeBase64Contents(contents: unknown, path: string): Buffer {
   return buffer;
 }
 
+/** The fields of GitHub's `CommittableBranch` input object. */
+const COMMITTABLE_BRANCH_FIELDS = new Set(["branchName", "id", "repositoryNameWithOwner"]);
+
 async function createCommitOnBranch(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
   const input = requireInput(args, "input");
   const actor = requireActor(ctx);
@@ -262,33 +274,60 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
   if (!branchInput) {
     throw new GraphQLExecutionError("CreateCommitOnBranchInput.branch is required.", "INVALID_ARGUMENT");
   }
-  const branchName = requireString(branchInput, "branchName", "branch.branchName");
+  for (const key of Object.keys(branchInput)) {
+    if (!COMMITTABLE_BRANCH_FIELDS.has(key)) {
+      throw new GraphQLExecutionError(
+        `InputObject 'CommittableBranch' doesn't accept argument '${truncatedIdentifier(key)}'.`,
+        "INVALID_ARGUMENT",
+      );
+    }
+  }
+  const refId = optionalString(branchInput, "id");
   const nameWithOwner = optionalString(branchInput, "repositoryNameWithOwner");
-  const repositoryId = optionalString(branchInput, "repositoryId");
+  if (refId && nameWithOwner) {
+    throw new GraphQLExecutionError(
+      "branch.id and branch.repositoryNameWithOwner cannot be used together.",
+      "INVALID_ARGUMENT",
+    );
+  }
 
   // Access denied has to look exactly like a repository that does not exist, so the message is built only from the
   // caller's input and never from the stored repository, whose full name may be private.
   const notFoundMessage = nameWithOwner
     ? `Could not resolve to a Repository with the name "${truncatedIdentifier(nameWithOwner)}".`
-    : repositoryId
-      ? `Could not resolve to a Repository with the global id '${truncatedIdentifier(repositoryId)}'.`
+    : refId
+      ? `Could not resolve to a Ref with the global id '${truncatedIdentifier(refId)}'.`
       : null;
 
   let repo: GitHubRepo | undefined;
+  let branchName: string;
   if (nameWithOwner) {
+    branchName = requireString(branchInput, "branchName", "branch.branchName");
     const separator = nameWithOwner.indexOf("/");
     if (separator < 1 || separator === nameWithOwner.length - 1) {
       throw new GraphQLExecutionError(notFoundMessage!, "NOT_FOUND");
     }
     repo = findRepo(ctx.gh, nameWithOwner.slice(0, separator), nameWithOwner.slice(separator + 1));
-  } else if (repositoryId) {
-    const decoded = decodeNodeId(repositoryId);
-    repo = decoded?.type === "Repository" ? ctx.gh.repos.get(decoded.numericId) : undefined;
+  } else if (refId) {
+    // `branch.id` is the node id of the branch Ref, which names both the repository and the branch.
+    const decoded = decodeNodeId(refId);
+    const ref = decoded?.type === "Ref" ? ctx.gh.refs.get(decoded.numericId) : undefined;
+    if (!ref || !ref.ref.startsWith("refs/heads/")) throw new GraphQLExecutionError(notFoundMessage!, "NOT_FOUND");
+    repo = ctx.gh.repos.get(ref.repo_id);
+    branchName = ref.ref.slice("refs/heads/".length);
+    const requested = optionalString(branchInput, "branchName");
+    if (requested !== null && requested !== branchName && requested !== ref.ref) {
+      // Only a caller who can see the repository learns that the id names another branch.
+      if (repo && canAccessRepo(ctx.gh, ctx.authUser, repo)) {
+        throw new GraphQLExecutionError(
+          "branch.branchName does not match the branch named by branch.id.",
+          "INVALID_ARGUMENT",
+        );
+      }
+      throw new GraphQLExecutionError(notFoundMessage!, "NOT_FOUND");
+    }
   } else {
-    throw new GraphQLExecutionError(
-      "branch.repositoryNameWithOwner or branch.repositoryId is required.",
-      "INVALID_ARGUMENT",
-    );
+    throw new GraphQLExecutionError("branch.repositoryNameWithOwner or branch.id is required.", "INVALID_ARGUMENT");
   }
   if (!repo) throw new GraphQLExecutionError(notFoundMessage!, "NOT_FOUND");
   // Visibility comes first so an installation credential outside the repository's access scope receives the same
@@ -519,6 +558,31 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
   };
 }
 
+/**
+ * The offset a new comment takes in its conversation's `comments` connection, which lists issue comments in id order,
+ * so the returned edge cursor works with `comments(after:)` the way the connection's own cursors do. A new comment gets
+ * the highest id, so its offset is the number of comments already in the conversation. The filter matches the
+ * `Issue.comments` and `PullRequest.comments` resolvers. `addComment` reads this before it writes anything, and the
+ * scan does not charge resolver work, so a large repository can never make the mutation fail after it has persisted
+ * the comment, updated counters, and queued webhooks.
+ */
+function nextConversationCommentIndex(
+  ctx: ExecutionContext,
+  repoId: number,
+  number: number,
+  pullRequest: boolean,
+): number {
+  let index = 0;
+  for (const candidate of ctx.gh.comments.iterateBy("repo_id", repoId)) {
+    if (candidate.comment_type !== "issue") continue;
+    const inConversation = pullRequest
+      ? candidate.pull_number === number || (candidate.issue_number === number && candidate.pull_number === null)
+      : candidate.issue_number === number && candidate.pull_number === null;
+    if (inConversation) index += 1;
+  }
+  return index;
+}
+
 function addComment(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {
   const input = requireInput(args, "input");
   const mutationId = clientMutationIdOf(input, ctx);
@@ -547,6 +611,7 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     // An issue conversation in a repository with issues disabled answers 404 after the same checks, while commenting
     // on a pull request below stays allowed.
     assertIssuesEnabled(repo);
+    const cursor = encodeCursor(nextConversationCommentIndex(ctx, repo.id, issue.number, false));
     const comment = ctx.gh.comments.insert({
       node_id: "",
       repo_id: repo.id,
@@ -580,11 +645,11 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     return {
       __typename: "AddCommentPayload",
       clientMutationId: mutationId,
-      subjectId,
+      subject: issueNode(ctx.gh.issues.get(issue.id)!, repo),
       commentEdge: {
         __typename: "IssueCommentEdge",
-        cursor: encodeCursor(0),
-        node: commentNode(comment),
+        cursor,
+        node: commentNode(stored),
       },
     };
   }
@@ -600,6 +665,7 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     }
     assertRepoVisible(ctx, repo, nodeDescription);
     const actor = assertCommentWrite(ctx, repo, nodeDescription);
+    const cursor = encodeCursor(nextConversationCommentIndex(ctx, repo.id, pr.number, true));
     const comment = ctx.gh.comments.insert({
       node_id: "",
       repo_id: repo.id,
@@ -638,11 +704,11 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
     return {
       __typename: "AddCommentPayload",
       clientMutationId: mutationId,
-      subjectId,
+      subject: pullRequestNode(ctx.gh.pullRequests.get(pr.id)!, repo),
       commentEdge: {
         __typename: "IssueCommentEdge",
-        cursor: encodeCursor(0),
-        node: commentNode(comment),
+        cursor,
+        node: commentNode(stored),
       },
     };
   }
@@ -980,7 +1046,7 @@ export const mutationTypes: Record<string, ObjectTypeDefinition> = {
     kind: "object",
     fields: {
       ...clientMutationId,
-      subjectId: { type: "ID" },
+      subject: { type: "Node" },
       commentEdge: { type: "IssueCommentEdge" },
     },
   },

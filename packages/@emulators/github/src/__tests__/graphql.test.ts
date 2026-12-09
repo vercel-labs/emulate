@@ -93,6 +93,24 @@ async function rest(app: Hono, path: string, init: RequestInit = {}, token = "te
   });
 }
 
+/** The node id of a branch Ref, read as the repository owner so private repositories resolve. */
+async function branchRefId(app: Hono, owner: string, repo: string, branch: string): Promise<string> {
+  const response = await graphql(
+    app,
+    `
+      query ($owner: String!, $name: String!, $ref: String!) {
+        repository(owner: $owner, name: $name) {
+          ref(qualifiedName: $ref) {
+            id
+          }
+        }
+      }
+    `,
+    { owner, name: repo, ref: `refs/heads/${branch}` },
+  );
+  return (response.body.data as Record<string, any>).repository.ref.id as string;
+}
+
 async function branchHead(app: Hono, owner: string, repo: string, branch: string): Promise<string> {
   const res = await rest(app, `/repos/${owner}/${repo}/branches/${branch}`);
   const body = (await res.json()) as { commit: { sha: string } };
@@ -1513,13 +1531,12 @@ describe("POST /graphql createCommitOnBranch", () => {
     expect(missingBranch.body.errors?.[0]?.message).toBe(`Could not resolve to a Branch named "nope".`);
   });
 
-  it("accepts branch.repositoryId instead of repositoryNameWithOwner", async () => {
-    const repoResponse = await rest(app, "/repos/octocat/hello-world");
-    const repoBody = (await repoResponse.json()) as { node_id: string };
+  it("accepts branch.id, the branch Ref node id, instead of repositoryNameWithOwner", async () => {
+    const refId = await branchRefId(app, "octocat", "hello-world", "main");
     const head = await branchHead(app, "octocat", "hello-world", "main");
 
     const response = await mutation({
-      branch: { repositoryId: repoBody.node_id, branchName: "main" },
+      branch: { id: refId },
       expectedHeadOid: head,
       message: { headline: "Add by id" },
       fileChanges: {
@@ -1679,9 +1696,7 @@ describe("POST /graphql createCommitOnBranch", () => {
       },
     });
 
-    const secretResponse = await rest(app, "/repos/octocat/secret");
-    const secret = (await secretResponse.json()) as { node_id: string };
-    const missingRepositoryId = Buffer.from("0:Repository999999").toString("base64").replace(/=+$/, "");
+    const missingRefId = Buffer.from("0:Ref999999").toString("base64").replace(/=+$/, "");
 
     const attempt = (branch: Record<string, unknown>) =>
       graphql(
@@ -1719,17 +1734,18 @@ describe("POST /graphql createCommitOnBranch", () => {
       expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the name "${name}".`);
     }
 
-    // repositoryId: the same rule, keyed by the caller's own global id.
-    const hiddenId = await attempt({ repositoryId: secret.node_id, branchName: "main" });
-    const missingId = await attempt({ repositoryId: missingRepositoryId, branchName: "main" });
+    // branch.id: the same rule, keyed by the caller's own Ref node id.
+    const secretRefId = await branchRefId(app, "octocat", "secret", "main");
+    const hiddenId = await attempt({ id: secretRefId });
+    const missingId = await attempt({ id: missingRefId });
     for (const [response, id] of [
-      [hiddenId, secret.node_id],
-      [missingId, missingRepositoryId],
+      [hiddenId, secretRefId],
+      [missingId, missingRefId],
     ] as const) {
       expect(response.body.data).toEqual({ createCommitOnBranch: null });
       expect(response.body.errors).toHaveLength(1);
       expect(response.body.errors![0]!.type).toBe("NOT_FOUND");
-      expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Repository with the global id '${id}'.`);
+      expect(response.body.errors![0]!.message).toBe(`Could not resolve to a Ref with the global id '${id}'.`);
       expect(response.body.errors![0]!.message).not.toContain("octocat/secret");
     }
   });
@@ -1783,7 +1799,9 @@ describe("POST /graphql mutations", () => {
       `
         mutation Comment($input: AddCommentInput!) {
           addComment(input: $input) {
-            subjectId
+            subject {
+              id
+            }
             commentEdge {
               node {
                 id
@@ -1800,7 +1818,7 @@ describe("POST /graphql mutations", () => {
     );
     expectNoErrors(commented);
     const payload = (commented.body.data as Record<string, any>).addComment;
-    expect(payload.subjectId).toBe(issue.id);
+    expect(payload.subject.id).toBe(issue.id);
     expect(payload.commentEdge.node.body).toBe("First comment");
     expect(payload.commentEdge.node.author.login).toBe("octocat");
 
@@ -4169,12 +4187,11 @@ describe("POST /graphql hardening", () => {
     expect(issueResponse.status).toBe(201);
     const issue = (await issueResponse.json()) as { node_id: string };
 
-    const secretResponse = await rest(app, "/repos/octocat/secret");
-    const secret = (await secretResponse.json()) as { node_id: string };
+    const secretRefId = await branchRefId(app, "octocat", "secret", "main");
 
     const denied = await commit(
       {
-        branch: { repositoryId: secret.node_id, branchName: "main" },
+        branch: { id: secretRefId },
         expectedHeadOid: "0".repeat(40),
         message: { headline: "Nope" },
         fileChanges: { additions: [] },
@@ -4182,9 +4199,7 @@ describe("POST /graphql hardening", () => {
       "outsider-token",
     );
     expect(denied.body.data).toEqual({ createCommitOnBranch: null });
-    expect(denied.body.errors?.[0]?.message).toBe(
-      `Could not resolve to a Repository with the global id '${secret.node_id}'.`,
-    );
+    expect(denied.body.errors?.[0]?.message).toBe(`Could not resolve to a Ref with the global id '${secretRefId}'.`);
     expect(denied.body.errors?.[0]?.message).not.toContain("octocat/secret");
 
     const comment = await graphql(
@@ -4192,7 +4207,7 @@ describe("POST /graphql hardening", () => {
       `
         mutation Comment($input: AddCommentInput!) {
           addComment(input: $input) {
-            subjectId
+            clientMutationId
           }
         }
       `,
@@ -4271,7 +4286,7 @@ describe("POST /graphql hardening", () => {
         `
           mutation Comment($input: AddCommentInput!) {
             addComment(input: $input) {
-              subjectId
+              clientMutationId
             }
           }
         `,
@@ -4295,6 +4310,7 @@ describe("POST /graphql hardening", () => {
     // Commit creation authorizes before branch or archive state is reported, too.
     gh.repos.update(secret.id, { has_issues: true, archived: true });
     const head = await branchHead(app, "octocat", "secret", "main");
+    const secretRefId = await branchRefId(app, "octocat", "secret", "main");
     const deniedCommit = await graphql(
       app,
       `
@@ -4308,7 +4324,7 @@ describe("POST /graphql hardening", () => {
       `,
       {
         input: {
-          branch: { repositoryId: secretId, branchName: "main" },
+          branch: { id: secretRefId },
           expectedHeadOid: head,
           message: { headline: "Leak check" },
           fileChanges: { additions: [] },
@@ -4319,7 +4335,7 @@ describe("POST /graphql hardening", () => {
     expect(deniedCommit.body.data).toEqual({ createCommitOnBranch: null });
     expect(deniedCommit.body.errors![0]!.type).toBe("NOT_FOUND");
     expect(deniedCommit.body.errors![0]!.message).toBe(
-      `Could not resolve to a Repository with the global id '${secretId}'.`,
+      `Could not resolve to a Ref with the global id '${secretRefId}'.`,
     );
     expect(deniedCommit.body.errors![0]!.message).not.toContain("archived");
 
@@ -6820,5 +6836,796 @@ describe("GraphQL executor non-null propagation", () => {
     expect(ctx.responseBytes).toBeGreaterThan(MAX_RESPONSE_BYTES);
     // The accumulated field errors are replaced by the single budget error, so the response stays far below the cap.
     expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeLessThan(1024);
+  });
+});
+
+describe("POST /graphql review regressions", () => {
+  let app: Hono;
+  let store: Store;
+  let tokenMap: TokenMap;
+
+  beforeEach(() => {
+    const created = createTestApp();
+    app = created.app;
+    store = created.store;
+    tokenMap = created.tokenMap;
+  });
+
+  it("restores a snapshot written before pull_requests indexed head_repo_id", async () => {
+    await createPullRequest(app);
+    const snapshot = store.snapshot();
+    const pulls = snapshot.collections["github.pull_requests"]!;
+    // A snapshot from before the index was added lists only the older index fields.
+    pulls.indexFields = pulls.indexFields.filter((field) => field !== "head_repo_id");
+
+    const restored = new Store();
+    expect(() => restored.restore(snapshot)).not.toThrow();
+    const gh = getGitHubStore(restored);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    expect(gh.pullRequests.findBy("head_repo_id", repo.id)).toHaveLength(1);
+
+    // Restoring the older snapshot into a store whose schema already registered the index also works.
+    const live = new Store();
+    getGitHubStore(live);
+    expect(() => live.restore(snapshot)).not.toThrow();
+    expect(getGitHubStore(live).pullRequests.findBy("head_repo_id", repo.id)).toHaveLength(1);
+  });
+
+  it("answers an empty string for User.email when the user has no email", async () => {
+    const response = await graphql(
+      app,
+      `
+        {
+          user(login: "outsider") {
+            login
+            email
+          }
+          viewer {
+            email
+          }
+        }
+      `,
+    );
+    expectNoErrors(response);
+    const data = response.body.data as Record<string, any>;
+    expect(data.user).toEqual({ login: "outsider", email: "" });
+    expect(data.viewer.email).toBe("octocat@example.com");
+  });
+
+  it("resolves installation bot rows as User where the schema declares User", async () => {
+    const gh = getGitHubStore(store);
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    tokenMap.set("bot-token", {
+      login: "octocat[bot]",
+      id: 990,
+      scopes: [],
+      installation: {
+        installationId: 91,
+        appId: 591,
+        accountId: owner.id,
+        accountType: "User" as const,
+        permissions: { metadata: "read", contents: "read" },
+        repositoryIds: [repo.id],
+        repositorySelection: "all" as const,
+      },
+    });
+
+    const viewer = await graphql(
+      app,
+      `
+        {
+          viewer {
+            __typename
+            login
+            name
+            email
+            bio
+          }
+        }
+      `,
+      undefined,
+      {
+        token: "bot-token",
+      },
+    );
+    expectNoErrors(viewer);
+    const bot = (viewer.body.data as Record<string, any>).viewer;
+    expect(bot.__typename).toBe("User");
+    expect(typeof bot.email).toBe("string");
+
+    const byLogin = await graphql(
+      app,
+      `
+        query ($login: String!) {
+          user(login: $login) {
+            __typename
+            login
+            name
+          }
+        }
+      `,
+      {
+        login: bot.login,
+      },
+    );
+    expectNoErrors(byLogin);
+    expect((byLogin.body.data as Record<string, any>).user).toMatchObject({ __typename: "User", login: bot.login });
+  });
+
+  it("accepts GitHub's CommittableBranch fields and rejects others", async () => {
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const commit = (branch: Record<string, unknown>) =>
+      graphql(
+        app,
+        `
+          mutation ($input: CreateCommitOnBranchInput!) {
+            createCommitOnBranch(input: $input) {
+              commit {
+                oid
+              }
+              ref {
+                name
+              }
+            }
+          }
+        `,
+        {
+          input: {
+            branch,
+            expectedHeadOid: head,
+            message: { headline: "Branch input" },
+            fileChanges: { additions: [{ path: "branch.txt", contents: Buffer.from("x\n").toString("base64") }] },
+          },
+        },
+      );
+
+    const repoBody = (await (await rest(app, "/repos/octocat/hello-world")).json()) as { node_id: string };
+    const unknown = await commit({ repositoryId: repoBody.node_id, branchName: "main" });
+    expect(unknown.body.data).toEqual({ createCommitOnBranch: null });
+    expect(unknown.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(unknown.body.errors?.[0]?.message).toBe(
+      "InputObject 'CommittableBranch' doesn't accept argument 'repositoryId'.",
+    );
+
+    const refId = await branchRefId(app, "octocat", "hello-world", "main");
+    const mismatch = await commit({ id: refId, branchName: "other" });
+    expect(mismatch.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(await branchHead(app, "octocat", "hello-world", "main")).toBe(head);
+
+    const byId = await commit({ id: refId });
+    expectNoErrors(byId);
+    expect((byId.body.data as Record<string, any>).createCommitOnBranch.ref.name).toBe("main");
+    expect(await branchHead(app, "octocat", "hello-world", "main")).not.toBe(head);
+  });
+
+  it("coerces a single variable value to a list and rejects variables of the wrong type", async () => {
+    const repoQuery = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            id
+          }
+        }
+      `,
+    );
+    const repoId = (repoQuery.body.data as Record<string, any>).repository.id as string;
+
+    const single = await graphql(
+      app,
+      `
+        query ($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            id
+          }
+        }
+      `,
+      { ids: repoId },
+    );
+    expectNoErrors(single);
+    expect((single.body.data as Record<string, any>).nodes).toEqual([{ id: repoId }]);
+
+    const literal = await graphql(app, `{ nodes(ids: "${repoId}") { id } }`);
+    expectNoErrors(literal);
+    expect((literal.body.data as Record<string, any>).nodes).toEqual([{ id: repoId }]);
+
+    const wrongInt = await graphql(
+      app,
+      `
+        query ($first: Int) {
+          repository(owner: "octocat", name: "hello-world") {
+            issues(first: $first) {
+              totalCount
+            }
+          }
+        }
+      `,
+      { first: "ten" },
+    );
+    expect(wrongInt.body.data).toBeNull();
+    expect(wrongInt.body.errors?.[0]?.message).toBe(
+      'Variable "$first" got invalid value "ten"; Int cannot represent non-integer value: "ten"',
+    );
+
+    const nullForNonNull = await graphql(
+      app,
+      `
+        query ($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            id
+          }
+        }
+      `,
+      { ids: [null] },
+    );
+    expect(nullForNonNull.body.data).toBeNull();
+    expect(nullForNonNull.body.errors?.[0]?.message).toContain('Variable "$ids" got invalid value [null]');
+
+    const tooLarge = await graphql(
+      app,
+      `
+        query ($first: Int) {
+          repository(owner: "octocat", name: "hello-world") {
+            issues(first: $first) {
+              totalCount
+            }
+          }
+        }
+      `,
+      { first: 2 ** 40 },
+    );
+    expect(tooLarge.body.errors?.[0]?.message).toContain("Int cannot represent non 32-bit signed integer value");
+
+    const numericId = await graphql(
+      app,
+      `
+        query ($id: ID!) {
+          node(id: $id) {
+            id
+          }
+        }
+      `,
+      { id: 12 },
+    );
+    expectNoErrors(numericId);
+    expect((numericId.body.data as Record<string, any>).node).toBeNull();
+  });
+
+  it("rejects selections that share a response key but cannot be merged", async () => {
+    const differentFields = await graphql(
+      app,
+      `
+        {
+          viewer {
+            x: login
+            x: name
+          }
+        }
+      `,
+    );
+    expect(differentFields.body.data).toBeNull();
+    expect(differentFields.body.errors?.[0]?.message).toBe(
+      'Fields "x" conflict because "login" and "name" are different fields. Use different aliases on the fields to fetch both if this was intentional.',
+    );
+
+    await createIssueRest(app, "One");
+    await createIssueRest(app, "Two");
+    const differentArgs = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            a: issue(number: 1) {
+              title
+            }
+            a: issue(number: 2) {
+              title
+            }
+          }
+        }
+      `,
+    );
+    expect(differentArgs.body.data).toBeNull();
+    expect(differentArgs.body.errors?.[0]?.message).toContain("they have differing arguments");
+
+    const nested = await graphql(
+      app,
+      `
+        {
+          viewer {
+            login
+          }
+          ...V
+        }
+        fragment V on Query {
+          viewer {
+            login: name
+          }
+        }
+      `,
+    );
+    expect(nested.body.data).toBeNull();
+    expect(nested.body.errors?.[0]?.message).toContain('Fields "login" conflict');
+
+    const conflictingTypes = await graphql(
+      app,
+      `
+        query ($id: ID!) {
+          node(id: $id) {
+            ... on Issue {
+              n: title
+            }
+            ... on PullRequest {
+              n: number
+            }
+          }
+        }
+      `,
+      { id: "x" },
+    );
+    expect(conflictingTypes.body.data).toBeNull();
+    expect(conflictingTypes.body.errors?.[0]?.message).toContain("they return conflicting types");
+
+    // Fields that repeat the same field and arguments still merge, and exclusive object types may differ.
+    const merged = await graphql(
+      app,
+      `
+        query ($id: ID!) {
+          viewer {
+            login
+          }
+          viewer {
+            name
+          }
+          node(id: $id) {
+            ... on Issue {
+              t: title
+            }
+            ... on PullRequest {
+              t: title
+            }
+          }
+        }
+      `,
+      { id: "x" },
+    );
+    expectNoErrors(merged);
+    expect((merged.body.data as Record<string, any>).viewer).toEqual({ login: "octocat", name: "The Octocat" });
+  });
+
+  it("checks unaliased __typename against other fields that share its response key", async () => {
+    const aliasedOverTypename = await graphql(
+      app,
+      `
+        {
+          viewer {
+            __typename
+            __typename: login
+          }
+        }
+      `,
+    );
+    expect(aliasedOverTypename.body.data).toBeNull();
+    expect(aliasedOverTypename.body.errors?.[0]?.message).toBe(
+      'Fields "__typename" conflict because "__typename" and "login" are different fields. Use different aliases on the fields to fetch both if this was intentional.',
+    );
+
+    const repeated = await graphql(
+      app,
+      `
+        {
+          viewer {
+            __typename
+            __typename
+            login
+          }
+        }
+      `,
+    );
+    expectNoErrors(repeated);
+    expect((repeated.body.data as Record<string, any>).viewer).toEqual({ __typename: "User", login: "octocat" });
+  });
+
+  it("decides field exclusivity for each pair when merged sub-selections come from different parent types", async () => {
+    // The two Issue.repository selections can apply to the same object, so their "n" fields must still conflict even
+    // though the PullRequest.repository selection that shares the key is exclusive with both.
+    const pairwise = await graphql(
+      app,
+      `
+        query ($id: ID!) {
+          node(id: $id) {
+            ... on Issue {
+              repository {
+                n: name
+              }
+            }
+            ... on Issue {
+              repository {
+                n: nameWithOwner
+              }
+            }
+            ... on PullRequest {
+              repository {
+                n: name
+              }
+            }
+          }
+        }
+      `,
+      { id: "x" },
+    );
+    expect(pairwise.body.data).toBeNull();
+    expect(pairwise.body.errors?.[0]?.message).toBe(
+      'Fields "n" conflict because "name" and "nameWithOwner" are different fields. Use different aliases on the fields to fetch both if this was intentional.',
+    );
+
+    // Selections reached only through exclusive object types may still pick different fields for one key.
+    const exclusive = await graphql(
+      app,
+      `
+        query ($id: ID!) {
+          node(id: $id) {
+            ... on Issue {
+              repository {
+                n: name
+              }
+            }
+            ... on PullRequest {
+              repository {
+                n: nameWithOwner
+              }
+            }
+          }
+        }
+      `,
+      { id: "x" },
+    );
+    expectNoErrors(exclusive);
+  });
+
+  it("returns addComment's subject and a commentEdge cursor at the comment's position", async () => {
+    const issue = await createIssueRest(app, "Cursor issue");
+    const issueQuery = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { issue(number: ${issue.number}) { id } } }`,
+    );
+    const issueId = (issueQuery.body.data as Record<string, any>).repository.issue.id as string;
+
+    const addComment = (body: string) =>
+      graphql(
+        app,
+        `
+          mutation ($input: AddCommentInput!) {
+            addComment(input: $input) {
+              subject {
+                __typename
+                id
+                ... on Issue {
+                  number
+                }
+              }
+              commentEdge {
+                cursor
+                node {
+                  body
+                }
+              }
+            }
+          }
+        `,
+        { input: { subjectId: issueId, body } },
+      );
+
+    const first = await addComment("first");
+    const second = await addComment("second");
+    expectNoErrors(first);
+    expectNoErrors(second);
+    const firstPayload = (first.body.data as Record<string, any>).addComment;
+    const secondPayload = (second.body.data as Record<string, any>).addComment;
+    expect(firstPayload.subject).toEqual({ __typename: "Issue", id: issueId, number: issue.number });
+    expect(firstPayload.commentEdge.cursor).not.toBe(secondPayload.commentEdge.cursor);
+
+    const page = (after: string) =>
+      graphql(
+        app,
+        `query($after: String) { repository(owner: "octocat", name: "hello-world") { issue(number: ${issue.number}) { comments(first: 10, after: $after) { nodes { body } edges { cursor } } } } }`,
+        { after },
+      );
+    const afterFirst = await page(firstPayload.commentEdge.cursor);
+    const afterFirstComments = (afterFirst.body.data as Record<string, any>).repository.issue.comments;
+    expect(afterFirstComments.nodes).toEqual([{ body: "second" }]);
+    expect(afterFirstComments.edges[0].cursor).toBe(secondPayload.commentEdge.cursor);
+
+    const afterSecond = await page(secondPayload.commentEdge.cursor);
+    expect((afterSecond.body.data as Record<string, any>).repository.issue.comments.nodes).toEqual([]);
+
+    const pr = await createPullRequest(app);
+    const prQuery = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { pullRequest(number: ${pr.number}) { id } } }`,
+    );
+    const prId = (prQuery.body.data as Record<string, any>).repository.pullRequest.id as string;
+    const prComment = await graphql(
+      app,
+      `
+        mutation ($input: AddCommentInput!) {
+          addComment(input: $input) {
+            subject {
+              __typename
+              id
+            }
+            commentEdge {
+              cursor
+            }
+          }
+        }
+      `,
+      { input: { subjectId: prId, body: "on the pull request" } },
+    );
+    expectNoErrors(prComment);
+    expect((prComment.body.data as Record<string, any>).addComment.subject).toEqual({
+      __typename: "PullRequest",
+      id: prId,
+    });
+  });
+
+  it("returns addComment's cursor in a repository with more comments than the resolver work budget", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const busy = await createIssueRest(app, "Busy issue");
+    const target = await createIssueRest(app, "Quiet issue");
+    // Comments elsewhere in the repository are more than one request may charge, so a charged scan would fail here.
+    for (let index = 0; index <= MAX_RESOLVER_WORK; index += 1) {
+      gh.comments.insert({
+        node_id: "",
+        repo_id: repo.id,
+        issue_number: busy.number,
+        pull_number: null,
+        commit_sha: null,
+        body: `bulk ${index}`,
+        user_id: owner.id,
+        in_reply_to_id: null,
+        path: null,
+        position: null,
+        line: null,
+        side: null,
+        subject_type: null,
+        comment_type: "issue",
+        review_id: null,
+      } as Parameters<typeof gh.comments.insert>[0]);
+    }
+    const before = gh.comments.findBy("repo_id", repo.id).length;
+    const targetQuery = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { issue(number: ${target.number}) { id } } }`,
+    );
+    const targetId = (targetQuery.body.data as Record<string, any>).repository.issue.id as string;
+
+    const commented = await graphql(
+      app,
+      `
+        mutation ($input: AddCommentInput!) {
+          addComment(input: $input) {
+            commentEdge {
+              cursor
+              node {
+                body
+              }
+            }
+          }
+        }
+      `,
+      { input: { subjectId: targetId, body: "after the bulk" } },
+    );
+    expectNoErrors(commented);
+    const edge = (commented.body.data as Record<string, any>).addComment.commentEdge;
+    expect(edge.node.body).toBe("after the bulk");
+    expect(gh.comments.findBy("repo_id", repo.id)).toHaveLength(before + 1);
+    expect(gh.issues.findOneBy("node_id", targetId)?.comments).toBe(1);
+
+    // Listing scans and charges the same rows, so the bulk comments are removed before the cursor is compared.
+    for (const comment of gh.comments.findBy("issue_number", busy.number)) gh.comments.delete(comment.id);
+    const listed = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { issue(number: ${target.number}) { comments(first: 5) { nodes { body } edges { cursor } } } } }`,
+    );
+    expectNoErrors(listed);
+    const comments = (listed.body.data as Record<string, any>).repository.issue.comments;
+    expect(comments.nodes).toEqual([{ body: "after the bulk" }]);
+    expect(comments.edges[0].cursor).toBe(edge.cursor);
+  });
+
+  it("resolves GitActor.user for a bot commit email with User fields", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const template = { ...gh.users.findOneBy("login", "octocat")! } as Record<string, unknown>;
+    delete template.id;
+    delete template.created_at;
+    delete template.updated_at;
+    delete template.node_id;
+    const bot = gh.users.insert({
+      ...template,
+      login: "actor[bot]",
+      name: "Actor Bot",
+      email: "actor-bot@example.com",
+      node_id: "",
+      type: "Bot",
+    } as never);
+    gh.users.update(bot.id, { node_id: nodeIdOf("Bot", bot.id) });
+    const at = new Date(0).toISOString();
+    const commit = gh.commits.insert({
+      repo_id: repo.id,
+      sha: "bot-actor-commit",
+      node_id: "",
+      message: "Bot actor",
+      author_name: "Actor Bot",
+      author_email: "actor-bot@example.com",
+      author_date: at,
+      committer_name: "Actor Bot",
+      committer_email: "actor-bot@example.com",
+      committer_date: at,
+      tree_sha: "bot-actor-tree",
+      parent_shas: [],
+      user_id: null,
+    });
+
+    const response = await graphql(
+      app,
+      `
+        query ($id: ID!) {
+          node(id: $id) {
+            ... on Commit {
+              author {
+                email
+                user {
+                  __typename
+                  login
+                  name
+                }
+              }
+            }
+          }
+        }
+      `,
+      { id: nodeIdOf("Commit", commit.id) },
+    );
+    expectNoErrors(response);
+    expect((response.body.data as Record<string, any>).node.author).toEqual({
+      email: "actor-bot@example.com",
+      user: { __typename: "User", login: "actor[bot]", name: "Actor Bot" },
+    });
+  });
+
+  it("resolves Ref.target of an annotated tag ref to its Tag object", async () => {
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const tagResponse = await rest(app, "/repos/octocat/hello-world/git/tags", {
+      method: "POST",
+      body: JSON.stringify({
+        tag: "ann",
+        message: "Annotated release",
+        object: head,
+        type: "commit",
+        tagger: { name: "Tagger", email: "tagger@example.com", date: "2026-01-01T00:00:00Z" },
+      }),
+    });
+    expect(tagResponse.status).toBe(201);
+    const tagSha = ((await tagResponse.json()) as { sha: string }).sha;
+    const refResponse = await rest(app, "/repos/octocat/hello-world/git/refs", {
+      method: "POST",
+      body: JSON.stringify({ ref: "refs/tags/ann", sha: tagSha }),
+    });
+    expect(refResponse.status).toBe(201);
+
+    const response = await graphql(
+      app,
+      `
+        {
+          repository(owner: "octocat", name: "hello-world") {
+            ref(qualifiedName: "refs/tags/ann") {
+              target {
+                __typename
+                oid
+                ... on Tag {
+                  id
+                  name
+                  message
+                  tagger {
+                    name
+                    email
+                  }
+                  target {
+                    __typename
+                    oid
+                  }
+                }
+              }
+            }
+            branch: ref(qualifiedName: "refs/heads/main") {
+              target {
+                __typename
+                oid
+              }
+            }
+          }
+        }
+      `,
+    );
+    expectNoErrors(response);
+    const repository = (response.body.data as Record<string, any>).repository;
+    expect(repository.ref.target).toMatchObject({
+      __typename: "Tag",
+      oid: tagSha,
+      name: "ann",
+      message: "Annotated release",
+      tagger: { name: "Tagger", email: "tagger@example.com" },
+      target: { __typename: "Commit", oid: head },
+    });
+    expect(repository.branch.target).toEqual({ __typename: "Commit", oid: head });
+
+    const node = await graphql(
+      app,
+      `
+        query ($id: ID!) {
+          node(id: $id) {
+            __typename
+            ... on Tag {
+              name
+            }
+          }
+        }
+      `,
+      {
+        id: repository.ref.target.id,
+      },
+    );
+    expectNoErrors(node);
+    expect((node.body.data as Record<string, any>).node).toEqual({ __typename: "Tag", name: "ann" });
+  });
+
+  it("orders releases by NAME or CREATED_AT and rejects unknown order fields", async () => {
+    for (const [tag, name] of [
+      ["v1", "beta"],
+      ["v2", "alpha"],
+      ["v3", "gamma"],
+    ]) {
+      const res = await rest(app, "/repos/octocat/hello-world/releases", {
+        method: "POST",
+        body: JSON.stringify({ tag_name: tag, name }),
+      });
+      expect(res.status).toBe(201);
+    }
+    const releases = (orderBy: string) =>
+      graphql(
+        app,
+        `{ repository(owner: "octocat", name: "hello-world") { releases(first: 10, orderBy: ${orderBy}) { nodes { name } } } }`,
+      );
+    const names = (response: GraphQLResponse) =>
+      ((response.body.data as Record<string, any>).repository.releases.nodes as Array<{ name: string }>).map(
+        (node) => node.name,
+      );
+
+    const byNameAsc = await releases("{ field: NAME, direction: ASC }");
+    expectNoErrors(byNameAsc);
+    expect(names(byNameAsc)).toEqual(["alpha", "beta", "gamma"]);
+
+    const byNameDesc = await releases("{ field: NAME, direction: DESC }");
+    expect(names(byNameDesc)).toEqual(["gamma", "beta", "alpha"]);
+
+    const byCreatedAsc = await releases("{ field: CREATED_AT, direction: ASC }");
+    expect(names(byCreatedAsc)).toEqual(["beta", "alpha", "gamma"]);
+
+    const unknown = await releases("{ field: TAG_NAME, direction: ASC }");
+    expect(unknown.body.errors?.[0]?.type).toBe("INVALID_ARGUMENT");
+    expect(unknown.body.errors?.[0]?.message).toBe('Argument "orderBy.field" must be one of CREATED_AT, NAME.');
+  });
+
+  it("answers an oversized body with HTTP 413 and a GraphQL errors entry", async () => {
+    const response = await graphql(app, `{ viewer { login } } # ${"x".repeat(1024 * 1024)}`);
+    expect(response.status).toBe(413);
+    expect(response.body.message).toBe("Request body is too large");
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors).toEqual([{ message: "Request body is too large", type: "UNKNOWN" }]);
   });
 });

@@ -24,11 +24,12 @@ import type {
   GitHubPullRequest,
   GitHubRef,
   GitHubRepo,
+  GitHubTag,
   GitHubTree,
   GitHubUser,
 } from "../entities.js";
 import { canAccessRepo, canAccessRepoWithPermission } from "../route-helpers.js";
-import { blobBytes, findCommitBySha, resolveBranchToCommit, resolveRefToCommit } from "../git-helpers.js";
+import { blobBytes, findCommitBySha, resolveBranchToCommit } from "../git-helpers.js";
 import { generateNodeId } from "../helpers.js";
 import {
   blobNode,
@@ -45,6 +46,8 @@ import {
   pullRequestNode,
   refNode,
   releaseNode,
+  tagNode,
+  userTypedNode,
   repositoryNode,
   reviewNode,
   treeNode,
@@ -138,17 +141,14 @@ function sortedByDate<T>(items: T[], getDate: (item: T) => string | null, direct
   });
 }
 
-function orderDirection(args: Record<string, unknown>): "ASC" | "DESC" {
-  const orderBy = args.orderBy as { direction?: unknown } | undefined;
-  return orderBy?.direction === "ASC" ? "ASC" : "DESC";
-}
-
 type OrderDirection = "ASC" | "DESC";
 
 /** The order fields `repository.issues` and `repository.pullRequests` accept. */
 const ISSUE_ORDER_FIELDS = ["CREATED_AT", "UPDATED_AT", "COMMENTS"] as const;
 /** The order fields label connections accept. */
 const LABEL_ORDER_FIELDS = ["NAME", "CREATED_AT"] as const;
+/** The order fields `repository.releases` accepts. */
+const RELEASE_ORDER_FIELDS = ["CREATED_AT", "NAME"] as const;
 const ORDER_DIRECTIONS = ["ASC", "DESC"] as const;
 
 /** Reads a connection's `orderBy` input object, if one was provided. */
@@ -501,6 +501,27 @@ function resolveObjectExpression(ctx: ExecutionContext, repo: GitHubRepo, expres
   if (tree) return separator === -1 || !path ? treeNode(tree, repo) : treePathObject(ctx, repo, tree.sha, path);
   if (separator !== -1) return null;
   const blob = objectByOid(ctx, ctx.gh.blobs, repo.id, oid);
+  return blob ? blobNode(blob, repo) : null;
+}
+
+/** The annotated tag object stored under `sha`, scanning the repository's tags with charged resolver work. */
+function tagBySha(ctx: ExecutionContext, repoId: number, sha: string): GitHubTag | undefined {
+  for (const tag of ctx.gh.tags.iterateBy("repo_id", repoId)) {
+    chargeResolverWork(ctx, 1);
+    if (tag.sha === sha) return tag;
+  }
+  return undefined;
+}
+
+/** The Git object stored under a full `sha`: a Commit, an annotated Tag, a Tree, or a Blob. */
+function gitObjectBySha(ctx: ExecutionContext, repo: GitHubRepo, sha: string): Record<string, unknown> | null {
+  const commit = commitBySha(ctx, repo.id, sha);
+  if (commit) return commitNode(commit, repo);
+  const tag = tagBySha(ctx, repo.id, sha);
+  if (tag) return tagNode(tag, repo);
+  const tree = treeBySha(ctx, repo.id, sha);
+  if (tree) return treeNode(tree, repo);
+  const blob = blobBySha(ctx, repo.id, sha);
   return blob ? blobNode(blob, repo) : null;
 }
 
@@ -1059,6 +1080,11 @@ function resolveNodeById(ctx: ExecutionContext, type: string, numericId: number)
       const repo = tree ? repoOf(tree.repo_id, ["contents"]) : null;
       return tree && repo ? treeNode(tree, repo) : null;
     }
+    case "Tag": {
+      const tag = gh.tags.get(numericId);
+      const repo = tag ? repoOf(tag.repo_id, ["contents"]) : null;
+      return tag && repo ? tagNode(tag, repo) : null;
+    }
     case "Ref": {
       const ref = gh.refs.get(numericId);
       const repo = ref ? repoOf(ref.repo_id, ["contents"]) : null;
@@ -1090,7 +1116,7 @@ function gitObjectPathOf(ctx: ExecutionContext, parent: Record<string, unknown>)
   if (!repo) return null;
   const sha = (parent.entity as { sha: string }).sha;
   const typename = parent.__typename as string | undefined;
-  const kind = typename === "Blob" ? "blob" : typename === "Tree" ? "tree" : "commit";
+  const kind = typename === "Blob" ? "blob" : typename === "Tree" ? "tree" : typename === "Tag" ? "tag" : "commit";
   return `/${repo.full_name}/${kind}/${sha}`;
 }
 
@@ -1123,7 +1149,11 @@ const types: Record<string, TypeDefinition> = {
       ...actorFields,
       databaseId: field("Int", (parent) => (parent.entity as GitHubUser).id),
       name: field("String"),
-      email: field("String!"),
+      // GitHub answers an empty string for a user without a public email, which keeps the non-null contract.
+      email: field("String!", (parent) => {
+        const email = (parent.entity as GitHubUser).email;
+        return typeof email === "string" ? email : "";
+      }),
       bio: field("String"),
       company: field("String"),
       location: field("String"),
@@ -1429,11 +1459,15 @@ const types: Record<string, TypeDefinition> = {
           if (!canReadContents(ctx, repo)) {
             return buildConnection("ReleaseConnection", "ReleaseEdge", [], connectionArgs(args));
           }
-          const direction = orderDirection(args);
-          const releases = cachedLookup(ctx, `repoReleases:${repo.id}:${direction}`, () => {
+          const orderBy = orderByObject(args);
+          const orderField = orderEnumValue(orderBy, "field", RELEASE_ORDER_FIELDS, "CREATED_AT");
+          const direction = orderEnumValue(orderBy, "direction", ORDER_DIRECTIONS, "DESC");
+          const releases = cachedLookup(ctx, `repoReleases:${repo.id}:${orderField}:${direction}`, () => {
             const scoped = ctx.gh.releases.findBy("repo_id", repo.id);
             chargeResolverWork(ctx, scoped.length);
-            return sortedByDate(scoped, (release) => release.created_at, direction);
+            return orderField === "NAME"
+              ? sortedByKey(scoped, (release) => release.name ?? "", direction)
+              : sortedByDate(scoped, (release) => release.created_at, direction);
           });
           return buildConnection("ReleaseConnection", "ReleaseEdge", releases.map(releaseNode), connectionArgs(args));
         },
@@ -1460,13 +1494,32 @@ const types: Record<string, TypeDefinition> = {
         const ref = parent.entity as { ref: string };
         return ref.ref.startsWith("refs/tags/") ? "refs/tags/" : "refs/heads/";
       }),
+      // An annotated tag ref points at its Tag object, which `Tag.target` then peels, the way GitHub answers.
       target: field("GitObject", (parent, _args, ctx) => {
         const ref = parent.entity as { sha: string };
-        const repo = parent.repository as GitHubRepo;
-        const commit = resolveRefToCommit(ctx.gh, repo, ref.sha);
-        return commit ? commitNode(commit, repo) : null;
+        return gitObjectBySha(ctx, parent.repository as GitHubRepo, ref.sha);
       }),
       repository: field("Repository!", (parent) => repositoryNode(parent.repository as GitHubRepo)),
+    },
+  },
+
+  Tag: {
+    kind: "object",
+    implements: ["Node", "GitObject"],
+    fields: {
+      ...gitObjectFields,
+      oid: field("GitObjectID!", (parent) => (parent.entity as GitHubTag).sha),
+      abbreviatedOid: field("String!", (parent) => (parent.entity as GitHubTag).sha.slice(0, 7)),
+      name: field("String!", (parent) => (parent.entity as GitHubTag).tag),
+      message: field("String", (parent) => (parent.entity as GitHubTag).message),
+      tagger: field("GitActor", (parent) => {
+        const tag = parent.entity as GitHubTag;
+        return gitActor(tag.tagger_name, tag.tagger_email, tag.tagger_date);
+      }),
+      target: field("GitObject!", (parent, _args, ctx) => {
+        const tag = parent.entity as GitHubTag;
+        return gitObjectBySha(ctx, parent.repository as GitHubRepo, tag.object_sha);
+      }),
     },
   },
 
@@ -1545,7 +1598,7 @@ const types: Record<string, TypeDefinition> = {
         const email = parent.email;
         if (typeof email !== "string") return null;
         const user = commitUserForEmail(ctx, email);
-        return user ? userNode(user) : null;
+        return user ? userTypedNode(user) : null;
       }),
     },
   },
@@ -1672,7 +1725,7 @@ const types: Record<string, TypeDefinition> = {
           const nodes = issue.assignee_ids
             .map((id) => ctx.gh.users.get(id))
             .filter((user): user is GitHubUser => Boolean(user))
-            .map((user) => userNode(user));
+            .map((user) => userTypedNode(user));
           return buildConnection("UserConnection", "UserEdge", nodes, connectionArgs(args));
         },
         paginationArgs,
@@ -1771,7 +1824,7 @@ const types: Record<string, TypeDefinition> = {
           const nodes = pr.assignee_ids
             .map((id) => ctx.gh.users.get(id))
             .filter((user): user is GitHubUser => Boolean(user))
-            .map((user) => userNode(user));
+            .map((user) => userTypedNode(user));
           return buildConnection("UserConnection", "UserEdge", nodes, connectionArgs(args));
         },
         paginationArgs,
@@ -1906,7 +1959,10 @@ const types: Record<string, TypeDefinition> = {
         const repo = ctx.gh.repos.get(release.repo_id);
         return repo ? `${repoUrl(ctx, repo)}/releases/tag/${release.tag_name}` : ctx.baseUrl;
       }),
-      author: field("User", (parent, _args, ctx) => authorNode(ctx.gh, parent.entity.author_id as number)),
+      author: field("User", (parent, _args, ctx) => {
+        const user = ctx.gh.users.get(parent.entity.author_id as number);
+        return user ? userTypedNode(user) : null;
+      }),
     },
   },
 
@@ -2008,12 +2064,12 @@ function organizationByLogin(gh: GitHubStore, login: string) {
 }
 
 const queryFields: Record<string, FieldDefinition> = {
-  viewer: field("User", (_parent, _args, ctx) => (ctx.actor ? userNode(ctx.actor) : null)),
+  viewer: field("User", (_parent, _args, ctx) => (ctx.actor ? userTypedNode(ctx.actor) : null)),
   user: field(
     "User",
     (_parent, args, ctx) => {
       const user = ctx.gh.users.findOneBy("login", asString(args.login, "login"));
-      return user && user.type !== "Organization" ? userNode(user) : null;
+      return user && user.type !== "Organization" ? userTypedNode(user) : null;
     },
     { login: { type: "String!" } },
   ),

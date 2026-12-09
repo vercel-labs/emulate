@@ -59,6 +59,16 @@ function badCredentials(c: Context) {
   return c.json({ message: "Bad credentials" }, 401);
 }
 
+/**
+ * The 1 MiB body cap answers HTTP 413. The body carries the GraphQL `errors[]` entry every other limit returns, and
+ * keeps the top-level `message` the REST API uses for the same status.
+ */
+function bodyTooLarge(c: Context) {
+  const message = "Request body is too large";
+  const errors: GraphQLErrorPayload[] = [{ message, type: "UNKNOWN" }];
+  return c.json({ message, data: null, errors }, 413);
+}
+
 function errorResponse(c: Context, message: string, status = 200) {
   const errors: GraphQLErrorPayload[] = [{ message, type: "UNKNOWN" }];
   return c.json({ data: null, errors }, status as 200);
@@ -73,7 +83,7 @@ export function graphqlRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
 
     const contentLength = Number(c.req.header("content-length"));
     if (Number.isFinite(contentLength) && contentLength > MAX_GRAPHQL_BODY_BYTES) {
-      return c.json({ message: "Request body is too large" }, 413);
+      return bodyTooLarge(c);
     }
 
     let raw: string;
@@ -81,7 +91,7 @@ export function graphqlRoutes({ app, store, webhooks, baseUrl }: RouteContext): 
       raw = await readBodyWithLimit(c.req.raw);
     } catch (error) {
       if (error instanceof RequestBodyTooLarge) {
-        return c.json({ message: "Request body is too large" }, 413);
+        return bodyTooLarge(c);
       }
       return c.json({ message: "Problems parsing JSON" }, 400);
     }

@@ -119,19 +119,37 @@ export class Collection<T extends Entity> {
   private indexes = new Map<string, Map<string | number, Set<number>>>();
   private compositeIndexes = new Map<string, CompositeIndex<T>>();
   private autoId = 1;
-  readonly fieldNames: string[];
+  private indexFields: (keyof T)[];
+  fieldNames: string[];
 
   constructor(
-    private indexFields: (keyof T)[] = [],
+    indexFields: (keyof T)[] = [],
     private onWrite: () => void = () => {},
     compositeIndexFields: CompositeIndexFields<T>[] = [],
   ) {
-    this.fieldNames = indexFields.map(String).sort();
+    this.indexFields = [];
+    this.fieldNames = [];
     for (const field of indexFields) {
-      this.indexes.set(String(field), new Map());
+      this.addIndexField(field);
     }
     for (const fields of compositeIndexFields) {
       this.addCompositeIndex(fields);
+    }
+  }
+
+  /**
+   * Registers a single-field index over `field`, backfilled from the rows already stored. Registering a field that is
+   * already indexed is a no-op, so a schema that gains an index can reconcile with a collection created from an older
+   * snapshot, and the reverse, without dropping rows.
+   */
+  addIndexField(field: keyof T): void {
+    const name = String(field);
+    if (this.indexes.has(name)) return;
+    this.indexFields.push(field);
+    this.fieldNames = [...this.fieldNames, name].sort();
+    this.indexes.set(name, new Map());
+    for (const item of this.items.values()) {
+      this.addSingleIndexEntry(field, item);
     }
   }
 
@@ -535,13 +553,11 @@ export class Store {
   ): Collection<T> {
     const existing = this.collections.get(name);
     if (existing) {
-      if (indexFields.length > 0) {
-        const requested = indexFields.map(String).sort();
-        if (existing.fieldNames.length !== requested.length || existing.fieldNames.some((f, i) => f !== requested[i])) {
-          throw new Error(
-            `Collection "${name}" already exists with indexes [${existing.fieldNames}] but was requested with [${requested}]`,
-          );
-        }
+      // A repeated call may request single-field indexes the existing collection lacks, for example when a snapshot
+      // written before an index was added is restored first. The missing indexes are added and backfilled from the
+      // stored rows, and indexes the collection already has stay in place, so definitions reconcile in either order.
+      for (const field of indexFields) {
+        existing.addIndexField(field);
       }
       // A repeated call may request composite indexes the first call did not. Adding one backfills its buckets from the
       // stored rows, and an already registered definition is a no-op, so definitions reconcile in either order.

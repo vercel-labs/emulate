@@ -242,7 +242,7 @@ Checks created with installation tokens include their GitHub App in API response
 
 Supported queries cover `viewer`, `user`, `organization`, `repository`, `node`, `nodes`, and `rateLimit`. A repository exposes `defaultBranchRef`, `ref`, `object` (Blob, Commit, Tree), `issue`, `issues`, `pullRequest`, `pullRequests`, `labels`, and `releases`. Supported mutations are `createCommitOnBranch`, `addComment`, `createIssue`, `closeIssue`, and `reopenIssue`. Variables, aliases, named and inline fragments, and the `@skip` and `@include` directives work as they do against GitHub.
 
-Request bodies are capped at 1 MiB, a single operation is limited to a depth of 12 and 2000 selected fields, and one request may resolve at most 5000 objects. Requests over any limit return an `errors[]` entry instead of executing, as do documents with a fragment cycle or nesting deeper than 64 levels. Installation tokens only read what their App permissions grant: `contents` for objects, refs, releases and commit, blob, tree and ref nodes; `issues` for issues and issue comments; `pull_requests` for pull requests and reviews; and either `issues` or `pull_requests` for labels.
+Request bodies are capped at 1 MiB, a single operation is limited to a depth of 12 and 2000 selected fields, and one request may resolve at most 5000 objects. Requests over any limit return an `errors[]` entry instead of executing, as do documents with a fragment cycle or nesting deeper than 64 levels. A body over 1 MiB answers HTTP 413 with that `errors[]` entry; the other limits answer HTTP 200. Installation tokens only read what their App permissions grant: `contents` for objects, refs, releases and commit, blob, tree and ref nodes; `issues` for issues and issue comments; `pull_requests` for pull requests and reviews; and either `issues` or `pull_requests` for labels.
 
 ```bash
 curl -s http://localhost:4001/graphql \
@@ -250,7 +250,7 @@ curl -s http://localhost:4001/graphql \
   -d '{"query":"query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { nameWithOwner issues(first: 5) { totalCount } } }","variables":{"owner":"octocat","name":"hello-world"}}'
 ```
 
-`createCommitOnBranch` commits `fileChanges.additions` (Base64 `contents`) and `fileChanges.deletions` (`path`) on top of `expectedHeadOid`, then moves `refs/heads/<branchName>` and sends a `push` webhook. A stale head returns an `errors[]` entry with type `STALE_DATA`, a missing repository or branch returns `NOT_FOUND`, and a credential without write access returns `FORBIDDEN`.
+`createCommitOnBranch` commits `fileChanges.additions` (Base64 `contents`) and `fileChanges.deletions` (`path`) on top of `expectedHeadOid`, then moves `refs/heads/<branchName>` and sends a `push` webhook. `branch` takes `repositoryNameWithOwner` with `branchName`, or `id` with the node id of the branch Ref, matching GitHub's `CommittableBranch` input; other fields are rejected. A stale head returns an `errors[]` entry with type `STALE_DATA`, a missing repository or branch returns `NOT_FOUND`, and a credential without write access returns `FORBIDDEN`.
 
 ```bash
 HEAD=$(curl -s http://localhost:4001/repos/octocat/hello-world/git/ref/heads/main \

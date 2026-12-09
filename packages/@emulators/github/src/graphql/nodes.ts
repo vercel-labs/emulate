@@ -11,6 +11,7 @@ import type {
   GitHubRelease,
   GitHubRepo,
   GitHubReview,
+  GitHubTag,
   GitHubTree,
   GitHubUser,
 } from "../entities.js";
@@ -110,6 +111,26 @@ export function userNode(user: GitHubUser): Record<string, unknown> {
     __typename: user.type === "Organization" ? "Organization" : user.type === "Bot" ? "Bot" : "User",
     entity: user,
     id: user.node_id || generateNodeId(user.type === "Bot" ? "Bot" : "User", user.id),
+  };
+}
+
+/**
+ * A user row resolved where the schema declares `User`, such as `viewer` or `GitActor.user`. A bot row keeps its own
+ * node id, so `node(id:)` still answers with the Bot, but is typed as `User` here so every `User` field selection the
+ * schema accepts at that position resolves instead of failing on a field the Bot type lacks.
+ */
+export function userTypedNode(user: GitHubUser): Record<string, unknown> {
+  const node = userNode(user);
+  return user.type === "Bot" ? { ...node, __typename: "User" } : node;
+}
+
+export function tagNode(tag: GitHubTag, repo: GitHubRepo): Record<string, unknown> {
+  return {
+    ...tag,
+    __typename: "Tag",
+    entity: tag,
+    repository: repo,
+    id: tag.node_id || generateNodeId("Tag", tag.id),
   };
 }
 
