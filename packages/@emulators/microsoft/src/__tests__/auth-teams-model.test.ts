@@ -389,6 +389,10 @@ describe("Microsoft Teams auth model", () => {
       headers: { Authorization: `token ${permissiveToken.access_token}` },
     });
     expect(tokenSchemeRes.status).toBe(403);
+    const bareTokenRes = await permissiveApp.request("/v1.0/users/bob@tenant-b.example", {
+      headers: { Authorization: permissiveToken.access_token },
+    });
+    expect(bareTokenRes.status).toBe(403);
   });
 
   it("rejects an encoded off-origin tenant in the authorize path", async () => {
