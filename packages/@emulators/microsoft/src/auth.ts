@@ -3,7 +3,7 @@ import type { AppEnv, Context, Hono, MiddlewareHandler, Store } from "@emulators
 import type { MicrosoftUser } from "./entities.js";
 import { getMicrosoftStore, isMicrosoftStrictScopes } from "./store.js";
 import { findAccessToken, canonicalScope, BOT_DEFAULT_SCOPE, GRAPH_DEFAULT_SCOPE } from "./tokens.js";
-import { graphError, normalizeODataPath } from "./helpers.js";
+import { graphError, normalizeODataPath, strictBearerToken } from "./helpers.js";
 
 const keyPairPromise = generateKeyPair("RS256");
 
@@ -76,7 +76,7 @@ export async function createBotFrameworkToken(appId: string, serviceUrl: string)
 
 const DEFAULT_APP_SCOPES = [GRAPH_DEFAULT_SCOPE];
 const BOT_APP_SCOPES = [BOT_DEFAULT_SCOPE];
-const SIMULATOR_SCOPES = [BOT_DEFAULT_SCOPE, GRAPH_DEFAULT_SCOPE, "ChannelMessage.Send", "ChatMessage.Send"];
+const SIMULATOR_SCOPES = [BOT_DEFAULT_SCOPE, GRAPH_DEFAULT_SCOPE];
 
 const ROUTE_SCOPES: Record<string, string[]> = {
   "GET /v1.0/me": ["User.Read", "User.Read.All", ...DEFAULT_APP_SCOPES],
@@ -246,7 +246,7 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
       return;
     }
 
-    const token = c.req.header("Authorization")?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+    const token = strictBearerToken(c);
     const issued = token ? findAccessToken(store, token) : undefined;
     if (!token || !issued) {
       if (route.path === "/oidc/userinfo") {
@@ -300,4 +300,9 @@ export function requireMicrosoftAuth(c: Context<AppEnv>) {
     return graphError(c, 401, "InvalidAuthenticationToken", "Authentication required.");
   }
   return null;
+}
+
+/** Wraps a handler with the authenticated-user check for protected Microsoft endpoints. */
+export function authed(handler: (c: Context<AppEnv>) => Response | Promise<Response>) {
+  return (c: Context<AppEnv>) => requireMicrosoftAuth(c) ?? handler(c);
 }

@@ -32,6 +32,8 @@ export interface MicrosoftAccessToken {
   /** Delegated tokens only: the immutable user object id and its sign-in address */
   userOid?: string;
   userEmail?: string;
+  /** Bot application ID when authenticated via the bots registry */
+  botAppId?: string;
   /** Scopes granted at sign-in (delegated tokens) */
   scopes: string[];
   /** App roles granted to the calling application (application tokens) */

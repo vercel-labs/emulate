@@ -37,9 +37,14 @@ export interface MicrosoftStore {
   deliveries: Collection<MicrosoftWebhookDelivery>;
 }
 
-/** Returns typed collections for the Microsoft emulator store. */
+const storeCache = new WeakMap<Store, { generation: number; ms: MicrosoftStore }>();
+
+/** Returns typed collections for the Microsoft emulator store, reusing the wrapper until the store is restored. */
 export function getMicrosoftStore(store: Store): MicrosoftStore {
-  return {
+  const cached = storeCache.get(store);
+  if (cached && cached.generation === store.generation) return cached.ms;
+
+  const ms: MicrosoftStore = {
     users: store.collection<MicrosoftUser>("microsoft.users", ["oid", "email"]),
     oauthClients: store.collection<MicrosoftOAuthClient>("microsoft.oauth_clients", ["client_id"]),
     mailFolders: store.collection<MicrosoftMailFolder>("microsoft.mail_folders", ["user_email", "folder_id"]),
@@ -69,6 +74,9 @@ export function getMicrosoftStore(store: Store): MicrosoftStore {
     subscriptions: store.collection<MicrosoftSubscription>("microsoft.subscriptions", ["subscription_id"]),
     deliveries: store.collection<MicrosoftWebhookDelivery>("microsoft.deliveries", ["delivery_id", "kind"]),
   };
+
+  storeCache.set(store, { generation: store.generation, ms });
+  return ms;
 }
 
 /** Returns whether strict scope and token validation is enabled for Microsoft endpoints. */
