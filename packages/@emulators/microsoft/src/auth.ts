@@ -88,11 +88,17 @@ const TEAM_MEMBER_WRITE = graphScopes("TeamMember.ReadWrite.All");
 const CHANNEL_READ = graphScopes("Channel.ReadBasic.All", "ChannelSettings.Read.All");
 const CHANNEL_MEMBER_WRITE = graphScopes("ChannelMember.ReadWrite.All");
 const CHANNEL_MSG_READ = graphScopes("ChannelMessage.Read.All");
-const CHANNEL_MSG_WRITE = graphScopes("ChannelMessage.Send", "ChannelMessage.ReadWrite");
+const CHANNEL_MSG_SEND = graphScopes("ChannelMessage.Send", "ChannelMessage.ReadWrite");
+const CHANNEL_MSG_EDIT = graphScopes(
+  "ChannelMessage.ReadWrite",
+  "ChannelMessage.UpdatePolicyViolation.All",
+  "Group.ReadWrite.All",
+);
 const CHAT_READ = graphScopes("Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic");
 const CHAT_MEMBER_WRITE = graphScopes("ChatMember.ReadWrite", "Chat.ReadWrite");
 const CHAT_MSG_READ = graphScopes("ChatMessage.Read", "Chat.Read", "Chat.ReadWrite");
-const CHAT_MSG_WRITE = graphScopes("ChatMessage.Send", "Chat.ReadWrite");
+const CHAT_MSG_SEND = graphScopes("ChatMessage.Send", "Chat.ReadWrite");
+const CHAT_MSG_EDIT = graphScopes("Chat.ReadWrite", "Chat.UpdatePolicyViolation.All", "Chat.ReadWrite.All");
 const SUB_SCOPES = graphScopes("ChannelMessage.Read.All", "Chat.Read", "Chat.ReadWrite");
 
 const ROUTE_SCOPES: Record<string, string[]> = {
@@ -122,15 +128,15 @@ const ROUTE_SCOPES: Record<string, string[]> = {
   "POST /v1.0/teams/:teamId/channels/:channelId/members": CHANNEL_MEMBER_WRITE,
   "DELETE /v1.0/teams/:teamId/channels/:channelId/members/:membershipId": CHANNEL_MEMBER_WRITE,
   "GET /v1.0/teams/:teamId/channels/:channelId/messages": CHANNEL_MSG_READ,
-  "POST /v1.0/teams/:teamId/channels/:channelId/messages": CHANNEL_MSG_WRITE,
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages": CHANNEL_MSG_SEND,
   "GET /v1.0/teams/:teamId/channels/:channelId/messages/:messageId": CHANNEL_MSG_READ,
-  "PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId": CHANNEL_MSG_WRITE,
-  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/softDelete": CHANNEL_MSG_WRITE,
+  "PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId": CHANNEL_MSG_EDIT,
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/softDelete": CHANNEL_MSG_EDIT,
   "GET /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies": CHANNEL_MSG_READ,
-  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies": CHANNEL_MSG_WRITE,
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies": CHANNEL_MSG_SEND,
   "GET /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId": CHANNEL_MSG_READ,
-  "PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId": CHANNEL_MSG_WRITE,
-  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete": CHANNEL_MSG_WRITE,
+  "PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId": CHANNEL_MSG_EDIT,
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete": CHANNEL_MSG_EDIT,
   "GET /v1.0/me/chats": CHAT_READ,
   "GET /v1.0/users/:userId/chats": CHAT_READ,
   "GET /v1.0/chats": CHAT_READ,
@@ -146,10 +152,10 @@ const ROUTE_SCOPES: Record<string, string[]> = {
   "POST /v1.0/chats/:chatId/members": CHAT_MEMBER_WRITE,
   "DELETE /v1.0/chats/:chatId/members/:membershipId": CHAT_MEMBER_WRITE,
   "GET /v1.0/chats/:chatId/messages": CHAT_MSG_READ,
-  "POST /v1.0/chats/:chatId/messages": CHAT_MSG_WRITE,
+  "POST /v1.0/chats/:chatId/messages": CHAT_MSG_SEND,
   "GET /v1.0/chats/:chatId/messages/:messageId": CHAT_MSG_READ,
-  "PATCH /v1.0/chats/:chatId/messages/:messageId": CHAT_MSG_WRITE,
-  "POST /v1.0/chats/:chatId/messages/:messageId/softDelete": CHAT_MSG_WRITE,
+  "PATCH /v1.0/chats/:chatId/messages/:messageId": CHAT_MSG_EDIT,
+  "POST /v1.0/chats/:chatId/messages/:messageId/softDelete": CHAT_MSG_EDIT,
   "GET /v1.0/subscriptions": SUB_SCOPES,
   "POST /v1.0/subscriptions": SUB_SCOPES,
   "PATCH /v1.0/subscriptions/:id": SUB_SCOPES,

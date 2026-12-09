@@ -333,6 +333,38 @@ describe("Microsoft Teams auth model", () => {
     expect(botOnly.access_token).toBe("");
   });
 
+  it("scopes Graph directory reads to the token tenant", async () => {
+    const { app } = createMicrosoftTestApp({
+      strict_scopes: true,
+      users: [
+        { email: "alice@tenant-a.example", name: "Alice", tenant_id: "tenant-a" },
+        { email: "bob@tenant-b.example", name: "Bob", tenant_id: "tenant-b" },
+      ],
+      oauth_clients: [
+        {
+          client_id: "tenant-a-app",
+          client_secret: "tenant-a-secret",
+          name: "Tenant A App",
+          redirect_uris: [REDIRECT_URI],
+          tenant_id: "tenant-a",
+        },
+      ],
+    });
+
+    const token = await issueClientCredentialsToken(app, "tenant-a-app", "tenant-a-secret", "User.Read.All");
+    expect(token.status).toBe(200);
+
+    const users = await apiJson<UsersPage>(app, "GET", "/v1.0/users", { token: token.access_token });
+    expect(users.status).toBe(200);
+    expect(users.data.value.map((user) => user.mail)).toEqual(["alice@tenant-a.example"]);
+
+    const otherTenant = await apiJson<{ error: { code: string } }>(app, "GET", "/v1.0/users/bob@tenant-b.example", {
+      token: token.access_token,
+    });
+    expect(otherTenant.status).toBe(403);
+    expect(otherTenant.data.error.code).toBe("ErrorAccessDenied");
+  });
+
   it("rejects an encoded off-origin tenant in the authorize path", async () => {
     const { app } = createMicrosoftTestApp();
 
