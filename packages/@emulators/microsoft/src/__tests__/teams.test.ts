@@ -1258,4 +1258,219 @@ describe("Microsoft Teams emulation", () => {
       201,
     );
   });
+  it("keeps Teams and chat resources inside the caller's tenant", async () => {
+    const receiver = await startValidationReceiver();
+    const { app } = createMicrosoftTestApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [
+        { email: "alice@tenant-a.example", name: "Alice", tenant_id: "tenant-a" },
+        { email: "carol@tenant-a.example", name: "Carol", tenant_id: "tenant-a" },
+        { email: "bob@tenant-b.example", name: "Bob", tenant_id: "tenant-b" },
+        { email: "dave@tenant-b.example", name: "Dave", tenant_id: "tenant-b" },
+      ],
+      oauth_clients: [
+        { ...seedClient("tenant-a-app"), tenant_id: "tenant-a" },
+        { ...seedClient("tenant-b-app"), tenant_id: "tenant-b" },
+      ],
+      teams: [
+        {
+          id: "team-a",
+          display_name: "Tenant A Team",
+          tenant_id: "tenant-a",
+          members: [{ email: "alice@tenant-a.example", roles: ["owner"] }],
+          channels: [channelSeed("19:tenant-a@thread.tacv2", "Tenant A Channel")],
+        },
+        {
+          id: "team-b",
+          display_name: "Tenant B Team",
+          tenant_id: "tenant-b",
+          members: [{ email: "bob@tenant-b.example", roles: ["owner"] }],
+          channels: [channelSeed("19:tenant-b@thread.tacv2", "Tenant B Channel")],
+        },
+      ],
+      chats: [
+        {
+          id: "19:tenant-a-chat@thread.v2",
+          chat_type: "group",
+          members: ["alice@tenant-a.example", "carol@tenant-a.example"],
+        },
+        {
+          id: "19:tenant-b-chat@thread.v2",
+          chat_type: "group",
+          members: ["bob@tenant-b.example", "dave@tenant-b.example"],
+        },
+      ],
+    });
+    const scopes = "Team.ReadBasic.All ChannelMessage.Read.All Chat.Read ChannelMessage.Send ChatMessage.Send";
+    const appToken = async (clientId: string) => {
+      const result = await issueClientCredentialsToken(app, clientId, `${clientId}-secret`, scopes);
+      expect(result.status).toBe(200);
+      return result.access_token;
+    };
+    const tokenA = await appToken("tenant-a-app");
+    const tokenB = await appToken("tenant-b-app");
+
+    const channelB = channelPath("team-b", "19:tenant-b@thread.tacv2");
+    const chatB = chatPath("19:tenant-b-chat@thread.v2");
+    const chatBMessage = await createMessage(app, `${chatB}/messages`, tokenB, "Tenant B chat");
+    expect(chatBMessage.status).toBe(201);
+
+    for (const path of [
+      chatB,
+      `${chatB}/messages`,
+      `${chatB}/messages/${chatBMessage.data.id}`,
+      "/v1.0/teams/team-b",
+      `${channelB}/messages`,
+      "/v1.0/users/bob@tenant-b.example/chats",
+    ]) {
+      const denied = await apiJson<{ error: { code: string } }>(app, "GET", path, { token: tokenA });
+      expect(denied.status, path).toBe(403);
+      expect(denied.data.error.code, path).toBe("ErrorAccessDenied");
+    }
+
+    const notificationUrl = `${receiver.url}/notify`;
+    for (const resource of [
+      "chats/19:tenant-b-chat@thread.v2/messages",
+      "teams/team-b/channels/19:tenant-b@thread.tacv2/messages",
+      "teams/team-b/channels/getAllMessages",
+    ]) {
+      const denied = await subscribe(app, tokenA, resource, notificationUrl);
+      expect(denied.status, resource).toBe(403);
+      expect(denied.data.error?.code, resource).toBe("ErrorAccessDenied");
+    }
+
+    const teams = await apiJson<GraphCollection<GraphTeam>>(app, "GET", "/v1.0/teams", { token: tokenA });
+    expect(teams.data.value.map((team) => team.id)).toEqual(["team-a"]);
+    const chats = await apiJson<GraphCollection<{ id: string }>>(app, "GET", "/v1.0/chats", { token: tokenA });
+    expect(chats.data.value.map((chat) => chat.id)).toEqual(["19:tenant-a-chat@thread.v2"]);
+
+    const subscriptions = [];
+    for (const [token, resource] of [
+      [tokenA, "teams/getAllMessages"],
+      [tokenA, "chats/getAllMessages"],
+      [tokenB, "teams/getAllMessages"],
+      [tokenB, "chats/getAllMessages"],
+    ] as const) {
+      const subscription = await subscribe(app, token, resource, notificationUrl);
+      expect(subscription.status, resource).toBe(201);
+      subscriptions.push(subscription.data);
+    }
+
+    const channelA = channelPath("team-a", "19:tenant-a@thread.tacv2");
+    for (const [path, token] of [
+      [`${channelB}/messages`, tokenB],
+      [`${chatB}/messages`, tokenB],
+      [`${channelA}/messages`, tokenA],
+      [`${chatPath("19:tenant-a-chat@thread.v2")}/messages`, tokenA],
+    ] as const) {
+      const created = await createMessage(app, path, token, "Tenant message");
+      expect(created.status, path).toBe(201);
+    }
+
+    await vi.waitFor(() => {
+      expect(receiver.received.filter((request) => !request.url.includes("validationToken"))).toHaveLength(4);
+    });
+    const counts = new Map<string, number>();
+    for (const request of receiver.received) {
+      if (request.url.includes("validationToken")) continue;
+      const payload = JSON.parse(request.body) as { value: Array<{ subscriptionId: string }> };
+      const id = payload.value[0]!.subscriptionId;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    expect(subscriptions).toHaveLength(4);
+    for (const subscription of subscriptions) {
+      expect(counts.get(subscription.id!), subscription.id).toBe(1);
+    }
+  });
+  it("denies send-only application tokens on message edits and softDeletes", async () => {
+    for (const strict of [true, false]) {
+      const { app, store } = createMicrosoftTestApp({
+        strict_scopes: strict,
+        users: [ALICE],
+        oauth_clients: [seedClient("send-app"), seedClient("edit-app")],
+        teams: [
+          teamSeed(
+            "send-team",
+            [{ email: "testuser@outlook.com", roles: ["owner"] }],
+            [channelSeed("19:send@thread.tacv2", "Send")],
+          ),
+        ],
+        chats: [{ members: ["testuser@outlook.com", "alice@contoso.com"] }],
+      });
+      const ms = getMicrosoftStore(store);
+      const channel = channelPath("send-team", "19:send@thread.tacv2");
+      const chat = chatPath(ms.chats.all()[0]!.chat_id);
+      const sendToken = async (scope: string) => {
+        const result = await issueClientCredentialsToken(app, "send-app", "send-app-secret", scope);
+        expect(result.status, scope).toBe(200);
+        return result.access_token;
+      };
+      const channelSend = await sendToken("ChannelMessage.Send");
+      const chatSend = await sendToken("ChatMessage.Send");
+
+      const root = await createMessage(app, `${channel}/messages`, channelSend, "Author channel body");
+      expect(root.status).toBe(201);
+      const reply = await createMessage(
+        app,
+        `${channel}/messages/${root.data.id}/replies`,
+        channelSend,
+        "Author reply body",
+      );
+      expect(reply.status).toBe(201);
+      const chatMessage = await createMessage(app, `${chat}/messages`, chatSend, "Author chat body");
+      expect(chatMessage.status).toBe(201);
+
+      const channelMessagePath = `${channel}/messages/${root.data.id}`;
+      const channelReplyPath = `${channelMessagePath}/replies/${reply.data.id}`;
+      const chatMessagePath = `${chat}/messages/${chatMessage.data.id}`;
+
+      if (strict) {
+        for (const [path, token] of [
+          [`${channel}/messages`, channelSend],
+          [channelMessagePath, channelSend],
+          [`${channelMessagePath}/replies`, channelSend],
+          [`${chat}/messages`, chatSend],
+          [chatMessagePath, chatSend],
+        ] as const) {
+          const denied = await apiJson<{ error: { code: string } }>(app, "GET", path, { token });
+          expect(denied.status, path).toBe(403);
+          expect(denied.data.error.code, path).toBe("Authorization_RequestDenied");
+        }
+      }
+
+      for (const [path, token] of [
+        [channelMessagePath, channelSend],
+        [channelReplyPath, channelSend],
+        [chatMessagePath, chatSend],
+      ] as const) {
+        const editDenied = await apiJson<{ error: { code: string } }>(app, "PATCH", path, {
+          token,
+          body: { body: { content: "Hijacked" } },
+        });
+        expect(editDenied.status, path).toBe(403);
+        expect(editDenied.data.error.code, path).toBe("Authorization_RequestDenied");
+        expect(Object.keys(editDenied.data), path).toEqual(["error"]);
+        const deleteDenied = await apiJson<{ error: { code: string } }>(app, "POST", `${path}/softDelete`, { token });
+        expect(deleteDenied.status, path).toBe(403);
+        expect(deleteDenied.data.error.code, path).toBe("Authorization_RequestDenied");
+      }
+
+      for (const [scope, path, content] of [
+        ["ChannelMessage.ReadWrite", channelMessagePath, "Channel edit"],
+        ["Chat.ReadWrite", chatMessagePath, "Chat edit"],
+        [GRAPH_SCOPE, channelMessagePath, "Graph channel edit"],
+        [GRAPH_SCOPE, chatMessagePath, "Graph chat edit"],
+      ] as const) {
+        const editToken = await issueClientCredentialsToken(app, "edit-app", "edit-app-secret", scope);
+        expect(editToken.status, scope).toBe(200);
+        const edited = await apiJson<{ body: { content: string } }>(app, "PATCH", path, {
+          token: editToken.access_token,
+          body: { body: { content } },
+        });
+        expect(edited.status, `${scope} ${path}`).toBe(200);
+        expect(edited.data.body.content, `${scope} ${path}`).toBe(content);
+      }
+    }
+  });
 });
