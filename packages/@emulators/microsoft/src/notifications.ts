@@ -10,6 +10,12 @@ import { getMicrosoftStore } from "./store.js";
 
 const MAX_CONCURRENT_DELIVERIES = 4;
 
+/** Largest callback or bot delivery response body the emulator will buffer. */
+export const MAX_CALLBACK_RESPONSE_BYTES = 64 * 1024;
+
+/** Largest subscription validation response body the emulator will buffer. */
+export const MAX_VALIDATION_RESPONSE_BYTES = 4 * 1024;
+
 export interface BotActivityDeliveryResult {
   delivery_id: string;
   status_code: number | null;
@@ -149,18 +155,19 @@ function matchesAllowedHost(url: URL, allowlist: string[]): boolean {
 async function resolveValidatedCallback(
   store: Store,
   rawUrl: string,
+  label = "notificationUrl",
 ): Promise<{ ok: true; url: URL; targets: PinnedAddress[] } | { ok: false; error: string }> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    return { ok: false, error: "Invalid notificationUrl." };
+    return { ok: false, error: `Invalid ${label}.` };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, error: "notificationUrl must use http or https." };
+    return { ok: false, error: `${label} must use http or https.` };
   }
   if (parsed.username || parsed.password) {
-    return { ok: false, error: "notificationUrl cannot contain credentials." };
+    return { ok: false, error: `${label} cannot contain credentials.` };
   }
 
   const hostname = canonicalizeHost(parsed.hostname.replace(/^\[|\]$/g, ""));
@@ -169,20 +176,20 @@ async function resolveValidatedCallback(
   let allowPrivate = false;
   if (allowlist !== undefined) {
     if (!matchesAllowedHost(parsed, allowlist)) {
-      return { ok: false, error: "notificationUrl host is not permitted by microsoft.allowed_callback_hosts." };
+      return { ok: false, error: `${label} host is not permitted by microsoft.allowed_callback_hosts.` };
     }
     allowPrivate = true;
   } else if (hostname === "localhost" || hostname.endsWith(".localhost")) {
     return {
       ok: false,
-      error: "Localhost notificationUrl requires explicit configuration in microsoft.allowed_callback_hosts.",
+      error: `Localhost ${label} requires explicit configuration in microsoft.allowed_callback_hosts.`,
     };
   }
 
   const ipVersion = isIP(hostname);
   if (ipVersion !== 0) {
     if (isDisallowedIp(hostname, allowPrivate)) {
-      return { ok: false, error: "notificationUrl points to a disallowed private or loopback address." };
+      return { ok: false, error: `${label} points to a disallowed private or loopback address.` };
     }
     return { ok: true, url: parsed, targets: [{ address: hostname, family: ipVersion as 4 | 6 }] };
   }
@@ -191,10 +198,10 @@ async function resolveValidatedCallback(
   try {
     resolved = await lookup(hostname, { all: true });
   } catch {
-    return { ok: false, error: "Could not resolve notificationUrl hostname." };
+    return { ok: false, error: `Could not resolve ${label} hostname.` };
   }
   if (resolved.length === 0 || resolved.some((entry) => isDisallowedIp(entry.address, allowPrivate))) {
-    return { ok: false, error: "notificationUrl resolves to a disallowed private or loopback address." };
+    return { ok: false, error: `${label} resolves to a disallowed private or loopback address.` };
   }
 
   return {
@@ -211,6 +218,7 @@ function sendPinnedRequest(
     headers: Record<string, string>;
     body?: string;
     timeoutMs: number;
+    maxResponseBytes: number;
   },
 ): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
@@ -254,9 +262,29 @@ function sendPinnedRequest(
           finish(() => reject(new Error("Redirects are not allowed.")));
           return;
         }
+        const limit = options.maxResponseBytes;
+        const overLimit = () => new Error(`Callback response exceeded the ${limit}-byte limit.`);
+        const declaredHeader = res.headers["content-length"];
+        const declared = Number(Array.isArray(declaredHeader) ? declaredHeader[0] : declaredHeader);
+        if (Number.isFinite(declared) && declared > limit) {
+          finish(() => reject(overLimit()));
+          res.destroy();
+          req.destroy();
+          return;
+        }
         const chunks: Buffer[] = [];
+        let total = 0;
         res.on("data", (chunk: Buffer | string) => {
-          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+          if (settled) return;
+          const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+          total += buf.byteLength;
+          if (total > limit) {
+            finish(() => reject(overLimit()));
+            res.destroy();
+            req.destroy();
+            return;
+          }
+          chunks.push(buf);
         });
         res.on("end", () => {
           finish(() => resolve({ status, text: Buffer.concat(chunks).toString("utf8") }));
@@ -287,14 +315,21 @@ export async function postValidatedCallback(
     headers: Record<string, string>;
     body?: string;
     timeoutMs: number;
+    maxResponseBytes?: number;
+    description?: string;
   },
 ): Promise<CallbackPostResult> {
-  const resolved = await resolveValidatedCallback(store, rawUrl);
+  const resolved = await resolveValidatedCallback(store, rawUrl, options.description);
   if (!resolved.ok) {
     return { ok: false, kind: "validation", error: resolved.error };
   }
   try {
-    const response = await sendPinnedRequest(resolved.url, resolved.targets, options);
+    const response = await sendPinnedRequest(resolved.url, resolved.targets, {
+      headers: options.headers,
+      body: options.body,
+      timeoutMs: options.timeoutMs,
+      maxResponseBytes: options.maxResponseBytes ?? MAX_CALLBACK_RESPONSE_BYTES,
+    });
     return { ok: true, status: response.status, text: response.text };
   } catch (error) {
     return {
@@ -305,26 +340,14 @@ export async function postValidatedCallback(
   }
 }
 
-async function readDeliveryResponse(response: Response): Promise<{
-  statusCode: number;
-  success: boolean;
-  responseBody: unknown;
-}> {
-  const statusCode = response.status;
-  const text = await response.text();
-  let responseBody: unknown = null;
-  if (text) {
-    try {
-      responseBody = JSON.parse(text);
-    } catch {
-      responseBody = text;
-    }
+/** Parses a delivery response body as JSON, falling back to the raw text. */
+function parseResponseText(text: string): unknown {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
   }
-  return {
-    statusCode,
-    success: response.ok,
-    responseBody,
-  };
 }
 
 /** Dispatches a signed Bot Framework Activity payload to a bot messaging endpoint and records the delivery. */
@@ -364,20 +387,22 @@ export async function dispatchBotActivity(
 
   try {
     const jwt = await createBotFrameworkToken(bot.app_id, baseUrl);
-    const response = await fetch(bot.messaging_endpoint, {
-      method: "POST",
-      redirect: "error",
+    const result = await postValidatedCallback(store, bot.messaging_endpoint, {
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${jwt}`,
       },
       body: JSON.stringify(activity),
-      signal: AbortSignal.timeout(10000),
+      timeoutMs: 10000,
+      description: "messaging_endpoint",
     });
-    statusCode = response.status;
-    const parsed = await readDeliveryResponse(response);
-    success = parsed.success;
-    responseBody = parsed.responseBody;
+    if (result.ok) {
+      statusCode = result.status;
+      success = result.status >= 200 && result.status < 300;
+      responseBody = parseResponseText(result.text);
+    } else {
+      responseBody = { error: result.error };
+    }
   } catch (error) {
     success = false;
     responseBody = { error: error instanceof Error ? error.message : String(error) };
