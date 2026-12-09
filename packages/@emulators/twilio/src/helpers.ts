@@ -42,6 +42,15 @@ export function bodyString(body: TwilioBody, key: string): string | undefined {
   return Array.isArray(found[1]) ? found[1][0] : found[1];
 }
 
+// A nullable string field is cleared when the request sends an empty value, and left
+// alone when the field is absent, matching how Twilio treats an empty URL parameter.
+export function bodyNullableString(body: TwilioBody, key: string): string | null | undefined {
+  const value = bodyString(body, key);
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
 export function bodyStrings(body: TwilioBody, key: string): string[] {
   const value = body[key] ?? body[`${key}[]`];
   if (Array.isArray(value)) return value;
