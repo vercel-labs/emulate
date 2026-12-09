@@ -458,7 +458,7 @@ curl -X POST http://localhost:4005/_microsoft/simulate/reaction \
   -d '{"bot": "bot-app-id", "message_id": "<messageId>", "reaction_type": "like", "action": "add"}'
 ```
 
-`POST /v3/conversations` creates a Teams channel thread when `channelData.channel.id` is set and returns `<channelId>;messageid=<activityId>`. The `POST /_microsoft/simulate/*` routes always resolve or create a persisted conversation, so the returned `conversation_id` works with the `/v3/conversations/...` routes. Set `microsoft.allowed_callback_hosts` to allow local or specific hosts for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks; callback response bodies are capped at 64 KiB.
+`POST /v3/conversations` targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`. Set `microsoft.allowed_callback_hosts` for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks (responses capped at 64 KiB).
 
 ### Inspector
 

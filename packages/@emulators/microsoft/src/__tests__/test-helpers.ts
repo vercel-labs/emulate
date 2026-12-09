@@ -10,7 +10,8 @@ import {
   type AuthFallback,
   type TokenMap,
 } from "@emulators/core";
-import { microsoftPlugin, seedFromConfig, type MicrosoftSeedConfig } from "../index.js";
+import { microsoftPlugin, seedFromConfig, type MicrosoftSeedConfig, getMicrosoftStore } from "../index.js";
+import { DEFAULT_TENANT_ID } from "../helpers.js";
 
 export const BASE = "http://localhost:4005";
 export const DEFAULT_TEAM_ID = "00000000-0000-4000-8000-000000000001";
@@ -77,23 +78,26 @@ export function createMicrosoftTestApp(
   return { app, store, tokenMap };
 }
 
-function resolveUrl(path: string): string {
-  return path.startsWith("/") ? `${BASE}${path}` : path;
+export function seedBot(store: Store, appId: string, secret: string, name: string): void {
+  getMicrosoftStore(store).bots.insert({
+    app_id: appId,
+    app_secret: secret,
+    bot_id: `28:${appId}`,
+    name,
+    tenant_id: DEFAULT_TENANT_ID,
+  });
 }
 
 export function api(app: Hono<AppEnv>, method: string, path: string, opts: ApiOptions = {}): Promise<Response> {
-  const headers: Record<string, string> = { ...opts.headers };
-  if (opts.token) {
-    headers.Authorization = `Bearer ${opts.token}`;
-  }
+  const hasBody = opts.body !== undefined;
+  const headers: Record<string, string> = {
+    ...(hasBody ? { "Content-Type": "application/json" } : {}),
+    ...opts.headers,
+    ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
+  };
   const init: RequestInit = { method, headers };
-  if (opts.body !== undefined) {
-    if (!headers["Content-Type"]) {
-      headers["Content-Type"] = "application/json";
-    }
-    init.body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
-  }
-  return app.request(resolveUrl(path), init);
+  if (hasBody) init.body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
+  return app.request(path.startsWith("/") ? `${BASE}${path}` : path, init);
 }
 
 export async function apiJson<T>(
@@ -209,9 +213,7 @@ export function conversationPath(id: string): string {
 }
 
 export async function createPatchTargets(app: Hono<AppEnv>, token: string): Promise<PatchTarget[]> {
-  const users = await apiJson<{ value: Array<{ id: string; mail: string }> }>(app, "GET", "/v1.0/users", {
-    token,
-  });
+  const users = await apiJson<{ value: Array<{ id: string; mail: string }> }>(app, "GET", "/v1.0/users", { token });
   const alice = users.data.value.find((user) => user.mail === "alice@contoso.com");
   const bob = users.data.value.find((user) => user.mail === "bob@contoso.com");
   if (!alice || !bob) {
@@ -263,11 +265,7 @@ export async function expectEmptyPatch(res: Response): Promise<void> {
 
 export async function expectUpdatedPatch(res: Response, prevEtag: string, expectedContent: string): Promise<void> {
   expect(res.status).toBe(200);
-  const body = (await res.json()) as {
-    body: { content: string };
-    etag: string;
-    lastEditedDateTime: string;
-  };
+  const body = (await res.json()) as { body: { content: string }; etag: string; lastEditedDateTime: string };
   expect(body.body.content).toBe(expectedContent);
   expect(body.etag).not.toBe(prevEtag);
   expect(body.lastEditedDateTime).toBeTruthy();

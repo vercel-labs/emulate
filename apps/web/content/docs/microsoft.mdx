@@ -152,7 +152,7 @@ Deleting a channel removes its messages, replies, members, incoming webhooks, an
 
 Seed bots under `microsoft.bots` with `app_id`, `app_secret`, `name`, and `messaging_endpoint`. Bot credentials work with `grant_type=client_credentials` on `/oauth2/v2.0/token` and `/:tenant/oauth2/v2.0/token`.
 
-- `POST /v3/conversations`: create a 1:1 DM or group conversation, or a Teams channel thread when `channelData.channel.id` is set (returns `<channelId>;messageid=<activityId>`), and optionally send an initial activity
+- `POST /v3/conversations`: create a 1:1 DM or group conversation, or a Teams channel conversation when `channelData.channel.id` is set (returns `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one)
 - `POST /v3/conversations/:conversationId/activities` (supports `;messageid=<id>` thread syntax) and `POST /v3/conversations/:conversationId/activities/:activityId`: send a message or Adaptive Card
 - `PUT /v3/conversations/:conversationId/activities/:activityId` and `DELETE /v3/conversations/:conversationId/activities/:activityId`: update or soft-delete a bot activity
 - `GET /v3/conversations/:conversationId/members` and `/pagedmembers`: list `ChannelAccount` members

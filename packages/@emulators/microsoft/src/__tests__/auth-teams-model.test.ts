@@ -1,6 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { getMicrosoftStore } from "../index.js";
-import { DEFAULT_TENANT_ID } from "../helpers.js";
 import {
   BASE,
   REDIRECT_URI,
@@ -11,6 +9,7 @@ import {
   issueDelegatedTokens,
   issueUserToken,
   revokeAccessToken,
+  seedBot,
 } from "./test-helpers.js";
 
 interface GraphUser {
@@ -32,6 +31,10 @@ interface UsersPage {
 
 const GRAPH_DEFAULT_SCOPE = "https://graph.microsoft.com/.default";
 const BOT_DEFAULT_SCOPE = "https://api.botframework.com/.default";
+
+function oauthClient(client_id: string, client_secret: string, name: string, app_roles?: string[]) {
+  return { client_id, client_secret, name, redirect_uris: [REDIRECT_URI], ...(app_roles ? { app_roles } : {}) };
+}
 
 describe("Microsoft Teams auth model", () => {
   it("lists Graph users with pagination and the documented default properties", async () => {
@@ -92,14 +95,7 @@ describe("Microsoft Teams auth model", () => {
   it("enforces strict_scopes for missing, forged, and insufficient tokens", async () => {
     const { app } = createMicrosoftTestApp({
       strict_scopes: true,
-      oauth_clients: [
-        {
-          client_id: "strict-client",
-          client_secret: "strict-secret",
-          name: "Strict App",
-          redirect_uris: [REDIRECT_URI],
-        },
-      ],
+      oauth_clients: [oauthClient("strict-client", "strict-secret", "Strict App")],
     });
 
     const missing = await api(app, "GET", "/v1.0/users");
@@ -108,26 +104,14 @@ describe("Microsoft Teams auth model", () => {
     const forged = await api(app, "GET", "/v1.0/users", { token: "fabricated-token" });
     expect(forged.status).toBe(401);
 
-    const insufficient = await issueUserToken(
-      app,
-      "testuser@outlook.com",
-      "Mail.Read",
-      "strict-client",
-      "strict-secret",
-    );
-    const denied = await apiJson<{ error: { code: string } }>(app, "GET", "/v1.0/users", {
-      token: insufficient,
-    });
+    const strictToken = (scope: string) =>
+      issueUserToken(app, "testuser@outlook.com", scope, "strict-client", "strict-secret");
+    const insufficient = await strictToken("Mail.Read");
+    const denied = await apiJson<{ error: { code: string } }>(app, "GET", "/v1.0/users", { token: insufficient });
     expect(denied.status).toBe(403);
     expect(denied.data.error.code).toBe("Authorization_RequestDenied");
 
-    const userReadOnly = await issueUserToken(
-      app,
-      "testuser@outlook.com",
-      "User.Read",
-      "strict-client",
-      "strict-secret",
-    );
+    const userReadOnly = await strictToken("User.Read");
     const me = await apiJson<{ mail: string }>(app, "GET", "/v1.0/me", { token: userReadOnly });
     expect(me.status).toBe(200);
     expect(me.data.mail).toBe("testuser@outlook.com");
@@ -144,13 +128,7 @@ describe("Microsoft Teams auth model", () => {
     expect(userReadOnUser.status).toBe(403);
     expect(userReadOnUser.data.error.code).toBe("Authorization_RequestDenied");
 
-    const basicReader = await issueUserToken(
-      app,
-      "testuser@outlook.com",
-      "User.ReadBasic.All",
-      "strict-client",
-      "strict-secret",
-    );
+    const basicReader = await strictToken("User.ReadBasic.All");
     const users = await api(app, "GET", "/v1.0/users", { token: basicReader });
     expect(users.status).toBe(200);
 
@@ -163,22 +141,9 @@ describe("Microsoft Teams auth model", () => {
 
   it("selects the credential registry by scope when a bot and an OAuth client share an app ID", async () => {
     const { app, store } = createMicrosoftTestApp({
-      oauth_clients: [
-        {
-          client_id: "shared-app-id",
-          client_secret: "graph-secret",
-          name: "Shared Graph Client",
-          redirect_uris: [REDIRECT_URI],
-        },
-      ],
+      oauth_clients: [oauthClient("shared-app-id", "graph-secret", "Shared Graph Client")],
     });
-    getMicrosoftStore(store).bots.insert({
-      app_id: "shared-app-id",
-      app_secret: "bot-secret",
-      bot_id: "28:shared-app-id",
-      name: "Shared Bot",
-      tenant_id: DEFAULT_TENANT_ID,
-    });
+    seedBot(store, "shared-app-id", "bot-secret", "Shared Bot");
 
     const graphToken = await issueClientCredentialsToken(app, "shared-app-id", "graph-secret", GRAPH_DEFAULT_SCOPE);
     expect(graphToken.status).toBe(200);
@@ -188,34 +153,19 @@ describe("Microsoft Teams auth model", () => {
     expect(botToken.status).toBe(200);
     expect(botToken.access_token.startsWith("microsoft_")).toBe(true);
 
-    const graphScopeWithBotSecret = await issueClientCredentialsToken(
-      app,
-      "shared-app-id",
-      "bot-secret",
-      GRAPH_DEFAULT_SCOPE,
-    );
-    expect(graphScopeWithBotSecret.status).toBe(401);
-
-    const botScopeWithGraphSecret = await issueClientCredentialsToken(
-      app,
-      "shared-app-id",
-      "graph-secret",
-      BOT_DEFAULT_SCOPE,
-    );
-    expect(botScopeWithGraphSecret.status).toBe(401);
+    for (const [secret, scope] of [
+      ["bot-secret", GRAPH_DEFAULT_SCOPE],
+      ["graph-secret", BOT_DEFAULT_SCOPE],
+    ] as const) {
+      const mismatch = await issueClientCredentialsToken(app, "shared-app-id", secret, scope);
+      expect(mismatch.status, secret).toBe(401);
+    }
   });
 
   it("matches Graph resource-prefixed delegated scopes under strict scopes", async () => {
     const { app } = createMicrosoftTestApp({
       strict_scopes: true,
-      oauth_clients: [
-        {
-          client_id: "scope-app",
-          client_secret: "scope-secret",
-          name: "Scope App",
-          redirect_uris: [REDIRECT_URI],
-        },
-      ],
+      oauth_clients: [oauthClient("scope-app", "scope-secret", "Scope App")],
     });
 
     for (const scope of ["https://graph.microsoft.com/User.Read", "HTTPS://GRAPH.MICROSOFT.COM/user.read"]) {
@@ -231,9 +181,7 @@ describe("Microsoft Teams auth model", () => {
       "scope-app",
       "scope-secret",
     );
-    const denied = await apiJson<{ error: { code: string } }>(app, "GET", "/v1.0/me", {
-      token: botScopeDelegated,
-    });
+    const denied = await apiJson<{ error: { code: string } }>(app, "GET", "/v1.0/me", { token: botScopeDelegated });
     expect(denied.status).toBe(403);
     expect(denied.data.error.code).toBe("Authorization_RequestDenied");
   });
@@ -241,22 +189,9 @@ describe("Microsoft Teams auth model", () => {
   it("rejects Bot Framework application tokens on Graph routes under strict scopes", async () => {
     const { app, store } = createMicrosoftTestApp({
       strict_scopes: true,
-      oauth_clients: [
-        {
-          client_id: "graph-client",
-          client_secret: "graph-client-secret",
-          name: "Graph Client",
-          redirect_uris: [REDIRECT_URI],
-        },
-      ],
+      oauth_clients: [oauthClient("graph-client", "graph-client-secret", "Graph Client")],
     });
-    getMicrosoftStore(store).bots.insert({
-      app_id: "scope-bot",
-      app_secret: "scope-bot-secret",
-      bot_id: "28:scope-bot",
-      name: "Scope Bot",
-      tenant_id: DEFAULT_TENANT_ID,
-    });
+    seedBot(store, "scope-bot", "scope-bot-secret", "Scope Bot");
 
     const botToken = await issueClientCredentialsToken(app, "scope-bot", "scope-bot-secret", BOT_DEFAULT_SCOPE);
     expect(botToken.status).toBe(200);
@@ -270,29 +205,11 @@ describe("Microsoft Teams auth model", () => {
   it("keeps Bot Framework credentials out of a shared OAuth client's mailbox", async () => {
     const { app, store } = createMicrosoftTestApp({
       oauth_clients: [
-        {
-          client_id: "shared-mail-app",
-          client_secret: "graph-secret",
-          name: "Shared Mail App",
-          redirect_uris: [REDIRECT_URI],
-          app_roles: ["Mail.ReadWrite", "Mail.Send"],
-        },
-        {
-          client_id: "graph-only-app",
-          client_secret: "graph-only-secret",
-          name: "Graph Only App",
-          redirect_uris: [REDIRECT_URI],
-          app_roles: ["Mail.ReadWrite", "Mail.Send"],
-        },
+        oauthClient("shared-mail-app", "graph-secret", "Shared Mail App", ["Mail.ReadWrite", "Mail.Send"]),
+        oauthClient("graph-only-app", "graph-only-secret", "Graph Only App", ["Mail.ReadWrite", "Mail.Send"]),
       ],
     });
-    getMicrosoftStore(store).bots.insert({
-      app_id: "shared-mail-app",
-      app_secret: "bot-secret",
-      bot_id: "28:shared-mail-app",
-      name: "Shared Mail Bot",
-      tenant_id: DEFAULT_TENANT_ID,
-    });
+    seedBot(store, "shared-mail-app", "bot-secret", "Shared Mail Bot");
 
     const botToken = await issueClientCredentialsToken(app, "shared-mail-app", "bot-secret", BOT_DEFAULT_SCOPE);
     expect(botToken.status).toBe(200);
@@ -337,22 +254,9 @@ describe("Microsoft Teams auth model", () => {
     const { app, store } = createMicrosoftTestApp({
       strict_scopes: true,
       users: [{ email: "alice@contoso.com", name: "Alice" }],
-      oauth_clients: [
-        {
-          client_id: "principal-app",
-          client_secret: "principal-app-secret",
-          name: "Principal App",
-          redirect_uris: [REDIRECT_URI],
-        },
-      ],
+      oauth_clients: [oauthClient("principal-app", "principal-app-secret", "Principal App")],
     });
-    getMicrosoftStore(store).bots.insert({
-      app_id: "principal-bot",
-      app_secret: "principal-bot-secret",
-      bot_id: "28:principal-bot",
-      name: "Principal Bot",
-      tenant_id: DEFAULT_TENANT_ID,
-    });
+    seedBot(store, "principal-bot", "principal-bot-secret", "Principal Bot");
 
     const appToken = await issueClientCredentialsToken(
       app,
