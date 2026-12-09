@@ -16,7 +16,6 @@ import {
   createMicrosoftTestApp,
   createPatchTargets,
   expectNullJsonBodyRejected,
-  expectUpdatedPatch,
   issueClientCredentialsToken,
   issueUserToken,
   patchMessage,
@@ -327,7 +326,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     ["permissive", false, "patch-app"],
     ["strict", true, "strict-app"],
   ] as const)(
-    "rejects bot credentials and allows Graph application edits when strict_scopes is %s",
+    "rejects bot credentials and limits Graph application edits when strict_scopes is %s",
     async (_name, strict, client) => {
       const botApp = `${client}-bot`;
       const { app } = makeApp({
@@ -345,19 +344,28 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       const setup = await issueUserToken(
         app,
         "alice@contoso.com",
-        "User.ReadBasic.All ChannelMessage.Send Chat.Create Chat.ReadWrite",
+        "User.ReadBasic.All ChannelMessage.Send ChannelMessage.Read.All Chat.Create Chat.ReadWrite",
         client,
         `${client}-secret`,
       );
       const bot = await botToken(app, botApp);
       const graph = await clientToken(app, client);
       for (const target of await createPatchTargets(app, setup)) {
+        const before = await apiJson<GraphMessage>(app, "GET", target.path, { token: setup });
         expect((await patchMessage(app, target.path, bot, "Edited by bot token")).status, target.path).toBe(403);
-        await expectUpdatedPatch(
-          await patchMessage(app, target.path, graph, "Edited by Graph application"),
-          target.etag,
-          "Edited by Graph application",
-        );
+        const bodyEdit = await apiJson<{ error: { code: string } }>(app, "PATCH", target.path, {
+          token: graph,
+          body: { body: { contentType: "text", content: "Edited by Graph application" } },
+        });
+        expect(bodyEdit.status, target.path).toBe(403);
+        expect(bodyEdit.data.error.code, target.path).toBe("ErrorAccessDenied");
+        const policyEdit = await apiJson<{
+          body: { content: string };
+          policyViolation: Record<string, unknown> | null;
+        }>(app, "PATCH", target.path, { token: graph, body: { policyViolation: { reason: "spam" } } });
+        expect(policyEdit.status, target.path).toBe(200);
+        expect(policyEdit.data.policyViolation, target.path).toEqual({ reason: "spam" });
+        expect(policyEdit.data.body.content, target.path).toBe(before.data.body.content);
       }
     },
   );
@@ -385,6 +393,14 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     const { app, store } = makeApp({
       allowed_callback_hosts: ["127.0.0.1"],
       bots: [botRecord("thread-bot", `${receiver.url}/api/messages`)],
+      chats: [
+        {
+          id: "19:thread-chat@thread.v2",
+          chat_type: "group",
+          members: ["alice@contoso.com", "bob@contoso.com"],
+          bot_app_id: "thread-bot",
+        },
+      ],
     });
     const ms = getMicrosoftStore(store);
     const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
@@ -450,26 +466,39 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       ],
     ]);
     expect(ms.chats.all()).toHaveLength(chatsBefore);
-    const group = await post<ActivityRef>(app, token, "/v3/conversations", {
-      isGroup: true,
-      members: [{ aadObjectId: alice.oid }, { aadObjectId: bob.oid }],
-      activity: { type: "message", text: "Group root" },
+    for (const body of [
+      { isGroup: true, members: [{ aadObjectId: alice.oid }, { aadObjectId: bob.oid }] },
+      { members: [{ aadObjectId: alice.oid }, { aadObjectId: bob.oid }] },
+    ]) {
+      const rejected = await post<{ error: { code: string } }>(app, token, "/v3/conversations", {
+        ...body,
+        activity: { type: "message", text: "Group root" },
+      });
+      expect(rejected.status, JSON.stringify(body)).toBe(400);
+      expect(rejected.data.error.code, JSON.stringify(body)).toBe("BadRequest");
+    }
+    expect(ms.chats.all()).toHaveLength(chatsBefore);
+    const seededGroup = "19:thread-chat@thread.v2";
+    const groupRoot = await post<{ id: string }>(app, token, `${conversationPath(seededGroup)}/activities`, {
+      type: "message",
+      text: "Group root",
     });
-    expect(group.status).toBe(201);
+    expect(groupRoot.status).toBe(200);
+    expect((await api(app, "GET", `${conversationPath(seededGroup)}/members`, { token })).status).toBe(200);
     const groupReaction = await post<{ conversation_id: string }>(app, token, "/_microsoft/simulate/reaction", {
       bot: "thread-bot",
-      message_id: group.data.activityId,
+      message_id: groupRoot.data.id,
       reaction_type: "heart",
       action: "add",
     });
-    expect([groupReaction.status, groupReaction.data.conversation_id]).toEqual([200, group.data.id]);
+    expect([groupReaction.status, groupReaction.data.conversation_id]).toEqual([200, seededGroup]);
     const groupActivity = received[received.length - 1]!;
     expect([
       groupActivity.conversation.id,
       groupActivity.conversation.isGroup,
       groupActivity.conversation.conversationType,
       groupActivity.channelData.channel,
-    ]).toEqual([group.data.id, true, "groupChat", undefined]);
+    ]).toEqual([seededGroup, true, "groupChat", undefined]);
     expect(groupActivity.channelData.tenant?.id).toBeDefined();
   });
   it("binds simulator application tokens to their own tenant when bot is omitted or blank", async () => {
@@ -1074,29 +1103,16 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       200,
     );
 
-    const group = await post<ActivityRef>(app, botA, "/v3/conversations", {
+    const group = await post<{ error: { code: string } }>(app, botA, "/v3/conversations", {
       isGroup: true,
       members: [{ aadObjectId: alice.oid }, { aadObjectId: bob.oid }],
       activity: { type: "message", text: "Bot A group" },
     });
-    expect(group.status).toBe(201);
-    const groupChat = ms.chats.findOneBy("chat_id", group.data.id)!;
-    expect([groupChat.bot_app_id, groupChat.tenant_id]).toEqual(["bot-a", "tenant-a"]);
-    const groupConversation = conversationPath(group.data.id);
-    expect((await api(app, "GET", `${groupConversation}/members`, { token: botA })).status).toBe(200);
-    expect(
-      (await post(app, botA, `${groupConversation}/activities`, { type: "message", text: "Group reply" })).status,
-    ).toBe(200);
-    const reaction = await simulate(app, botA, "reaction", {
-      bot: "bot-a",
-      message_id: group.data.activityId,
-      reaction_type: "like",
-      action: "add",
-    });
-    expect(reaction.status).toBe(200);
-    await vi.waitFor(() => expect(receiver.received.length).toBeGreaterThan(0));
+    expect(group.status).toBe(400);
+    expect(group.data.error.code).toBe("BadRequest");
+    expect(ms.chats.all().filter((chat) => chat.bot_app_id === "bot-a" && chat.chat_type === "group")).toHaveLength(0);
   });
-  it("gives bot conversations that name humans a distinct group chat id", async () => {
+  it("rejects proactive group chat creation and leaves human chats untouched", async () => {
     const { app, store } = createMicrosoftTestApp({
       strict_scopes: true,
       users: [ALICE, BOB],
@@ -1122,19 +1138,14 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       body: { contentType: "text", content: "Human message" },
     });
     expect(humanMessage.status).toBe(201);
-    const botConv = await post<{ id: string; activityId: string }>(
-      app,
-      await botToken(app, "bot-a"),
-      "/v3/conversations",
-      {
-        members: [{ aadObjectId: alice.oid }, { aadObjectId: bob.oid }],
-        activity: { type: "message", text: "Bot message" },
-      },
-    );
-    expect(botConv.status).toBe(201);
-    expect(botConv.data.id).not.toBe(humanChat.data.id);
-    const botChat = ms.chats.findOneBy("chat_id", botConv.data.id)!;
-    expect([botChat.chat_type, botChat.bot_app_id]).toEqual(["group", "bot-a"]);
+    const botConv = await post<{ error: { code: string } }>(app, await botToken(app, "bot-a"), "/v3/conversations", {
+      members: [{ aadObjectId: alice.oid }, { aadObjectId: bob.oid }],
+      activity: { type: "message", text: "Bot message" },
+    });
+    expect(botConv.status).toBe(400);
+    expect(botConv.data.error.code).toBe("BadRequest");
+    expect(ms.chats.all()).toHaveLength(1);
+    expect(ms.chats.findOneBy("chat_id", humanChat.data.id)!.bot_app_id).toBeUndefined();
     const humanMessages = await getJson<{ value: Array<{ body: { content: string } }> }>(
       app,
       humanToken,
