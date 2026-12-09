@@ -1,6 +1,13 @@
 import { randomUUID } from "crypto";
 import type { Context, RouteContext } from "@emulators/core";
-import type { MicrosoftBot, MicrosoftTeamsMessage, MicrosoftUser } from "../entities.js";
+import type {
+  MicrosoftBot,
+  MicrosoftChannel,
+  MicrosoftChat,
+  MicrosoftTeam,
+  MicrosoftTeamsMessage,
+  MicrosoftUser,
+} from "../entities.js";
 import { requireMicrosoftAuth, resolveActingUser } from "../auth.js";
 import {
   DEFAULT_TENANT_ID,
@@ -89,6 +96,119 @@ function resolveBotKey(c: Context, ms: MicrosoftStore, explicitBotRef?: string):
   return ms.bots.all()[0]?.app_id ?? "__default_bot__";
 }
 
+interface SimulatorConversation {
+  channel?: MicrosoftChannel;
+  team?: MicrosoftTeam;
+  chat?: MicrosoftChat;
+}
+
+function findOrCreateBotDmChat(ms: MicrosoftStore, user: MicrosoftUser, botKey: string): MicrosoftChat {
+  const existing = ms.chats.all().find((ch) => {
+    if (ch.chat_type !== "oneOnOne" || ch.bot_app_id !== botKey) return false;
+    const members = ms.chatMembers.findBy("chat_id", ch.chat_id);
+    return members.length === 1 && members[0]?.user_oid === user.oid;
+  });
+  if (existing) return existing;
+
+  const now = new Date().toISOString();
+  const chatId = generateChatId("oneOnOne", [user.oid]);
+  const chat = ms.chats.insert({
+    chat_id: chatId,
+    chat_type: "oneOnOne",
+    topic: null,
+    tenant_id: user.tenant_id,
+    bot_app_id: botKey,
+    last_updated_at: now,
+  });
+  ms.chatMembers.insert({
+    member_id: randomUUID(),
+    chat_id: chatId,
+    user_oid: user.oid,
+    display_name: user.name,
+    email: user.email,
+    roles: ["owner"],
+  });
+  return chat;
+}
+
+/** Resolves the persisted conversation a simulator activity targets, creating the bot DM chat when none is given. */
+function resolveSimulatorConversation(
+  ms: MicrosoftStore,
+  body: Record<string, unknown>,
+  user: MicrosoftUser,
+  bot: MicrosoftBot | undefined,
+  message?: MicrosoftTeamsMessage,
+): { conversation: SimulatorConversation } | { error: string } {
+  let team = typeof body.team === "string" ? resolveTeamRef(ms, body.team) : undefined;
+  if (typeof body.team === "string" && !team) return { error: `Team '${body.team}' not found.` };
+
+  const explicitChannel =
+    typeof body.channel === "string" ? resolveChannelRef(ms, body.channel, team?.team_id) : undefined;
+  if (typeof body.channel === "string" && !explicitChannel) {
+    return { error: `Channel '${body.channel}' not found.` };
+  }
+
+  const explicitChat = typeof body.chat_id === "string" ? ms.chats.findOneBy("chat_id", body.chat_id) : undefined;
+  if (typeof body.chat_id === "string" && !explicitChat) return { error: `Chat '${body.chat_id}' not found.` };
+
+  let channel = explicitChannel;
+  if (message?.channel_id) {
+    channel = ms.channels.findOneBy("channel_id", message.channel_id);
+    if (!channel) return { error: `Conversation '${message.channel_id}' not found.` };
+  }
+
+  let chat: MicrosoftChat | undefined;
+  if (!channel) {
+    const messageChat = message?.chat_id ? ms.chats.findOneBy("chat_id", message.chat_id) : undefined;
+    if (message?.chat_id && !messageChat) return { error: `Conversation '${message.chat_id}' not found.` };
+    chat = messageChat ?? explicitChat;
+  }
+
+  if (channel && !team) team = ms.teams.findOneBy("team_id", channel.team_id);
+
+  if (!channel && !chat) chat = findOrCreateBotDmChat(ms, user, bot?.app_id ?? "__default_bot__");
+
+  return { conversation: { channel, team: channel ? team : undefined, chat } };
+}
+
+function simulatorConversationId(conversation: SimulatorConversation, rootMessageId?: string | null): string {
+  if (conversation.channel) {
+    return rootMessageId
+      ? `${conversation.channel.channel_id};messageid=${rootMessageId}`
+      : conversation.channel.channel_id;
+  }
+  return conversation.chat!.chat_id;
+}
+
+function simulatorConversationView(
+  conversation: SimulatorConversation,
+  tenantId: string,
+  rootMessageId?: string | null,
+) {
+  return {
+    id: simulatorConversationId(conversation, rootMessageId),
+    isGroup: Boolean(conversation.channel || conversation.chat?.chat_type === "group"),
+    conversationType: conversation.channel
+      ? "channel"
+      : conversation.chat?.chat_type === "group"
+        ? "groupChat"
+        : "personal",
+    tenantId,
+  };
+}
+
+function simulatorChannelData(conversation: SimulatorConversation, tenantId: string) {
+  return {
+    tenant: { id: tenantId },
+    ...(conversation.channel && conversation.team
+      ? { team: { id: conversation.team.team_id, name: conversation.team.display_name } }
+      : {}),
+    ...(conversation.channel
+      ? { channel: { id: conversation.channel.channel_id, name: conversation.channel.display_name } }
+      : {}),
+  };
+}
+
 function activityBodyPayload(body: Record<string, unknown>): {
   content: string;
   contentType: "text" | "html";
@@ -112,6 +232,65 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     if (denied) return denied;
     const body = await readJsonObject(c);
     if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
+    const channelData =
+      body.channelData && typeof body.channelData === "object"
+        ? (body.channelData as Record<string, unknown>)
+        : undefined;
+    const channelField =
+      channelData?.channel && typeof channelData.channel === "object"
+        ? (channelData.channel as Record<string, unknown>)
+        : undefined;
+    const teamField =
+      channelData?.team && typeof channelData.team === "object"
+        ? (channelData.team as Record<string, unknown>)
+        : undefined;
+    const channelRef = typeof channelField?.id === "string" ? channelField.id : undefined;
+    const teamRef = typeof teamField?.id === "string" ? teamField.id : undefined;
+
+    if (channelRef) {
+      const team = teamRef ? resolveTeamRef(ms(), teamRef) : undefined;
+      if (teamRef && !team) return graphError(c, 404, "NotFound", `Team '${teamRef}' not found.`);
+      const channel = resolveChannelRef(ms(), channelRef, team?.team_id);
+      if (!channel) return graphError(c, 404, "NotFound", `Channel '${channelRef}' not found.`);
+
+      let activityId: string | undefined;
+      if (body.activity && typeof body.activity === "object") {
+        const activity = body.activity as Record<string, unknown>;
+        const parsed = activityBodyPayload(activity);
+        const author = resolveBotAuthorFromContext(c, ms(), activity);
+        activityId = generateMessageId();
+        const msg = ms().teamsMessages.insert({
+          message_id: activityId,
+          scope_type: "channel",
+          team_id: channel.team_id,
+          channel_id: channel.channel_id,
+          reply_to_id: null,
+          message_type: "message",
+          subject: null,
+          body: { contentType: parsed.contentType, content: parsed.content },
+          from_bot_id: author.botId,
+          from_display_name: author.displayName,
+          attachments: parsed.attachments,
+          mentions: [],
+          reactions: [],
+          deleted: false,
+          last_modified_at: null,
+          last_edited_at: null,
+          etag: `"${activityId}"`,
+        });
+        dispatchGraphChangeNotifications(store, msg, "created");
+      }
+
+      return c.json(
+        {
+          id: activityId ? `${channel.channel_id};messageid=${activityId}` : channel.channel_id,
+          ...(activityId ? { activityId } : {}),
+          serviceUrl: baseUrl,
+        },
+        201,
+      );
+    }
+
     const isGroup = body.isGroup === true;
     const rawMembers = Array.isArray(body.members) ? body.members : [];
     const memberUsers: MicrosoftUser[] = [];
@@ -154,10 +333,6 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         chatType,
         memberUsers.map((u) => u.oid),
       );
-      const channelData =
-        body.channelData && typeof body.channelData === "object"
-          ? (body.channelData as Record<string, unknown>)
-          : undefined;
       const tenantId =
         (channelData?.tenant && typeof channelData.tenant === "object"
           ? ((channelData.tenant as Record<string, unknown>).id as string | undefined)
@@ -292,13 +467,11 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
 
     const body = await readJsonObject(c);
     if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
+    const hasText = typeof body.text === "string";
     const parsed = activityBodyPayload(body);
     const now = new Date().toISOString();
     const updated = ms().teamsMessages.update(msg.id, {
-      body: {
-        contentType: parsed.contentType,
-        content: parsed.content || msg.body.content,
-      },
+      ...(hasText ? { body: { contentType: parsed.contentType, content: body.text as string } } : {}),
       attachments: Array.isArray(body.attachments) ? parsed.attachments : msg.attachments,
       last_modified_at: now,
       last_edited_at: now,
@@ -420,53 +593,9 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
 
     const bot = resolveBot(ms(), typeof body.bot === "string" ? body.bot : undefined);
 
-    let team = typeof body.team === "string" ? resolveTeamRef(ms(), body.team) : undefined;
-    if (typeof body.team === "string" && !team) {
-      return graphError(c, 404, "NotFound", `Team '${body.team}' not found.`);
-    }
-    const channel = typeof body.channel === "string" ? resolveChannelRef(ms(), body.channel, team?.team_id) : undefined;
-    if (typeof body.channel === "string" && !channel) {
-      return graphError(c, 404, "NotFound", `Channel '${body.channel}' not found.`);
-    }
-    if (channel && !team) {
-      team = ms().teams.findOneBy("team_id", channel.team_id);
-    }
-
-    let chat = !channel && typeof body.chat_id === "string" ? ms().chats.findOneBy("chat_id", body.chat_id) : undefined;
-    if (!channel && typeof body.chat_id === "string" && !chat) {
-      return graphError(c, 404, "NotFound", `Chat '${body.chat_id}' not found.`);
-    }
-
-    if (!channel && !chat) {
-      const botKey = bot?.app_id ?? "__default_bot__";
-      chat = ms()
-        .chats.all()
-        .find((ch) => {
-          if (ch.chat_type !== "oneOnOne" || ch.bot_app_id !== botKey) return false;
-          const members = ms().chatMembers.findBy("chat_id", ch.chat_id);
-          return members.length === 1 && members[0]?.user_oid === user.oid;
-        });
-      if (!chat) {
-        const now = new Date().toISOString();
-        const chatId = generateChatId("oneOnOne", [user.oid]);
-        chat = ms().chats.insert({
-          chat_id: chatId,
-          chat_type: "oneOnOne",
-          topic: null,
-          tenant_id: user.tenant_id,
-          bot_app_id: botKey,
-          last_updated_at: now,
-        });
-        ms().chatMembers.insert({
-          member_id: randomUUID(),
-          chat_id: chatId,
-          user_oid: user.oid,
-          display_name: user.name,
-          email: user.email,
-          roles: ["owner"],
-        });
-      }
-    }
+    const resolved = resolveSimulatorConversation(ms(), body, user, bot);
+    if ("error" in resolved) return graphError(c, 404, "NotFound", resolved.error);
+    const { channel, chat } = resolved.conversation;
 
     const replyToId = typeof body.reply_to_id === "string" && body.reply_to_id ? body.reply_to_id : null;
     const mentionBot = body.mention_bot === true;
@@ -499,7 +628,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     const msg = ms().teamsMessages.insert({
       message_id: messageId,
       scope_type: channel ? "channel" : "chat",
-      team_id: team?.team_id,
+      team_id: channel?.team_id,
       channel_id: channel?.channel_id,
       chat_id: chat?.chat_id,
       reply_to_id: replyToId,
@@ -523,11 +652,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
 
     dispatchGraphChangeNotifications(store, msg, "created");
 
-    const conversationId = channel
-      ? replyToId
-        ? `${channel.channel_id};messageid=${replyToId}`
-        : channel.channel_id
-      : chat!.chat_id;
+    const conversationId = simulatorConversationId(resolved.conversation, replyToId);
 
     const activity = {
       type: "message",
@@ -540,22 +665,13 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         name: user.name,
         aadObjectId: user.oid,
       },
-      conversation: {
-        id: conversationId,
-        isGroup: Boolean(channel || chat?.chat_type === "group"),
-        conversationType: channel ? "channel" : chat?.chat_type === "group" ? "groupChat" : "personal",
-        tenantId: user.tenant_id,
-      },
+      conversation: simulatorConversationView(resolved.conversation, user.tenant_id, replyToId),
       recipient: bot ? { id: bot.bot_id, name: bot.name } : { id: "28:emulate-bot", name: "Emulate Bot" },
       text,
       attachments,
       entities,
       ...(replyToId ? { replyToId } : {}),
-      channelData: {
-        tenant: { id: user.tenant_id },
-        ...(team ? { team: { id: team.team_id, name: team.display_name } } : {}),
-        ...(channel ? { channel: { id: channel.channel_id, name: channel.display_name } } : {}),
-      },
+      channelData: simulatorChannelData(resolved.conversation, user.tenant_id),
     };
 
     const delivery = bot ? await dispatchBotActivity(store, baseUrl, bot, activity) : null;
@@ -580,18 +696,17 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       (typeof body.user === "string" ? resolveUserRef(ms(), body.user) : undefined) ?? resolveActingUser(c, store);
     if (!user) return graphError(c, 404, "NotFound", "User not found.");
 
-    const message =
-      typeof body.message_id === "string" ? ms().teamsMessages.findOneBy("message_id", body.message_id) : undefined;
-    const channel =
-      (message?.channel_id ? ms().channels.findOneBy("channel_id", message.channel_id) : undefined) ??
-      (typeof body.channel === "string" ? resolveChannelRef(ms(), body.channel) : undefined);
-    const team = channel ? ms().teams.findOneBy("team_id", channel.team_id) : undefined;
-    const chat =
-      !channel && (message?.chat_id || typeof body.chat_id === "string")
-        ? ms().chats.findOneBy("chat_id", message?.chat_id ?? String(body.chat_id))
-        : undefined;
+    let message: MicrosoftTeamsMessage | undefined;
+    if (typeof body.message_id === "string") {
+      message = ms().teamsMessages.findOneBy("message_id", body.message_id);
+      if (!message) return graphError(c, 404, "NotFound", `Message '${body.message_id}' not found.`);
+    }
 
-    const conversationId = channel?.channel_id ?? chat?.chat_id ?? generateChatId("oneOnOne", [user.oid]);
+    const resolved = resolveSimulatorConversation(ms(), body, user, bot, message);
+    if ("error" in resolved) return graphError(c, 404, "NotFound", resolved.error);
+    const conversation = resolved.conversation;
+    const rootMessageId = message ? (message.reply_to_id ?? message.message_id) : null;
+    const conversationId = simulatorConversationId(conversation, rootMessageId);
     const now = new Date().toISOString();
     const activity = {
       type: "invoke",
@@ -605,23 +720,14 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         name: user.name,
         aadObjectId: user.oid,
       },
-      conversation: {
-        id: conversationId,
-        isGroup: Boolean(channel || chat?.chat_type === "group"),
-        conversationType: channel ? "channel" : chat?.chat_type === "group" ? "groupChat" : "personal",
-        tenantId: user.tenant_id,
-      },
+      conversation: simulatorConversationView(conversation, user.tenant_id, rootMessageId),
       recipient: {
         id: bot.bot_id,
         name: bot.name,
       },
       ...(message ? { replyToId: message.message_id } : {}),
       value: body.value && typeof body.value === "object" ? body.value : {},
-      channelData: {
-        tenant: { id: user.tenant_id },
-        ...(team ? { team: { id: team.team_id, name: team.display_name } } : {}),
-        ...(channel ? { channel: { id: channel.channel_id, name: channel.display_name } } : {}),
-      },
+      channelData: simulatorChannelData(conversation, user.tenant_id),
     };
 
     const delivery = await dispatchBotActivity(store, baseUrl, bot, activity);
@@ -665,7 +771,9 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     dispatchGraphChangeNotifications(store, updated, "updated");
 
     const bot = resolveBot(ms(), typeof body.bot === "string" ? body.bot : undefined);
-    const conversationId = msg.channel_id ?? msg.chat_id ?? "";
+    const resolved = resolveSimulatorConversation(ms(), body, user, bot, msg);
+    if ("error" in resolved) return graphError(c, 404, "NotFound", resolved.error);
+    const rootMessageId = msg.reply_to_id ?? msg.message_id;
     const reactionEntry = { type: reactionType };
     const activity = {
       type: "messageReaction",
@@ -679,14 +787,10 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         name: user.name,
         aadObjectId: user.oid,
       },
-      conversation: {
-        id: conversationId,
-        isGroup: msg.scope_type === "channel",
-        conversationType: msg.scope_type === "channel" ? "channel" : "personal",
-        tenantId: user.tenant_id,
-      },
+      conversation: simulatorConversationView(resolved.conversation, user.tenant_id, rootMessageId),
       recipient: bot ? { id: bot.bot_id, name: bot.name } : { id: "28:emulate-bot", name: "Emulate Bot" },
       ...(action === "add" ? { reactionsAdded: [reactionEntry] } : { reactionsRemoved: [reactionEntry] }),
+      channelData: simulatorChannelData(resolved.conversation, user.tenant_id),
     };
 
     const delivery = bot ? await dispatchBotActivity(store, baseUrl, bot, activity) : null;
