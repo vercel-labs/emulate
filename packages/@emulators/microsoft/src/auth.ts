@@ -80,8 +80,8 @@ const SIMULATOR_SCOPES = [BOT_DEFAULT_SCOPE, GRAPH_DEFAULT_SCOPE];
 
 const ROUTE_SCOPES: Record<string, string[]> = {
   "GET /v1.0/me": ["User.Read", "User.Read.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/users": ["User.Read.All", "User.ReadBasic.All", "User.Read", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/users/:id": ["User.Read.All", "User.ReadBasic.All", "User.Read", ...DEFAULT_APP_SCOPES],
+  "GET /v1.0/users": ["User.Read.All", "User.ReadBasic.All", ...DEFAULT_APP_SCOPES],
+  "GET /v1.0/users/:id": ["User.Read.All", "User.ReadBasic.All", ...DEFAULT_APP_SCOPES],
   "GET /v1.0/me/joinedTeams": ["Team.ReadBasic.All", "Team.ReadWrite.All", ...DEFAULT_APP_SCOPES],
   "GET /v1.0/users/:userId/joinedTeams": ["Team.ReadBasic.All", "Team.ReadWrite.All", ...DEFAULT_APP_SCOPES],
   "GET /v1.0/teams": ["Team.ReadBasic.All", "Team.ReadWrite.All", ...DEFAULT_APP_SCOPES],

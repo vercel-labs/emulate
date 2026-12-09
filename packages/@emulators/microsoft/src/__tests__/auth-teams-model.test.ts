@@ -121,13 +121,44 @@ describe("Microsoft Teams auth model", () => {
     expect(denied.status).toBe(403);
     expect(denied.data.error.code).toBe("Authorization_RequestDenied");
 
-    const valid = await issueUserToken(app, "testuser@outlook.com", "User.Read", "strict-client", "strict-secret");
-    const users = await api(app, "GET", "/v1.0/users", { token: valid });
-    expect(users.status).toBe(200);
-
-    const me = await apiJson<{ mail: string }>(app, "GET", "/v1.0/me", { token: valid });
+    const userReadOnly = await issueUserToken(
+      app,
+      "testuser@outlook.com",
+      "User.Read",
+      "strict-client",
+      "strict-secret",
+    );
+    const me = await apiJson<{ mail: string }>(app, "GET", "/v1.0/me", { token: userReadOnly });
     expect(me.status).toBe(200);
     expect(me.data.mail).toBe("testuser@outlook.com");
+
+    const userReadOnUsers = await apiJson<{ error: { code: string } }>(app, "GET", "/v1.0/users", {
+      token: userReadOnly,
+    });
+    expect(userReadOnUsers.status).toBe(403);
+    expect(userReadOnUsers.data.error.code).toBe("Authorization_RequestDenied");
+
+    const userReadOnUser = await apiJson<{ error: { code: string } }>(app, "GET", "/v1.0/users/testuser@outlook.com", {
+      token: userReadOnly,
+    });
+    expect(userReadOnUser.status).toBe(403);
+    expect(userReadOnUser.data.error.code).toBe("Authorization_RequestDenied");
+
+    const basicReader = await issueUserToken(
+      app,
+      "testuser@outlook.com",
+      "User.ReadBasic.All",
+      "strict-client",
+      "strict-secret",
+    );
+    const users = await api(app, "GET", "/v1.0/users", { token: basicReader });
+    expect(users.status).toBe(200);
+
+    const user = await apiJson<{ mail: string }>(app, "GET", "/v1.0/users/testuser@outlook.com", {
+      token: basicReader,
+    });
+    expect(user.status).toBe(200);
+    expect(user.data.mail).toBe("testuser@outlook.com");
   });
 
   it("selects the credential registry by scope when a bot and an OAuth client share an app ID", async () => {
