@@ -39,6 +39,32 @@ function badge(label: string, tone: "granted" | "requested" | "denied" = "reques
   return `<span class="badge badge-${tone}">${escapeHtml(label)}</span>`;
 }
 
+function sanitizeUrlForDisplay(value: string): string {
+  try {
+    const url = new URL(value);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    const cut = value.search(/[?#]/);
+    return cut === -1 ? value : value.slice(0, cut);
+  }
+}
+
+const DELIVERY_SECRET_KEY = /clientstate|client_state|secret|token|password|authorization|api[-_]?key/i;
+
+function redactDeliveryPayload(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactDeliveryPayload);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) =>
+      DELIVERY_SECRET_KEY.test(key) ? [key, "[redacted]"] : [key, redactDeliveryPayload(item)],
+    ),
+  );
+}
+
 /** Registers the Microsoft Entra ID and Teams inspector UI at GET /. */
 export function inspectorRoutes(ctx: RouteContext): void {
   const { app, store } = ctx;
@@ -173,7 +199,7 @@ export function inspectorRoutes(ctx: RouteContext): void {
         .map((cl) => [
           `<code>${escapeHtml(cl.client_id)}</code>`,
           escapeHtml(cl.name),
-          escapeHtml(cl.redirect_uris.join(", ")),
+          escapeHtml(cl.redirect_uris.map(sanitizeUrlForDisplay).join(", ")),
           `<code>${escapeHtml(cl.tenant_id)}</code>`,
         ]);
 
@@ -190,7 +216,9 @@ export function inspectorRoutes(ctx: RouteContext): void {
           `<code>${escapeHtml(b.app_id)}</code>`,
           `<code>${escapeHtml(b.bot_id)}</code>`,
           escapeHtml(b.name),
-          b.messaging_endpoint ? `<code>${escapeHtml(b.messaging_endpoint)}</code>` : badge("none", "requested"),
+          b.messaging_endpoint
+            ? `<code>${escapeHtml(sanitizeUrlForDisplay(b.messaging_endpoint))}</code>`
+            : badge("none", "requested"),
         ]);
 
       const channelsById = new Map(
@@ -201,10 +229,10 @@ export function inspectorRoutes(ctx: RouteContext): void {
       const webhookRows = ms()
         .incomingWebhooks.all()
         .map((wh) => [
-          `<code>${escapeHtml(wh.webhook_id)}</code>`,
+          `<code>[redacted]</code>`,
           escapeHtml(wh.name),
           escapeHtml(channelsById.get(wh.channel_id) ?? wh.channel_id),
-          `<code>${escapeHtml(wh.url)}</code>`,
+          `<code>/webhooks/teams/:webhookId</code>`,
         ]);
 
       const subRows = ms()
@@ -213,7 +241,7 @@ export function inspectorRoutes(ctx: RouteContext): void {
           `<code>${escapeHtml(s.subscription_id)}</code>`,
           `<code>${escapeHtml(s.resource)}</code>`,
           escapeHtml(s.change_type),
-          `<code>${escapeHtml(s.notification_url)}</code>`,
+          `<code>${escapeHtml(sanitizeUrlForDisplay(s.notification_url))}</code>`,
           escapeHtml(s.expiration_date_time),
         ]);
 
@@ -224,7 +252,7 @@ export function inspectorRoutes(ctx: RouteContext): void {
         ) +
         renderSection(
           "Incoming Webhooks",
-          renderTable(["Webhook ID", "Name", "Channel", "Path"], webhookRows, "No incoming webhooks seeded."),
+          renderTable(["Webhook ID", "Name", "Channel", "Endpoint"], webhookRows, "No incoming webhooks seeded."),
         ) +
         renderSection(
           "Graph Subscriptions",
@@ -241,12 +269,12 @@ export function inspectorRoutes(ctx: RouteContext): void {
         .map((d) => [
           badge(d.kind, "requested"),
           escapeHtml(d.event_type),
-          d.target_url ? `<code>${escapeHtml(d.target_url)}</code>` : "",
+          d.target_url ? `<code>${escapeHtml(sanitizeUrlForDisplay(d.target_url))}</code>` : "",
           d.success
             ? badge(String(d.status_code ?? "ok"), "granted")
             : badge(String(d.status_code ?? "failed"), "denied"),
           escapeHtml(d.delivered_at),
-          renderJsonDetails("Payload", d.payload),
+          renderJsonDetails("Payload", redactDeliveryPayload(d.payload)),
         ]);
 
       body = renderSection(
