@@ -74,143 +74,86 @@ export async function createBotFrameworkToken(appId: string, serviceUrl: string)
     .sign(privateKey);
 }
 
-const DEFAULT_APP_SCOPES = [GRAPH_DEFAULT_SCOPE];
 const BOT_APP_SCOPES = [BOT_DEFAULT_SCOPE];
 const SIMULATOR_SCOPES = [BOT_DEFAULT_SCOPE, GRAPH_DEFAULT_SCOPE];
 
+function graphScopes(...scopes: string[]): string[] {
+  return [...scopes, GRAPH_DEFAULT_SCOPE];
+}
+
+const DIRECTORY_READ = graphScopes("User.Read.All", "User.ReadBasic.All");
+const TEAM_READ = graphScopes("Team.ReadBasic.All", "Team.ReadWrite.All");
+const TEAM_OP = graphScopes("Team.ReadBasic.All", "Team.Create", "TeamSettings.Read.All", "TeamSettings.ReadWrite.All");
+const TEAM_MEMBER_WRITE = graphScopes("TeamMember.ReadWrite.All");
+const CHANNEL_READ = graphScopes("Channel.ReadBasic.All", "ChannelSettings.Read.All");
+const CHANNEL_MEMBER_WRITE = graphScopes("ChannelMember.ReadWrite.All");
+const CHANNEL_MSG_READ = graphScopes("ChannelMessage.Read.All");
+const CHANNEL_MSG_WRITE = graphScopes("ChannelMessage.Send", "ChannelMessage.ReadWrite");
+const CHAT_READ = graphScopes("Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic");
+const CHAT_MEMBER_WRITE = graphScopes("ChatMember.ReadWrite", "Chat.ReadWrite");
+const CHAT_MSG_READ = graphScopes("ChatMessage.Read", "Chat.Read", "Chat.ReadWrite");
+const CHAT_MSG_WRITE = graphScopes("ChatMessage.Send", "Chat.ReadWrite");
+const SUB_SCOPES = graphScopes("ChannelMessage.Read.All", "Chat.Read", "Chat.ReadWrite");
+
 const ROUTE_SCOPES: Record<string, string[]> = {
-  "GET /v1.0/me": ["User.Read", "User.Read.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/users": ["User.Read.All", "User.ReadBasic.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/users/:id": ["User.Read.All", "User.ReadBasic.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/me/joinedTeams": ["Team.ReadBasic.All", "Team.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/users/:userId/joinedTeams": ["Team.ReadBasic.All", "Team.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/teams": ["Team.ReadBasic.All", "Team.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "POST /v1.0/teams": ["Team.Create", "TeamSettings.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/teams/:teamId": ["Team.ReadBasic.All", "TeamSettings.Read.All", ...DEFAULT_APP_SCOPES],
-  "PATCH /v1.0/teams/:teamId": ["TeamSettings.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/teams/:teamId/operations": [
-    "Team.ReadBasic.All",
-    "Team.Create",
-    "TeamSettings.Read.All",
-    "TeamSettings.ReadWrite.All",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "GET /v1.0/teams/:teamId/operations/:operationId": [
-    "Team.ReadBasic.All",
-    "Team.Create",
-    "TeamSettings.Read.All",
-    "TeamSettings.ReadWrite.All",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "GET /v1.0/teams/:teamId/members": ["TeamMember.Read.All", "TeamMember.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "POST /v1.0/teams/:teamId/members": ["TeamMember.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "DELETE /v1.0/teams/:teamId/members/:membershipId": ["TeamMember.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/teams/:teamId/channels": ["Channel.ReadBasic.All", "ChannelSettings.Read.All", ...DEFAULT_APP_SCOPES],
-  "POST /v1.0/teams/:teamId/channels": ["Channel.Create", "ChannelSettings.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/teams/:teamId/channels/:channelId": [
-    "Channel.ReadBasic.All",
-    "ChannelSettings.Read.All",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "PATCH /v1.0/teams/:teamId/channels/:channelId": ["ChannelSettings.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "DELETE /v1.0/teams/:teamId/channels/:channelId": [
-    "Channel.Delete.All",
-    "ChannelSettings.ReadWrite.All",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "GET /v1.0/teams/:teamId/channels/:channelId/members": [
+  "GET /v1.0/me": graphScopes("User.Read", "User.Read.All"),
+  "GET /v1.0/users": DIRECTORY_READ,
+  "GET /v1.0/users/:id": DIRECTORY_READ,
+  "GET /v1.0/me/joinedTeams": TEAM_READ,
+  "GET /v1.0/users/:userId/joinedTeams": TEAM_READ,
+  "GET /v1.0/teams": TEAM_READ,
+  "POST /v1.0/teams": graphScopes("Team.Create", "TeamSettings.ReadWrite.All"),
+  "GET /v1.0/teams/:teamId": graphScopes("Team.ReadBasic.All", "TeamSettings.Read.All"),
+  "PATCH /v1.0/teams/:teamId": graphScopes("TeamSettings.ReadWrite.All"),
+  "GET /v1.0/teams/:teamId/operations": TEAM_OP,
+  "GET /v1.0/teams/:teamId/operations/:operationId": TEAM_OP,
+  "GET /v1.0/teams/:teamId/members": graphScopes("TeamMember.Read.All", "TeamMember.ReadWrite.All"),
+  "POST /v1.0/teams/:teamId/members": TEAM_MEMBER_WRITE,
+  "DELETE /v1.0/teams/:teamId/members/:membershipId": TEAM_MEMBER_WRITE,
+  "GET /v1.0/teams/:teamId/channels": CHANNEL_READ,
+  "POST /v1.0/teams/:teamId/channels": graphScopes("Channel.Create", "ChannelSettings.ReadWrite.All"),
+  "GET /v1.0/teams/:teamId/channels/:channelId": CHANNEL_READ,
+  "PATCH /v1.0/teams/:teamId/channels/:channelId": graphScopes("ChannelSettings.ReadWrite.All"),
+  "DELETE /v1.0/teams/:teamId/channels/:channelId": graphScopes("Channel.Delete.All", "ChannelSettings.ReadWrite.All"),
+  "GET /v1.0/teams/:teamId/channels/:channelId/members": graphScopes(
     "ChannelMember.Read.All",
     "ChannelMember.ReadWrite.All",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "POST /v1.0/teams/:teamId/channels/:channelId/members": ["ChannelMember.ReadWrite.All", ...DEFAULT_APP_SCOPES],
-  "DELETE /v1.0/teams/:teamId/channels/:channelId/members/:membershipId": [
-    "ChannelMember.ReadWrite.All",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "GET /v1.0/teams/:teamId/channels/:channelId/messages": [
-    "ChannelMessage.Read.All",
-    "ChannelMessage.Send",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "POST /v1.0/teams/:teamId/channels/:channelId/messages": [
-    "ChannelMessage.Send",
-    "ChannelMessage.ReadWrite",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "GET /v1.0/teams/:teamId/channels/:channelId/messages/:messageId": [
-    "ChannelMessage.Read.All",
-    "ChannelMessage.Send",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId": [
-    "ChannelMessage.Send",
-    "ChannelMessage.ReadWrite",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/softDelete": [
-    "ChannelMessage.Send",
-    "ChannelMessage.ReadWrite",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "GET /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies": [
-    "ChannelMessage.Read.All",
-    "ChannelMessage.Send",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies": [
-    "ChannelMessage.Send",
-    "ChannelMessage.ReadWrite",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "GET /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId": [
-    "ChannelMessage.Read.All",
-    "ChannelMessage.Send",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId": [
-    "ChannelMessage.Send",
-    "ChannelMessage.ReadWrite",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete": [
-    "ChannelMessage.Send",
-    "ChannelMessage.ReadWrite",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "GET /v1.0/me/chats": ["Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/users/:userId/chats": ["Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/chats": ["Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic", ...DEFAULT_APP_SCOPES],
-  "POST /v1.0/chats": ["Chat.Create", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/chats/:chatId": ["Chat.Read", "Chat.ReadWrite", "Chat.ReadBasic", ...DEFAULT_APP_SCOPES],
-  "PATCH /v1.0/chats/:chatId": ["Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/chats/:chatId/members": [
+  ),
+  "POST /v1.0/teams/:teamId/channels/:channelId/members": CHANNEL_MEMBER_WRITE,
+  "DELETE /v1.0/teams/:teamId/channels/:channelId/members/:membershipId": CHANNEL_MEMBER_WRITE,
+  "GET /v1.0/teams/:teamId/channels/:channelId/messages": CHANNEL_MSG_READ,
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages": CHANNEL_MSG_WRITE,
+  "GET /v1.0/teams/:teamId/channels/:channelId/messages/:messageId": CHANNEL_MSG_READ,
+  "PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId": CHANNEL_MSG_WRITE,
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/softDelete": CHANNEL_MSG_WRITE,
+  "GET /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies": CHANNEL_MSG_READ,
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies": CHANNEL_MSG_WRITE,
+  "GET /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId": CHANNEL_MSG_READ,
+  "PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId": CHANNEL_MSG_WRITE,
+  "POST /v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete": CHANNEL_MSG_WRITE,
+  "GET /v1.0/me/chats": CHAT_READ,
+  "GET /v1.0/users/:userId/chats": CHAT_READ,
+  "GET /v1.0/chats": CHAT_READ,
+  "POST /v1.0/chats": graphScopes("Chat.Create", "Chat.ReadWrite"),
+  "GET /v1.0/chats/:chatId": CHAT_READ,
+  "PATCH /v1.0/chats/:chatId": graphScopes("Chat.ReadWrite"),
+  "GET /v1.0/chats/:chatId/members": graphScopes(
     "ChatMember.Read",
     "ChatMember.ReadWrite",
     "Chat.Read",
     "Chat.ReadWrite",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "POST /v1.0/chats/:chatId/members": ["ChatMember.ReadWrite", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "DELETE /v1.0/chats/:chatId/members/:membershipId": ["ChatMember.ReadWrite", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/chats/:chatId/messages": ["ChatMessage.Read", "Chat.Read", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "POST /v1.0/chats/:chatId/messages": ["ChatMessage.Send", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "GET /v1.0/chats/:chatId/messages/:messageId": [
-    "ChatMessage.Read",
-    "Chat.Read",
-    "Chat.ReadWrite",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "PATCH /v1.0/chats/:chatId/messages/:messageId": ["ChatMessage.Send", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "POST /v1.0/chats/:chatId/messages/:messageId/softDelete": [
-    "ChatMessage.Send",
-    "Chat.ReadWrite",
-    ...DEFAULT_APP_SCOPES,
-  ],
-  "GET /v1.0/subscriptions": ["ChannelMessage.Read.All", "Chat.Read", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "POST /v1.0/subscriptions": ["ChannelMessage.Read.All", "Chat.Read", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "PATCH /v1.0/subscriptions/:id": ["ChannelMessage.Read.All", "Chat.Read", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
-  "DELETE /v1.0/subscriptions/:id": ["ChannelMessage.Read.All", "Chat.Read", "Chat.ReadWrite", ...DEFAULT_APP_SCOPES],
+  ),
+  "POST /v1.0/chats/:chatId/members": CHAT_MEMBER_WRITE,
+  "DELETE /v1.0/chats/:chatId/members/:membershipId": CHAT_MEMBER_WRITE,
+  "GET /v1.0/chats/:chatId/messages": CHAT_MSG_READ,
+  "POST /v1.0/chats/:chatId/messages": CHAT_MSG_WRITE,
+  "GET /v1.0/chats/:chatId/messages/:messageId": CHAT_MSG_READ,
+  "PATCH /v1.0/chats/:chatId/messages/:messageId": CHAT_MSG_WRITE,
+  "POST /v1.0/chats/:chatId/messages/:messageId/softDelete": CHAT_MSG_WRITE,
+  "GET /v1.0/subscriptions": SUB_SCOPES,
+  "POST /v1.0/subscriptions": SUB_SCOPES,
+  "PATCH /v1.0/subscriptions/:id": SUB_SCOPES,
+  "DELETE /v1.0/subscriptions/:id": SUB_SCOPES,
   "POST /v3/conversations": BOT_APP_SCOPES,
   "POST /v3/conversations/:conversationId/activities": BOT_APP_SCOPES,
   "POST /v3/conversations/:conversationId/activities/:activityId": BOT_APP_SCOPES,

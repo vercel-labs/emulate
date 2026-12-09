@@ -21,6 +21,7 @@ export interface MicrosoftSeedTeam {
     display_name: string;
     description?: string;
     membership_type?: "standard" | "private" | "shared";
+    members?: Array<string | { user: string; roles?: string[] }>;
     incoming_webhooks?: Array<{
       id?: string;
       name?: string;
