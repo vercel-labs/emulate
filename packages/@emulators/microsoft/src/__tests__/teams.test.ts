@@ -2,6 +2,7 @@ import { createServer as createHttpServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono, Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
 import { getMicrosoftStore, microsoftPlugin, seedFromConfig, type MicrosoftSeedConfig } from "../index.js";
+import { MAX_VALIDATION_RESPONSE_BYTES } from "../notifications.js";
 
 const base = "http://localhost:4005";
 
@@ -586,6 +587,107 @@ describe("Microsoft Teams emulation", () => {
     expect(chats.some((ch) => ch.id === c1.id)).toBe(true);
   });
 
+  it("scopes delegated chat listings and chat resources to chat membership", async () => {
+    const { app, store } = createTeamsApp({
+      strict_scopes: true,
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+      oauth_clients: [
+        {
+          client_id: "chat-app",
+          client_secret: "chat-secret",
+          name: "Chat App",
+          redirect_uris: ["http://localhost:3000/callback"],
+        },
+      ],
+      chats: [{ members: ["bob@contoso.com", "testuser@outlook.com"] }],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const aliceToken = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "Chat.ReadWrite Chat.Create",
+      "chat-app",
+      "chat-secret",
+    );
+    const appToken = await issueClientCredentialsToken(
+      app,
+      "chat-app",
+      "chat-secret",
+      "https://graph.microsoft.com/.default",
+    );
+
+    const createRes = await app.request(`${base}/v1.0/chats`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ chatType: "oneOnOne", members: [{ userId: alice.oid }, { userId: bob.oid }] }),
+    });
+    expect(createRes.status).toBe(201);
+    const aliceChat = (await createRes.json()) as { id: string };
+    const seededChat = ms.chats.all().find((chat) => chat.chat_id !== aliceChat.id)!;
+
+    const aliceChatsRes = await app.request(`${base}/v1.0/chats`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    expect(aliceChatsRes.status).toBe(200);
+    const aliceChats = ((await aliceChatsRes.json()) as { value: Array<{ id: string }> }).value;
+    expect(aliceChats.map((chat) => chat.id)).toEqual([aliceChat.id]);
+
+    const bobChatsRes = await app.request(`${base}/v1.0/users/${bob.oid}/chats`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    expect(bobChatsRes.status).toBe(403);
+    expect(((await bobChatsRes.json()) as { error: { code: string } }).error.code).toBe("ErrorAccessDenied");
+
+    const ownChatsRes = await app.request(`${base}/v1.0/users/${alice.oid}/chats`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    expect(ownChatsRes.status).toBe(200);
+    expect(((await ownChatsRes.json()) as { value: Array<{ id: string }> }).value.map((chat) => chat.id)).toEqual([
+      aliceChat.id,
+    ]);
+
+    const appChatsRes = await app.request(`${base}/v1.0/chats`, {
+      headers: { Authorization: `Bearer ${appToken}` },
+    });
+    expect(appChatsRes.status).toBe(200);
+    const appChats = ((await appChatsRes.json()) as { value: Array<{ id: string }> }).value;
+    expect(appChats.map((chat) => chat.id).sort()).toEqual([aliceChat.id, seededChat.chat_id].sort());
+
+    const appBobChatsRes = await app.request(`${base}/v1.0/users/${bob.oid}/chats`, {
+      headers: { Authorization: `Bearer ${appToken}` },
+    });
+    expect(appBobChatsRes.status).toBe(200);
+    expect(
+      ((await appBobChatsRes.json()) as { value: Array<{ id: string }> }).value.map((chat) => chat.id).sort(),
+    ).toEqual([aliceChat.id, seededChat.chat_id].sort());
+
+    const memberMessages = await app.request(`${base}/v1.0/chats/${encodeURIComponent(aliceChat.id)}/messages`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    expect(memberMessages.status).toBe(200);
+
+    const nonMemberMessages = await app.request(
+      `${base}/v1.0/chats/${encodeURIComponent(seededChat.chat_id)}/messages`,
+      { headers: { Authorization: `Bearer ${aliceToken}` } },
+    );
+    expect(nonMemberMessages.status).toBe(403);
+
+    const appMeChats = await app.request(`${base}/v1.0/me/chats`, {
+      headers: { Authorization: `Bearer ${appToken}` },
+    });
+    expect(appMeChats.status).toBe(403);
+
+    const unissued = await app.request(`${base}/v1.0/chats`, {
+      headers: { Authorization: "Bearer not-issued" },
+    });
+    expect(unissued.status).toBe(401);
+  });
+
   it("validates Graph subscriptions with validationToken and delivers change notifications", async () => {
     const receiver = await startReceiver((req) => {
       const url = new URL(req.url, "http://127.0.0.1");
@@ -967,6 +1069,289 @@ describe("Microsoft Teams emulation", () => {
       }),
     });
     expect(redirectSub.status).toBe(400);
+  });
+
+  it("cascades channel deletion and removes channel-scoped records", async () => {
+    const { app, store } = createTeamsApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+      teams: [
+        {
+          id: "cascade-team",
+          display_name: "Cascade",
+          channels: [
+            { id: "19:cascade-general@thread.tacv2", display_name: "General" },
+            {
+              id: "19:cascade-doomed@thread.tacv2",
+              display_name: "Doomed",
+              membership_type: "private",
+              incoming_webhooks: [{ id: "wh_doomed", name: "Doomed Hook" }],
+            },
+            { id: "19:cascade-members@thread.tacv2", display_name: "Members", membership_type: "private" },
+          ],
+        },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const token = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "Channel.Delete.All ChannelMessage.Send ChannelMessage.Read ChannelMessage.ReadWrite ChannelMember.ReadWrite.All",
+    );
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+    const generalId = "19:cascade-general@thread.tacv2";
+    const doomedId = "19:cascade-doomed@thread.tacv2";
+    const membersId = "19:cascade-members@thread.tacv2";
+    const doomedPath = `${base}/v1.0/teams/cascade-team/channels/${encodeURIComponent(doomedId)}`;
+
+    const messageRes = await app.request(`${doomedPath}/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ body: { contentType: "text", content: "Root" } }),
+    });
+    expect(messageRes.status).toBe(201);
+    const message = (await messageRes.json()) as { id: string };
+
+    const replyRes = await app.request(`${doomedPath}/messages/${message.id}/replies`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ body: { contentType: "text", content: "Reply" } }),
+    });
+    expect(replyRes.status).toBe(201);
+    const reply = (await replyRes.json()) as { id: string };
+
+    const doomedMemberRes = await app.request(`${doomedPath}/members`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ userId: bob.oid }),
+    });
+    expect(doomedMemberRes.status).toBe(201);
+
+    const membersChannelRes = await app.request(
+      `${base}/v1.0/teams/cascade-team/channels/${encodeURIComponent(membersId)}/members`,
+      { method: "POST", headers, body: JSON.stringify({ userId: bob.oid }) },
+    );
+    expect(membersChannelRes.status).toBe(201);
+
+    const receiver = await startReceiver((req) => {
+      const validationToken = new URL(req.url, "http://127.0.0.1").searchParams.get("validationToken");
+      return validationToken
+        ? { status: 200, headers: { "Content-Type": "text/plain" }, body: validationToken }
+        : { status: 202, body: "" };
+    });
+    const expirationDateTime = new Date(Date.now() + 3600_000).toISOString();
+    const doomedSubscriptions = [
+      `teams/cascade-team/channels/${doomedId}/messages`,
+      `teams('cascade-team')/channels('${doomedId}')/messages`,
+    ];
+    for (const resource of [...doomedSubscriptions, `teams/cascade-team/channels/${generalId}/messages`]) {
+      const subRes = await app.request(`${base}/v1.0/subscriptions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          changeType: "created",
+          notificationUrl: `${receiver.url}/hook`,
+          resource,
+          expirationDateTime,
+        }),
+      });
+      expect(subRes.status).toBe(201);
+    }
+
+    const deleteChannelRes = await app.request(doomedPath, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(deleteChannelRes.status).toBe(204);
+
+    const closedRequests: Array<{ method: string; path: string; body?: string }> = [
+      { method: "GET", path: doomedPath },
+      { method: "GET", path: `${doomedPath}/messages` },
+      { method: "GET", path: `${doomedPath}/messages/${message.id}` },
+      {
+        method: "PATCH",
+        path: `${doomedPath}/messages/${message.id}`,
+        body: JSON.stringify({ body: { contentType: "text", content: "Edited" } }),
+      },
+      { method: "POST", path: `${doomedPath}/messages/${message.id}/softDelete` },
+      { method: "GET", path: `${doomedPath}/messages/${message.id}/replies` },
+      {
+        method: "POST",
+        path: `${doomedPath}/messages/${message.id}/replies`,
+        body: JSON.stringify({ body: { contentType: "text", content: "Another reply" } }),
+      },
+      { method: "GET", path: `${doomedPath}/messages/${message.id}/replies/${reply.id}` },
+      {
+        method: "PATCH",
+        path: `${doomedPath}/messages/${message.id}/replies/${reply.id}`,
+        body: JSON.stringify({ body: { contentType: "text", content: "Edited reply" } }),
+      },
+      { method: "POST", path: `${doomedPath}/messages/${message.id}/replies/${reply.id}/softDelete` },
+      { method: "GET", path: `${doomedPath}/members` },
+    ];
+    for (const closed of closedRequests) {
+      const res = await app.request(closed.path, {
+        method: closed.method,
+        headers: closed.body ? headers : { Authorization: `Bearer ${token}` },
+        ...(closed.body ? { body: closed.body } : {}),
+      });
+      expect(res.status, `${closed.method} ${closed.path}`).toBe(404);
+    }
+
+    expect(ms.teamsMessages.findBy("channel_id", doomedId)).toHaveLength(0);
+    expect(ms.channelMembers.findBy("channel_id", doomedId)).toHaveLength(0);
+    expect(ms.incomingWebhooks.findOneBy("webhook_id", "wh_doomed")).toBeUndefined();
+    expect(ms.channels.findOneBy("channel_id", doomedId)).toBeUndefined();
+
+    const remainingResources = ms.subscriptions.all().map((subscription) => subscription.resource);
+    expect(remainingResources).toContain(`teams/cascade-team/channels/${generalId}/messages`);
+    for (const resource of doomedSubscriptions) {
+      expect(remainingResources).not.toContain(resource);
+    }
+
+    const bobTeamMember = ms.teamMembers
+      .findBy("team_id", "cascade-team")
+      .find((member) => member.user_oid === bob.oid)!;
+    const deleteMemberRes = await app.request(`${base}/v1.0/teams/cascade-team/members/${bobTeamMember.member_id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(deleteMemberRes.status).toBe(204);
+    expect(
+      ms.channelMembers.findBy("user_oid", bob.oid).filter((member) => member.team_id === "cascade-team"),
+    ).toHaveLength(0);
+  });
+
+  it("creates a team with explicit members and preserves the acting-user fallback", async () => {
+    const { app, store } = createTeamsApp({
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const testuser = ms.users.findOneBy("email", "testuser@outlook.com")!;
+    const token = await issueUserToken(app, "bob@contoso.com", "Team.Create");
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+    const createRes = await app.request(`${base}/v1.0/teams`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        displayName: "Explicit Team",
+        members: [
+          {
+            "@odata.type": "#microsoft.graph.aadUserConversationMember",
+            roles: ["owner"],
+            "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${alice.oid}')`,
+          },
+          { userId: bob.oid, roles: [] },
+        ],
+      }),
+    });
+    expect(createRes.status).toBe(202);
+    const operationRes = await app.request(createRes.headers.get("location")!, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(operationRes.status).toBe(200);
+    const operation = (await operationRes.json()) as { targetResourceId: string };
+
+    const membersRes = await app.request(`${base}/v1.0/teams/${operation.targetResourceId}/members`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(membersRes.status).toBe(200);
+    const members = (
+      (await membersRes.json()) as {
+        value: Array<{ userId: string; roles: string[] }>;
+      }
+    ).value;
+    expect(members).toHaveLength(2);
+    expect(members.find((member) => member.userId === alice.oid)?.roles).toEqual(["owner"]);
+    expect(members.find((member) => member.userId === bob.oid)?.roles).toEqual([]);
+    expect(members.some((member) => member.userId === testuser.oid)).toBe(false);
+    expect(
+      ms.channelMembers
+        .findBy("team_id", operation.targetResourceId)
+        .map((member) => member.user_oid)
+        .sort(),
+    ).toEqual([alice.oid, bob.oid].sort());
+
+    const promotedRes = await app.request(`${base}/v1.0/teams`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        displayName: "Promoted Team",
+        members: [{ userId: alice.oid, roles: [] }],
+      }),
+    });
+    expect(promotedRes.status).toBe(202);
+    const promotedOperationRes = await app.request(promotedRes.headers.get("location")!, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const promotedOperation = (await promotedOperationRes.json()) as { targetResourceId: string };
+    const promotedMembers = ms.teamMembers.findBy("team_id", promotedOperation.targetResourceId);
+    expect(promotedMembers).toHaveLength(1);
+    expect(promotedMembers[0]!.user_oid).toBe(alice.oid);
+    expect(promotedMembers[0]!.roles).toEqual(["owner"]);
+
+    const fallbackRes = await app.request(`${base}/v1.0/teams`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ displayName: "Fallback Team" }),
+    });
+    expect(fallbackRes.status).toBe(202);
+    const fallbackOperationRes = await app.request(fallbackRes.headers.get("location")!, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const fallbackOperation = (await fallbackOperationRes.json()) as { targetResourceId: string };
+    const fallbackMembers = ms.teamMembers.findBy("team_id", fallbackOperation.targetResourceId);
+    expect(fallbackMembers).toHaveLength(1);
+    expect(fallbackMembers[0]!.user_oid).toBe(bob.oid);
+    expect(fallbackMembers[0]!.roles).toEqual(["owner"]);
+
+    const unknownRes = await app.request(`${base}/v1.0/teams`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        displayName: "Ghost Team",
+        members: [{ userId: "missing@contoso.com" }],
+      }),
+    });
+    expect(unknownRes.status).toBe(404);
+    expect(ms.teams.all().some((team) => team.display_name === "Ghost Team")).toBe(false);
+  });
+
+  it("rejects oversized subscription validation responses", async () => {
+    const { app } = createTeamsApp({ allowed_callback_hosts: ["127.0.0.1"] });
+    const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All");
+    const receiver = await startReceiver((req) => {
+      const validationToken = new URL(req.url, "http://127.0.0.1").searchParams.get("validationToken");
+      return {
+        status: 200,
+        headers: { "Content-Type": "text/plain" },
+        body: validationToken ? validationToken.padEnd(MAX_VALIDATION_RESPONSE_BYTES + 1, "x") : "",
+      };
+    });
+    const res = await app.request(`${base}/v1.0/subscriptions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        changeType: "created",
+        notificationUrl: `${receiver.url}/hook`,
+        resource: "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages",
+        expirationDateTime: new Date(Date.now() + 3600_000).toISOString(),
+      }),
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("ValidationError");
+    expect(body.error.message).toContain("exceeded");
   });
 
   it("blocks private, loopback, and metadata callback destinations unless explicitly allowlisted", async () => {

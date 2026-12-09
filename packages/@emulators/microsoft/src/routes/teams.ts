@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "crypto";
 import type { Context, RouteContext } from "@emulators/core";
-import type { MicrosoftTeamsMessage, MicrosoftUser } from "../entities.js";
+import type { MicrosoftChat, MicrosoftTeamsMessage, MicrosoftUser } from "../entities.js";
 import { requireMicrosoftAuth, resolveActingUser } from "../auth.js";
 import {
   compareMessagesNewestFirst,
@@ -21,8 +21,12 @@ import {
   readJsonObject,
   resolveUserRef,
 } from "../helpers.js";
-import { dispatchGraphChangeNotifications, postValidatedCallback } from "../notifications.js";
-import { getMicrosoftStore, type MicrosoftStore } from "../store.js";
+import {
+  dispatchGraphChangeNotifications,
+  MAX_VALIDATION_RESPONSE_BYTES,
+  postValidatedCallback,
+} from "../notifications.js";
+import { getMicrosoftStore, isMicrosoftStrictScopes, type MicrosoftStore } from "../store.js";
 import { findAccessToken } from "../tokens.js";
 
 function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string | undefined {
@@ -37,6 +41,28 @@ function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string
     return bind;
   }
   return undefined;
+}
+
+/** Resolves a Graph members array into users with their requested roles. */
+function resolveMemberEntries(
+  ms: MicrosoftStore,
+  rawMembers: unknown[],
+  defaultRoles: string[],
+): { ok: true; members: Array<{ user: MicrosoftUser; roles: string[] }> } | { ok: false; unknownUserRef: string } {
+  const members: Array<{ user: MicrosoftUser; roles: string[] }> = [];
+  for (const entry of rawMembers) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const ref = extractUserRefFromMemberPayload(record);
+    if (!ref) continue;
+    const user = resolveUserRef(ms, ref);
+    if (!user) return { ok: false, unknownUserRef: ref };
+    const roles = Array.isArray(record.roles)
+      ? record.roles.filter((role): role is string => typeof role === "string")
+      : [...defaultRoles];
+    if (!members.some((member) => member.user.oid === user.oid)) members.push({ user, roles });
+  }
+  return { ok: true, members };
 }
 
 function parseMessageBody(raw: Record<string, unknown>): {
@@ -72,6 +98,61 @@ function getChatsForUser(ms: MicrosoftStore, user: MicrosoftUser) {
   const memberships = ms.chatMembers.findBy("user_oid", user.oid);
   const chatIds = new Set(memberships.map((m) => m.chat_id));
   return ms.chats.all().filter((ch) => chatIds.has(ch.chat_id));
+}
+
+type GraphCaller = { tokenType: "application" } | { tokenType: "delegated"; user: MicrosoftUser };
+
+/** Reads the bearer token from the Authorization header. */
+function bearerToken(c: Context): string {
+  const match = /^(?:Bearer|token)\s+(.+)$/i.exec((c.req.header("Authorization") ?? "").trim());
+  return match ? match[1].trim() : "";
+}
+
+/** Resolves the caller from an issued token, or from the acting user when strict scopes are disabled. */
+function resolveGraphCaller(c: Context, store: RouteContext["store"], ms: MicrosoftStore): GraphCaller | Response {
+  const presented = bearerToken(c);
+  const issued = presented ? findAccessToken(store, presented) : undefined;
+  if (issued) {
+    if (issued.tokenType === "application") return { tokenType: "application" };
+    const user =
+      (issued.userOid ? ms.users.findOneBy("oid", issued.userOid) : undefined) ??
+      (issued.userEmail ? resolveUserRef(ms, issued.userEmail) : undefined);
+    if (!user) return graphError(c, 401, "InvalidAuthenticationToken", "The access token is invalid.");
+    return { tokenType: "delegated", user };
+  }
+  if (isMicrosoftStrictScopes(store)) {
+    return graphError(c, 401, "InvalidAuthenticationToken", "The access token is invalid.");
+  }
+  const fallback = resolveActingUser(c, store);
+  if (!fallback) return graphError(c, 401, "InvalidAuthenticationToken", "The access token is invalid.");
+  return { tokenType: "delegated", user: fallback };
+}
+
+/** Resolves a chat for the caller and enforces delegated chat membership. */
+function requireChatAccess(
+  c: Context,
+  ms: MicrosoftStore,
+  caller: GraphCaller,
+  chatId: string,
+): MicrosoftChat | Response {
+  const chat = ms.chats.findOneBy("chat_id", chatId);
+  if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+  if (caller.tokenType === "application") return chat;
+  const isMember = ms.chatMembers.findBy("chat_id", chat.chat_id).some((member) => member.user_oid === caller.user.oid);
+  if (!isMember) return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
+  return chat;
+}
+
+/** Finds a channel scoped to its team. */
+function findChannel(ms: MicrosoftStore, teamId: string, channelId: string) {
+  return ms.channels.findBy("team_id", teamId).find((channel) => channel.channel_id === channelId);
+}
+
+/** Reports whether a subscription resource targets the given channel. */
+function subscriptionTargetsChannel(resource: string, teamId: string, channelId: string): boolean {
+  const canonical = resource.replace(/^\/+/, "").replace(/\/?\((['"])([^'"]+)\1\)/g, "/$2");
+  const prefix = `teams/${teamId}/channels/${channelId}`;
+  return canonical === prefix || canonical.startsWith(`${prefix}/`);
 }
 
 function getMessageAuthor(c: Context, store: RouteContext["store"], ms: MicrosoftStore) {
@@ -110,9 +191,12 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/me/joinedTeams", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const user = resolveActingUser(c, store);
-    if (!user) return graphError(c, 404, "Request_ResourceNotFound", "User not found.");
-    const teams = getJoinedTeamsForUser(ms(), user).map(formatGraphTeam);
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    if (caller.tokenType !== "delegated") {
+      return graphError(c, 403, "Authorization_RequestDenied", "Delegated user token is required for /me endpoints.");
+    }
+    const teams = getJoinedTeamsForUser(ms(), caller.user).map(formatGraphTeam);
     return c.json(odataCollectionResponse(c, baseUrl, "teams", teams));
   });
 
@@ -142,9 +226,22 @@ export function teamsRoutes(ctx: RouteContext): void {
       return graphError(c, 400, "BadRequest", "displayName is required.");
     }
 
-    const teamId = randomUUID();
+    const resolved = resolveMemberEntries(ms(), Array.isArray(body.members) ? body.members : [], []);
+    if (!resolved.ok) {
+      return graphError(c, 404, "NotFound", `User '${resolved.unknownUserRef}' not found.`);
+    }
+    const members = resolved.members;
     const actingUser = resolveActingUser(c, store);
-    const tenantId = actingUser?.tenant_id ?? DEFAULT_TENANT_ID;
+    if (members.length === 0 && actingUser) {
+      members.push({ user: actingUser, roles: ["owner"] });
+    }
+    if (members.length > 0 && !members.some((member) => member.roles.includes("owner"))) {
+      const first = members[0]!;
+      members[0] = { user: first.user, roles: ["owner", ...first.roles] };
+    }
+
+    const teamId = randomUUID();
+    const tenantId = members[0]?.user.tenant_id ?? DEFAULT_TENANT_ID;
 
     ms().teams.insert({
       team_id: teamId,
@@ -164,23 +261,23 @@ export function teamsRoutes(ctx: RouteContext): void {
       is_archived: false,
     });
 
-    if (actingUser) {
+    for (const { user, roles } of members) {
       ms().teamMembers.insert({
         member_id: randomUUID(),
         team_id: teamId,
-        user_oid: actingUser.oid,
-        display_name: actingUser.name,
-        email: actingUser.email,
-        roles: ["owner"],
+        user_oid: user.oid,
+        display_name: user.name,
+        email: user.email,
+        roles,
       });
       ms().channelMembers.insert({
         member_id: randomUUID(),
         team_id: teamId,
         channel_id: generalChannel.channel_id,
-        user_oid: actingUser.oid,
-        display_name: actingUser.name,
-        email: actingUser.email,
-        roles: ["owner"],
+        user_oid: user.oid,
+        display_name: user.name,
+        email: user.email,
+        roles,
       });
     }
 
@@ -294,6 +391,9 @@ export function teamsRoutes(ctx: RouteContext): void {
       .find((m) => m.member_id === c.req.param("membershipId"));
     if (!member) return graphError(c, 404, "NotFound", "Team member not found.");
     ms().teamMembers.delete(member.id);
+    for (const channelMember of ms().channelMembers.findBy("user_oid", member.user_oid)) {
+      if (channelMember.team_id === member.team_id) ms().channelMembers.delete(channelMember.id);
+    }
     return c.body(null, 204);
   });
 
@@ -381,15 +481,24 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.delete("/v1.0/teams/:teamId/channels/:channelId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const channel = ms()
-      .channels.findBy("team_id", c.req.param("teamId"))
-      .find((ch) => ch.channel_id === c.req.param("channelId"));
+    const channel = findChannel(ms(), c.req.param("teamId"), c.req.param("channelId"));
     if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     if (channel.display_name === "General") {
       return graphError(c, 400, "BadRequest", "General channel cannot be deleted.");
     }
-    for (const wh of ms().incomingWebhooks.findBy("channel_id", channel.channel_id)) {
-      ms().incomingWebhooks.delete(wh.id);
+    for (const message of ms().teamsMessages.findBy("channel_id", channel.channel_id)) {
+      ms().teamsMessages.delete(message.id);
+    }
+    for (const member of ms().channelMembers.findBy("channel_id", channel.channel_id)) {
+      ms().channelMembers.delete(member.id);
+    }
+    for (const webhook of ms().incomingWebhooks.findBy("channel_id", channel.channel_id)) {
+      ms().incomingWebhooks.delete(webhook.id);
+    }
+    for (const subscription of ms().subscriptions.all()) {
+      if (subscriptionTargetsChannel(subscription.resource, channel.team_id, channel.channel_id)) {
+        ms().subscriptions.delete(subscription.id);
+      }
     }
     ms().channels.delete(channel.id);
     return c.body(null, 204);
@@ -559,6 +668,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const channel = findChannel(ms(), c.req.param("teamId"), c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     const msg = ms()
       .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
@@ -572,6 +683,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.patch("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const channel = findChannel(ms(), c.req.param("teamId"), c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     const msg = ms()
       .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
@@ -586,6 +699,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/softDelete", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const channel = findChannel(ms(), c.req.param("teamId"), c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     const msg = ms()
       .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
@@ -605,6 +720,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const channel = findChannel(ms(), c.req.param("teamId"), c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     const parent = ms()
       .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
@@ -629,6 +746,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const channel = findChannel(ms(), c.req.param("teamId"), c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     const parent = ms()
       .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
@@ -674,6 +793,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const channel = findChannel(ms(), c.req.param("teamId"), c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     const reply = ms()
       .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find(
@@ -689,6 +810,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.patch("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const channel = findChannel(ms(), c.req.param("teamId"), c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     const reply = ms()
       .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find(
@@ -708,6 +831,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const channel = findChannel(ms(), c.req.param("teamId"), c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     const reply = ms()
       .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find(
@@ -732,17 +857,25 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/me/chats", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const user = resolveActingUser(c, store);
-    if (!user) return graphError(c, 404, "Request_ResourceNotFound", "User not found.");
-    const chats = getChatsForUser(ms(), user).map(formatGraphChat);
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    if (caller.tokenType !== "delegated") {
+      return graphError(c, 403, "Authorization_RequestDenied", "Delegated user token is required for /me endpoints.");
+    }
+    const chats = getChatsForUser(ms(), caller.user).map(formatGraphChat);
     return c.json(odataCollectionResponse(c, baseUrl, "chats", chats));
   });
 
   app.get("/v1.0/users/:userId/chats", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
     const user = resolveUserRef(ms(), c.req.param("userId"));
     if (!user) return graphError(c, 404, "Request_ResourceNotFound", "User not found.");
+    if (caller.tokenType === "delegated" && user.oid !== caller.user.oid) {
+      return graphError(c, 403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
+    }
     const chats = getChatsForUser(ms(), user).map(formatGraphChat);
     return c.json(odataCollectionResponse(c, baseUrl, "chats", chats));
   });
@@ -750,8 +883,10 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/chats", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chats = ms().chats.all().map(formatGraphChat);
-    return c.json(odataCollectionResponse(c, baseUrl, "chats", chats));
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chats = caller.tokenType === "delegated" ? getChatsForUser(ms(), caller.user) : ms().chats.all();
+    return c.json(odataCollectionResponse(c, baseUrl, "chats", chats.map(formatGraphChat)));
   });
 
   app.post("/v1.0/chats", async (c) => {
@@ -763,20 +898,11 @@ export function teamsRoutes(ctx: RouteContext): void {
     const topic = typeof body.topic === "string" ? body.topic : null;
     const rawMembers = Array.isArray(body.members) ? body.members : [];
 
-    const resolvedUsers: Array<{ user: MicrosoftUser; roles: string[] }> = [];
-    for (const entry of rawMembers) {
-      if (!entry || typeof entry !== "object") continue;
-      const rec = entry as Record<string, unknown>;
-      const ref = extractUserRefFromMemberPayload(rec);
-      if (!ref) continue;
-      const user = resolveUserRef(ms(), ref);
-      if (!user) return graphError(c, 404, "NotFound", `User '${ref}' not found.`);
-      const roles = Array.isArray(rec.roles) ? rec.roles.filter((r): r is string => typeof r === "string") : ["owner"];
-      if (!resolvedUsers.some((u) => u.user.oid === user.oid)) {
-        resolvedUsers.push({ user, roles });
-      }
+    const resolved = resolveMemberEntries(ms(), rawMembers, ["owner"]);
+    if (!resolved.ok) {
+      return graphError(c, 404, "NotFound", `User '${resolved.unknownUserRef}' not found.`);
     }
-
+    const resolvedUsers = resolved.members;
     if (resolvedUsers.length === 0) {
       const acting = resolveActingUser(c, store);
       if (acting) resolvedUsers.push({ user: acting, roles: ["owner"] });
@@ -834,16 +960,20 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/chats/:chatId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
-    if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
     return c.json({ "@odata.context": `${baseUrl}/v1.0/$metadata#chats/$entity`, ...formatGraphChat(chat) });
   });
 
   app.patch("/v1.0/chats/:chatId", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
-    if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
     const body = await readJsonObject(c);
     if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const updated = ms().chats.update(chat.id, {
@@ -856,8 +986,10 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/chats/:chatId/members", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
-    if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
     const members = ms()
       .chatMembers.findBy("chat_id", chat.chat_id)
       .map((m) => formatGraphMember(m, chat.tenant_id));
@@ -867,8 +999,10 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/chats/:chatId/members", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
-    if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
     if (chat.chat_type === "oneOnOne") {
       return graphError(c, 400, "BadRequest", "Cannot modify members of a oneOnOne chat.");
     }
@@ -899,8 +1033,10 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.delete("/v1.0/chats/:chatId/members/:membershipId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
-    if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
     if (chat.chat_type === "oneOnOne") {
       return graphError(c, 400, "BadRequest", "Cannot modify members of a oneOnOne chat.");
     }
@@ -915,8 +1051,10 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/chats/:chatId/messages", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
-    if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
 
     const messages = ms()
       .teamsMessages.findBy("chat_id", chat.chat_id)
@@ -929,8 +1067,10 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/chats/:chatId/messages", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
-    const chat = ms().chats.findOneBy("chat_id", c.req.param("chatId"));
-    if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
 
     const raw = await readJsonObject(c);
     if (!raw) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
@@ -973,8 +1113,12 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get("/v1.0/chats/:chatId/messages/:messageId", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
     const msg = ms()
-      .teamsMessages.findBy("chat_id", c.req.param("chatId"))
+      .teamsMessages.findBy("chat_id", chat.chat_id)
       .find((m) => m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
     return c.json(formatGraphMessage(msg));
@@ -983,8 +1127,12 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.patch("/v1.0/chats/:chatId/messages/:messageId", async (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
     const msg = ms()
-      .teamsMessages.findBy("chat_id", c.req.param("chatId"))
+      .teamsMessages.findBy("chat_id", chat.chat_id)
       .find((m) => m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
@@ -997,8 +1145,12 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post("/v1.0/chats/:chatId/messages/:messageId/softDelete", (c) => {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
+    const caller = resolveGraphCaller(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const chat = requireChatAccess(c, ms(), caller, c.req.param("chatId"));
+    if (chat instanceof Response) return chat;
     const msg = ms()
-      .teamsMessages.findBy("chat_id", c.req.param("chatId"))
+      .teamsMessages.findBy("chat_id", chat.chat_id)
       .find((m) => m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
@@ -1057,6 +1209,8 @@ export function teamsRoutes(ctx: RouteContext): void {
     const valRes = await postValidatedCallback(store, targetUrl, {
       headers: { "Content-Type": "text/plain; charset=utf-8" },
       timeoutMs: 5000,
+      maxResponseBytes: MAX_VALIDATION_RESPONSE_BYTES,
+      description: "notificationUrl",
     });
     if (!valRes.ok) {
       if (valRes.kind === "validation") {
