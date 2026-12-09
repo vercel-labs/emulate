@@ -195,6 +195,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     );
     expect([simulated.status, simulated.data.delivery.success]).toEqual([200, true]);
     const sim = simulated.data;
+    expect(sim.conversation_id).toBe(`${GENERAL};messageid=${sim.message_id}`);
     const authorization = String(receiver.received[0]!.headers.authorization ?? "");
     expect(authorization.startsWith("Bearer ")).toBe(true);
     const jwks = await apiJson<{ keys: Array<Record<string, unknown>> }>(app, "GET", "/v1/.well-known/keys");
@@ -203,7 +204,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       audience: "bot-app-1",
     });
     expect(claims.serviceurl).toBe(BASE);
-    const replyConversation = conversationPath(`${sim.conversation_id};messageid=${sim.message_id}`);
+    const replyConversation = conversationPath(sim.conversation_id);
     const reply = await post<{ id: string }>(app, token, `${replyConversation}/activities`, {
       type: "message",
       text: "All systems green",
@@ -338,7 +339,12 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
             members: ["testuser@outlook.com", "alice@contoso.com"],
           },
         ],
-        oauth_clients: [seedClient(client)],
+        oauth_clients: [
+          {
+            ...seedClient(client),
+            app_roles: ["ChannelMessage.UpdatePolicyViolation.All", "Chat.UpdatePolicyViolation.All"],
+          },
+        ],
         bots: [botRecord(botApp)],
       });
       const setup = await issueUserToken(
@@ -1489,5 +1495,112 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect(ms.teamsMessages.findOneBy("message_id", aliceMessage.data.id)!.body.content).toBe(
       "Protected Alice message",
     );
+  });
+
+  it("rejects unresolvable explicit members on proactive conversations", async () => {
+    const { app, store } = makeApp({ bots: [botRecord("member-bot")] });
+    const ms = getMicrosoftStore(store);
+    const token = await botToken(app, "member-bot");
+    const chatsBefore = ms.chats.all().length;
+    const messagesBefore = ms.teamsMessages.count();
+
+    const res = await post<{ error: { code: string; message: string } }>(app, token, "/v3/conversations", {
+      isGroup: false,
+      members: [{ id: "nonexistent-user-id" }],
+      activity: { type: "message", text: "Should not be delivered" },
+    });
+    expect(res.status).toBe(404);
+    expect(res.data.error.code).toBe("NotFound");
+    expect(res.data.error.message).toBe("Conversation member not found.");
+    expect(ms.chats.all()).toHaveLength(chatsBefore);
+    expect(ms.teamsMessages.count()).toBe(messagesBefore);
+    for (const user of ms.users.all()) {
+      expect(ms.teamsMessages.findBy("from_user_oid", user.oid), user.email).toHaveLength(0);
+    }
+  });
+
+  it("roots simulated channel messages in a thread so Connector replies stay in the thread", async () => {
+    const receiver = await startReceiver();
+    const { app } = makeApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+      bots: [botRecord("threaded-bot", `${receiver.url}/api/messages`)],
+    });
+    const token = await botToken(app, "threaded-bot");
+    const reader = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All");
+
+    const simulated = await post<{ message_id: string; conversation_id: string; delivery: { success: boolean } }>(
+      app,
+      token,
+      "/_microsoft/simulate/message",
+      { bot: "threaded-bot", team: TEAM, channel: GENERAL, text: "Threaded root" },
+    );
+    expect(simulated.status).toBe(200);
+    const expectedConversation = `${GENERAL};messageid=${simulated.data.message_id}`;
+    expect(simulated.data.conversation_id).toBe(expectedConversation);
+    expect(receiver.received).toHaveLength(1);
+    const activity = JSON.parse(receiver.received[0]!.body) as Activity & { id: string };
+    expect(activity.conversation.id).toBe(expectedConversation);
+
+    const reply = await post<{ id: string }>(
+      app,
+      token,
+      `/v3/conversations/${encodeURIComponent(activity.conversation.id)}/activities/${activity.id}`,
+      { type: "message", text: "Bot thread reply" },
+    );
+    expect(reply.status).toBe(200);
+
+    const replies = await getJson<{ value: Array<{ id: string; replyToId: string; body: { content: string } }> }>(
+      app,
+      reader,
+      `${GENERAL_MESSAGES}/${simulated.data.message_id}/replies`,
+    );
+    expect(replies.value.map((entry) => [entry.id, entry.replyToId, entry.body.content])).toEqual([
+      [reply.data.id, simulated.data.message_id, "Bot thread reply"],
+    ]);
+    const roots = await getJson<{ value: Array<{ id: string }> }>(app, reader, GENERAL_MESSAGES);
+    expect(roots.value.some((entry) => entry.id === reply.data.id)).toBe(false);
+  });
+
+  it("rejects Connector writes to soft-deleted activities and replies", async () => {
+    const { app, store } = makeApp({ bots: [botRecord("deleted-bot")] });
+    const ms = getMicrosoftStore(store);
+    const token = await botToken(app, "deleted-bot");
+    const user = ms.users.findOneBy("email", "testuser@outlook.com")!;
+    const created = await post<ActivityRef>(app, token, "/v3/conversations", {
+      isGroup: false,
+      members: [{ aadObjectId: user.oid }],
+      activity: { type: "message", text: "Delete me" },
+    });
+    expect(created.status).toBe(201);
+    const stored = () => ms.teamsMessages.findOneBy("message_id", created.data.activityId)!;
+    const activityPath = `${conversationPath(created.data.id)}/activities/${created.data.activityId}`;
+    expect((await api(app, "DELETE", activityPath, { token })).status).toBe(200);
+    expect(stored().deleted).toBe(true);
+    const deletedBody = stored().body;
+
+    const resurrect = await api(app, "PUT", activityPath, { token, body: { text: "Resurrected" } });
+    expect(resurrect.status).toBe(400);
+    expect(stored().deleted).toBe(true);
+    expect(stored().body).toEqual(deletedBody);
+
+    const root = await sendActivity(app, token, "Deleted thread root");
+    expect(root.status).toBe(201);
+    const rootConversation = conversationPath(root.data.id);
+    expect((await api(app, "DELETE", `${rootConversation}/activities/${root.data.activityId}`, { token })).status).toBe(
+      200,
+    );
+
+    const connectorReply = await post<{ error: { code: string } }>(app, token, `${rootConversation}/activities`, {
+      type: "message",
+      text: "Reply after delete",
+    });
+    expect(connectorReply.status).toBe(404);
+    const simulatedReply = await simulate(app, token, "message", {
+      bot: "deleted-bot",
+      channel: GENERAL,
+      reply_to_id: root.data.activityId,
+      text: "Simulated after delete",
+    });
+    expect(simulatedReply.status).toBe(404);
   });
 });

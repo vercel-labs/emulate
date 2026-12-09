@@ -234,7 +234,7 @@ function resolveSimulatorConversation(
 /** Resolves the thread root a parent activity belongs to, or null when the parent is outside the conversation. */
 function resolveReplyParent(ms: MicrosoftStore, conversation: Conversation, parentId: string): string | null {
   const parent = ms.teamsMessages.findOneBy("message_id", parentId);
-  if (!parent) return null;
+  if (!parent || parent.deleted) return null;
   if (conversation.channel) {
     return parent.channel_id === conversation.channel.channel_id ? (parent.reply_to_id ?? parent.message_id) : null;
   }
@@ -529,13 +529,19 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       conversationId = channel.channel_id;
     } else {
       const memberUsers: MicrosoftUser[] = [];
-      for (const entry of Array.isArray(body.members) ? body.members : []) {
+      const suppliedMembers = Array.isArray(body.members) ? body.members : [];
+      for (const entry of suppliedMembers) {
         const record = asObject(entry);
-        const ref = text(record?.aadObjectId) ?? text(record?.id)?.replace(/^29:/, "");
+        const ref =
+          text(record?.aadObjectId) ??
+          text(record?.id)?.replace(/^29:/, "") ??
+          text(record?.email) ??
+          text(record?.userPrincipalName);
         const user = ref ? resolveUserRef(ms(), ref) : undefined;
-        if (user) memberUsers.push(user);
+        if (!user) return notFound(c, "Conversation member not found.");
+        memberUsers.push(user);
       }
-      if (memberUsers.length === 0) {
+      if (suppliedMembers.length === 0) {
         const defaultUser = bot
           ? ms()
               .users.all()
@@ -636,6 +642,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
   connector("put", "/v3/conversations/:conversationId/activities/:activityId", async (c, target) => {
     const message = ownedActivity(c, target);
     if (message instanceof Response) return message;
+    if (message.deleted) return graphError(c, 400, "BadRequest", "Cannot update a deleted activity.");
     const body = await readJsonBody(c);
     if (body instanceof Response) return body;
     const hasText = typeof body.text === "string";
@@ -735,12 +742,13 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       : { chat_id: conversation.chat!.chat_id };
     if (conversation.chat) ms().chats.update(conversation.chat.id, { last_updated_at: now });
     const messageId = insertMessage(store, ms(), scope, user, { ...parsed, contentType: "text" }, replyToId, mentions);
+    const threadRootId = replyToId ?? messageId;
     const activity = simulatorActivity({
       baseUrl,
       conversation,
       user,
       bot,
-      rootMessageId: replyToId,
+      rootMessageId: threadRootId,
       fields: {
         type: "message",
         id: messageId,
@@ -755,7 +763,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     return c.json({
       ok: true,
       message_id: messageId,
-      conversation_id: simulatorConversationId(conversation, replyToId),
+      conversation_id: simulatorConversationId(conversation, threadRootId),
       delivery,
     });
   });
