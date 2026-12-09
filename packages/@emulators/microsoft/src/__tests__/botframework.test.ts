@@ -1336,42 +1336,44 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       "token-app-secret",
     );
     const botBToken = await botToken(app, "bot-b");
-    const withTokenScheme = (jwt: string, body?: unknown) => ({
-      headers: { Authorization: `token ${jwt}` },
+    const withAuth = (prefix: string, jwt: string, body?: unknown) => ({
+      headers: { Authorization: `${prefix}${jwt}` },
       ...(body === undefined ? {} : { body }),
     });
     const activityPath = (id: string) => `${GENERAL_CONVERSATION}/activities/${id}`;
 
-    for (const jwt of [bobToken, botBToken]) {
-      for (const id of [aliceMessage.data.id, botAMessage.data.activityId]) {
-        const edited = await apiJson<{ error?: { code: string } }>(
-          app,
-          "PUT",
-          activityPath(id),
-          withTokenScheme(jwt, { text: "Hijacked" }),
-        );
-        expect(edited.status, `${id} put`).toBe(403);
-        expect(edited.data.error?.code, `${id} put`).toBe("Authorization_RequestDenied");
-        const deleted = await apiJson<{ error?: { code: string } }>(
-          app,
-          "DELETE",
-          activityPath(id),
-          withTokenScheme(jwt),
-        );
-        expect(deleted.status, `${id} delete`).toBe(403);
-        expect(deleted.data.error?.code, `${id} delete`).toBe("Authorization_RequestDenied");
+    const messagesBefore = ms.teamsMessages.all().length;
+    for (const prefix of ["token ", ""]) {
+      for (const jwt of [bobToken, botBToken]) {
+        for (const id of [aliceMessage.data.id, botAMessage.data.activityId]) {
+          const edited = await apiJson<{ error?: { code: string } }>(
+            app,
+            "PUT",
+            activityPath(id),
+            withAuth(prefix, jwt, { text: "Hijacked" }),
+          );
+          expect(edited.status, `${prefix}${id} put`).toBe(403);
+          expect(edited.data.error?.code, `${prefix}${id} put`).toBe("Authorization_RequestDenied");
+          const deleted = await apiJson<{ error?: { code: string } }>(
+            app,
+            "DELETE",
+            activityPath(id),
+            withAuth(prefix, jwt),
+          );
+          expect(deleted.status, `${prefix}${id} delete`).toBe(403);
+          expect(deleted.data.error?.code, `${prefix}${id} delete`).toBe("Authorization_RequestDenied");
+        }
       }
+      const impersonation = await apiJson<{ error?: { code: string } }>(
+        app,
+        "POST",
+        "/_microsoft/simulate/message",
+        withAuth(prefix, bobToken, { user: "alice@contoso.com", text: "Impersonated" }),
+      );
+      expect(impersonation.status, `${prefix}simulate`).toBe(403);
+      expect(impersonation.data.error?.code, `${prefix}simulate`).toBe("Authorization_RequestDenied");
     }
 
-    const messagesBefore = ms.teamsMessages.all().length;
-    const impersonation = await apiJson<{ error?: { code: string } }>(
-      app,
-      "POST",
-      "/_microsoft/simulate/message",
-      withTokenScheme(bobToken, { user: "alice@contoso.com", text: "Impersonated" }),
-    );
-    expect(impersonation.status).toBe(403);
-    expect(impersonation.data.error?.code).toBe("Authorization_RequestDenied");
     expect(ms.teamsMessages.all()).toHaveLength(messagesBefore);
     const aliceRecord = ms.teamsMessages.findOneBy("message_id", aliceMessage.data.id)!;
     expect([aliceRecord.body.content, aliceRecord.deleted]).toEqual(["Alice message", false]);
@@ -1382,9 +1384,17 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       app,
       "PUT",
       activityPath(botAMessage.data.activityId),
-      withTokenScheme(botAToken, { text: "Bot A edit" }),
+      withAuth("token ", botAToken, { text: "Bot A edit" }),
     );
     expect(ownUpdate.status).toBe(200);
     expect(ms.teamsMessages.findOneBy("message_id", botAMessage.data.activityId)!.body.content).toBe("Bot A edit");
+    const bareOwnUpdate = await apiJson<{ id: string }>(
+      app,
+      "PUT",
+      activityPath(botAMessage.data.activityId),
+      withAuth("", botAToken, { text: "Bot A bare edit" }),
+    );
+    expect(bareOwnUpdate.status).toBe(200);
+    expect(ms.teamsMessages.findOneBy("message_id", botAMessage.data.activityId)!.body.content).toBe("Bot A bare edit");
   });
 });
