@@ -51,20 +51,63 @@ function canonicalizeHost(host: string): string {
   return lower;
 }
 
-function parseIpv4Mapped(ip: string): number[] | null {
-  const lower = ip.toLowerCase();
-  if (!lower.startsWith("::ffff:")) return null;
-  const rest = lower.slice(7);
-  if (isIP(rest) === 4) {
-    return rest.split(".").map((n) => Number.parseInt(n, 10));
+function ipv6GroupsFromSegment(segment: string): number[] {
+  const [a = 0, b = 0, c = 0, d = 0] = segment.split(".").map((n) => Number.parseInt(n, 10));
+  return [((a << 8) | b) & 0xffff, ((c << 8) | d) & 0xffff];
+}
+
+function ipv6GroupsFromPart(part: string): number[] {
+  const groups: number[] = [];
+  for (const segment of part.split(":")) {
+    if (segment.includes(".")) {
+      groups.push(...ipv6GroupsFromSegment(segment));
+    } else {
+      groups.push(Number.parseInt(segment, 16));
+    }
   }
-  const hexMatch = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (hexMatch) {
-    const hi = Number.parseInt(hexMatch[1]!, 16);
-    const lo = Number.parseInt(hexMatch[2]!, 16);
-    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  return groups;
+}
+
+/** Expands an IPv6 address into its eight 16-bit groups, handling :: compression and embedded IPv4. */
+function parseIpv6Groups(ip: string): number[] | null {
+  const canonical = canonicalizeHost(ip);
+  if (isIP(canonical) !== 6) return null;
+  const compressed = canonical.split("::");
+  if (compressed.length > 2) return null;
+  const head = compressed[0] ? ipv6GroupsFromPart(compressed[0]) : [];
+  const tail = compressed.length === 2 && compressed[1] ? ipv6GroupsFromPart(compressed[1]) : [];
+  if (compressed.length === 1) return head.length === 8 ? head : null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...new Array<number>(missing).fill(0), ...tail];
+}
+
+function ipv4MappedOctets(groups: number[]): number[] | null {
+  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
+  if (g0 !== 0 || g1 !== 0 || g2 !== 0 || g3 !== 0 || g4 !== 0 || g5 !== 0xffff) return null;
+  return [(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff];
+}
+
+function isAlwaysBlockedIpv6(groups: number[]): boolean {
+  const [h0 = 0] = groups;
+  if (groups.every((group) => group === 0)) return true;
+  if ((h0 & 0xffc0) === 0xfe80) return true;
+  if ((h0 & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function isGloballyRoutableIpv6(groups: number[]): boolean {
+  const [h0 = 0, h1 = 0, h2 = 0] = groups;
+  if ((h0 & 0xe000) !== 0x2000) return false;
+  if (h0 === 0x2001) {
+    if (h1 === 0x0000) return false;
+    if (h1 === 0x0002 && h2 === 0x0000) return false;
+    if ((h1 & 0xfff0) === 0x0010) return false;
+    if ((h1 & 0xfff0) === 0x0020) return false;
+    if (h1 === 0x0db8) return false;
   }
-  return null;
+  if (h0 === 0x2002) return false;
+  return true;
 }
 
 function isAlwaysBlockedIpv4Octets(octets: number[]): boolean {
@@ -88,13 +131,6 @@ function isDisallowedIpv4Octets(octets: number[], allowPrivate: boolean): boolea
   return false;
 }
 
-function isIpv6LinkLocal(canonicalIpv6: string): boolean {
-  const first = canonicalIpv6.split(":")[0];
-  if (!first) return false;
-  const value = Number.parseInt(first, 16);
-  return !Number.isNaN(value) && value >= 0xfe80 && value <= 0xfebf;
-}
-
 function isDisallowedIp(ip: string, allowPrivate: boolean): boolean {
   const canonical = canonicalizeHost(ip);
   const version = isIP(canonical);
@@ -105,19 +141,13 @@ function isDisallowedIp(ip: string, allowPrivate: boolean): boolean {
     );
   }
   if (version === 6) {
-    const mapped = parseIpv4Mapped(canonical);
+    const groups = parseIpv6Groups(canonical);
+    if (!groups) return true;
+    const mapped = ipv4MappedOctets(groups);
     if (mapped) return isDisallowedIpv4Octets(mapped, allowPrivate);
-    if (canonical === "::" || isIpv6LinkLocal(canonical)) return true;
+    if (isAlwaysBlockedIpv6(groups)) return true;
     if (allowPrivate) return false;
-    if (
-      canonical === "::1" ||
-      canonical.startsWith("fc") ||
-      canonical.startsWith("fd") ||
-      canonical.startsWith("ff") ||
-      canonical.startsWith("100::")
-    ) {
-      return true;
-    }
+    return !isGloballyRoutableIpv6(groups);
   }
   return false;
 }
@@ -434,11 +464,15 @@ export async function dispatchBotActivity(
 function matchesSubscriptionResource(subResource: string, message: MicrosoftTeamsMessage): boolean {
   const normalized = canonicalSubscriptionResource(subResource);
   if (message.scope_type === "channel" && message.team_id && message.channel_id) {
-    return (
-      normalized === `teams/${message.team_id}/channels/${message.channel_id}/messages` ||
+    const base = `teams/${message.team_id}/channels/${message.channel_id}/messages`;
+    if (
+      normalized === base ||
       normalized === `teams/${message.team_id}/channels/getAllMessages` ||
       normalized === "teams/getAllMessages"
-    );
+    ) {
+      return true;
+    }
+    return message.reply_to_id !== null && normalized === `${base}/${message.reply_to_id}/replies`;
   }
   if (message.scope_type === "chat" && message.chat_id) {
     return normalized === `chats/${message.chat_id}/messages` || normalized === "chats/getAllMessages";

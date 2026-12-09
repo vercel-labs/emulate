@@ -2,6 +2,7 @@ import type { ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Store } from "@emulators/core";
 import { seedFromConfig, type MicrosoftSeedConfig } from "../index.js";
+import type { MicrosoftTeamsMessage } from "../entities.js";
 import { getMicrosoftStore } from "../store.js";
 import {
   dispatchBotActivity,
@@ -127,6 +128,20 @@ describe("Microsoft Graph notifications", () => {
     }
   });
 
+  it.each(["fec0::1", "64:ff9b::127.0.0.1", "2001:db8::1", "2002:7f00:1::1"])(
+    "rejects the non-global IPv6 callback destination %s by default",
+    async (address) => {
+      const result = await postValidatedCallback(createStore(), `http://[${address}]/hook`, {
+        headers: {},
+        timeoutMs: 50,
+      });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.kind).toBe("validation");
+      }
+    },
+  );
+
   it("delivers Graph change notifications for matching subscriptions", async () => {
     const receiver = await startReceiver(() => ({ status: 202, body: "" }));
     const store = createStore({
@@ -188,6 +203,89 @@ describe("Microsoft Graph notifications", () => {
     expect(delivery.kind).toBe("graph_notification");
     expect(delivery.success).toBe(true);
     expect(delivery.status_code).toBe(202);
+  });
+
+  it("routes reply subscriptions to replies of the subscribed root message", async () => {
+    const receiver = await startReceiver(() => ({ status: 202, body: "" }));
+    const store = createStore({
+      allowed_callback_hosts: [`127.0.0.1:${receiver.port}`],
+    });
+    const ms = getMicrosoftStore(store);
+    const channelId = "19:general@thread.tacv2";
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+    const notificationUrl = `${receiver.url}/notify`;
+
+    for (const [subscriptionId, resource] of [
+      ["sub-channel-messages", `teams/team-1/channels/${channelId}/messages`],
+      ["sub-root-replies", `teams/team-1/channels/${channelId}/messages/root-1/replies`],
+    ] as const) {
+      ms.subscriptions.insert({
+        subscription_id: subscriptionId,
+        resource,
+        change_type: "created",
+        notification_url: notificationUrl,
+        expiration_date_time: expires,
+        tenant_id: TENANT_ID,
+      });
+    }
+
+    const insertMessage = (message_id: string, reply_to_id: string | null) =>
+      ms.teamsMessages.insert({
+        message_id,
+        scope_type: "channel",
+        team_id: "team-1",
+        channel_id: channelId,
+        reply_to_id,
+        message_type: "message",
+        subject: null,
+        body: { contentType: "text", content: message_id },
+        from_user_oid: "user-1",
+        from_display_name: "Alice",
+        attachments: [],
+        mentions: [],
+        reactions: [],
+        deleted: false,
+        last_modified_at: null,
+        last_edited_at: null,
+        etag: `"${message_id}"`,
+      });
+
+    const dispatch = async (message: MicrosoftTeamsMessage, expected: number) => {
+      const start = receiver.received.length;
+      dispatchGraphChangeNotifications(store, message, "created");
+      await vi.waitFor(() => {
+        expect(receiver.received.length).toBeGreaterThanOrEqual(start + expected);
+      });
+      return receiver.received.slice(start).map((entry) => {
+        const payload = JSON.parse(entry.body) as {
+          value: Array<{ subscriptionId: string; resourceData: { "@odata.id": string } }>;
+        };
+        return {
+          subscriptionId: payload.value[0]!.subscriptionId,
+          odataId: payload.value[0]!.resourceData["@odata.id"],
+        };
+      });
+    };
+
+    const rootRound = await dispatch(insertMessage("root-1", null), 1);
+    expect(rootRound).toHaveLength(1);
+    expect(rootRound[0]!.subscriptionId).toBe("sub-channel-messages");
+    expect(rootRound[0]!.odataId).toBe(`teams('team-1')/channels('${channelId}')/messages('root-1')`);
+
+    const otherThreadReply = await dispatch(insertMessage("reply-2", "root-2"), 1);
+    expect(otherThreadReply).toHaveLength(1);
+    expect(otherThreadReply[0]!.subscriptionId).toBe("sub-channel-messages");
+    expect(otherThreadReply[0]!.odataId).toBe(
+      `teams('team-1')/channels('${channelId}')/messages('root-2')/replies('reply-2')`,
+    );
+
+    const subscribedReply = await dispatch(insertMessage("reply-1", "root-1"), 2);
+    expect(subscribedReply.map((notification) => notification.subscriptionId).sort()).toEqual([
+      "sub-channel-messages",
+      "sub-root-replies",
+    ]);
+    const expectedReplyId = `teams('team-1')/channels('${channelId}')/messages('root-1')/replies('reply-1')`;
+    expect(subscribedReply.every((notification) => notification.odataId === expectedReplyId)).toBe(true);
   });
 
   it("filters delegated subscriptions to the creator's chat membership", async () => {
