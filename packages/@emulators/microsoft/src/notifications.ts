@@ -11,7 +11,7 @@ import type {
   MicrosoftWebhookDelivery,
 } from "./entities.js";
 import { createBotFrameworkToken } from "./auth.js";
-import { channelMembersFor, parseSubscriptionResource } from "./helpers.js";
+import { channelMembersFor, isChatMember, parseSubscriptionResource, resolveUserRef } from "./helpers.js";
 import { getMicrosoftStore, type MicrosoftStore } from "./store.js";
 
 const MAX_CONCURRENT_DELIVERIES = 4;
@@ -461,34 +461,33 @@ export async function dispatchBotActivity(
   };
 }
 
-function matchesSubscriptionResource(resource: string, message: MicrosoftTeamsMessage): boolean {
+function matchesSubscriptionResource(ms: MicrosoftStore, resource: string, message: MicrosoftTeamsMessage): boolean {
   const parsed = parseSubscriptionResource(resource);
   if (!parsed) return false;
 
-  switch (message.scope_type) {
-    case "chat":
-      if (parsed.kind !== "chat") return false;
-      return parsed.aggregate === "all" || parsed.chatId === message.chat_id;
-    case "channel":
-      if (parsed.kind !== "channel") return false;
-      if (parsed.aggregate === "all") return true;
-      if (parsed.teamId !== message.team_id) return false;
-      if (parsed.aggregate === "team") return true;
-      if (parsed.channelId !== message.channel_id) return false;
-      return parsed.messageId ? message.reply_to_id === parsed.messageId : true;
-    default:
-      return false;
+  if (parsed.kind === "chat") {
+    if (message.scope_type !== "chat") return false;
+    if (parsed.aggregate === "all") return true;
+    if (parsed.aggregate === "user") {
+      const user = resolveUserRef(ms, parsed.userId);
+      return user !== undefined && message.chat_id !== undefined && isChatMember(ms, message.chat_id, user.oid);
+    }
+    return parsed.chatId === message.chat_id;
   }
+
+  if (message.scope_type !== "channel") return false;
+  if (parsed.aggregate === "all") return true;
+  return parsed.teamId === message.team_id && parsed.channelId === message.channel_id;
 }
 
 function isAggregateSubscription(resource: string): boolean {
   const parsed = parseSubscriptionResource(resource);
-  return parsed !== null && parsed.aggregate !== "none";
+  return parsed !== null && parsed.aggregate === "all";
 }
 
 function creatorCanSeeMessage(ms: MicrosoftStore, creatorOid: string, message: MicrosoftTeamsMessage): boolean {
   if (message.scope_type === "chat" && message.chat_id) {
-    return ms.chatMembers.findBy("chat_id", message.chat_id).some((member) => member.user_oid === creatorOid);
+    return isChatMember(ms, message.chat_id, creatorOid);
   }
   if (message.scope_type === "channel" && message.channel_id) {
     const channel = ms.channels.findOneBy("channel_id", message.channel_id);
@@ -580,8 +579,10 @@ export function dispatchGraphChangeNotifications(
     const types = sub.change_type.split(",").map((t) => t.trim().toLowerCase());
     if (!types.includes(changeType)) return false;
     if (sub.tenant_id && messageTenantId && sub.tenant_id !== messageTenantId) return false;
-    if (!matchesSubscriptionResource(sub.resource, message)) return false;
+    if (!matchesSubscriptionResource(ms, sub.resource, message)) return false;
     if (!sub.creator_oid) return true;
+    const parsed = parseSubscriptionResource(sub.resource);
+    if (parsed?.aggregate === "user" && resolveUserRef(ms, parsed.userId)?.oid !== sub.creator_oid) return false;
     if (isAggregateSubscription(sub.resource)) return false;
     return creatorCanSeeMessage(ms, sub.creator_oid, message);
   });

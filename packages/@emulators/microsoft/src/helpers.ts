@@ -153,6 +153,11 @@ export function channelMembersFor(
     : ms.channelMembers.findBy("channel_id", channel.channel_id);
 }
 
+/** Returns true when the user is a member of the chat. */
+export function isChatMember(ms: MicrosoftStore, chatId: string, userOid: string): boolean {
+  return ms.chatMembers.findBy("chat_id", chatId).some((member) => member.user_oid === userOid);
+}
+
 /** Formats a MicrosoftUser into a Graph user resource. */
 export function formatGraphUser(
   user: MicrosoftUser,
