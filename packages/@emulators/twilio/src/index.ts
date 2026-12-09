@@ -221,6 +221,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: TwilioSee
     else ts.availablePhoneNumbers.insert(values);
   }
 
+  const seededMessagingServices: Array<{ sid: string; phoneNumbers: string[] }> = [];
   for (const serviceCfg of config.messaging_services ?? []) {
     let service = serviceCfg.sid
       ? ts.messagingServices.findOneBy("sid", serviceCfg.sid)
@@ -233,6 +234,8 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: TwilioSee
         account_sid: account.sid,
         friendly_name: serviceCfg.friendly_name,
         inbound_request_url: serviceCfg.inbound_request_url ?? null,
+        fallback_url: null,
+        fallback_method: "POST",
         status_callback: serviceCfg.status_callback ?? null,
       });
     } else {
@@ -242,20 +245,44 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: TwilioSee
         status_callback: serviceCfg.status_callback ?? service.status_callback,
       })!;
     }
-    for (const numberRef of serviceCfg.phone_numbers ?? []) {
+    seededMessagingServices.push({ sid: service.sid, phoneNumbers: serviceCfg.phone_numbers ?? [] });
+  }
+
+  // Resolve the Service that finally owns each number across the whole config before
+  // touching assignments. Settling them one Service at a time would move a number that a
+  // later Service also lists and mint a fresh assignment SID on every replay.
+  const finalServiceByNumber = new Map<string, string>();
+  for (const { sid, phoneNumbers } of seededMessagingServices) {
+    for (const numberRef of phoneNumbers) {
       const phoneNumber =
         ts.phoneNumbers.findOneBy("phone_number", numberRef) ?? ts.phoneNumbers.findOneBy("sid", numberRef);
-      if (!phoneNumber) continue;
-      const alreadyAssigned = ts.messagingServicePhoneNumbers
-        .findBy("service_sid", service.sid)
-        .some((item) => item.phone_number_sid === phoneNumber.sid);
-      if (alreadyAssigned) continue;
+      if (phoneNumber) finalServiceByNumber.set(phoneNumber.sid, sid);
+    }
+  }
+
+  for (const [phoneNumberSid, serviceSid] of finalServiceByNumber) {
+    const assignments = ts.messagingServicePhoneNumbers.findBy("phone_number_sid", phoneNumberSid);
+    // Keeping the record already on the winning Service, or rewriting the first one in
+    // place, leaves its SID alone across replays. Duplicates from older seeds collapse
+    // into that single record.
+    const assignment = assignments.find((candidate) => candidate.service_sid === serviceSid) ?? assignments[0];
+    if (!assignment) {
       ts.messagingServicePhoneNumbers.insert({
         sid: twilioSid("PN"),
         account_sid: account.sid,
-        service_sid: service.sid,
-        phone_number_sid: phoneNumber.sid,
+        service_sid: serviceSid,
+        phone_number_sid: phoneNumberSid,
       });
+      continue;
+    }
+    if (assignment.service_sid !== serviceSid || assignment.account_sid !== account.sid) {
+      ts.messagingServicePhoneNumbers.update(assignment.id, {
+        account_sid: account.sid,
+        service_sid: serviceSid,
+      });
+    }
+    for (const duplicate of assignments) {
+      if (duplicate.id !== assignment.id) ts.messagingServicePhoneNumbers.delete(duplicate.id);
     }
   }
 
