@@ -145,6 +145,7 @@ describe("Microsoft Teams inspector", () => {
   it("renders seeded and created data across every inspector tab", async () => {
     const botReceiver = await startReceiver(() => ({ status: 200, body: JSON.stringify({ ok: true }) }));
     const { app, store } = createTeamsApp({
+      allowed_callback_hosts: ["127.0.0.1"],
       users: [
         { email: "alice@contoso.com", name: "Alice" },
         { email: "bob@contoso.com", name: "Bob" },
@@ -231,7 +232,7 @@ describe("Microsoft Teams inspector", () => {
       teams: ["Teams", "Channels", "Engineering", "General", "Random"],
       chats: ["Chats", "Inspector Chat"],
       users: ["Users", "OAuth Clients", "alice@contoso.com", "Inspector App"],
-      bots: ["Bots", "Incoming Webhooks", "InspectorBot", "wh_default"],
+      bots: ["Bots", "Incoming Webhooks", "InspectorBot", "Default Incoming Webhook", "/webhooks/teams/:webhookId"],
       deliveries: ["Outbound Deliveries", "bot_activity", `${botReceiver.url}/api/messages`],
     };
 
@@ -245,6 +246,10 @@ describe("Microsoft Teams inspector", () => {
         expect(html, `${tab} tab is missing ${needle}`).toContain(needle);
       }
     }
+
+    const botsHtml = await (await app.request(`${base}/?tab=bots`)).text();
+    expect(botsHtml).not.toContain("/webhooks/teams/wh_default");
+    expect(botsHtml).not.toContain("wh_default");
   });
 
   it("enforces strict_scopes when enabled and renders inspector tabs", async () => {
@@ -299,7 +304,7 @@ describe("Microsoft Teams inspector", () => {
       teams: "Engineering",
       chats: "Chats",
       users: "OAuth Clients",
-      bots: "wh_default",
+      bots: "/webhooks/teams/:webhookId",
       deliveries: "Outbound Deliveries",
     };
 
@@ -311,5 +316,86 @@ describe("Microsoft Teams inspector", () => {
       expect(html).toContain("Microsoft Emulator");
       expect(html).toContain(expected);
     }
+  });
+
+  it("never renders webhook credentials, URL credentials, or client state", async () => {
+    const { app, store } = createTeamsApp({
+      strict_scopes: true,
+      oauth_clients: [
+        {
+          client_id: "leaky-client",
+          client_secret: "leaky-secret",
+          name: "Leaky App",
+          redirect_uris: ["http://user:pass@localhost:3000/cb?token=redirect-secret"],
+        },
+      ],
+      bots: [
+        {
+          app_id: "leaky-bot",
+          app_secret: "leaky-bot-secret",
+          name: "LeakyBot",
+          messaging_endpoint: "http://bot:botpass@127.0.0.1:9/api/messages?code=bot-secret",
+        },
+      ],
+      incoming_webhooks: [
+        {
+          id: "wh_secret_credential_123",
+          channel: "19:general@thread.tacv2",
+          name: "Credential Hook",
+        },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const now = new Date().toISOString();
+    ms.subscriptions.insert({
+      subscription_id: "leaky-subscription",
+      resource: "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages",
+      change_type: "created",
+      notification_url: "http://sub:subpass@127.0.0.1:9/hook?token=callback-secret",
+      client_state: "subscription-client-state",
+      expiration_date_time: now,
+      tenant_id: "9188040d-6c67-4c5b-b112-36a304b66dad",
+    });
+    ms.deliveries.insert({
+      delivery_id: "leaky-delivery",
+      kind: "graph_notification",
+      target_url: "http://sub:subpass@127.0.0.1:9/hook?token=callback-secret",
+      event_type: "chatMessage.created",
+      status_code: 200,
+      success: true,
+      payload: { value: [{ clientState: "subscription-client-state", changeType: "created" }] },
+      response_body: null,
+      delivered_at: now,
+    });
+
+    const secrets = [
+      "wh_secret_credential_123",
+      "redirect-secret",
+      "bot-secret",
+      "callback-secret",
+      "subscription-client-state",
+      "user:pass",
+      "bot:botpass",
+      "sub:subpass",
+    ];
+    const pages: Record<string, string> = {};
+    for (const tab of ["messages", "teams", "chats", "users", "bots", "deliveries"]) {
+      const res = await app.request(`${base}/?tab=${tab}`);
+      expect(res.status).toBe(200);
+      pages[tab] = await res.text();
+    }
+
+    for (const [tab, html] of Object.entries(pages)) {
+      for (const secret of secrets) {
+        expect(html, `${tab} leaked ${secret}`).not.toContain(secret);
+      }
+    }
+
+    expect(pages.bots).toContain("/webhooks/teams/:webhookId");
+    expect(pages.bots).toContain("http://127.0.0.1:9/api/messages");
+    expect(pages.bots).toContain("http://127.0.0.1:9/hook");
+    expect(pages.deliveries).toContain("http://127.0.0.1:9/hook");
+    expect(pages.deliveries).toContain("[redacted]");
+    expect(pages.users).toContain("http://localhost:3000/cb");
   });
 });
