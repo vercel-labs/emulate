@@ -193,7 +193,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       const author = resolveBotAuthorFromContext(c, ms(), activity);
       const now = new Date().toISOString();
       activityId = generateMessageId();
-      const msg = ms().messages.insert({
+      const msg = ms().teamsMessages.insert({
         message_id: activityId,
         scope_type: "chat",
         chat_id: chat.chat_id,
@@ -245,7 +245,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
 
     const now = new Date().toISOString();
     const messageId = generateMessageId();
-    const msg = ms().messages.insert({
+    const msg = ms().teamsMessages.insert({
       message_id: messageId,
       scope_type: channel ? "channel" : "chat",
       team_id: channel?.team_id,
@@ -286,7 +286,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     const { baseId } = parseConversationRef(c.req.param("conversationId"));
     const activityId = c.req.param("activityId");
     const msg = ms()
-      .messages.all()
+      .teamsMessages.all()
       .find((m) => m.message_id === activityId && (m.channel_id === baseId || m.chat_id === baseId));
     if (!msg) return graphError(c, 404, "NotFound", `Activity '${activityId}' not found.`);
 
@@ -294,7 +294,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     if (!body) return graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
     const parsed = activityBodyPayload(body);
     const now = new Date().toISOString();
-    const updated = ms().messages.update(msg.id, {
+    const updated = ms().teamsMessages.update(msg.id, {
       body: {
         contentType: parsed.contentType,
         content: parsed.content || msg.body.content,
@@ -314,12 +314,12 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     const { baseId } = parseConversationRef(c.req.param("conversationId"));
     const activityId = c.req.param("activityId");
     const msg = ms()
-      .messages.all()
+      .teamsMessages.all()
       .find((m) => m.message_id === activityId && (m.channel_id === baseId || m.chat_id === baseId));
     if (!msg) return graphError(c, 404, "NotFound", `Activity '${activityId}' not found.`);
 
     const now = new Date().toISOString();
-    const updated = ms().messages.update(msg.id, {
+    const updated = ms().teamsMessages.update(msg.id, {
       deleted: true,
       body: { contentType: "text", content: "" },
       last_modified_at: now,
@@ -377,7 +377,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     }
 
     const messageId = generateMessageId();
-    const msg = ms().messages.insert({
+    const msg = ms().teamsMessages.insert({
       message_id: messageId,
       scope_type: "channel",
       team_id: webhook.team_id,
@@ -496,7 +496,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
 
     const now = new Date().toISOString();
     const messageId = generateMessageId();
-    const msg = ms().messages.insert({
+    const msg = ms().teamsMessages.insert({
       message_id: messageId,
       scope_type: channel ? "channel" : "chat",
       team_id: team?.team_id,
@@ -581,7 +581,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     if (!user) return graphError(c, 404, "NotFound", "User not found.");
 
     const message =
-      typeof body.message_id === "string" ? ms().messages.findOneBy("message_id", body.message_id) : undefined;
+      typeof body.message_id === "string" ? ms().teamsMessages.findOneBy("message_id", body.message_id) : undefined;
     const channel =
       (message?.channel_id ? ms().channels.findOneBy("channel_id", message.channel_id) : undefined) ??
       (typeof body.channel === "string" ? resolveChannelRef(ms(), body.channel) : undefined);
@@ -640,7 +640,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       return graphError(c, 400, "BadRequest", "message_id and reaction_type are required.");
     }
 
-    const msg = ms().messages.findOneBy("message_id", messageId);
+    const msg = ms().teamsMessages.findOneBy("message_id", messageId);
     if (!msg) return graphError(c, 404, "NotFound", `Message '${messageId}' not found.`);
 
     const user =
@@ -657,7 +657,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       nextReactions = nextReactions.filter((r) => !(r.reaction_type === reactionType && r.user_oid === user.oid));
     }
 
-    const updated = ms().messages.update(msg.id, {
+    const updated = ms().teamsMessages.update(msg.id, {
       reactions: nextReactions,
       last_modified_at: now,
       etag: `"${generateMessageId()}"`,

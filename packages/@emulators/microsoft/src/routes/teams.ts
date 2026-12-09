@@ -22,7 +22,8 @@ import {
   resolveUserRef,
 } from "../helpers.js";
 import { dispatchGraphChangeNotifications, postValidatedCallback } from "../notifications.js";
-import { getIssuedMicrosoftTokens, getMicrosoftStore, type MicrosoftStore } from "../store.js";
+import { getMicrosoftStore, type MicrosoftStore } from "../store.js";
+import { findAccessToken } from "../tokens.js";
 
 function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string | undefined {
   if (typeof entry.userId === "string" && entry.userId) return entry.userId;
@@ -495,7 +496,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
 
     const messages = ms()
-      .messages.findBy("channel_id", channel.channel_id)
+      .teamsMessages.findBy("channel_id", channel.channel_id)
       .filter((m) => m.reply_to_id === null)
       .sort(compareMessagesNewestFirst)
       .map(formatGraphMessage);
@@ -525,7 +526,7 @@ export function teamsRoutes(ctx: RouteContext): void {
 
     const author = getMessageAuthor(c, store, ms());
     const messageId = generateMessageId();
-    const msg = ms().messages.insert({
+    const msg = ms().teamsMessages.insert({
       message_id: messageId,
       scope_type: "channel",
       team_id: channel.team_id,
@@ -559,7 +560,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
-      .messages.findBy("channel_id", c.req.param("channelId"))
+      .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
     return c.json({
@@ -572,7 +573,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
-      .messages.findBy("channel_id", c.req.param("channelId"))
+      .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
@@ -586,12 +587,12 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
-      .messages.findBy("channel_id", c.req.param("channelId"))
+      .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
     const now = new Date().toISOString();
-    const updated = ms().messages.update(msg.id, {
+    const updated = ms().teamsMessages.update(msg.id, {
       deleted: true,
       body: { contentType: "html", content: "" },
       last_modified_at: now,
@@ -605,12 +606,12 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const parent = ms()
-      .messages.findBy("channel_id", c.req.param("channelId"))
+      .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
     if (!parent) return graphError(c, 404, "NotFound", "Parent message not found.");
 
     const replies = ms()
-      .messages.findBy("channel_id", parent.channel_id!)
+      .teamsMessages.findBy("channel_id", parent.channel_id!)
       .filter((m) => m.reply_to_id === parent.message_id)
       .sort(compareMessagesNewestFirst)
       .map(formatGraphMessage);
@@ -629,7 +630,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const parent = ms()
-      .messages.findBy("channel_id", c.req.param("channelId"))
+      .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find((m) => m.team_id === c.req.param("teamId") && m.message_id === c.req.param("messageId"));
     if (!parent) return graphError(c, 404, "NotFound", "Parent message not found.");
 
@@ -640,7 +641,7 @@ export function teamsRoutes(ctx: RouteContext): void {
 
     const author = getMessageAuthor(c, store, ms());
     const replyId = generateMessageId();
-    const reply = ms().messages.insert({
+    const reply = ms().teamsMessages.insert({
       message_id: replyId,
       scope_type: "channel",
       team_id: parent.team_id,
@@ -674,7 +675,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const reply = ms()
-      .messages.findBy("channel_id", c.req.param("channelId"))
+      .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find(
         (m) =>
           m.team_id === c.req.param("teamId") &&
@@ -689,7 +690,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const reply = ms()
-      .messages.findBy("channel_id", c.req.param("channelId"))
+      .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find(
         (m) =>
           m.team_id === c.req.param("teamId") &&
@@ -708,7 +709,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const reply = ms()
-      .messages.findBy("channel_id", c.req.param("channelId"))
+      .teamsMessages.findBy("channel_id", c.req.param("channelId"))
       .find(
         (m) =>
           m.team_id === c.req.param("teamId") &&
@@ -718,7 +719,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!reply) return graphError(c, 404, "NotFound", "Reply not found.");
 
     const now = new Date().toISOString();
-    const updated = ms().messages.update(reply.id, {
+    const updated = ms().teamsMessages.update(reply.id, {
       deleted: true,
       body: { contentType: "html", content: "" },
       last_modified_at: now,
@@ -918,7 +919,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
 
     const messages = ms()
-      .messages.findBy("chat_id", chat.chat_id)
+      .teamsMessages.findBy("chat_id", chat.chat_id)
       .sort(compareMessagesNewestFirst)
       .map(formatGraphMessage);
 
@@ -939,7 +940,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const author = getMessageAuthor(c, store, ms());
     const now = new Date().toISOString();
     const messageId = generateMessageId();
-    const msg = ms().messages.insert({
+    const msg = ms().teamsMessages.insert({
       message_id: messageId,
       scope_type: "chat",
       chat_id: chat.chat_id,
@@ -973,7 +974,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
-      .messages.findBy("chat_id", c.req.param("chatId"))
+      .teamsMessages.findBy("chat_id", c.req.param("chatId"))
       .find((m) => m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
     return c.json(formatGraphMessage(msg));
@@ -983,7 +984,7 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
-      .messages.findBy("chat_id", c.req.param("chatId"))
+      .teamsMessages.findBy("chat_id", c.req.param("chatId"))
       .find((m) => m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
@@ -997,12 +998,12 @@ export function teamsRoutes(ctx: RouteContext): void {
     const denied = requireMicrosoftAuth(c);
     if (denied) return denied;
     const msg = ms()
-      .messages.findBy("chat_id", c.req.param("chatId"))
+      .teamsMessages.findBy("chat_id", c.req.param("chatId"))
       .find((m) => m.message_id === c.req.param("messageId"));
     if (!msg) return graphError(c, 404, "NotFound", "Message not found.");
 
     const now = new Date().toISOString();
-    const updated = ms().messages.update(msg.id, {
+    const updated = ms().teamsMessages.update(msg.id, {
       deleted: true,
       body: { contentType: "html", content: "" },
       last_modified_at: now,
@@ -1140,7 +1141,7 @@ function updateMessageRecord(
         }
       : msg.body;
 
-  const updated = ms.messages.update(msg.id, {
+  const updated = ms.teamsMessages.update(msg.id, {
     subject: typeof raw.subject === "string" ? raw.subject : msg.subject,
     body: nextBody,
     attachments: Array.isArray(raw.attachments)
@@ -1157,7 +1158,7 @@ function updateMessageRecord(
 
 function patchMessageResponse(c: Context, store: RouteContext["store"], updated: MicrosoftTeamsMessage) {
   const token = c.req.header("Authorization")?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
-  const isAppToken = token ? getIssuedMicrosoftTokens(store).get(token)?.tokenType === "app" : false;
+  const isAppToken = token ? findAccessToken(store, token)?.tokenType === "application" : false;
   if (isAppToken) {
     return c.json(formatGraphMessage(updated));
   }

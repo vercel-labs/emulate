@@ -17,6 +17,7 @@ import { oauthRoutes } from "./routes/oauth.js";
 import { teamsRoutes } from "./routes/teams.js";
 import { botFrameworkRoutes } from "./routes/botframework.js";
 import { inspectorRoutes } from "./routes/inspector.js";
+import { mailRoutes } from "./routes/mail.js";
 
 export { getMicrosoftStore, type MicrosoftStore } from "./store.js";
 export * from "./entities.js";
@@ -88,6 +89,8 @@ export interface MicrosoftSeedConfig {
     given_name?: string;
     family_name?: string;
     tenant_id?: string;
+    /** Adds the `xms_edov` optional claim to the user's ID tokens when set to a boolean */
+    xms_edov?: boolean;
   }>;
   oauth_clients?: Array<{
     client_id: string;
@@ -95,6 +98,8 @@ export interface MicrosoftSeedConfig {
     name: string;
     redirect_uris: string[];
     tenant_id?: string;
+    /** App roles granted to client credentials tokens, for example `Mail.ReadWrite` */
+    app_roles?: string[];
   }>;
   teams?: MicrosoftSeedTeam[];
   chats?: MicrosoftSeedChat[];
@@ -184,6 +189,10 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
 
   if (config.users) {
     for (const u of config.users) {
+      if (u.xms_edov !== undefined && typeof u.xms_edov !== "boolean") {
+        throw new Error(`Microsoft user "${u.email}" xms_edov must be a boolean`);
+      }
+
       const existing = ms.users.findOneBy("email", u.email);
       if (existing) continue;
 
@@ -197,6 +206,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         email_verified: true,
         tenant_id: u.tenant_id ?? DEFAULT_TENANT_ID,
         preferred_username: u.email,
+        ...(u.xms_edov !== undefined ? { xms_edov: u.xms_edov } : {}),
       });
     }
   }
@@ -211,6 +221,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         name: client.name,
         redirect_uris: client.redirect_uris,
         tenant_id: client.tenant_id ?? DEFAULT_TENANT_ID,
+        ...(client.app_roles ? { app_roles: client.app_roles } : {}),
       });
     }
   }
@@ -337,7 +348,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         for (const msg of ch.messages) {
           const sender = (msg.from ? resolveUserRef(ms, msg.from) : undefined) ?? resolved[0]!;
           const messageId = generateMessageId();
-          ms.messages.insert({
+          ms.teamsMessages.insert({
             message_id: messageId,
             scope_type: "chat",
             chat_id: chatId,
@@ -388,7 +399,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
       const chat = msg.chat ? ms.chats.findOneBy("chat_id", msg.chat) : undefined;
       if (!channel && !chat) continue;
       const messageId = generateMessageId();
-      ms.messages.insert({
+      ms.teamsMessages.insert({
         message_id: messageId,
         scope_type: channel ? "channel" : "chat",
         team_id: channel?.team_id,
@@ -418,6 +429,7 @@ export const microsoftPlugin: ServicePlugin = {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
     app.use("*", microsoftAuthMiddleware(app, store));
     oauthRoutes(ctx);
+    mailRoutes(ctx);
     teamsRoutes(ctx);
     botFrameworkRoutes(ctx);
     inspectorRoutes(ctx);

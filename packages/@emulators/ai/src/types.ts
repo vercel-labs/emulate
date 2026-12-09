@@ -212,6 +212,27 @@ export interface AiConfig {
   random: { seed: number };
   models: string[];
   rules: Rule[];
+  /** Seeded OpenRouter API keys; a reset rebuilds the key store from these. */
+  keys?: AiApiKeySeed[];
+  /** Bearer token the OpenRouter key management routes require; unset keeps them permissive. */
+  managementKey?: string;
+}
+
+/** How often a provisioned OpenRouter API key's spending limit resets. */
+export type AiApiKeyReset = "daily" | "weekly" | "monthly";
+
+/** A seeded OpenRouter API key; `key` is the secret clients present, generated deterministically when omitted. */
+export interface AiApiKeySeed {
+  name: string;
+  key?: string;
+  limit?: number | null;
+  limit_reset?: AiApiKeyReset | null;
+  include_byok_in_limit?: boolean;
+  disabled?: boolean;
+  expires_at?: string | null;
+  workspace_id?: string;
+  creator_user_id?: string | null;
+  external_user?: string | null;
 }
 
 /** Which rule answered a call, its budget left afterwards (null means unlimited), and a copy of its configuration. */

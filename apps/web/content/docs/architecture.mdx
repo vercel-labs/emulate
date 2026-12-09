@@ -16,7 +16,7 @@ packages/
     linear/         # Linear GraphQL API, OAuth, webhooks
     twilio/         # Twilio Messaging, Verify, Voice, webhooks
     apple/          # Apple Sign In / OIDC
-    microsoft/      # Microsoft Entra ID OAuth 2.0 / OIDC + Teams Graph & Bot Framework
+    microsoft/      # Microsoft Entra ID OAuth 2.0 / OIDC + Graph users/mail, Teams Graph, Bot Framework
     aws/            # AWS S3, SQS, IAM, STS
     okta/           # Okta identity provider / OIDC
     mongoatlas/     # MongoDB Atlas Admin API + Data API
@@ -24,6 +24,7 @@ packages/
     stripe/         # Stripe billing and payments API
     clerk/          # Clerk Backend API and OAuth
     ai/             # OpenAI, Anthropic, and Gemini text, plus image, audio, video, and decision APIs
+    webauthn/       # WebAuthn relying party and virtual authenticator
 apps/
   web/              # Documentation site (Next.js)
 ```
@@ -46,6 +47,8 @@ Each service is a plugin that:
 Multiple services can run simultaneously, each on its own port (auto-incremented from the base port).
 
 The AI service adds a format-neutral engine with one codec per wire format. OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent share the same rules, defaults, stored responses, call record, and inspector; a codec only reads its native request and writes its native reply. Image, audio, video, and decision endpoints are media routes on the same rules, scoped by `match.task`, and video jobs advance through an explicit state machine one status read at a time.
+
+The WebAuthn service is a reference relying party, not an identity provider: it stores passkeys and verifies assertions, and leaves sessions to the application. The same package also exports a virtual authenticator that signs responses client-side, so headless tests need no browser or hardware key.
 
 ## In-Memory State
 

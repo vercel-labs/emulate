@@ -1,7 +1,8 @@
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import type { AppEnv, Context, Hono, MiddlewareHandler, Store } from "@emulators/core";
 import type { MicrosoftUser } from "./entities.js";
-import { getIssuedMicrosoftTokens, getMicrosoftStore, isMicrosoftStrictScopes } from "./store.js";
+import { getMicrosoftStore, isMicrosoftStrictScopes } from "./store.js";
+import { findAccessToken } from "./tokens.js";
 import { graphError, normalizeODataPath } from "./helpers.js";
 
 const keyPairPromise = generateKeyPair("RS256");
@@ -44,6 +45,7 @@ export async function createMicrosoftIdToken(
     oid: user.oid,
     tid: user.tenant_id,
     ver: "2.0",
+    ...(user.xms_edov !== undefined ? { xms_edov: user.xms_edov } : {}),
     ...(nonce ? { nonce } : {}),
   })
     .setProtectedHeader({ alg: "RS256", kid: MICROSOFT_KID, typ: "JWT" })
@@ -245,8 +247,8 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
     }
 
     const token = c.req.header("Authorization")?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
-    const issued = token ? getIssuedMicrosoftTokens(store).get(token) : undefined;
-    if (!token || !issued || issued.expiresAt <= Date.now()) {
+    const issued = token ? findAccessToken(store, token) : undefined;
+    if (!token || !issued) {
       if (route.path === "/oidc/userinfo") {
         return c.json({ error: "invalid_token", error_description: "Authentication required." }, 401);
       }
@@ -256,10 +258,10 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
     const routeKey = `${route.method} ${route.path}`;
     const required = ROUTE_SCOPES[routeKey];
     if (route.path !== "/oidc/userinfo" && required) {
-      if (USER_DELEGATED_ONLY_PATHS.has(route.path) && issued.tokenType !== "user") {
+      if (USER_DELEGATED_ONLY_PATHS.has(route.path) && issued.tokenType !== "delegated") {
         return graphError(c, 403, "Authorization_RequestDenied", "Delegated user token is required for /me endpoints.");
       }
-      if (route.path.startsWith("/v3/") && issued.tokenType === "user") {
+      if (route.path.startsWith("/v3/") && issued.tokenType === "delegated") {
         return graphError(
           c,
           403,
@@ -275,7 +277,7 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
 
     c.set("authToken", token);
     c.set("authScopes", issued.scopes);
-    c.set("authUser", { login: issued.login, id: 1, scopes: issued.scopes });
+    c.set("authUser", { login: issued.userEmail ?? issued.clientId, id: 1, scopes: issued.scopes });
     await next();
   };
 }

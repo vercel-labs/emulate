@@ -23,6 +23,9 @@
     "resend",
     "stripe",
     "ai",
+    "expo",
+    "webauthn",
+    "shopify",
     "---Reference---",
     "authentication",
     "architecture"

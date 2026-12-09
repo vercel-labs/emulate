@@ -69,7 +69,7 @@ export function inspectorRoutes(ctx: RouteContext): void {
           .map((ch) => [ch.chat_id, ch.topic ?? ch.chat_type]),
       );
 
-      const rows = [...ms().messages.all()]
+      const rows = [...ms().teamsMessages.all()]
         .sort((a, b) => Number(b.message_id) - Number(a.message_id))
         .slice(0, 100)
         .map((m) => {
@@ -145,7 +145,7 @@ export function inspectorRoutes(ctx: RouteContext): void {
           const members = ms()
             .chatMembers.findBy("chat_id", ch.chat_id)
             .map((m) => m.display_name);
-          const msgCount = ms().messages.findBy("chat_id", ch.chat_id).length;
+          const msgCount = ms().teamsMessages.findBy("chat_id", ch.chat_id).length;
           return [
             `<code>${escapeHtml(ch.chat_id)}</code>`,
             badge(ch.chat_type, "granted"),

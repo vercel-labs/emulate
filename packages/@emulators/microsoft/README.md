@@ -1,6 +1,6 @@
 # @emulators/microsoft
 
-Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Teams, and Bot Framework v3 emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, Teams channels/chats/messages, Graph change notifications, incoming webhooks, activity simulators, and an inspector UI.
+Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, OIDC discovery, Microsoft Graph user, mail folder, message, and delta sync endpoints, Microsoft Graph Teams, and Bot Framework v3, with Teams channels/chats/messages, Graph change notifications, incoming webhooks, activity simulators, and an inspector UI.
 
 Part of [emulate](https://github.com/vercel-labs/emulate): local drop-in replacement services for CI and no-network sandboxes.
 
@@ -20,6 +20,19 @@ npm install @emulators/microsoft
 - `POST /oauth2/v2.0/token` and `POST /:tenant/oauth2/v2.0/token`: token exchange (authorization code, refresh token, client credentials)
 - `GET /oidc/userinfo`: OpenID Connect user info
 - `GET /v1.0/me`, `GET /v1.0/users`, `GET /v1.0/users/:id`: Microsoft Graph user profiles
+- `GET /v1.0/me/mailFolders`: list mail folders
+- `GET /v1.0/me/mailFolders/:folderId`: mail folder by ID or well-known name
+- `GET /v1.0/me/mailFolders/:folderId/childFolders`: list child folders
+- `POST /v1.0/me/mailFolders`: create a mail folder
+- `GET /v1.0/me/mailFolders/:folderId/messages`: list messages in a folder
+- `GET /v1.0/me/mailFolders/:folderId/messages/delta`: sync messages with a delta cursor
+- `GET /v1.0/me/messages/:messageId`: message with `changeKey` and `@odata.etag`
+- `GET /v1.0/me/messages/:messageId/$value`: raw `message/rfc822` message
+- `POST /v1.0/me/messages`: create a draft
+- `POST /v1.0/me/messages/:messageId/send`: send a draft
+- `POST /v1.0/me/sendMail`: send mail
+- `PATCH /v1.0/me/messages/:messageId`: update a message
+- `DELETE /v1.0/me/messages/:messageId`: move a message to Deleted Items
 - `GET/POST/PATCH /v1.0/teams`, `GET /v1.0/me/joinedTeams`, `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`: Teams and channels
 - `GET/POST/PATCH /v1.0/teams/:teamId/channels/:channelId/messages`, `.../replies`, `.../softDelete`: channel messages and thread replies
 - `GET/POST/PATCH /v1.0/chats`, `GET /v1.0/me/chats`, `GET/POST/PATCH /v1.0/chats/:chatId/messages`: 1:1 and group chats
@@ -34,6 +47,12 @@ npm install @emulators/microsoft
 ## Auth
 
 OIDC authorization code flow with PKCE support and client credentials grants for both OAuth clients and seeded Bots. When OAuth clients are configured, refresh tokens can only be used with the client that received them and valid client credentials. Legacy refresh records without a stored client binding remain supported. Set `microsoft.strict_scopes: true` in seed config to enforce issued tokens and Microsoft Graph or Bot Framework scopes.
+
+## Mail
+
+Each seeded user gets a mailbox with `inbox`, `drafts`, `sentitems`, `deleteditems`, `archive`, `junkemail`, and `outbox`. Mail routes work under `/v1.0/me/...` and `/v1.0/users/:userId/...` and require a bearer token the emulator issued. A delegated token reaches only its own mailbox and needs `Mail.Read` or `Mail.ReadWrite` to read, `Mail.ReadWrite` to write or delete, and `Mail.Send` to send. A client credentials token reaches any mailbox by user ID once its client is registered with mail app roles (`app_roles: [Mail.ReadWrite, Mail.Send]`). Delivered copies drop `bccRecipients`, and `from` always comes from the signed-in mailbox.
+
+`GET /v1.0/me/mailFolders/:folderId/messages/delta` returns the folder contents plus an `@odata.deltaLink`. Poll that link to receive only the messages added, updated, or removed since the cursor. Pages read from a frozen snapshot, so deleting a message from an earlier page does not shift the rest, and a cursor that predates evicted change history returns `410 SyncStateNotFound`. `GET /v1.0/me/messages/:messageId/$value` returns the raw MIME message, including base64 attachment parts in a `multipart/mixed` body.
 
 ## Refresh Tokens
 
@@ -65,6 +84,9 @@ microsoft:
       name: My Microsoft App
       redirect_uris:
         - http://localhost:3000/api/auth/callback/microsoft-entra-id
+      app_roles:
+        - Mail.ReadWrite
+        - Mail.Send
   teams:
     - display_name: Engineering
       description: Engineering team

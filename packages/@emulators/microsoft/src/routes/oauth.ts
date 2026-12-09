@@ -11,9 +11,10 @@ import {
   bodyStr,
   debug,
 } from "@emulators/core";
-import { getIssuedMicrosoftTokens, getMicrosoftStore } from "../store.js";
+import { getMicrosoftStore } from "../store.js";
 import { DEFAULT_TENANT_ID, formatGraphUser, graphError, odataCollectionResponse } from "../helpers.js";
 import { BOT_FRAMEWORK_ISSUER, createMicrosoftIdToken, getMicrosoftPublicJwk, MICROSOFT_KID } from "../auth.js";
+import { mailRolesForClient, registerAccessToken, revokeAccessToken } from "../tokens.js";
 import type { MicrosoftUser } from "../entities.js";
 
 type PendingCode = {
@@ -59,7 +60,7 @@ function isPendingCodeExpired(p: PendingCode): boolean {
   return Date.now() - p.created_at > PENDING_CODE_TTL_MS;
 }
 
-/** Registers Entra ID OAuth 2.0, OIDC discovery, Bot Framework JWKS, and Graph user routes. */
+/** Registers Entra ID OAuth 2.0, OIDC discovery, Bot Framework JWKS, Graph user, and mail routes. */
 export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): void {
   const ms = getMicrosoftStore(store);
 
@@ -81,6 +82,9 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       "offline_access",
       "User.Read",
       "User.Read.All",
+      "Mail.Read",
+      "Mail.ReadWrite",
+      "Mail.Send",
       "Team.ReadBasic.All",
       "Channel.ReadBasic.All",
       "ChannelMessage.Read.All",
@@ -378,28 +382,6 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       };
     };
 
-    const recordToken = (
-      accessToken: string,
-      login: string,
-      id: number,
-      scopes: string[],
-      tokenType: "user" | "app" | "bot",
-      audience: string,
-      botAppId?: string,
-    ) => {
-      if (tokenMap) {
-        tokenMap.set(accessToken, { login, id, scopes });
-      }
-      getIssuedMicrosoftTokens(store).set(accessToken, {
-        login,
-        scopes,
-        tokenType,
-        audience,
-        botAppId,
-        expiresAt: Date.now() + 3600 * 1000,
-      });
-    };
-
     if (grant_type === "authorization_code") {
       const { error: clientError } = validateClientCredentials();
       if (clientError) return clientError;
@@ -452,7 +434,19 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       const refreshToken = "r_microsoft_" + randomBytes(20).toString("base64url");
       const scopes = pending.scope ? pending.scope.split(/\s+/).filter(Boolean) : [];
 
-      recordToken(accessToken, user.email, user.id, scopes, "user", pending.clientId);
+      if (tokenMap) {
+        tokenMap.set(accessToken, { login: user.email, id: user.id, scopes });
+      }
+      registerAccessToken(store, {
+        token: accessToken,
+        tokenType: "delegated",
+        clientId: pending.clientId,
+        tenantId: user.tenant_id,
+        userOid: user.oid,
+        userEmail: user.email,
+        scopes,
+        roles: [],
+      });
 
       getRefreshTokens(store).set(refreshToken, {
         email: user.email,
@@ -494,7 +488,19 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       const newRefreshToken = "r_microsoft_" + randomBytes(20).toString("base64url");
       const scopes = stored.scope ? stored.scope.split(/\s+/).filter(Boolean) : [];
 
-      recordToken(accessToken, user.email, user.id, scopes, "user", stored.clientId || client_id);
+      if (tokenMap) {
+        tokenMap.set(accessToken, { login: user.email, id: user.id, scopes });
+      }
+      registerAccessToken(store, {
+        token: accessToken,
+        tokenType: "delegated",
+        clientId: stored.clientId || client_id,
+        tenantId: user.tenant_id,
+        userOid: user.oid,
+        userEmail: user.email,
+        scopes,
+        roles: [],
+      });
 
       refreshMap.delete(refresh_token);
       refreshMap.set(newRefreshToken, {
@@ -524,8 +530,19 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
 
       const accessToken = "microsoft_" + randomBytes(20).toString("base64url");
       const scopes = scope ? scope.split(/\s+/).filter(Boolean) : [".default"];
+      const client = ms.oauthClients.findOneBy("client_id", client_id);
 
-      recordToken(accessToken, client_id, 0, scopes, bot ? "bot" : "app", client_id, bot?.app_id);
+      if (tokenMap) {
+        tokenMap.set(accessToken, { login: client_id, id: 0, scopes });
+      }
+      registerAccessToken(store, {
+        token: accessToken,
+        tokenType: "application",
+        clientId: client_id,
+        tenantId: client?.tenant_id ?? bot?.tenant_id ?? DEFAULT_TENANT_ID,
+        scopes,
+        roles: mailRolesForClient(client),
+      });
 
       debug("microsoft.oauth", `[Microsoft client_credentials] issued token for ${client_id}`);
 
@@ -689,7 +706,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
 
     if (token) {
       tokenMap?.delete(token);
-      getIssuedMicrosoftTokens(store).delete(token);
+      revokeAccessToken(store, token);
       getRefreshTokens(store).delete(token);
     }
 

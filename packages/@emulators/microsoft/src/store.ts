@@ -14,11 +14,15 @@ import type {
   MicrosoftIncomingWebhook,
   MicrosoftSubscription,
   MicrosoftWebhookDelivery,
+  MicrosoftMailFolder,
+  MicrosoftMessage,
 } from "./entities.js";
 
 export interface MicrosoftStore {
   users: Collection<MicrosoftUser>;
   oauthClients: Collection<MicrosoftOAuthClient>;
+  mailFolders: Collection<MicrosoftMailFolder>;
+  messages: Collection<MicrosoftMessage>;
   teams: Collection<MicrosoftTeam>;
   teamMembers: Collection<MicrosoftTeamMember>;
   teamOperations: Collection<MicrosoftTeamOperation>;
@@ -26,20 +30,11 @@ export interface MicrosoftStore {
   channelMembers: Collection<MicrosoftChannelMember>;
   chats: Collection<MicrosoftChat>;
   chatMembers: Collection<MicrosoftChatMember>;
-  messages: Collection<MicrosoftTeamsMessage>;
+  teamsMessages: Collection<MicrosoftTeamsMessage>;
   bots: Collection<MicrosoftBot>;
   incomingWebhooks: Collection<MicrosoftIncomingWebhook>;
   subscriptions: Collection<MicrosoftSubscription>;
   deliveries: Collection<MicrosoftWebhookDelivery>;
-}
-
-export interface IssuedMicrosoftToken {
-  login: string;
-  scopes: string[];
-  tokenType: "user" | "app" | "bot";
-  audience: string;
-  botAppId?: string;
-  expiresAt: number;
 }
 
 /** Returns typed collections for the Microsoft emulator store. */
@@ -47,6 +42,8 @@ export function getMicrosoftStore(store: Store): MicrosoftStore {
   return {
     users: store.collection<MicrosoftUser>("microsoft.users", ["oid", "email"]),
     oauthClients: store.collection<MicrosoftOAuthClient>("microsoft.oauth_clients", ["client_id"]),
+    mailFolders: store.collection<MicrosoftMailFolder>("microsoft.mail_folders", ["user_email", "folder_id"]),
+    messages: store.collection<MicrosoftMessage>("microsoft.messages", ["user_email", "graph_id", "folder_id"]),
     teams: store.collection<MicrosoftTeam>("microsoft.teams", ["team_id"]),
     teamMembers: store.collection<MicrosoftTeamMember>("microsoft.team_members", ["member_id", "team_id", "user_oid"]),
     teamOperations: store.collection<MicrosoftTeamOperation>("microsoft.team_operations", ["operation_id", "team_id"]),
@@ -58,7 +55,7 @@ export function getMicrosoftStore(store: Store): MicrosoftStore {
     ]),
     chats: store.collection<MicrosoftChat>("microsoft.chats", ["chat_id"]),
     chatMembers: store.collection<MicrosoftChatMember>("microsoft.chat_members", ["member_id", "chat_id", "user_oid"]),
-    messages: store.collection<MicrosoftTeamsMessage>("microsoft.messages", [
+    teamsMessages: store.collection<MicrosoftTeamsMessage>("microsoft.teams_messages", [
       "message_id",
       "team_id",
       "channel_id",
@@ -72,16 +69,6 @@ export function getMicrosoftStore(store: Store): MicrosoftStore {
     subscriptions: store.collection<MicrosoftSubscription>("microsoft.subscriptions", ["subscription_id"]),
     deliveries: store.collection<MicrosoftWebhookDelivery>("microsoft.deliveries", ["delivery_id", "kind"]),
   };
-}
-
-/** Returns the map of emulator-issued access tokens stored in the shared store. */
-export function getIssuedMicrosoftTokens(store: Store): Map<string, IssuedMicrosoftToken> {
-  let map = store.getData<Map<string, IssuedMicrosoftToken>>("microsoft.issuedTokens");
-  if (!map) {
-    map = new Map();
-    store.setData("microsoft.issuedTokens", map);
-  }
-  return map;
 }
 
 /** Returns whether strict scope and token validation is enabled for Microsoft endpoints. */

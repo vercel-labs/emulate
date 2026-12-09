@@ -1,6 +1,9 @@
 import { generateKeyPairSync, sign } from "crypto";
-import { describe, it, expect, vi } from "vitest";
-import { createEmulator } from "../api.js";
+import { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, beforeAll, describe, it, expect, vi } from "vitest";
+import { createVirtualAuthenticator } from "@emulators/webauthn";
+import { createEmulator, type Emulator, type EmulatorOptions } from "../api.js";
 import { SERVICE_REGISTRY } from "../registry.js";
 
 function createAppJwt(appId: string, privateKey: string): string {
@@ -20,11 +23,40 @@ async function createInstallationToken(url: string, appId: string, installationI
   });
 }
 
-describe("createEmulator", () => {
-  it("starts github and returns a url", async () => {
-    const github = await createEmulator({ service: "github", port: 14000 });
+const emulators: Emulator[] = [];
 
-    expect(github.url).toBe("http://localhost:14000");
+async function startEmulator(options: Omit<EmulatorOptions, "port">): Promise<Emulator> {
+  const emulator = await createEmulator({ ...options, port: 0 });
+  emulators.push(emulator);
+  return emulator;
+}
+
+function observeListeners(): Server[] {
+  return vi.spyOn(Server.prototype, "listen").mock.contexts as Server[];
+}
+
+function listenerUrl(server: Server): string {
+  return `http://localhost:${(server.address() as AddressInfo).port}`;
+}
+
+afterEach(async () => {
+  try {
+    await Promise.all(emulators.splice(0).map((emulator) => emulator.close()));
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
+describe("createEmulator", () => {
+  beforeAll(async () => {
+    await Promise.all([SERVICE_REGISTRY.github.load(), SERVICE_REGISTRY.vercel.load(), SERVICE_REGISTRY.slack.load()]);
+  });
+
+  it("starts github and returns a url", async () => {
+    const servers = observeListeners();
+    const github = await startEmulator({ service: "github" });
+
+    expect(github.url).toBe(listenerUrl(servers[0]));
 
     const res = await fetch(`${github.url}/user`, {
       headers: { Authorization: "token test_token_admin" },
@@ -32,27 +64,23 @@ describe("createEmulator", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { login: string };
     expect(body.login).toBe("admin");
-
-    await github.close();
   });
 
   it("starts multiple services independently", async () => {
+    const servers = observeListeners();
     const [github, vercel] = await Promise.all([
-      createEmulator({ service: "github", port: 14010 }),
-      createEmulator({ service: "vercel", port: 14011 }),
+      startEmulator({ service: "github" }),
+      startEmulator({ service: "vercel" }),
     ]);
 
-    expect(github.url).toBe("http://localhost:14010");
-    expect(vercel.url).toBe("http://localhost:14011");
+    expect([github.url, vercel.url].sort()).toEqual(servers.map(listenerUrl).sort());
+    expect(github.url).not.toBe(vercel.url);
     expect(vercel.generatedSecrets).toEqual([]);
-
-    await Promise.all([github.close(), vercel.close()]);
   });
 
   it("reset wipes and re-seeds stores", async () => {
-    const github = await createEmulator({
+    const github = await startEmulator({
       service: "github",
-      port: 14020,
       seed: { github: { users: [{ login: "test-user" }] } },
     });
 
@@ -74,14 +102,11 @@ describe("createEmulator", () => {
     expect(listRes.status).toBe(200);
     const repos = (await listRes.json()) as unknown[];
     expect(repos).toHaveLength(0);
-
-    await github.close();
   });
 
   it("generates a GitHub App key once and keeps it across reset", async () => {
-    const github = await createEmulator({
+    const github = await startEmulator({
       service: "github",
-      port: 14040,
       seed: {
         github: {
           users: [{ login: "octocat" }],
@@ -161,8 +186,6 @@ describe("createEmulator", () => {
       ).status,
     ).toBe(200);
     expect(github.generatedSecrets[0]!.value).toBe(privateKey);
-
-    await github.close();
   });
 
   it("uses an explicit GitHub App key without exposing it", async () => {
@@ -171,9 +194,8 @@ describe("createEmulator", () => {
       privateKeyEncoding: { type: "pkcs1", format: "pem" },
       publicKeyEncoding: { type: "pkcs1", format: "pem" },
     });
-    const github = await createEmulator({
+    const github = await startEmulator({
       service: "github",
-      port: 14041,
       seed: {
         github: {
           users: [{ login: "octocat" }],
@@ -193,14 +215,11 @@ describe("createEmulator", () => {
     expect(github.generatedSecrets).toEqual([]);
     const token = await createInstallationToken(github.url, "910", 911, privateKey);
     expect(token.status).toBe(201);
-
-    await github.close();
   });
 
   it("rejects a JWT signed with the wrong GitHub App key", async () => {
-    const github = await createEmulator({
+    const github = await startEmulator({
       service: "github",
-      port: 14042,
       seed: {
         github: {
           users: [{ login: "octocat" }],
@@ -223,15 +242,13 @@ describe("createEmulator", () => {
 
     const response = await createInstallationToken(github.url, "920", 921, wrongKey);
     expect(response.status).toBe(401);
-
-    await github.close();
   });
 
   it("rejects an empty explicit GitHub App key", async () => {
     await expect(
       createEmulator({
         service: "github",
-        port: 14043,
+        port: 0,
         seed: {
           github: {
             apps: [{ app_id: 930, slug: "empty-key-app", name: "Empty Key App", private_key: "" }],
@@ -259,21 +276,22 @@ describe("createEmulator", () => {
       message: 'Duplicate GitHub App slug: "duplicate-app"',
     },
   ])("rejects a duplicate GitHub App $name before startup", async ({ apps, message }) => {
+    const servers = observeListeners();
     await expect(
       createEmulator({
         service: "github",
-        port: 14044,
+        port: 0,
         seed: { github: { apps } },
       }),
     ).rejects.toThrow(message);
 
-    await expect(fetch("http://localhost:14044/user")).rejects.toThrow();
+    expect(servers).toHaveLength(1);
+    expect(servers[0].listening).toBe(false);
   });
 
   it("rejects unknown Slack tokens in strict mode", async () => {
-    const slack = await createEmulator({
+    const slack = await startEmulator({
       service: "slack",
-      port: 14030,
       seed: { slack: { strict_scopes: true } },
     });
 
@@ -286,14 +304,11 @@ describe("createEmulator", () => {
       body: JSON.stringify({ channel: "C000000001", text: "strict fallback" }),
     });
     expect(await res.json()).toEqual({ ok: false, error: "invalid_auth" });
-
-    await slack.close();
   });
 
   it.each([true, false])("restores a revoked startup token on reset (strict_scopes: %s)", async (strict) => {
-    const slack = await createEmulator({
+    const slack = await startEmulator({
       service: "slack",
-      port: 0,
       seed: {
         tokens: { "xoxb-opt": { login: "bob", scopes: ["chat:write"] } },
         slack: { strict_scopes: strict, users: [{ name: "bob" }] },
@@ -310,8 +325,6 @@ describe("createEmulator", () => {
 
     slack.reset();
     expect(await call("auth.test")).toMatchObject({ ok: true, user: "bob" });
-
-    await slack.close();
   });
 
   it("aborts the request signal when a client disconnects from a plugin that sets abortOnClose", async () => {
@@ -345,7 +358,7 @@ describe("createEmulator", () => {
     });
 
     try {
-      const emulator = await createEmulator({ service: "vercel", port: 14090 });
+      const emulator = await createEmulator({ service: "vercel", port: 0 });
       try {
         const controller = new AbortController();
         const response = await fetch(`${emulator.url}/__abort_probe`, {
@@ -370,6 +383,49 @@ describe("createEmulator", () => {
     } finally {
       load.mockRestore();
     }
+  });
+
+  it("completes registration and discoverable sign-in for webauthn", async () => {
+    const webauthn = await createEmulator({ service: "webauthn", port: 0 });
+    expect(webauthn.url.startsWith("http://localhost:")).toBe(true);
+
+    const authenticator = createVirtualAuthenticator(webauthn.url);
+    const optionsRes = await fetch(`${webauthn.url}/register/options`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "ada" }),
+    });
+    expect(optionsRes.status).toBe(200);
+    const creationOptions = (await optionsRes.json()) as Parameters<typeof authenticator.create>[0];
+    const registration = await authenticator.create(creationOptions);
+
+    const registerRes = await fetch(`${webauthn.url}/register/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(registration),
+    });
+    expect(registerRes.status).toBe(200);
+    expect(await registerRes.json()).toMatchObject({ username: "ada", sign_count: 0 });
+
+    const authOptionsRes = await fetch(`${webauthn.url}/authenticate/options`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(authOptionsRes.status).toBe(200);
+    const requestOptions = (await authOptionsRes.json()) as Parameters<typeof authenticator.get>[0];
+    expect(requestOptions.allowCredentials).toEqual([]);
+    const assertion = await authenticator.get(requestOptions);
+
+    const authenticateRes = await fetch(`${webauthn.url}/authenticate/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(assertion),
+    });
+    expect(authenticateRes.status).toBe(200);
+    expect(await authenticateRes.json()).toMatchObject({ username: "ada", sign_count: 0 });
+
+    await webauthn.close();
   });
 
   it("throws on unknown service", async () => {

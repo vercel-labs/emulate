@@ -32,7 +32,7 @@ function createTeamsApp(seedConfig?: MicrosoftSeedConfig) {
   return { app, store, tokenMap };
 }
 
-async function issueUserToken(
+async function issueDelegatedTokens(
   app: Hono,
   email: string,
   scope: string,
@@ -66,7 +66,18 @@ async function issueUserToken(
       redirect_uri: "http://localhost:3000/callback",
     }).toString(),
   });
-  return ((await tokRes.json()) as { access_token: string }).access_token;
+  const body = (await tokRes.json()) as { access_token: string; refresh_token: string };
+  return { accessToken: body.access_token, refreshToken: body.refresh_token };
+}
+
+async function issueUserToken(
+  app: Hono,
+  email: string,
+  scope: string,
+  clientId = "client-1",
+  clientSecret = "secret-1",
+) {
+  return (await issueDelegatedTokens(app, email, scope, clientId, clientSecret)).accessToken;
 }
 
 async function issueClientCredentialsToken(
@@ -89,6 +100,90 @@ async function issueClientCredentialsToken(
   });
   expect(res.status).toBe(200);
   return ((await res.json()) as { access_token: string }).access_token;
+}
+
+async function createPatchTargets(app: Hono, store: Store, token: string) {
+  const ms = getMicrosoftStore(store);
+  const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+  const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+  const teamId = "00000000-0000-4000-8000-000000000001";
+  const channelId = "19:general@thread.tacv2";
+  const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+  const messageRes = await app.request(`${base}/v1.0/teams/${teamId}/channels/${channelId}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ body: { contentType: "text", content: "Original message" } }),
+  });
+  expect(messageRes.status).toBe(201);
+  const message = (await messageRes.json()) as { id: string; etag: string };
+
+  const replyRes = await app.request(
+    `${base}/v1.0/teams/${teamId}/channels/${channelId}/messages/${message.id}/replies`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ body: { contentType: "text", content: "Original reply" } }),
+    },
+  );
+  expect(replyRes.status).toBe(201);
+  const reply = (await replyRes.json()) as { id: string; etag: string };
+
+  const chatRes = await app.request(`${base}/v1.0/chats`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      chatType: "oneOnOne",
+      members: [{ userId: alice.oid }, { userId: bob.oid }],
+    }),
+  });
+  expect(chatRes.status).toBe(201);
+  const chat = (await chatRes.json()) as { id: string };
+
+  const chatMessageRes = await app.request(`${base}/v1.0/chats/${encodeURIComponent(chat.id)}/messages`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ body: { contentType: "text", content: "Original chat message" } }),
+  });
+  expect(chatMessageRes.status).toBe(201);
+  const chatMessage = (await chatMessageRes.json()) as { id: string; etag: string };
+
+  return [
+    { path: `${base}/v1.0/teams/${teamId}/channels/${channelId}/messages/${message.id}`, etag: message.etag },
+    {
+      path: `${base}/v1.0/teams/${teamId}/channels/${channelId}/messages/${message.id}/replies/${reply.id}`,
+      etag: reply.etag,
+    },
+    {
+      path: `${base}/v1.0/chats/${encodeURIComponent(chat.id)}/messages/${chatMessage.id}`,
+      etag: chatMessage.etag,
+    },
+  ];
+}
+
+function patchMessage(app: Hono, path: string, token: string, content: string) {
+  return app.request(path, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ body: { contentType: "text", content } }),
+  });
+}
+
+async function expectEmptyPatch(res: { status: number; text(): Promise<string> }) {
+  expect(res.status).toBe(204);
+  expect(await res.text()).toBe("");
+}
+
+async function expectUpdatedPatch(
+  res: { status: number; json(): Promise<unknown> },
+  content: string,
+  previousEtag: string,
+) {
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { body: { content: string }; etag: string; lastEditedDateTime: string };
+  expect(body.body.content).toBe(content);
+  expect(body.etag).not.toBe(previousEtag);
+  expect(body.lastEditedDateTime).toBeTruthy();
 }
 
 const activeServers: Array<{ close: () => Promise<void> }> = [];
@@ -605,7 +700,7 @@ describe("Microsoft Teams emulation", () => {
       }),
     });
     expect(reactRes.status).toBe(200);
-    const msgInStore = getMicrosoftStore(store).messages.findOneBy("message_id", botReply.id)!;
+    const msgInStore = getMicrosoftStore(store).teamsMessages.findOneBy("message_id", botReply.id)!;
     expect(msgInStore.reactions).toHaveLength(1);
 
     const membersRes = await app.request(
@@ -789,6 +884,209 @@ describe("Microsoft Teams emulation", () => {
       }).toString(),
     });
     expect(botRes.status).toBe(200);
+  });
+
+  it("returns 204 with an empty body for delegated channel, reply, and chat message edits", async () => {
+    const { app, store } = createTeamsApp({
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+    });
+    const delegated = await issueDelegatedTokens(app, "alice@contoso.com", "ChannelMessage.Send Chat.ReadWrite");
+    const targets = await createPatchTargets(app, store, delegated.accessToken);
+
+    for (const target of targets) {
+      await expectEmptyPatch(
+        await patchMessage(app, target.path, delegated.accessToken, "Edited with authorization code"),
+      );
+    }
+
+    const refreshRes = await app.request(`${base}/oauth2/v2.0/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: delegated.refreshToken,
+        client_id: "client-1",
+        client_secret: "secret-1",
+      }).toString(),
+    });
+    expect(refreshRes.status).toBe(200);
+    const refreshed = ((await refreshRes.json()) as { access_token: string }).access_token;
+
+    for (const target of targets) {
+      await expectEmptyPatch(await patchMessage(app, target.path, refreshed, "Edited with refresh token"));
+    }
+  });
+
+  it("returns 200 with the updated message for application and bot client-credentials edits", async () => {
+    const { app, store } = createTeamsApp({
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+      oauth_clients: [
+        {
+          client_id: "patch-app",
+          client_secret: "patch-app-secret",
+          name: "Patch App",
+          redirect_uris: ["http://localhost:3000/callback"],
+        },
+      ],
+      bots: [{ app_id: "patch-bot", app_secret: "patch-bot-secret", name: "Patch Bot" }],
+    });
+    const setupToken = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "ChannelMessage.Send Chat.ReadWrite",
+      "patch-app",
+      "patch-app-secret",
+    );
+    const appToken = await issueClientCredentialsToken(
+      app,
+      "patch-app",
+      "patch-app-secret",
+      "https://graph.microsoft.com/.default",
+    );
+    const botToken = await issueClientCredentialsToken(
+      app,
+      "patch-bot",
+      "patch-bot-secret",
+      "https://api.botframework.com/.default",
+    );
+
+    for (const [label, token] of [
+      ["application", appToken],
+      ["bot", botToken],
+    ] as const) {
+      const targets = await createPatchTargets(app, store, setupToken);
+      for (const target of targets) {
+        const res = await patchMessage(app, target.path, token, `Edited by ${label} token`);
+        await expectUpdatedPatch(res, `Edited by ${label} token`, target.etag);
+      }
+    }
+  });
+
+  it("returns 200 for bot client-credentials edits under strict scopes when the token carries Graph scopes", async () => {
+    const { app, store } = createTeamsApp({
+      strict_scopes: true,
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+      oauth_clients: [
+        {
+          client_id: "strict-app",
+          client_secret: "strict-app-secret",
+          name: "Strict App",
+          redirect_uris: ["http://localhost:3000/callback"],
+        },
+      ],
+      bots: [{ app_id: "strict-bot", app_secret: "strict-bot-secret", name: "Strict Bot" }],
+    });
+    const setupToken = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "ChannelMessage.Send Chat.Create Chat.ReadWrite",
+      "strict-app",
+      "strict-app-secret",
+    );
+    const botToken = await issueClientCredentialsToken(
+      app,
+      "strict-bot",
+      "strict-bot-secret",
+      "ChannelMessage.Send ChatMessage.Send",
+    );
+
+    const targets = await createPatchTargets(app, store, setupToken);
+    for (const target of targets) {
+      const res = await patchMessage(app, target.path, botToken, "Edited by strict bot");
+      await expectUpdatedPatch(res, "Edited by strict bot", target.etag);
+    }
+  });
+
+  it("rejects application and bot principals on delegated routes and revokes delegated tokens across Teams and Mail", async () => {
+    const { app } = createTeamsApp({
+      strict_scopes: true,
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+      oauth_clients: [
+        {
+          client_id: "principal-app",
+          client_secret: "principal-app-secret",
+          name: "Principal App",
+          redirect_uris: ["http://localhost:3000/callback"],
+          app_roles: ["Mail.ReadWrite"],
+        },
+      ],
+      bots: [{ app_id: "principal-bot", app_secret: "principal-bot-secret", name: "Principal Bot" }],
+    });
+    const appToken = await issueClientCredentialsToken(
+      app,
+      "principal-app",
+      "principal-app-secret",
+      "https://graph.microsoft.com/.default",
+    );
+    const botToken = await issueClientCredentialsToken(
+      app,
+      "principal-bot",
+      "principal-bot-secret",
+      "https://api.botframework.com/.default",
+    );
+    const delegated = await issueDelegatedTokens(
+      app,
+      "alice@contoso.com",
+      "Mail.Read Team.ReadBasic.All ChannelMessage.Send Chat.ReadWrite",
+      "principal-app",
+      "principal-app-secret",
+    );
+
+    for (const [label, token] of [
+      ["application", appToken],
+      ["bot", botToken],
+    ] as const) {
+      const me = await app.request(`${base}/v1.0/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(me.status, label).toBe(403);
+    }
+
+    const v3 = await app.request(`${base}/v3/conversations`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${delegated.accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ isGroup: false, members: [] }),
+    });
+    expect(v3.status).toBe(403);
+
+    const teamsBefore = await app.request(`${base}/v1.0/teams`, {
+      headers: { Authorization: `Bearer ${delegated.accessToken}` },
+    });
+    expect(teamsBefore.status).toBe(200);
+
+    const mailBefore = await app.request(`${base}/v1.0/me/mailFolders`, {
+      headers: { Authorization: `Bearer ${delegated.accessToken}` },
+    });
+    expect(mailBefore.status).toBe(200);
+
+    const revoke = await app.request(`${base}/oauth2/v2.0/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: delegated.accessToken }).toString(),
+    });
+    expect(revoke.status).toBe(200);
+
+    const teamsAfter = await app.request(`${base}/v1.0/teams`, {
+      headers: { Authorization: `Bearer ${delegated.accessToken}` },
+    });
+    expect(teamsAfter.status).toBe(401);
+
+    const mailAfter = await app.request(`${base}/v1.0/me/mailFolders`, {
+      headers: { Authorization: `Bearer ${delegated.accessToken}` },
+    });
+    expect(mailAfter.status).toBe(401);
   });
 
   it("delivers Graph change notifications asynchronously without blocking committed writes", async () => {

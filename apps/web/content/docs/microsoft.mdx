@@ -2,7 +2,7 @@
 title: "Microsoft Entra ID"
 ---
 
-Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Teams, and Bot Framework v3 emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, OIDC discovery, Teams channels and chats, Graph change notifications, incoming webhooks, activity simulators, and an inspector UI.
+Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph users, mail folders, messages, and delta sync, Microsoft Graph Teams, and Bot Framework v3 emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, OIDC discovery, Teams channels and chats, Graph change notifications, incoming webhooks, activity simulators, and an inspector UI.
 
 ## Endpoints
 
@@ -14,6 +14,19 @@ Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Te
 - `POST /oauth2/v2.0/token` and `POST /:tenant/oauth2/v2.0/token` - token exchange (authorization code, refresh token, and client credentials grants)
 - `GET /oidc/userinfo` - OpenID Connect user info
 - `GET /v1.0/me`, `GET /v1.0/users`, and `GET /v1.0/users/:id` - Microsoft Graph user profiles
+- `GET /v1.0/me/mailFolders` - list mail folders
+- `GET /v1.0/me/mailFolders/:folderId` - mail folder by ID or well-known name
+- `GET /v1.0/me/mailFolders/:folderId/childFolders` - list child folders
+- `POST /v1.0/me/mailFolders` - create a mail folder
+- `GET /v1.0/me/mailFolders/:folderId/messages` - list messages in a folder
+- `GET /v1.0/me/mailFolders/:folderId/messages/delta` - sync messages with a delta cursor
+- `GET /v1.0/me/messages/:messageId` - message with `changeKey` and `@odata.etag`
+- `GET /v1.0/me/messages/:messageId/$value` - raw MIME message
+- `POST /v1.0/me/messages` - create a draft
+- `POST /v1.0/me/messages/:messageId/send` - send a draft
+- `POST /v1.0/me/sendMail` - send mail
+- `PATCH /v1.0/me/messages/:messageId` - update a message
+- `DELETE /v1.0/me/messages/:messageId` - move a message to Deleted Items
 - `GET /oauth2/v2.0/logout` - end session / logout
 - `POST /oauth2/v2.0/revoke` - token revocation
 
@@ -49,11 +62,79 @@ Refresh requests require the `client_id` and `client_secret` of the client that 
 
 The `id_token` is an RS256 JWT containing `sub`, `oid`, `tid` (tenant ID), `email`, `name`, `preferred_username`, `ver` ("2.0"), and optional `nonce`.
 
+A user seeded with `xms_edov: true` or `xms_edov: false` also gets the `xms_edov` optional claim, which tells an app whether the tenant has verified the domain of the user's email. Users without the field get no `xms_edov` claim, matching an Entra app that has not requested the optional claim. Seed users whose email already exists, such as the default `testuser@outlook.com`, are skipped, so set the claim on a user of your own.
+
 ## Microsoft Graph
 
-The `/v1.0/me` and `/v1.0/users/:id` endpoints return OData-style responses with `displayName`, `mail`, `userPrincipalName`, and `id`. `GET /v1.0/users` lists seeded users with `$top` and `$skiptoken` pagination.
+The `/v1.0/me`, `/v1.0/users`, and `/v1.0/users/:id` endpoints return OData-style responses with `displayName`, `mail`, `userPrincipalName`, and `id`. `GET /v1.0/users` lists seeded users with `$top` and `$skiptoken` pagination.
 
 Set `microsoft.strict_scopes: true` in seed config to enforce issued tokens and Microsoft Graph or Bot Framework scopes (returning Graph `401` and `403 Authorization_RequestDenied` errors on missing or insufficient tokens).
+
+### Mail
+
+Each seeded user gets a mailbox with the default folders `inbox`, `drafts`, `sentitems`, `deleteditems`, `archive`, `junkemail`, and `outbox`. Every mail route also works under `/v1.0/users/{userId}`, where `userId` is an object ID, email address, or user principal name, so an app can poll a mailbox after sign-in.
+
+Mailbox routes require a bearer token that the emulator itself issued. An unknown token returns `401 InvalidAuthenticationToken`, even when the CLI attached a fallback user at startup. A delegated token reaches only its own mailbox and needs `Mail.Read` or `Mail.ReadWrite` to read, `Mail.ReadWrite` to write or delete, and `Mail.Send` to send. A client credentials token reaches any mailbox by user ID, but only when the client is registered and granted a mail app role, for example `app_roles: [Mail.ReadWrite, Mail.Send]`; app tokens without a registration or role get `403 ErrorAccessDenied`.
+
+Delivered copies drop `bccRecipients`, so only the sender's Sent Items copy keeps blind recipients, and every message is sent from the signed-in mailbox, ignoring a caller-supplied `from`. Well-known folder names are matched case-insensitively, so `inbox`, `Inbox`, and the folder ID returned by the API are all accepted.
+
+### Delta Sync
+
+Read the folder once and keep the `@odata.deltaLink` from the response. Each later poll with that link returns only the messages added, updated, or removed since the cursor, plus a fresh delta link.
+
+```bash
+# Initial sync
+curl "http://localhost:4005/v1.0/me/mailFolders/inbox/messages/delta" \
+  -H "Authorization: Bearer microsoft_..."
+
+# Poll only the changes since the previous sync
+curl "http://localhost:4005/v1.0/me/mailFolders/inbox/messages/delta?\$deltatoken=<token>" \
+  -H "Authorization: Bearer microsoft_..."
+```
+
+A removed message arrives as an `@removed` marker:
+
+```json
+{ "id": "<message-id>", "@removed": { "reason": "deleted" } }
+```
+
+Delta pages read from a snapshot frozen when the round started, so a message deleted from an earlier page does not shift the rest, and the delta link always resumes from that round's high-water mark. Delta links are signed and bound to one mailbox, folder, and query. A malformed, empty, or tampered token returns `400 InvalidDeltaToken`, and a token used against another mailbox or folder returns `410 SyncStateNotFound`, as does a cursor that predates evicted change history.
+
+Message queries accept a narrow `$filter` subset (`subject eq '...'`, `receivedDateTime` comparisons, and `isRead`, `isDraft`, or `hasAttachments` against `true` or `false`), and `$orderby` on `receivedDateTime`, `sentDateTime`, `subject`, or `isRead` with `asc` or `desc`. Unsupported or malformed expressions return `400 BadRequest`.
+
+### Send Mail and Attachments
+
+`POST /v1.0/me/sendMail` delivers to the inbox of every recipient that matches a seeded user, so sending to the signed-in account is the quickest way to simulate a new email. The request body is capped at 10 MiB, and attachments are checked as canonical base64 with a limit of 20 attachments, 3 MiB per attachment, and 6 MiB in total:
+
+```bash
+curl -X POST http://localhost:4005/v1.0/me/sendMail \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "message": {
+      "subject": "Report",
+      "body": { "contentType": "text", "content": "Attached." },
+      "toRecipients": [{ "emailAddress": { "address": "testuser@outlook.com" } }],
+      "attachments": [
+        {
+          "@odata.type": "#microsoft.graph.fileAttachment",
+          "name": "note.txt",
+          "contentType": "text/plain",
+          "contentBytes": "YXR0YWNobWVudC1ib2R5"
+        }
+      ]
+    }
+  }'
+```
+
+### Message Detail and Raw MIME
+
+`GET /v1.0/me/messages/{messageId}` returns the message with `changeKey` and `@odata.etag`. The `changeKey` rotates on every update. `GET /v1.0/me/messages/{messageId}/$value` returns the raw message as `message/rfc822`, including `From`, `To`, `Subject`, `Date`, `Message-ID`, the body, and any attachments as base64 parts in a `multipart/mixed` message.
+
+```bash
+curl "http://localhost:4005/v1.0/me/messages/<message-id>/\$value" \
+  -H "Authorization: Bearer microsoft_..."
+```
 
 ## Microsoft Teams Graph API
 
