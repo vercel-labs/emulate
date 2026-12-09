@@ -175,11 +175,11 @@ export interface MicrosoftTeamsMessage extends Entity {
   };
   from_user_oid?: string;
   from_bot_id?: string;
-  from_app_id?: string;
   from_display_name: string;
   attachments: Array<Record<string, unknown>>;
   mentions: Array<Record<string, unknown>>;
   reactions: MicrosoftTeamsReaction[];
+  policy_violation?: Record<string, unknown> | null;
   deleted: boolean;
   last_modified_at: string | null;
   last_edited_at: string | null;

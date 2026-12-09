@@ -34,6 +34,8 @@ export interface MicrosoftSeedChat {
   id?: string;
   chat_type?: "oneOnOne" | "group" | "meeting";
   topic?: string;
+  /** Bot application ID installed in the chat */
+  bot_app_id?: string;
   members: string[];
   messages?: Array<{
     from?: string;

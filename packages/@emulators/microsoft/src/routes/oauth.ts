@@ -22,10 +22,10 @@ import {
 } from "../helpers.js";
 import { BOT_FRAMEWORK_ISSUER, createMicrosoftIdToken, getMicrosoftPublicJwk } from "../auth.js";
 import {
+  appRolesForClient,
   audienceForScopes,
   findAccessToken,
   isBotFrameworkScope,
-  mailRolesForClient,
   registerAccessToken,
   revokeAccessToken,
   BOT_DEFAULT_SCOPE,
@@ -88,6 +88,11 @@ function isPendingCodeExpired(p: PendingCode): boolean {
 
 function isRefreshTokenExpired(token: StoredRefreshToken): boolean {
   return token.created_at !== undefined && Date.now() - token.created_at > REFRESH_TOKEN_TTL_MS;
+}
+
+function isDefaultScope(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return normalized === ".default" || normalized === GRAPH_DEFAULT_SCOPE || normalized === BOT_DEFAULT_SCOPE;
 }
 
 async function readOAuthBody(c: Context): Promise<Record<string, string>> {
@@ -561,11 +566,12 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     }
 
     if (grant_type === "client_credentials") {
-      if (requestedScopes.some(isBotFrameworkScope) && requestedScopes.some((value) => !isBotFrameworkScope(value))) {
+      if (requestedScopes.length > 1 || (requestedScopes.length === 1 && !isDefaultScope(requestedScopes[0]!))) {
         return c.json(
           {
             error: "invalid_scope",
-            error_description: "Token requests cannot mix Microsoft Graph and Bot Framework scopes.",
+            error_description:
+              "AADSTS70011: The scope parameter for client_credentials must be a single resource identifier suffixed with '/.default'.",
           },
           400,
         );
@@ -594,7 +600,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         tenantId: bot?.tenant_id ?? client?.tenant_id ?? DEFAULT_TENANT_ID,
         ...(bot ? { botAppId: bot.app_id } : {}),
         scopes,
-        roles: audience === "graph" ? mailRolesForClient(client) : [],
+        roles: audience === "graph" ? appRolesForClient(client) : [],
       });
 
       debug("microsoft.oauth", `[Microsoft client_credentials] issued token for ${client_id}`);
