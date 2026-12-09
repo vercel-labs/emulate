@@ -1,13 +1,18 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import twilio from "twilio";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getTwilioStore,
   seedFromConfig,
   DEFAULT_ACCOUNT_SID,
   DEFAULT_API_KEY_SID,
+  DEFAULT_AUTH_TOKEN,
   DEFAULT_MESSAGING_SERVICE_SID,
   DEFAULT_PHONE_NUMBER,
   DEFAULT_VERIFY_SERVICE_SID,
 } from "../index.js";
+import { closeTwilioWebhooks, waitForTwilioWebhooks } from "../helpers.js";
 import { basicAuth, createTwilioTestApp, formBody, formHeaders } from "./helpers.js";
 
 describe("Twilio emulator", () => {
@@ -16,6 +21,11 @@ describe("Twilio emulator", () => {
   beforeEach(() => {
     setup = createTwilioTestApp();
     vi.restoreAllMocks();
+  });
+
+  afterEach(async () => {
+    await closeTwilioWebhooks(getTwilioStore(setup.store));
+    vi.unstubAllGlobals();
   });
 
   it("requires Basic auth and fetches the seeded account", async () => {
@@ -188,11 +198,354 @@ describe("Twilio emulator", () => {
       headers: formHeaders(),
       body: formBody({ To: "+15550001111", From: DEFAULT_PHONE_NUMBER, Body: "Callback" }),
     });
+    await waitForTwilioWebhooks(getTwilioStore(setup.store));
 
     const delivery = getTwilioStore(setup.store).webhookDeliveries.all()[0];
     expect(delivery.event).toBe("message.queued");
     expect(delivery.request_headers["X-Twilio-Signature"]).toBeTruthy();
     expect(delivery.request_body.MessageStatus).toBe("queued");
+  });
+
+  it("signs StatusCallback URLs without their fragment", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("ok", { status: 200 })),
+    );
+    const ts = getTwilioStore(setup.store);
+    const createMessage = (statusCallback: string) =>
+      setup.app.request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`, {
+        method: "POST",
+        headers: formHeaders(),
+        body: formBody({
+          To: "+15550001111",
+          From: DEFAULT_PHONE_NUMBER,
+          Body: "Fragment",
+          StatusCallback: statusCallback,
+        }),
+      });
+
+    expect((await createMessage("https://example.test/hook#rp=5xx")).status).toBe(201);
+    expect((await createMessage("https://example.test/hook?query=1#frag")).status).toBe(201);
+    await waitForTwilioWebhooks(ts);
+
+    const deliveries = ts.webhookDeliveries.all();
+    // The fragment is never sent, so it is neither recorded nor signed.
+    expect(deliveries.map((delivery) => delivery.url)).toEqual([
+      "https://example.test/hook",
+      "https://example.test/hook?query=1",
+    ]);
+    for (const [index, url] of ["https://example.test/hook", "https://example.test/hook?query=1"].entries()) {
+      const delivery = deliveries[index];
+      expect(
+        twilio.validateRequest(
+          DEFAULT_AUTH_TOKEN,
+          delivery.request_headers["X-Twilio-Signature"],
+          url,
+          delivery.request_body,
+        ),
+      ).toBe(true);
+    }
+    // Signing the fragment URL would not match what a receiver validates against.
+    expect(
+      twilio.validateRequest(
+        DEFAULT_AUTH_TOKEN,
+        deliveries[0].request_headers["X-Twilio-Signature"],
+        "https://example.test/hook#rp=5xx",
+        deliveries[0].request_body,
+      ),
+    ).toBe(false);
+  });
+
+  it("returns messages.create before a slow StatusCallback settles", async () => {
+    const ts = getTwilioStore(setup.store);
+    const received: Array<{ url: string; body: string }> = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        received.push({ url: req.url ?? "", body });
+        setTimeout(() => {
+          res.statusCode = 200;
+          res.end("ok");
+        }, 500);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const callbackUrl = `http://127.0.0.1:${port}/hook`;
+      const started = performance.now();
+      const create = await setup.app.request(
+        `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`,
+        {
+          method: "POST",
+          headers: formHeaders(),
+          body: formBody({
+            To: "+15550001111",
+            From: DEFAULT_PHONE_NUMBER,
+            Body: "Slow callback",
+            StatusCallback: callbackUrl,
+          }),
+        },
+      );
+      const elapsed = performance.now() - started;
+
+      expect(create.status).toBe(201);
+      // The receiver holds the callback for 500ms; create must not wait for it.
+      expect(elapsed).toBeLessThan(250);
+
+      await waitForTwilioWebhooks(ts);
+      expect(received).toHaveLength(1);
+      expect(received[0].url).toBe("/hook");
+
+      const delivery = ts.webhookDeliveries.all()[0];
+      expect(delivery.event).toBe("message.queued");
+      expect(delivery.url).toBe(callbackUrl);
+      expect(delivery.success).toBe(true);
+      const params = Object.fromEntries(new URLSearchParams(received[0].body));
+      expect(
+        twilio.validateRequest(DEFAULT_AUTH_TOKEN, delivery.request_headers["X-Twilio-Signature"], callbackUrl, params),
+      ).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    }
+  });
+
+  it("records a failed background callback without an unhandled rejection", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("callback boom");
+      }),
+    );
+    const ts = getTwilioStore(setup.store);
+
+    const create = await setup.app.request(
+      `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`,
+      {
+        method: "POST",
+        headers: formHeaders(),
+        body: formBody({
+          To: "+15550001111",
+          From: DEFAULT_PHONE_NUMBER,
+          Body: "Broken callback",
+          StatusCallback: "https://example.test/hook",
+        }),
+      },
+    );
+    expect(create.status).toBe(201);
+
+    await waitForTwilioWebhooks(ts);
+    const delivery = ts.webhookDeliveries.all()[0];
+    expect(delivery.event).toBe("message.queued");
+    expect(delivery.success).toBe(false);
+    expect(delivery.error).toContain("callback boom");
+  });
+
+  it("aborts pending background callbacks when the emulator closes", async () => {
+    let callbackSignal: AbortSignal | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        (_url: string | URL | Request, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            callbackSignal = init?.signal ?? undefined;
+            callbackSignal?.addEventListener("abort", () => reject(new Error("callback aborted")));
+          }),
+      ),
+    );
+    const ts = getTwilioStore(setup.store);
+
+    const create = await setup.app.request(
+      `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`,
+      {
+        method: "POST",
+        headers: formHeaders(),
+        body: formBody({
+          To: "+15550001111",
+          From: DEFAULT_PHONE_NUMBER,
+          Body: "Pending callback",
+          StatusCallback: "https://example.test/hook",
+        }),
+      },
+    );
+    expect(create.status).toBe(201);
+
+    await closeTwilioWebhooks(ts);
+    expect(callbackSignal?.aborted).toBe(true);
+    const delivery = ts.webhookDeliveries.all()[0];
+    expect(delivery.event).toBe("message.queued");
+    expect(delivery.success).toBe(false);
+    expect(delivery.error).toContain("callback aborted");
+  });
+
+  describe("callbacks scheduled during or after close", () => {
+    const sendWithCallback = (body: string) =>
+      setup.app.request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`, {
+        method: "POST",
+        headers: formHeaders(),
+        body: formBody({
+          To: "+15550001111",
+          From: DEFAULT_PHONE_NUMBER,
+          Body: body,
+          StatusCallback: "https://example.test/hook",
+        }),
+      });
+
+    it("skips callbacks scheduled after close when a queue already existed", async () => {
+      const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
+      vi.stubGlobal("fetch", fetchMock);
+      const ts = getTwilioStore(setup.store);
+
+      expect((await sendWithCallback("Before close")).status).toBe(201);
+      await waitForTwilioWebhooks(ts);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await closeTwilioWebhooks(ts);
+      expect((await sendWithCallback("After close")).status).toBe(201);
+      await waitForTwilioWebhooks(ts);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(ts.webhookDeliveries.all()).toHaveLength(1);
+    });
+
+    it("skips callbacks scheduled after close when no queue existed yet", async () => {
+      const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
+      vi.stubGlobal("fetch", fetchMock);
+      const ts = getTwilioStore(setup.store);
+
+      await closeTwilioWebhooks(ts);
+      expect((await sendWithCallback("After close")).status).toBe(201);
+      await waitForTwilioWebhooks(ts);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(ts.webhookDeliveries.all()).toHaveLength(0);
+    });
+
+    it("skips callbacks scheduled while close is draining", async () => {
+      const signals: Array<AbortSignal | undefined> = [];
+      let firstStarted: (() => void) | undefined;
+      const started = new Promise<void>((resolve) => {
+        firstStarted = resolve;
+      });
+      const fetchMock = vi.fn(
+        (_url: string | URL | Request, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal ?? undefined;
+            signals.push(signal);
+            firstStarted?.();
+            // Settle a tick after the abort so close is still draining when the next send arrives.
+            signal?.addEventListener("abort", () => setTimeout(() => reject(new Error("callback aborted")), 20));
+          }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const ts = getTwilioStore(setup.store);
+
+      expect((await sendWithCallback("Pending")).status).toBe(201);
+      await started;
+
+      const closing = closeTwilioWebhooks(ts);
+      expect((await sendWithCallback("During close")).status).toBe(201);
+      await closing;
+      await waitForTwilioWebhooks(ts);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(signals.every((signal) => signal?.aborted)).toBe(true);
+      expect(ts.webhookDeliveries.all()).toHaveLength(1);
+    });
+  });
+
+  it("keeps message status callbacks in FIFO order behind a blocked queued callback", async () => {
+    const received: Array<string | undefined> = [];
+    let releaseQueued: (() => void) | undefined;
+    let queuedArrived: (() => void) | undefined;
+    const queuedStarted = new Promise<void>((resolve) => {
+      queuedArrived = resolve;
+    });
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const params = Object.fromEntries(new URLSearchParams(body));
+        received.push(params.MessageStatus);
+        if (received.length === 1) {
+          // Hold the first (queued) callback open so a later sent callback would overtake it
+          // unless both deliveries share one FIFO queue.
+          releaseQueued = () => {
+            res.statusCode = 200;
+            res.end("ok");
+          };
+          queuedArrived?.();
+          return;
+        }
+        res.statusCode = 200;
+        res.end("ok");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const callbackUrl = `http://127.0.0.1:${port}/status`;
+      const create = await setup.app.request(
+        `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`,
+        {
+          method: "POST",
+          headers: formHeaders(),
+          body: formBody({
+            To: "+15550001111",
+            From: DEFAULT_PHONE_NUMBER,
+            Body: "Ordering",
+            StatusCallback: callbackUrl,
+          }),
+        },
+      );
+      expect(create.status).toBe(201);
+      const { sid } = (await create.json()) as { sid: string };
+
+      await queuedStarted;
+      expect(received).toEqual(["queued"]);
+
+      let updateSettled = false;
+      const update = setup.app
+        .request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`, {
+          method: "POST",
+          headers: formHeaders(),
+          body: formBody({ Status: "sent" }),
+        })
+        .then((response) => {
+          updateSettled = true;
+          return response;
+        });
+      // Wait until the update route has stored the new status, which means it has reached the
+      // callback delivery and is now waiting behind the blocked queued callback.
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const current = await setup.app.request(
+          `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`,
+          { headers: formHeaders() },
+        );
+        if (((await current.json()) as { status: string }).status === "sent") break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(received).toEqual(["queued"]);
+      expect(updateSettled).toBe(false);
+
+      releaseQueued?.();
+      expect((await update).status).toBe(200);
+
+      await waitForTwilioWebhooks(getTwilioStore(setup.store));
+      // The later sent callback arrived only after the blocked queued callback finished.
+      expect(received).toEqual(["queued", "sent"]);
+    } finally {
+      // Release the held callback so a failed assertion cannot hang the server close.
+      releaseQueued?.();
+      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    }
   });
 
   it("simulates inbound SMS webhooks", async () => {

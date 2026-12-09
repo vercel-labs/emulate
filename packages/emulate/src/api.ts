@@ -246,7 +246,17 @@ async function createBuiltinEmulator(options: EmulatorOptions): Promise<Emulator
         seed();
       },
       close(): Promise<void> {
-        return (closing ??= closeHttpServer(httpServer));
+        return (closing ??= (async () => {
+          // Stop new requests and drain plugin background work (such as queued Twilio status
+          // callbacks) concurrently, then surface any teardown failure.
+          const results = await Promise.allSettled([closeHttpServer(httpServer), loaded.plugin.close?.(store)]);
+          const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+          if (failures.length)
+            throw new AggregateError(
+              failures.map((failure) => failure.reason),
+              "Could not close emulator",
+            );
+        })());
       },
     };
   } catch (error) {

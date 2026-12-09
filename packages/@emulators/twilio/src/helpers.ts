@@ -143,12 +143,27 @@ export function messageSegments(body: string | null): string {
   return String(Math.max(1, Math.ceil(body.length / 160)));
 }
 
+/**
+ * Drops a URL fragment, leaving scheme, host, port, path, and query untouched.
+ *
+ * Twilio signs the URL its servers request, and HTTP clients never send a fragment, so a
+ * StatusCallback like `https://example.test/hook#rp=5xx` must be signed as
+ * `https://example.test/hook`. Slicing the string keeps the rest of the URL byte for byte,
+ * unlike parsing and re-serializing it.
+ */
+export function stripUrlFragment(url: string): string {
+  const fragmentIndex = url.indexOf("#");
+  return fragmentIndex === -1 ? url : url.slice(0, fragmentIndex);
+}
+
 export function signTwilioRequest(url: string, params: Record<string, string>, authToken: string): string {
   const sorted = Object.keys(params)
     .sort()
     .map((key) => `${key}${params[key]}`)
     .join("");
-  return createHmac("sha1", authToken).update(`${url}${sorted}`).digest("base64");
+  return createHmac("sha1", authToken)
+    .update(`${stripUrlFragment(url)}${sorted}`)
+    .digest("base64");
 }
 
 export function pageSize(c: Context): number {
@@ -193,6 +208,11 @@ export function twilioList<T>(
   });
 }
 
+export interface TwilioWebhookDispatchOptions {
+  /** Aborts an in-flight delivery, used to tear down background callbacks when a store closes. */
+  signal?: AbortSignal;
+}
+
 export async function dispatchTwilioWebhook(
   ts: TwilioStore,
   account: TwilioAccount,
@@ -200,10 +220,12 @@ export async function dispatchTwilioWebhook(
   url: string | null,
   method: string,
   params: Record<string, string>,
+  options: TwilioWebhookDispatchOptions = {},
 ): Promise<void> {
   if (!url) return;
   const normalizedMethod = normalizeMethod(method);
-  let requestUrl = url;
+  // A fragment is never part of the request, so it is left out of both the delivery record and the signature.
+  let requestUrl = stripUrlFragment(url);
   let headers: Record<string, string> = {};
   let responseStatus: number | null = null;
   let responseBody: string | null = null;
@@ -212,7 +234,7 @@ export async function dispatchTwilioWebhook(
 
   try {
     if (normalizedMethod === "GET") {
-      const parsedUrl = new URL(url);
+      const parsedUrl = new URL(requestUrl);
       for (const [key, value] of Object.entries(params)) parsedUrl.searchParams.append(key, value);
       requestUrl = parsedUrl.toString();
     }
@@ -225,7 +247,9 @@ export async function dispatchTwilioWebhook(
       method: normalizedMethod,
       headers,
       body: normalizedMethod === "GET" ? undefined : new URLSearchParams(params).toString(),
-      signal: AbortSignal.timeout(10_000),
+      signal: options.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(10_000)])
+        : AbortSignal.timeout(10_000),
     });
     responseStatus = response.status;
     responseBody = await response.text();
@@ -247,6 +271,98 @@ export async function dispatchTwilioWebhook(
     success,
     error,
   });
+}
+
+interface TwilioWebhookQueue {
+  /** Resolves after the most recently scheduled delivery settles. Deliveries run one at a time in order. */
+  tail: Promise<void>;
+  abort: AbortController;
+  disposed: boolean;
+}
+
+// `getTwilioStore` returns a new wrapper on every call, so the queue is keyed by one of the
+// store's collections, which is the same instance for every wrapper around that store.
+const webhookQueues = new WeakMap<object, TwilioWebhookQueue>();
+
+function webhookQueue(ts: TwilioStore): TwilioWebhookQueue {
+  const key = ts.accounts;
+  let queue = webhookQueues.get(key);
+  if (!queue) {
+    queue = { tail: Promise.resolve(), abort: new AbortController(), disposed: false };
+    webhookQueues.set(key, queue);
+  }
+  return queue;
+}
+
+/**
+ * Delivers a webhook through the store's FIFO queue and resolves when that delivery settles.
+ *
+ * Every status callback for a message goes through this one queue, so a later callback can never
+ * overtake an earlier one that is still blocked on a slow receiver. Callers that must answer after
+ * their callback is delivered await the returned promise; fire-and-forget callers ignore it.
+ *
+ * Failures are already captured on the delivery record, so the promise never rejects.
+ */
+export function dispatchTwilioWebhookQueued(
+  ts: TwilioStore,
+  account: TwilioAccount,
+  event: string,
+  url: string | null,
+  method: string,
+  params: Record<string, string>,
+): Promise<void> {
+  if (!url) return Promise.resolve();
+  const queue = webhookQueue(ts);
+  if (queue.disposed) return Promise.resolve();
+  const job = queue.tail
+    .then(() => dispatchTwilioWebhook(ts, account, event, url, method, params, { signal: queue.abort.signal }))
+    .catch(() => {
+      // The delivery record holds the error; a failed callback must not surface as an unhandled rejection.
+    });
+  queue.tail = job;
+  return job;
+}
+
+/**
+ * Delivers a webhook in the background, in the order callbacks were scheduled.
+ *
+ * Callers answer their HTTP request first: the slow or unreachable receiver only delays later callbacks.
+ */
+export function dispatchTwilioWebhookAsync(
+  ts: TwilioStore,
+  account: TwilioAccount,
+  event: string,
+  url: string | null,
+  method: string,
+  params: Record<string, string>,
+): void {
+  void dispatchTwilioWebhookQueued(ts, account, event, url, method, params);
+}
+
+/** Waits for every background callback scheduled on this store to settle. */
+export async function waitForTwilioWebhooks(ts: TwilioStore): Promise<void> {
+  const queue = webhookQueues.get(ts.accounts);
+  if (!queue) return;
+  let tail = queue.tail;
+  while (tail) {
+    await tail;
+    if (tail === queue.tail) return;
+    tail = queue.tail;
+  }
+}
+
+/**
+ * Aborts pending callbacks and waits for them to settle, so a closed store leaves no live requests,
+ * timers, or promises behind. Exposed for tests and embedders that own the store lifecycle.
+ *
+ * The disposed queue stays registered for the store, even when no callback was ever scheduled, so
+ * a callback scheduled during or after close is skipped instead of starting a fetch nobody aborts.
+ */
+export async function closeTwilioWebhooks(ts: TwilioStore): Promise<void> {
+  const queue = webhookQueue(ts);
+  queue.disposed = true;
+  queue.abort.abort();
+  await waitForTwilioWebhooks(ts);
 }
 
 export function maskSecret(value: string): string {

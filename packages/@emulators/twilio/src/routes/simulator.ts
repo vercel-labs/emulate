@@ -11,6 +11,7 @@ import type {
 import {
   bodyString,
   dispatchTwilioWebhook,
+  dispatchTwilioWebhookQueued,
   messageSegments,
   normalizePhoneNumber,
   parseTwilioBody,
@@ -126,7 +127,9 @@ export function simulatorRoutes({ app, store }: RouteContext): void {
       status: status as TwilioMessageStatus,
       date_sent: ["sent", "delivered"].includes(status) ? new Date().toISOString() : message.date_sent,
     })!;
-    await dispatchTwilioWebhook(ts, account, `message.${status}`, updated.status_callback, "POST", {
+    // Simulated status changes line up behind earlier callbacks on the same store, so a simulated
+    // `sent` can never overtake a still-pending `queued` callback.
+    await dispatchTwilioWebhookQueued(ts, account, `message.${status}`, updated.status_callback, "POST", {
       AccountSid: account.sid,
       MessageSid: updated.sid,
       SmsSid: updated.sid,

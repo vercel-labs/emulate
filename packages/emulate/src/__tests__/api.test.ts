@@ -2,6 +2,11 @@ import { generateKeyPairSync, sign } from "crypto";
 import { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeAll, describe, it, expect, vi } from "vitest";
+import {
+  DEFAULT_ACCOUNT_SID as TWILIO_ACCOUNT_SID,
+  DEFAULT_AUTH_TOKEN as TWILIO_AUTH_TOKEN,
+  DEFAULT_PHONE_NUMBER as TWILIO_FROM,
+} from "@emulators/twilio";
 import { createVirtualAuthenticator } from "@emulators/webauthn";
 import { createEmulator, type Emulator, type EmulatorOptions } from "../api.js";
 import { SERVICE_REGISTRY } from "../registry.js";
@@ -426,6 +431,53 @@ describe("createEmulator", () => {
     expect(await authenticateRes.json()).toMatchObject({ username: "ada", sign_count: 0 });
 
     await webauthn.close();
+  });
+
+  it("aborts in-flight twilio status callbacks when the emulator closes", async () => {
+    const realFetch = globalThis.fetch;
+    let callbackSignal: AbortSignal | undefined;
+    let callbackStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      callbackStarted = resolve;
+    });
+    vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://example.test/hook") {
+        return new Promise<Response>((_resolve, reject) => {
+          callbackSignal = init?.signal ?? undefined;
+          callbackSignal?.addEventListener("abort", () => reject(new Error("callback aborted")));
+          callbackStarted?.();
+        });
+      }
+      return realFetch(input, init);
+    });
+
+    const emulator = await startEmulator({ service: "twilio" });
+    try {
+      const credentials = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString("base64");
+      const create = await realFetch(`${emulator.url}/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${credentials}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          To: "+15550001111",
+          From: TWILIO_FROM,
+          Body: "Close abort",
+          StatusCallback: "https://example.test/hook",
+        }).toString(),
+      });
+      expect(create.status).toBe(201);
+      await started;
+      expect(callbackSignal?.aborted).toBe(false);
+
+      await emulator.close();
+      expect(callbackSignal?.aborted).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+      await emulator.close();
+    }
   });
 
   it("throws on unknown service", async () => {
