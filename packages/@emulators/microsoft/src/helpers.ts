@@ -208,6 +208,45 @@ export function canonicalSubscriptionResource(resource: string): string {
   return resource.replace(/^\/+/, "").replace(/\/?\((['"])([^'"]+)\1\)/g, "/$2");
 }
 
+/** A Graph change-notification resource the emulator accepts, narrowed to Teams channels and chats. */
+export type ParsedSubscriptionResource =
+  | { kind: "channel"; aggregate: "all" }
+  | { kind: "channel"; aggregate: "team"; teamId: string }
+  | { kind: "channel"; aggregate: "none"; teamId: string; channelId: string; messageId?: string }
+  | { kind: "chat"; aggregate: "all" }
+  | { kind: "chat"; aggregate: "none"; chatId: string };
+
+/** Parses a subscription resource into a known Teams scope, returning null for every other shape. */
+export function parseSubscriptionResource(resource: string): ParsedSubscriptionResource | null {
+  const path = canonicalSubscriptionResource(resource);
+  if (path === "teams/getAllMessages") return { kind: "channel", aggregate: "all" };
+  if (path === "chats/getAllMessages") return { kind: "chat", aggregate: "all" };
+
+  const teamMessages = /^teams\/([^/]+)\/channels\/getAllMessages$/.exec(path);
+  if (teamMessages) return { kind: "channel", aggregate: "team", teamId: teamMessages[1]! };
+
+  const channelMessages = /^teams\/([^/]+)\/channels\/([^/]+)\/messages$/.exec(path);
+  if (channelMessages) {
+    return { kind: "channel", aggregate: "none", teamId: channelMessages[1]!, channelId: channelMessages[2]! };
+  }
+
+  const channelReplies = /^teams\/([^/]+)\/channels\/([^/]+)\/messages\/([^/]+)\/replies$/.exec(path);
+  if (channelReplies) {
+    return {
+      kind: "channel",
+      aggregate: "none",
+      teamId: channelReplies[1]!,
+      channelId: channelReplies[2]!,
+      messageId: channelReplies[3]!,
+    };
+  }
+
+  const chatMessages = /^chats\/([^/]+)\/messages$/.exec(path);
+  if (chatMessages) return { kind: "chat", aggregate: "none", chatId: chatMessages[1]! };
+
+  return null;
+}
+
 /** Formats a MicrosoftTeam into a Graph team resource. */
 export function formatGraphTeam(team: MicrosoftTeam): Record<string, unknown> {
   return {

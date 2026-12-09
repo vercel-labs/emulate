@@ -376,13 +376,20 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         : invalidClientSecret();
     };
 
+    const requestedScopes = scope.split(/\s+/).filter(Boolean);
+    const wantsBotFramework = requestedScopes.some(isBotFrameworkScope);
+
     const validateClientCredentials = (allowBots = false) => {
-      const wantsBotFramework = scope.split(/\s+/).some(isBotFrameworkScope);
-      const candidates = allowBots
-        ? wantsBotFramework
-          ? [matchBot, matchClient]
-          : [matchClient, matchBot]
-        : [matchClient];
+      const botScopeOnly =
+        wantsBotFramework ||
+        requestedScopes.length === 0 ||
+        requestedScopes.every((value) => value.trim().toLowerCase() === ".default");
+      const candidates =
+        allowBots && botScopeOnly
+          ? wantsBotFramework
+            ? [matchBot, matchClient]
+            : [matchClient, matchBot]
+          : [matchClient];
 
       for (const candidate of candidates) {
         const result = candidate();
@@ -546,17 +553,27 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     }
 
     if (grant_type === "client_credentials") {
+      if (requestedScopes.some(isBotFrameworkScope) && requestedScopes.some((value) => !isBotFrameworkScope(value))) {
+        return c.json(
+          {
+            error: "invalid_scope",
+            error_description: "Token requests cannot mix Microsoft Graph and Bot Framework scopes.",
+          },
+          400,
+        );
+      }
+
       const { error: clientError, bot } = validateClientCredentials(true);
       if (clientError) return clientError;
 
       const accessToken = "microsoft_" + randomBytes(20).toString("base64url");
       const client = bot ? undefined : ms.oauthClients.findOneBy("client_id", client_id);
-      const requestedScopes = scope.split(/\s+/).filter(Boolean);
-      const defaultScope = bot ? BOT_DEFAULT_SCOPE : GRAPH_DEFAULT_SCOPE;
-      const scopes = requestedScopes.length
-        ? requestedScopes.map((value) => (value.trim().toLowerCase() === ".default" ? defaultScope : value))
-        : [defaultScope];
-      const audience = requestedScopes.length ? audienceForScopes(scopes) : bot ? "botframework" : "graph";
+      const scopes = bot
+        ? [BOT_DEFAULT_SCOPE]
+        : requestedScopes.length
+          ? requestedScopes.map((value) => (value.trim().toLowerCase() === ".default" ? GRAPH_DEFAULT_SCOPE : value))
+          : [GRAPH_DEFAULT_SCOPE];
+      const audience = bot ? "botframework" : audienceForScopes(scopes);
 
       if (tokenMap) {
         tokenMap.set(accessToken, { login: client_id, id: 0, scopes });
@@ -569,7 +586,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         tenantId: bot?.tenant_id ?? client?.tenant_id ?? DEFAULT_TENANT_ID,
         ...(bot ? { botAppId: bot.app_id } : {}),
         scopes,
-        roles: bot || audience !== "graph" ? [] : mailRolesForClient(client),
+        roles: audience === "graph" ? mailRolesForClient(client) : [],
       });
 
       debug("microsoft.oauth", `[Microsoft client_credentials] issued token for ${client_id}`);

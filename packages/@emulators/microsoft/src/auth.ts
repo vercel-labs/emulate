@@ -201,10 +201,13 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
     const routeKey = `${route.method} ${route.path}`;
     const required = ROUTE_SCOPES[routeKey];
     if (route.path !== "/oidc/userinfo" && required) {
+      if (route.path.startsWith("/v1.0/") && (issued.audience !== "graph" || issued.botAppId)) {
+        return graphError(c, 403, "Authorization_RequestDenied", "A Microsoft Graph token is required.");
+      }
       if (USER_DELEGATED_ONLY_PATHS.has(route.path) && issued.tokenType !== "delegated") {
         return graphError(c, 403, "Authorization_RequestDenied", "Delegated user token is required for /me endpoints.");
       }
-      if (route.path.startsWith("/v3/") && issued.tokenType === "delegated") {
+      if (route.path.startsWith("/v3/") && (issued.tokenType !== "application" || issued.audience !== "botframework")) {
         return graphError(
           c,
           403,

@@ -301,6 +301,38 @@ describe("Microsoft Teams auth model", () => {
     expect(mailAfter.status).toBe(401);
   });
 
+  it("rejects client credentials that mix Graph and Bot Framework scopes", async () => {
+    const { app, store } = createMicrosoftTestApp();
+    seedBot(store, "mixed-scope-bot", "mixed-scope-bot-secret", "Mixed Scope Bot");
+
+    for (const scope of [`${BOT_DEFAULT_SCOPE} ChannelMessage.Send`, `${BOT_DEFAULT_SCOPE} ${GRAPH_DEFAULT_SCOPE}`]) {
+      const res = await issueClientCredentialsToken(app, "mixed-scope-bot", "mixed-scope-bot-secret", scope);
+      expect(res.status, scope).toBe(400);
+      expect(res.body.error, scope).toBe("invalid_scope");
+      expect(res.access_token, scope).toBe("");
+    }
+  });
+
+  it("keeps a bot secret on a shared app ID from minting a Graph token", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      oauth_clients: [oauthClient("shared-bot-app", "graph-only-secret", "Shared Bot App")],
+    });
+    seedBot(store, "shared-bot-app", "shared-bot-secret", "Shared Bot");
+
+    for (const scope of [GRAPH_DEFAULT_SCOPE, "ChannelMessage.Send"]) {
+      const res = await issueClientCredentialsToken(app, "shared-bot-app", "shared-bot-secret", scope);
+      expect(res.status, scope).toBe(401);
+      expect(res.body.error, scope).toBe("invalid_client");
+      expect(res.access_token, scope).toBe("");
+    }
+
+    seedBot(store, "bot-only-app", "bot-only-secret", "Bot Only");
+    const botOnly = await issueClientCredentialsToken(app, "bot-only-app", "bot-only-secret", "ChannelMessage.Send");
+    expect(botOnly.status).toBe(401);
+    expect(botOnly.body.error).toBe("invalid_client");
+    expect(botOnly.access_token).toBe("");
+  });
+
   it("rejects an encoded off-origin tenant in the authorize path", async () => {
     const { app } = createMicrosoftTestApp();
 
