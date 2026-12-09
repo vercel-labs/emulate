@@ -36,6 +36,10 @@ interface GraphMessage {
   replyToId: string | null;
   body: { contentType: string; content: string };
   lastEditedDateTime: string | null;
+  from?: {
+    application: { id: string; displayName: string; applicationIdentityType: string } | null;
+    user: { id: string } | null;
+  };
 }
 
 interface GraphCollection<T> {
@@ -67,8 +71,8 @@ const seedClient = (clientId: string) => ({
 const delegatedToken = (app: TestApp, email: string, scope: string, clientId: string) =>
   issueUserToken(app, email, scope, clientId, `${clientId}-secret`);
 
-async function clientToken(app: TestApp, clientId: string) {
-  const result = await issueClientCredentialsToken(app, clientId, `${clientId}-secret`, GRAPH_SCOPE);
+async function clientToken(app: TestApp, clientId: string, scope = GRAPH_SCOPE) {
+  const result = await issueClientCredentialsToken(app, clientId, `${clientId}-secret`, scope);
   expect(result.status).toBe(200);
   return result.access_token;
 }
@@ -1472,5 +1476,119 @@ describe("Microsoft Teams emulation", () => {
         expect(edited.data.body.content, `${scope} ${path}`).toBe(content);
       }
     }
+  });
+  it("attributes application message sends to the calling app, never a seeded user", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      oauth_clients: [{ ...seedClient("author-app"), name: "Author App" }],
+      chats: [{ members: ["testuser@outlook.com", "alice@contoso.com"] }],
+    });
+    const ms = getMicrosoftStore(store);
+    const token = await clientToken(app, "author-app", "ChannelMessage.Send ChatMessage.Send");
+    const channel = channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID);
+    const chat = chatPath(ms.chats.all()[0]!.chat_id);
+    const root = await createMessage(app, `${channel}/messages`, token, "App channel message");
+    expect(root.status).toBe(201);
+    const reply = await createMessage(app, `${channel}/messages/${root.data.id}/replies`, token, "App channel reply");
+    expect(reply.status).toBe(201);
+    const chatMessage = await createMessage(app, `${chat}/messages`, token, "App chat message");
+    expect(chatMessage.status).toBe(201);
+    for (const created of [root, reply, chatMessage]) {
+      expect(created.data.from).toEqual({
+        application: { id: "author-app", displayName: "Author App", applicationIdentityType: "aadApplication" },
+        user: null,
+      });
+    }
+    const stored = ms.teamsMessages.all();
+    expect(stored).toHaveLength(3);
+    for (const message of stored) {
+      expect([message.from_app_id, message.from_user_oid, message.from_display_name]).toEqual([
+        "author-app",
+        undefined,
+        "Author App",
+      ]);
+    }
+  });
+  it("rejects foreign-tenant members before creating a private channel", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      users: [
+        { email: "alice@tenant-a.example", name: "Alice", tenant_id: "tenant-a" },
+        { email: "carol@tenant-b.example", name: "Carol", tenant_id: "tenant-b" },
+      ],
+      oauth_clients: [{ ...seedClient("team-a-app"), tenant_id: "tenant-a" }],
+      teams: [
+        {
+          id: "team-a",
+          display_name: "team-a",
+          tenant_id: "tenant-a",
+          members: [{ email: "alice@tenant-a.example", roles: ["owner"] }],
+          channels: [channelSeed("19:team-a-general@thread.tacv2", "General")],
+        },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const carol = ms.users.findOneBy("email", "carol@tenant-b.example")!;
+    const token = await delegatedToken(app, "alice@tenant-a.example", "Channel.Create", "team-a-app");
+    const before = ms.channels.findBy("team_id", "team-a").length;
+    const denied = await apiJson<{ error: { code: string; message: string } }>(
+      app,
+      "POST",
+      "/v1.0/teams/team-a/channels",
+      {
+        token,
+        body: { displayName: "Foreign", membershipType: "private", members: [memberBody(carol.oid, ["owner"])] },
+      },
+    );
+    expect(denied.status).toBe(403);
+    expect(denied.data.error.code).toBe("ErrorAccessDenied");
+    const serialized = JSON.stringify(denied.data);
+    expect(serialized).not.toContain(carol.oid);
+    expect(serialized).not.toContain(carol.email);
+    expect(ms.channels.findBy("team_id", "team-a")).toHaveLength(before);
+    expect(ms.channelMembers.findBy("team_id", "team-a").some((member) => member.user_oid === carol.oid)).toBe(false);
+  });
+  it("hides cross-tenant teams from joinedTeams listings", async () => {
+    const { app } = createMicrosoftTestApp({
+      strict_scopes: true,
+      users: [
+        { email: "alice@tenant-a.example", name: "Alice", tenant_id: "tenant-a" },
+        { email: "carol@tenant-b.example", name: "Carol", tenant_id: "tenant-b" },
+      ],
+      oauth_clients: [seedClient("listing-app")],
+      teams: [
+        {
+          id: "team-a",
+          display_name: "team-a",
+          tenant_id: "tenant-a",
+          members: [{ email: "alice@tenant-a.example", roles: ["owner"] }],
+        },
+        {
+          id: "team-b",
+          display_name: "team-b",
+          tenant_id: "tenant-b",
+          members: [{ email: "carol@tenant-b.example", roles: ["owner"] }, "alice@tenant-a.example"],
+        },
+      ],
+    });
+    const token = await issueUserToken(
+      app,
+      "alice@tenant-a.example",
+      "Team.ReadBasic.All",
+      "listing-app",
+      "listing-app-secret",
+    );
+    const forUser = await apiJson<GraphCollection<GraphTeam>>(
+      app,
+      "GET",
+      "/v1.0/users/alice@tenant-a.example/joinedTeams",
+      { token },
+    );
+    expect(forUser.status).toBe(200);
+    expect(forUser.data.value.map((team) => team.id)).toEqual(["team-a"]);
+    const mine = await apiJson<GraphCollection<GraphTeam>>(app, "GET", "/v1.0/me/joinedTeams", { token });
+    expect(mine.data.value.map((team) => team.id)).toEqual(["team-a"]);
+    const all = await apiJson<GraphCollection<GraphTeam>>(app, "GET", "/v1.0/teams", { token });
+    expect(all.data.value.map((team) => team.id)).toEqual(["team-a"]);
   });
 });

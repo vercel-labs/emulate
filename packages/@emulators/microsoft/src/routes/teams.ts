@@ -54,7 +54,10 @@ type ChatHandler = (c: Context, chat: MicrosoftChat, caller: GraphCaller) => Res
 type TeamHandler = (c: Context, team: MicrosoftTeam, caller: GraphCaller) => Response | Promise<Response>;
 type Method = "get" | "post" | "patch" | "delete";
 type MemberRoles = { user: MicrosoftUser; roles: string[] };
-type InitialMembers = { ok: true; members: MemberRoles[] } | { ok: false; unknownUserRef: string };
+type InitialMembers =
+  | { ok: true; members: MemberRoles[] }
+  | { ok: false; unknownUserRef: string }
+  | { ok: false; response: Response };
 type AnyMember = Parameters<typeof formatGraphMember>[0];
 type MessageTarget =
   | { scope: "channel"; teamId: string; channelId: string; replyTo?: MicrosoftTeamsMessage }
@@ -96,9 +99,10 @@ function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string
 }
 
 function resolveInitialMembers(
+  c: Context,
   ms: MicrosoftStore,
+  caller: GraphCaller,
   rawMembers: unknown,
-  fallback: MicrosoftUser | undefined,
   { defaultRoles = [], ensureOwner = true }: { defaultRoles?: string[]; ensureOwner?: boolean } = {},
 ): InitialMembers {
   const members: MemberRoles[] = [];
@@ -115,10 +119,15 @@ function resolveInitialMembers(
       : [...defaultRoles];
     members.push({ user, roles });
   }
+  const fallback = caller.tokenType === "delegated" ? caller.user : undefined;
   if (members.length === 0 && fallback) members.push({ user: fallback, roles: ["owner"] });
   const first = members[0];
   if (ensureOwner && first && !members.some((member) => member.roles.includes("owner"))) {
     members[0] = { user: first.user, roles: ["owner", ...first.roles] };
+  }
+  for (const member of members) {
+    const denied = requireSameTenant(c, caller, member.user.tenant_id);
+    if (denied) return { ok: false, response: denied };
   }
   return { ok: true, members };
 }
@@ -144,6 +153,10 @@ function parseMessageBody(raw: Record<string, unknown>) {
 function getJoinedTeamsForUser(ms: MicrosoftStore, user: MicrosoftUser) {
   const teamIds = new Set(ms.teamMembers.findBy("user_oid", user.oid).map((member) => member.team_id));
   return ms.teams.all().filter((team) => teamIds.has(team.team_id));
+}
+
+function sameTenantTeams(caller: GraphCaller, teams: MicrosoftTeam[]): MicrosoftTeam[] {
+  return caller.clientId === "__permissive__" ? teams : teams.filter((team) => team.tenant_id === caller.tenantId);
 }
 
 function getChatsForUser(ms: MicrosoftStore, user: MicrosoftUser) {
@@ -534,7 +547,22 @@ function listMembers(c: Context, baseUrl: string, suffix: string, members: AnyMe
   return c.json(odataCollectionResponse(c, baseUrl, suffix, members, (member) => formatGraphMember(member, tenantId)));
 }
 
-async function createMessage(c: Context, store: Store, baseUrl: string, target: MessageTarget): Promise<Response> {
+function messageAuthor(ms: MicrosoftStore, caller: GraphCaller) {
+  return caller.tokenType === "delegated"
+    ? { from_user_oid: caller.user.oid, from_display_name: caller.user.name }
+    : {
+        from_app_id: caller.clientId,
+        from_display_name: ms.oauthClients.findOneBy("client_id", caller.clientId)?.name ?? caller.clientId,
+      };
+}
+
+async function createMessage(
+  c: Context,
+  store: Store,
+  baseUrl: string,
+  caller: GraphCaller,
+  target: MessageTarget,
+): Promise<Response> {
   const body = await readJsonBody(c);
   if (body instanceof Response) return body;
   const parsed = parseMessageBody(body);
@@ -549,7 +577,7 @@ async function createMessage(c: Context, store: Store, baseUrl: string, target: 
     reply_to_id: target.scope === "channel" ? (target.replyTo?.message_id ?? null) : null,
     subject: parsed.subject,
     body: parsed.body,
-    ...getMessageAuthor(c, store, ms),
+    ...messageAuthor(ms, caller),
     attachments: parsed.attachments,
     mentions: parsed.mentions,
   });
@@ -587,14 +615,6 @@ function odataEntity(
   status: 200 | 201 = 200,
 ) {
   return c.json({ "@odata.context": `${baseUrl}/v1.0/$metadata#${suffix}`, ...resource }, status);
-}
-
-function getMessageAuthor(c: Context, store: Store, ms: MicrosoftStore) {
-  const authUser = c.get("authUser");
-  const bot = authUser ? ms.bots.findOneBy("app_id", authUser.login) : undefined;
-  if (bot) return { from_bot_id: bot.bot_id, from_display_name: bot.name };
-  const user = resolveActingUser(c, store);
-  return user ? { from_user_oid: user.oid, from_display_name: user.name } : { from_display_name: "Unknown User" };
 }
 
 /** Registers Microsoft Graph Teams, Channels, Chats, Messages, and Subscriptions routes. */
@@ -648,7 +668,7 @@ export function teamsRoutes(ctx: RouteContext): void {
   asCaller("get", "/v1.0/me/joinedTeams", (c, caller) => {
     const user = delegatedUser(c, caller);
     if (user instanceof Response) return user;
-    const teams = getJoinedTeamsForUser(ms(), user).filter((team) => team.tenant_id === caller.tenantId);
+    const teams = sameTenantTeams(caller, getJoinedTeamsForUser(ms(), user));
     return c.json(odataCollectionResponse(c, baseUrl, "teams", teams, formatGraphTeam));
   });
 
@@ -657,29 +677,24 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!user) return graphError(c, 404, "Request_ResourceNotFound", "User not found.");
     const denied = requireSameTenant(c, caller, user.tenant_id);
     if (denied) return denied;
-    return c.json(odataCollectionResponse(c, baseUrl, "teams", getJoinedTeamsForUser(ms(), user), formatGraphTeam));
-  });
-
-  asCaller("get", "/v1.0/teams", (c, caller) => {
-    const teams =
-      caller.clientId === "__permissive__"
-        ? ms().teams.all()
-        : ms()
-            .teams.all()
-            .filter((team) => team.tenant_id === caller.tenantId);
+    const teams = sameTenantTeams(caller, getJoinedTeamsForUser(ms(), user));
     return c.json(odataCollectionResponse(c, baseUrl, "teams", teams, formatGraphTeam));
   });
+
+  asCaller("get", "/v1.0/teams", (c, caller) =>
+    c.json(odataCollectionResponse(c, baseUrl, "teams", sameTenantTeams(caller, ms().teams.all()), formatGraphTeam)),
+  );
 
   asCaller("post", "/v1.0/teams", async (c, caller) => {
     const body = await readJsonBody(c);
     if (body instanceof Response) return body;
     const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
     if (!displayName) return graphError(c, 400, "BadRequest", "displayName is required.");
-    const members = resolveInitialMembers(ms(), body.members, resolveActingUser(c, store));
-    if (!members.ok) return graphError(c, 404, "NotFound", `User '${members.unknownUserRef}' not found.`);
-    for (const member of members.members) {
-      const denied = requireSameTenant(c, caller, member.user.tenant_id);
-      if (denied) return denied;
+    const members = resolveInitialMembers(c, ms(), caller, body.members);
+    if (!members.ok) {
+      return "response" in members
+        ? members.response
+        : graphError(c, 404, "NotFound", `User '${members.unknownUserRef}' not found.`);
     }
     const teamId = randomUUID();
     ms().teams.insert({
@@ -816,9 +831,12 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!displayName) return graphError(c, 400, "BadRequest", "displayName is required.");
     const membershipType =
       body.membershipType === "private" || body.membershipType === "shared" ? body.membershipType : "standard";
-    const fallback = caller.tokenType === "delegated" ? caller.user : resolveActingUser(c, store);
-    const initial = membershipType === "standard" ? null : resolveInitialMembers(ms(), body.members, fallback);
-    if (initial && !initial.ok) return graphError(c, 404, "NotFound", `User '${initial.unknownUserRef}' not found.`);
+    const initial = membershipType === "standard" ? null : resolveInitialMembers(c, ms(), caller, body.members);
+    if (initial && !initial.ok) {
+      return "response" in initial
+        ? initial.response
+        : graphError(c, 404, "NotFound", `User '${initial.unknownUserRef}' not found.`);
+    }
     const channel = ms().channels.insert({
       channel_id: generateTeamsChannelId(),
       team_id: team.team_id,
@@ -918,8 +936,8 @@ export function teamsRoutes(ctx: RouteContext): void {
     ),
   );
 
-  asChannel("post", "/v1.0/teams/:teamId/channels/:channelId/messages", (c, channel) =>
-    createMessage(c, store, baseUrl, {
+  asChannel("post", "/v1.0/teams/:teamId/channels/:channelId/messages", (c, channel, caller) =>
+    createMessage(c, store, baseUrl, caller, {
       scope: "channel",
       teamId: channel.team_id,
       channelId: channel.channel_id,
@@ -955,10 +973,10 @@ export function teamsRoutes(ctx: RouteContext): void {
     return listPagedMessages(c, baseUrl, suffix, replies);
   });
 
-  asChannel("post", "/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies", (c, channel) => {
+  asChannel("post", "/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies", (c, channel, caller) => {
     const parent = findChannelMessage(ms(), channel.team_id, channel.channel_id, c.req.param("messageId"));
     if (!parent) return graphError(c, 404, "NotFound", "Parent message not found.");
-    return createMessage(c, store, baseUrl, {
+    return createMessage(c, store, baseUrl, caller, {
       scope: "channel",
       teamId: channel.team_id,
       channelId: channel.channel_id,
@@ -1047,16 +1065,16 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (body instanceof Response) return body;
     const chatType = body.chatType === "group" ? "group" : body.chatType === "meeting" ? "meeting" : "oneOnOne";
     const topic = typeof body.topic === "string" ? body.topic : null;
-    const resolved = resolveInitialMembers(ms(), body.members, resolveActingUser(c, store), {
+    const resolved = resolveInitialMembers(c, ms(), caller, body.members, {
       defaultRoles: ["owner"],
       ensureOwner: false,
     });
-    if (!resolved.ok) return graphError(c, 404, "NotFound", `User '${resolved.unknownUserRef}' not found.`);
-    const members = resolved.members;
-    for (const member of members) {
-      const denied = requireSameTenant(c, caller, member.user.tenant_id);
-      if (denied) return denied;
+    if (!resolved.ok) {
+      return "response" in resolved
+        ? resolved.response
+        : graphError(c, 404, "NotFound", `User '${resolved.unknownUserRef}' not found.`);
     }
+    const members = resolved.members;
     if (chatType === "oneOnOne" && members.length !== 2) {
       return graphError(c, 400, "BadRequest", "A oneOnOne chat requires exactly two distinct members.");
     }
@@ -1143,8 +1161,8 @@ export function teamsRoutes(ctx: RouteContext): void {
     ),
   );
 
-  asChat("post", "/v1.0/chats/:chatId/messages", (c, chat) =>
-    createMessage(c, store, baseUrl, { scope: "chat", chat }),
+  asChat("post", "/v1.0/chats/:chatId/messages", (c, chat, caller) =>
+    createMessage(c, store, baseUrl, caller, { scope: "chat", chat }),
   );
 
   asChat("get", "/v1.0/chats/:chatId/messages/:messageId", (c, chat) => {
