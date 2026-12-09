@@ -122,6 +122,9 @@ function resolveConnectorBot(c: Context, store: Store, ms: MicrosoftStore): Conn
     if (!bot) return denied(c, "A registered bot token is required for this operation.");
     return { bot, authenticated: true };
   }
+  if (token.startsWith("microsoft_")) {
+    return graphError(c, 401, "InvalidAuthenticationToken", "The access token has expired or is invalid.");
+  }
   if (isMicrosoftStrictScopes(store))
     return graphError(c, 401, "InvalidAuthenticationToken", "Authentication required.");
   return { bot: resolveBot(ms, undefined), authenticated: false };
@@ -154,9 +157,13 @@ function requireActivityOwnership(
   caller: ConnectorCaller,
   message: MicrosoftTeamsMessage,
 ): Response | null {
-  return caller.authenticated && message.from_bot_id !== caller.bot.bot_id
-    ? graphError(c, 403, "Authorization_RequestDenied", "Bots can only modify or delete their own messages.")
-    : null;
+  if (!message.from_bot_id) {
+    return graphError(c, 403, "Authorization_RequestDenied", "Bots can only modify or delete their own messages.");
+  }
+  if (caller.bot && message.from_bot_id !== caller.bot.bot_id) {
+    return graphError(c, 403, "Authorization_RequestDenied", "Bots can only modify or delete their own messages.");
+  }
+  return null;
 }
 
 function findOrCreateBotDmChat(ms: MicrosoftStore, user: MicrosoftUser, botKey: string): MicrosoftChat {

@@ -1397,4 +1397,86 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect(bareOwnUpdate.status).toBe(200);
     expect(ms.teamsMessages.findOneBy("message_id", botAMessage.data.activityId)!.body.content).toBe("Bot A bare edit");
   });
+
+  it("rejects expired delegated tokens and preserves Connector message ownership in permissive mode", async () => {
+    const { app, store, tokenMap } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("expiry-conn-app")],
+      teams: [
+        {
+          id: TEAM,
+          display_name: TEAM,
+          members: [{ email: "alice@contoso.com", roles: ["owner"] }, "bob@contoso.com"],
+        },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const aliceToken = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "ChannelMessage.Send",
+      "expiry-conn-app",
+      "expiry-conn-app-secret",
+    );
+    const aliceMessage = await post<{ id: string }>(app, aliceToken, GENERAL_MESSAGES, {
+      body: { contentType: "text", content: "Protected Alice message" },
+    });
+    expect(aliceMessage.status).toBe(201);
+    const bobToken = await issueUserToken(
+      app,
+      "bob@contoso.com",
+      "ChannelMessage.Send",
+      "expiry-conn-app",
+      "expiry-conn-app-secret",
+    );
+    const accessTokens = store.getData<Map<string, { expiresAt: number }>>("microsoft.oauth.accessTokens")!;
+    accessTokens.get(bobToken)!.expiresAt = Date.now() - 1000;
+    expect(tokenMap.has(bobToken)).toBe(true);
+
+    const activityPath = `${GENERAL_CONVERSATION}/activities/${aliceMessage.data.id}`;
+    const expiredPut = await apiJson<{ error?: { code: string } }>(app, "PUT", activityPath, {
+      token: bobToken,
+      body: { text: "Overwritten by expired token" },
+    });
+    expect(expiredPut.status).toBe(401);
+    expect(expiredPut.data.error?.code).toBe("InvalidAuthenticationToken");
+    expect(tokenMap.has(bobToken)).toBe(false);
+
+    const expiredDel = await apiJson<{ error?: { code: string } }>(app, "DELETE", activityPath, { token: bobToken });
+    expect(expiredDel.status).toBe(401);
+
+    const { app: fallbackApp, store: fallbackStore } = createMicrosoftTestApp(
+      {
+        users: [ALICE],
+        oauth_clients: [seedClient("fallback-conn-app")],
+        teams: [{ id: TEAM, display_name: TEAM, members: [{ email: "alice@contoso.com", roles: ["owner"] }] }],
+      },
+      { login: "alice@contoso.com", id: 1, scopes: ["ChannelMessage.Send"] },
+    );
+    const fbAliceToken = await issueUserToken(
+      fallbackApp,
+      "alice@contoso.com",
+      "ChannelMessage.Send",
+      "fallback-conn-app",
+      "fallback-conn-app-secret",
+    );
+    const fbMsg = await post<{ id: string }>(fallbackApp, fbAliceToken, GENERAL_MESSAGES, {
+      body: { contentType: "text", content: "Human message" },
+    });
+    expect(fbMsg.status).toBe(201);
+    const devEdit = await apiJson<{ error?: { code: string } }>(
+      fallbackApp,
+      "PUT",
+      `${GENERAL_CONVERSATION}/activities/${fbMsg.data.id}`,
+      { token: "dev-fallback", body: { text: "Hijacked" } },
+    );
+    expect(devEdit.status).toBe(403);
+    expect(devEdit.data.error?.code).toBe("Authorization_RequestDenied");
+    expect(getMicrosoftStore(fallbackStore).teamsMessages.findOneBy("message_id", fbMsg.data.id)!.body.content).toBe(
+      "Human message",
+    );
+    expect(ms.teamsMessages.findOneBy("message_id", aliceMessage.data.id)!.body.content).toBe(
+      "Protected Alice message",
+    );
+  });
 });
