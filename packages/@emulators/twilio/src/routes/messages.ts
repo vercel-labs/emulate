@@ -157,11 +157,13 @@ export function messageRoutes({ app, store }: RouteContext): void {
   }
 
   function dispatchMessageCallback(account: TwilioAccount, status: TwilioMessageStatus, message: TwilioMessage) {
-    // Updates answer after their callback is delivered, but still line up behind any create callback
-    // that is blocked, so a later `sent` status can never overtake a still-pending `queued` one.
+    // Updates answer after their callback is delivered, but still line up behind this message's
+    // create callback when it is blocked, so a later `sent` status can never overtake a still-pending
+    // `queued` one. Callbacks for other messages are not in the way.
     return dispatchTwilioWebhookQueued(
       ts,
       account,
+      message.sid,
       `message.${status}`,
       message.status_callback,
       "POST",
@@ -173,6 +175,7 @@ export function messageRoutes({ app, store }: RouteContext): void {
     dispatchTwilioWebhookAsync(
       ts,
       account,
+      message.sid,
       `message.${status}`,
       message.status_callback,
       "POST",

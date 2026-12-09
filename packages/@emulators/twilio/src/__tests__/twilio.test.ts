@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getTwilioStore,
   seedFromConfig,
+  twilioPlugin,
   DEFAULT_ACCOUNT_SID,
   DEFAULT_API_KEY_SID,
   DEFAULT_AUTH_TOKEN,
@@ -12,7 +13,8 @@ import {
   DEFAULT_PHONE_NUMBER,
   DEFAULT_VERIFY_SERVICE_SID,
 } from "../index.js";
-import { closeTwilioWebhooks, waitForTwilioWebhooks } from "../helpers.js";
+import { Hono, Store, WebhookDispatcher, type AppEnv } from "@emulators/core";
+import { closeTwilioWebhooks, waitForTwilioWebhooks, watchTwilioStoreResets } from "../helpers.js";
 import { basicAuth, createTwilioTestApp, formBody, formHeaders } from "./helpers.js";
 
 describe("Twilio emulator", () => {
@@ -382,6 +384,217 @@ describe("Twilio emulator", () => {
     expect(delivery.error).toContain("callback aborted");
   });
 
+  it("drops pre-reset status callbacks and keeps delivering new ones after reset", async () => {
+    const oldSignals: Array<AbortSignal | undefined> = [];
+    let firstStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      firstStarted = resolve;
+    });
+    const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://example.test/old") {
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal ?? undefined;
+          oldSignals.push(signal);
+          firstStarted?.();
+          // Settle a tick after the abort, so the error handler runs once the store is already reset.
+          signal?.addEventListener("abort", () => setTimeout(() => reject(new Error("callback aborted")), 20));
+        });
+      }
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const send = (body: string, statusCallback: string) =>
+      setup.app.request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`, {
+        method: "POST",
+        headers: formHeaders(),
+        body: formBody({ To: "+15550001111", From: DEFAULT_PHONE_NUMBER, Body: body, StatusCallback: statusCallback }),
+      });
+
+    // One callback in flight on a stalled receiver, and a later status callback for the same message
+    // queued behind it.
+    const create = await send("In flight", "https://example.test/old");
+    expect(create.status).toBe(201);
+    const { sid } = (await create.json()) as { sid: string };
+    await started;
+    const messageUrl = `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`;
+    const update = setup.app.request(messageUrl, {
+      method: "POST",
+      headers: formHeaders(),
+      body: formBody({ Status: "sent" }),
+    });
+    // Wait until the update has stored its status, which means its callback is queued.
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const current = await setup.app.request(messageUrl, { headers: formHeaders() });
+      if (((await current.json()) as { status: string }).status === "sent") break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    setup.store.reset();
+    twilioPlugin.seed?.(setup.store, "http://localhost:4301");
+    const ts = getTwilioStore(setup.store);
+
+    expect(oldSignals).toHaveLength(1);
+    expect(oldSignals[0]?.aborted).toBe(true);
+    // The update whose callback was dropped still answers.
+    expect((await update).status).toBe(200);
+
+    // The emulator stays usable: a message sent after reset still delivers its callback.
+    expect((await send("After reset", "https://example.test/new")).status).toBe(201);
+    await waitForTwilioWebhooks(ts);
+
+    // The queued pre-reset callback never reached the receiver.
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
+      "https://example.test/old",
+      "https://example.test/new",
+    ]);
+    // Neither the aborted nor the dropped callback wrote into the reset store.
+    const deliveries = ts.webhookDeliveries.all();
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0].url).toBe("https://example.test/new");
+    expect(deliveries[0].success).toBe(true);
+    expect(deliveries[0].request_body.Body).toBe("After reset");
+  });
+
+  it("keeps one callback queue across a restore whose snapshot omits twilio.accounts", async () => {
+    let oldSignal: AbortSignal | undefined;
+    let oldSettled = false;
+    let oldStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      oldStarted = resolve;
+    });
+    const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://example.test/stalled") {
+        return new Promise<Response>((_resolve, reject) => {
+          oldSignal = init?.signal ?? undefined;
+          oldStarted?.();
+          oldSignal?.addEventListener("abort", () =>
+            setTimeout(() => {
+              oldSettled = true;
+              reject(new Error("callback aborted"));
+            }, 20),
+          );
+        });
+      }
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const send = (body: string, statusCallback: string) =>
+      setup.app.request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`, {
+        method: "POST",
+        headers: formHeaders(),
+        body: formBody({ To: "+15550001111", From: DEFAULT_PHONE_NUMBER, Body: body, StatusCallback: statusCallback }),
+      });
+
+    // A snapshot that keeps the delivery log but drops the accounts collection.
+    expect((await send("Delivered", "https://example.test/ok")).status).toBe(201);
+    await waitForTwilioWebhooks(getTwilioStore(setup.store));
+    const snap = setup.store.snapshot();
+    expect(snap.collections["twilio.webhook_deliveries"]).toBeDefined();
+    delete snap.collections["twilio.accounts"];
+
+    expect((await send("In flight", "https://example.test/stalled")).status).toBe(201);
+    await started;
+    setup.store.restore(snap);
+
+    // The reset listener found the queue holding the in-flight callback, not a fresh one.
+    expect(oldSignal?.aborted).toBe(true);
+    // A wrapper built after the restore sees new collections but waits on the same queue.
+    const ts = getTwilioStore(setup.store);
+    await waitForTwilioWebhooks(ts);
+    expect(oldSettled).toBe(true);
+    expect(ts.webhookDeliveries.all().map((d) => d.url)).toEqual(["https://example.test/ok"]);
+
+    // Close also reaches that queue, so callbacks scheduled afterwards are skipped.
+    twilioPlugin.seed?.(setup.store, "http://localhost:4301");
+    await twilioPlugin.close?.(setup.store);
+    expect((await send("After close", "https://example.test/ok")).status).toBe(201);
+    await waitForTwilioWebhooks(getTwilioStore(setup.store));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("registers the reset listener once per store and removes it on close", async () => {
+    const store = new Store();
+    const unsubscribes: Array<ReturnType<typeof vi.fn>> = [];
+    const onReset = store.onReset.bind(store);
+    const spy = vi.spyOn(store, "onReset").mockImplementation((listener) => {
+      const unsubscribe = vi.fn(onReset(listener));
+      unsubscribes.push(unsubscribe);
+      return unsubscribe;
+    });
+
+    twilioPlugin.register(new Hono<AppEnv>(), store, new WebhookDispatcher(), "http://localhost:4301");
+    watchTwilioStoreResets(store);
+    twilioPlugin.register(new Hono<AppEnv>(), store, new WebhookDispatcher(), "http://localhost:4301");
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    await twilioPlugin.close?.(store);
+    expect(unsubscribes).toHaveLength(1);
+    expect(unsubscribes[0]).toHaveBeenCalledTimes(1);
+    // Closing twice is harmless, and a closed store is never watched again.
+    await closeTwilioWebhooks(getTwilioStore(store));
+    watchTwilioStoreResets(store);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(unsubscribes[0]).toHaveBeenCalledTimes(1);
+    expect(() => store.reset()).not.toThrow();
+  });
+
+  it("re-registers the reset listener after its unsubscribe is called", () => {
+    const store = new Store();
+    const spy = vi.spyOn(store, "onReset");
+    const unwatch = watchTwilioStoreResets(store);
+    watchTwilioStoreResets(store);
+    expect(spy).toHaveBeenCalledTimes(1);
+    unwatch();
+    unwatch();
+    watchTwilioStoreResets(store);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the replacement reset listener when a stale unwatch handle is called", async () => {
+    let oldSignal: AbortSignal | undefined;
+    let oldStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      oldStarted = resolve;
+    });
+    const fetchMock = vi.fn(
+      (_input: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          oldSignal = init?.signal ?? undefined;
+          oldStarted?.();
+          oldSignal?.addEventListener("abort", () => reject(new Error("callback aborted")));
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Drop the plugin's registration, register a replacement, then call the stale handle again.
+    const stop = watchTwilioStoreResets(setup.store);
+    stop();
+    const stopReplacement = watchTwilioStoreResets(setup.store);
+    stop();
+    expect(stopReplacement).not.toBe(stop);
+
+    const res = await setup.app.request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`, {
+      method: "POST",
+      headers: formHeaders(),
+      body: formBody({
+        To: "+15550001111",
+        From: DEFAULT_PHONE_NUMBER,
+        Body: "In flight",
+        StatusCallback: "https://example.test/stalled",
+      }),
+    });
+    expect(res.status).toBe(201);
+    await started;
+
+    // The replacement listener is still registered, so the reset aborts the in-flight callback.
+    setup.store.reset();
+    expect(oldSignal?.aborted).toBe(true);
+    await waitForTwilioWebhooks(getTwilioStore(setup.store));
+    stopReplacement();
+  });
+
   describe("callbacks scheduled during or after close", () => {
     const sendWithCallback = (body: string) =>
       setup.app.request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`, {
@@ -546,6 +759,81 @@ describe("Twilio emulator", () => {
       releaseQueued?.();
       await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     }
+  });
+
+  it("does not hold other messages' callbacks behind a hung StatusCallback receiver", async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const fetchMock = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://example.test/hung") {
+        // Never answers on its own; only closing the store's callbacks aborts it.
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal ?? undefined;
+          signals.push(signal);
+          if (signal?.aborted) reject(new Error("callback aborted"));
+          signal?.addEventListener("abort", () => reject(new Error("callback aborted")));
+        });
+      }
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const ts = getTwilioStore(setup.store);
+    const send = async (body: string, statusCallback: string) => {
+      const res = await setup.app.request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`, {
+        method: "POST",
+        headers: formHeaders(),
+        body: formBody({ To: "+15550001111", From: DEFAULT_PHONE_NUMBER, Body: body, StatusCallback: statusCallback }),
+      });
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { sid: string }).sid;
+    };
+    const updateStatus = (sid: string, status: string) =>
+      setup.app.request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`, {
+        method: "POST",
+        headers: formHeaders(),
+        body: formBody({ Status: status }),
+      });
+    const deliveredFor = (sid: string) =>
+      ts.webhookDeliveries
+        .all()
+        .filter((delivery) => delivery.request_body.MessageSid === sid)
+        .map((delivery) => delivery.event);
+
+    // Message A's receiver hangs on its queued callback, and A's sent callback waits behind it.
+    const sidA = await send("Message A", "https://example.test/hung");
+    let updateASettled = false;
+    const updateA = updateStatus(sidA, "sent").then((res) => {
+      updateASettled = true;
+      return res;
+    });
+    for (let attempt = 0; attempt < 200 && signals.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(signals).toHaveLength(1);
+
+    // Message B delivers its queued and sent callbacks while A is still hung, well before the 10s timeout.
+    const started = performance.now();
+    const sidB = await send("Message B", "https://example.test/ok");
+    const updateB = await updateStatus(sidB, "sent");
+    expect(updateB.status).toBe(200);
+    for (let attempt = 0; attempt < 200 && deliveredFor(sidB).length < 2; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(deliveredFor(sidB)).toEqual(["message.queued", "message.sent"]);
+
+    // A's own callbacks stay in order: its sent callback has not overtaken the hung queued one.
+    expect(updateASettled).toBe(false);
+    expect(deliveredFor(sidA)).toEqual([]);
+    expect(fetchMock.mock.calls.filter(([input]) => String(input) === "https://example.test/hung")).toHaveLength(1);
+
+    // Closing aborts A's hung chain and drains every message's chain.
+    await closeTwilioWebhooks(ts);
+    expect(signals[0]?.aborted).toBe(true);
+    expect((await updateA).status).toBe(200);
+    expect(deliveredFor(sidA)).toEqual(["message.queued"]);
+    // A's sent callback was still waiting when the store closed, so it never started a request.
+    expect(fetchMock.mock.calls.filter(([input]) => String(input) === "https://example.test/hung")).toHaveLength(1);
   });
 
   it("simulates inbound SMS webhooks", async () => {

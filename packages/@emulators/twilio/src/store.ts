@@ -39,8 +39,18 @@ export interface TwilioStore {
   conversationMessages: Collection<TwilioConversationMessage>;
 }
 
+// Each `getTwilioStore` call builds a fresh wrapper, and `Store.restore()` can replace the
+// collections inside it, so state that must outlive both (the status callback queue) is keyed by
+// the `Store` that owns the wrapper.
+const owners = new WeakMap<TwilioStore, Store>();
+
+/** The `Store` a wrapper from `getTwilioStore` reads from, or undefined for a hand-built wrapper. */
+export function twilioStoreOwner(ts: TwilioStore): Store | undefined {
+  return owners.get(ts);
+}
+
 export function getTwilioStore(store: Store): TwilioStore {
-  return {
+  const ts: TwilioStore = {
     accounts: store.collection<TwilioAccount>("twilio.accounts", ["sid"]),
     apiKeys: store.collection<TwilioApiKey>("twilio.api_keys", ["sid", "account_sid"]),
     applications: store.collection<TwilioApplication>("twilio.applications", ["sid", "account_sid"]),
@@ -105,4 +115,6 @@ export function getTwilioStore(store: Store): TwilioStore {
       "conversation_sid",
     ]),
   };
+  owners.set(ts, store);
+  return ts;
 }

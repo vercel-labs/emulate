@@ -256,6 +256,7 @@ export class Store {
   private writeCount = 0;
   private trackedContainers = new WeakSet<object>();
   private _generation = 0;
+  private resetListeners = new Set<() => void>();
 
   /** Counts every write: collection writes, `setData`, resets, restores, and changes to tracked Maps and Sets. */
   get writes(): number {
@@ -265,6 +266,38 @@ export class Store {
   /** Monotonic counter incremented on reset and restore, excluded from snapshots. */
   get generation(): number {
     return this._generation;
+  }
+
+  /**
+   * Runs `listener` each time `reset()` or `restore()` replaces the store's state, after the new
+   * state is in place. Plugins use it to cancel background work that belongs to the old state.
+   * Returns a function that removes the listener.
+   *
+   * Every listener runs even when an earlier one throws. Listener errors are rethrown once all
+   * listeners have run, unless `restore()` itself failed, in which case its error wins.
+   */
+  onReset(listener: () => void): () => void {
+    this.resetListeners.add(listener);
+    return () => {
+      this.resetListeners.delete(listener);
+    };
+  }
+
+  /** Runs every reset listener in isolation and returns the errors they threw. */
+  private runResetListeners(): unknown[] {
+    const errors: unknown[] = [];
+    for (const listener of [...this.resetListeners]) {
+      try {
+        listener();
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    return errors;
+  }
+
+  private notifyReset(): void {
+    throwListenerErrors(this.runResetListeners());
   }
 
   collection<T extends Entity>(name: string, indexFields: (keyof T)[] = []): Collection<T> {
@@ -329,6 +362,7 @@ export class Store {
     }
     this._data.clear();
     this.writeCount++;
+    this.notifyReset();
   }
 
   snapshot(): StoreSnapshot {
@@ -345,23 +379,40 @@ export class Store {
 
   restore(snap: StoreSnapshot): void {
     this._generation += 1;
-    const snapshotNames = new Set(Object.keys(snap.collections));
-    for (const name of this.collections.keys()) {
-      if (!snapshotNames.has(name)) {
-        this.collections.delete(name);
+    // Listeners run even when a malformed snapshot throws partway, since the old state is already gone.
+    // The snapshot's own error takes precedence over any listener error.
+    let restoreFailed = false;
+    let restoreError: unknown;
+    try {
+      const snapshotNames = new Set(Object.keys(snap.collections));
+      for (const name of this.collections.keys()) {
+        if (!snapshotNames.has(name)) {
+          this.collections.delete(name);
+        }
       }
+      for (const [name, colSnap] of Object.entries(snap.collections)) {
+        const indexFields = colSnap.indexFields as (keyof Entity)[];
+        const col = this.collection(name, indexFields);
+        col.restore(colSnap as CollectionSnapshot<any>);
+      }
+      this._data.clear();
+      for (const [key, value] of Object.entries(snap.data)) {
+        const restored = deserializeValue(value);
+        this._data.set(key, restored);
+        this.track(restored);
+      }
+      this.writeCount++;
+    } catch (err) {
+      restoreFailed = true;
+      restoreError = err;
     }
-    for (const [name, colSnap] of Object.entries(snap.collections)) {
-      const indexFields = colSnap.indexFields as (keyof Entity)[];
-      const col = this.collection(name, indexFields);
-      col.restore(colSnap as CollectionSnapshot<any>);
-    }
-    this._data.clear();
-    for (const [key, value] of Object.entries(snap.data)) {
-      const restored = deserializeValue(value);
-      this._data.set(key, restored);
-      this.track(restored);
-    }
-    this.writeCount++;
+    const listenerErrors = this.runResetListeners();
+    if (restoreFailed) throw restoreError;
+    throwListenerErrors(listenerErrors);
   }
+}
+
+function throwListenerErrors(errors: unknown[]): void {
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, `${errors.length} store reset listeners failed`);
 }

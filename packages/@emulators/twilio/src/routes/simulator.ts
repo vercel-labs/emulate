@@ -127,9 +127,9 @@ export function simulatorRoutes({ app, store }: RouteContext): void {
       status: status as TwilioMessageStatus,
       date_sent: ["sent", "delivered"].includes(status) ? new Date().toISOString() : message.date_sent,
     })!;
-    // Simulated status changes line up behind earlier callbacks on the same store, so a simulated
+    // Simulated status changes line up behind earlier callbacks for the same message, so a simulated
     // `sent` can never overtake a still-pending `queued` callback.
-    await dispatchTwilioWebhookQueued(ts, account, `message.${status}`, updated.status_callback, "POST", {
+    await dispatchTwilioWebhookQueued(ts, account, updated.sid, `message.${status}`, updated.status_callback, "POST", {
       AccountSid: account.sid,
       MessageSid: updated.sid,
       SmsSid: updated.sid,

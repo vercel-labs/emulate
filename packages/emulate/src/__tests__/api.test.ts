@@ -480,6 +480,91 @@ describe("createEmulator", () => {
     }
   });
 
+  it("cancels pre-reset twilio status callbacks on reset and keeps delivering new ones", async () => {
+    const realFetch = globalThis.fetch;
+    let oldSignal: AbortSignal | undefined;
+    let oldStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      oldStarted = resolve;
+    });
+    const hookCalls: string[] = [];
+    let newDelivered: (() => void) | undefined;
+    const delivered = new Promise<void>((resolve) => {
+      newDelivered = resolve;
+    });
+    vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://example.test/old") {
+        hookCalls.push(url);
+        return new Promise<Response>((_resolve, reject) => {
+          oldSignal = init?.signal ?? undefined;
+          oldSignal?.addEventListener("abort", () => reject(new Error("callback aborted")));
+          oldStarted?.();
+        });
+      }
+      if (url === "https://example.test/new") {
+        hookCalls.push(url);
+        newDelivered?.();
+        return Promise.resolve(new Response("ok", { status: 200 }));
+      }
+      return realFetch(input, init);
+    });
+
+    const emulator = await startEmulator({ service: "twilio" });
+    try {
+      const credentials = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString("base64");
+      const send = (statusCallback: string) =>
+        realFetch(`${emulator.url}/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`, {
+          method: "POST",
+          headers: {
+            Authorization: `Basic ${credentials}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({
+            To: "+15550001111",
+            From: TWILIO_FROM,
+            Body: "Reset",
+            StatusCallback: statusCallback,
+          }).toString(),
+        });
+
+      // One callback in flight on a stalled receiver, and a later status callback for the same
+      // message queued behind it.
+      const create = await send("https://example.test/old");
+      expect(create.status).toBe(201);
+      const { sid } = (await create.json()) as { sid: string };
+      await started;
+      const messageUrl = `${emulator.url}/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages/${sid}.json`;
+      const update = realFetch(messageUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${credentials}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ Status: "sent" }).toString(),
+      });
+      // Wait until the update has stored its status, which means its callback is queued.
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const current = await realFetch(messageUrl, { headers: { Authorization: `Basic ${credentials}` } });
+        if (((await current.json()) as { status: string }).status === "sent") break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+
+      emulator.reset();
+      expect(oldSignal?.aborted).toBe(true);
+      // The update whose callback was dropped still answers.
+      expect((await update).status).toBe(200);
+
+      expect((await send("https://example.test/new")).status).toBe(201);
+      await delivered;
+      // The queued pre-reset callback was dropped before it ever reached the receiver.
+      expect(hookCalls).toEqual(["https://example.test/old", "https://example.test/new"]);
+    } finally {
+      vi.unstubAllGlobals();
+      await emulator.close();
+    }
+  });
+
   it("throws on unknown service", async () => {
     // @ts-expect-error testing invalid service name
     await expect(createEmulator({ service: "unknown-svc" })).rejects.toThrow("Unknown service");

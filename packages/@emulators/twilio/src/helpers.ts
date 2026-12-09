@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import type { Context, ContentfulStatusCode } from "@emulators/core";
+import type { Context, ContentfulStatusCode, Store } from "@emulators/core";
 import type { TwilioAccount } from "./entities.js";
-import type { TwilioStore } from "./store.js";
+import { twilioStoreOwner, type TwilioStore } from "./store.js";
 
 export type TwilioBody = Record<string, string | string[]>;
 
@@ -209,8 +209,13 @@ export function twilioList<T>(
 }
 
 export interface TwilioWebhookDispatchOptions {
-  /** Aborts an in-flight delivery, used to tear down background callbacks when a store closes. */
+  /** Aborts an in-flight delivery, used to tear down background callbacks when a store closes or resets. */
   signal?: AbortSignal;
+  /**
+   * Checked right before the delivery is recorded. Returning false drops the record, so a callback
+   * that outlives a store reset can't write into the fresh state.
+   */
+  shouldRecord?: () => boolean;
 }
 
 export async function dispatchTwilioWebhook(
@@ -258,6 +263,7 @@ export async function dispatchTwilioWebhook(
     error = err instanceof Error ? err.message : String(err);
   }
 
+  if (options.shouldRecord && !options.shouldRecord()) return;
   ts.webhookDeliveries.insert({
     twilio_id: `TW${String(Date.now())}${String(ts.webhookDeliveries.all().length + 1).padStart(6, "0")}`,
     account_sid: account.sid,
@@ -274,38 +280,116 @@ export async function dispatchTwilioWebhook(
 }
 
 interface TwilioWebhookQueue {
-  /** Resolves after the most recently scheduled delivery settles. Deliveries run one at a time in order. */
-  tail: Promise<void>;
+  /**
+   * One delivery chain per message SID, each resolving after its most recently scheduled delivery
+   * settles. Deliveries for one message run one at a time in order, while chains for different
+   * messages run independently, so a hung receiver for one message never holds up another.
+   * A chain removes its entry once it drains.
+   */
+  chains: Map<string, Promise<void>>;
+  /** Bumped whenever a delivery is scheduled or the queue resets, so waiters know to look again. */
+  version: number;
   abort: AbortController;
   disposed: boolean;
+  /** Bumped on every store reset; deliveries scheduled under an older epoch are skipped and never recorded. */
+  epoch: number;
+  /** Deliveries from before the last reset that were aborted but may not have settled yet. */
+  draining: Promise<void>;
+  /** Removes the store's reset listener; set while one is registered, so it's registered at most once. */
+  unwatchReset?: () => void;
 }
 
-// `getTwilioStore` returns a new wrapper on every call, so the queue is keyed by one of the
-// store's collections, which is the same instance for every wrapper around that store.
+// Queues are keyed by the owning `Store`, the one identity that `reset()`, `restore()`, wrappers
+// from `getTwilioStore`, and `close()` all share. A collection would not do: `restore()` replaces
+// or drops collections missing from the snapshot, which would orphan the queue holding in-flight
+// callbacks. A hand-built wrapper with no owner falls back to its `accounts` collection.
 const webhookQueues = new WeakMap<object, TwilioWebhookQueue>();
 
-function webhookQueue(ts: TwilioStore): TwilioWebhookQueue {
-  const key = ts.accounts;
+function isTwilioStore(value: TwilioStore | Store): value is TwilioStore {
+  return "webhookDeliveries" in value;
+}
+
+function queueKey(ts: TwilioStore | Store): object {
+  if (!isTwilioStore(ts)) return ts;
+  return twilioStoreOwner(ts) ?? ts.accounts;
+}
+
+function webhookQueue(ts: TwilioStore | Store): TwilioWebhookQueue {
+  const key = queueKey(ts);
   let queue = webhookQueues.get(key);
   if (!queue) {
-    queue = { tail: Promise.resolve(), abort: new AbortController(), disposed: false };
+    queue = {
+      chains: new Map(),
+      version: 0,
+      abort: new AbortController(),
+      disposed: false,
+      epoch: 0,
+      draining: Promise.resolve(),
+    };
     webhookQueues.set(key, queue);
   }
   return queue;
 }
 
+function resetQueue(queue: TwilioWebhookQueue): void {
+  queue.epoch += 1;
+  queue.version += 1;
+  queue.abort.abort();
+  queue.draining = Promise.all([queue.draining, ...queue.chains.values()]).then(() => {});
+  queue.abort = new AbortController();
+  queue.chains = new Map();
+}
+
 /**
- * Delivers a webhook through the store's FIFO queue and resolves when that delivery settles.
+ * Cancels every status callback scheduled before a store reset, leaving the queue ready for new ones.
  *
- * Every status callback for a message goes through this one queue, so a later callback can never
- * overtake an earlier one that is still blocked on a slow receiver. Callers that must answer after
- * their callback is delivered await the returned promise; fire-and-forget callers ignore it.
+ * In-flight deliveries are aborted, queued ones are skipped, and neither writes a delivery record, so
+ * callbacks from before the reset can't reach the receiver or repopulate `webhook_deliveries`.
+ * Unlike `closeTwilioWebhooks`, the queue keeps accepting callbacks afterwards.
+ */
+export function resetTwilioWebhooks(ts: TwilioStore | Store): void {
+  resetQueue(webhookQueue(ts));
+}
+
+/**
+ * Resets the store's status callback queue whenever the store itself is reset or restored.
+ *
+ * The listener is registered at most once per store: later calls reuse it. `closeTwilioWebhooks`
+ * removes it, and a closed store is never watched again. Returns a function that removes the
+ * registration it was handed; calling it again, or after a later call registered a replacement,
+ * does nothing. On a closed store it returns a no-op.
+ */
+export function watchTwilioStoreResets(store: Store): () => void {
+  const queue = webhookQueue(store);
+  if (queue.disposed) return () => {};
+  if (!queue.unwatchReset) {
+    const unsubscribe = store.onReset(() => resetQueue(queue));
+    let active = true;
+    const unwatch = () => {
+      if (!active) return;
+      active = false;
+      unsubscribe();
+      if (queue.unwatchReset === unwatch) queue.unwatchReset = undefined;
+    };
+    queue.unwatchReset = unwatch;
+  }
+  return queue.unwatchReset;
+}
+
+/**
+ * Delivers a webhook through the FIFO chain for `chainKey` and resolves when that delivery settles.
+ *
+ * Every status callback for one message uses the message SID as its key, so a later callback can
+ * never overtake an earlier one that is still blocked on a slow receiver. Callbacks for other
+ * messages use their own chains and are not delayed. Callers that must answer after their callback
+ * is delivered await the returned promise; fire-and-forget callers ignore it.
  *
  * Failures are already captured on the delivery record, so the promise never rejects.
  */
 export function dispatchTwilioWebhookQueued(
   ts: TwilioStore,
   account: TwilioAccount,
+  chainKey: string,
   event: string,
   url: string | null,
   method: string,
@@ -314,40 +398,56 @@ export function dispatchTwilioWebhookQueued(
   if (!url) return Promise.resolve();
   const queue = webhookQueue(ts);
   if (queue.disposed) return Promise.resolve();
-  const job = queue.tail
-    .then(() => dispatchTwilioWebhook(ts, account, event, url, method, params, { signal: queue.abort.signal }))
+  // Capture the epoch, signal, and chain map now: a reset before this job runs must cancel it,
+  // not the work scheduled after the reset.
+  const { epoch, chains } = queue;
+  const { signal } = queue.abort;
+  const isCurrent = () => queue.epoch === epoch;
+  const previous = chains.get(chainKey) ?? Promise.resolve();
+  const job: Promise<void> = previous
+    .then(() => {
+      // A reset or close while this job waited behind its chain cancels it before any request starts.
+      if (!isCurrent() || queue.disposed) return;
+      return dispatchTwilioWebhook(ts, account, event, url, method, params, { signal, shouldRecord: isCurrent });
+    })
     .catch(() => {
       // The delivery record holds the error; a failed callback must not surface as an unhandled rejection.
+    })
+    .finally(() => {
+      // Drop the entry once this message's chain is idle, so the map only holds active messages.
+      if (chains.get(chainKey) === job) chains.delete(chainKey);
     });
-  queue.tail = job;
+  chains.set(chainKey, job);
+  queue.version += 1;
   return job;
 }
 
 /**
- * Delivers a webhook in the background, in the order callbacks were scheduled.
+ * Delivers a webhook in the background, in the order callbacks for `chainKey` were scheduled.
  *
- * Callers answer their HTTP request first: the slow or unreachable receiver only delays later callbacks.
+ * Callers answer their HTTP request first: a slow or unreachable receiver only delays later
+ * callbacks for the same key.
  */
 export function dispatchTwilioWebhookAsync(
   ts: TwilioStore,
   account: TwilioAccount,
+  chainKey: string,
   event: string,
   url: string | null,
   method: string,
   params: Record<string, string>,
 ): void {
-  void dispatchTwilioWebhookQueued(ts, account, event, url, method, params);
+  void dispatchTwilioWebhookQueued(ts, account, chainKey, event, url, method, params);
 }
 
-/** Waits for every background callback scheduled on this store to settle. */
-export async function waitForTwilioWebhooks(ts: TwilioStore): Promise<void> {
-  const queue = webhookQueues.get(ts.accounts);
+/** Waits for every background callback scheduled on this store, across all messages, to settle. */
+export async function waitForTwilioWebhooks(ts: TwilioStore | Store): Promise<void> {
+  const queue = webhookQueues.get(queueKey(ts));
   if (!queue) return;
-  let tail = queue.tail;
-  while (tail) {
-    await tail;
-    if (tail === queue.tail) return;
-    tail = queue.tail;
+  for (;;) {
+    const { version } = queue;
+    await Promise.all([queue.draining, ...queue.chains.values()]);
+    if (version === queue.version) return;
   }
 }
 
@@ -357,10 +457,12 @@ export async function waitForTwilioWebhooks(ts: TwilioStore): Promise<void> {
  *
  * The disposed queue stays registered for the store, even when no callback was ever scheduled, so
  * a callback scheduled during or after close is skipped instead of starting a fetch nobody aborts.
+ * Closing also removes the store's reset listener.
  */
-export async function closeTwilioWebhooks(ts: TwilioStore): Promise<void> {
+export async function closeTwilioWebhooks(ts: TwilioStore | Store): Promise<void> {
   const queue = webhookQueue(ts);
   queue.disposed = true;
+  queue.unwatchReset?.();
   queue.abort.abort();
   await waitForTwilioWebhooks(ts);
 }
