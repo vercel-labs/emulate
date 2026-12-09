@@ -113,6 +113,7 @@ export interface MicrosoftChannel extends Entity {
   description: string;
   membership_type: "standard" | "private" | "shared";
   is_archived: boolean;
+  is_general?: boolean;
 }
 
 export interface MicrosoftChannelMember extends Entity {
