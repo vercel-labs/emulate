@@ -14,7 +14,15 @@ import {
 import { getMicrosoftStore } from "../store.js";
 import { DEFAULT_TENANT_ID, formatGraphUser, graphError, odataCollectionResponse } from "../helpers.js";
 import { BOT_FRAMEWORK_ISSUER, createMicrosoftIdToken, getMicrosoftPublicJwk, MICROSOFT_KID } from "../auth.js";
-import { mailRolesForClient, registerAccessToken, revokeAccessToken } from "../tokens.js";
+import {
+  audienceForScopes,
+  isBotFrameworkScope,
+  mailRolesForClient,
+  registerAccessToken,
+  revokeAccessToken,
+  BOT_DEFAULT_SCOPE,
+  GRAPH_DEFAULT_SCOPE,
+} from "../tokens.js";
 import type { MicrosoftUser } from "../entities.js";
 
 type PendingCode = {
@@ -334,7 +342,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     }
 
     const validateClientCredentials = (allowBots = false) => {
-      const wantsBotFramework = /(?:^|\s)https:\/\/api\.botframework\.com\/\.default(?:\s|$)/.test(scope);
+      const wantsBotFramework = scope.split(/\s+/).some(isBotFrameworkScope);
       const tryBot = () => {
         const bot = ms.bots.findOneBy("app_id", client_id);
         if (!bot) return undefined;
@@ -440,6 +448,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       registerAccessToken(store, {
         token: accessToken,
         tokenType: "delegated",
+        audience: "graph",
         clientId: pending.clientId,
         tenantId: user.tenant_id,
         userOid: user.oid,
@@ -494,6 +503,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       registerAccessToken(store, {
         token: accessToken,
         tokenType: "delegated",
+        audience: "graph",
         clientId: stored.clientId || client_id,
         tenantId: user.tenant_id,
         userOid: user.oid,
@@ -529,8 +539,13 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       if (clientError) return clientError;
 
       const accessToken = "microsoft_" + randomBytes(20).toString("base64url");
-      const scopes = scope ? scope.split(/\s+/).filter(Boolean) : [".default"];
-      const client = ms.oauthClients.findOneBy("client_id", client_id);
+      const client = bot ? undefined : ms.oauthClients.findOneBy("client_id", client_id);
+      const requestedScopes = scope.split(/\s+/).filter(Boolean);
+      const defaultScope = bot ? BOT_DEFAULT_SCOPE : GRAPH_DEFAULT_SCOPE;
+      const scopes = requestedScopes.length
+        ? requestedScopes.map((value) => (value.trim().toLowerCase() === ".default" ? defaultScope : value))
+        : [defaultScope];
+      const audience = requestedScopes.length ? audienceForScopes(scopes) : bot ? "botframework" : "graph";
 
       if (tokenMap) {
         tokenMap.set(accessToken, { login: client_id, id: 0, scopes });
@@ -538,10 +553,11 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       registerAccessToken(store, {
         token: accessToken,
         tokenType: "application",
+        audience,
         clientId: client_id,
-        tenantId: client?.tenant_id ?? bot?.tenant_id ?? DEFAULT_TENANT_ID,
+        tenantId: bot?.tenant_id ?? client?.tenant_id ?? DEFAULT_TENANT_ID,
         scopes,
-        roles: mailRolesForClient(client),
+        roles: bot || audience !== "graph" ? [] : mailRolesForClient(client),
       });
 
       debug("microsoft.oauth", `[Microsoft client_credentials] issued token for ${client_id}`);

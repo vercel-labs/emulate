@@ -2,7 +2,7 @@ import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import type { AppEnv, Context, Hono, MiddlewareHandler, Store } from "@emulators/core";
 import type { MicrosoftUser } from "./entities.js";
 import { getMicrosoftStore, isMicrosoftStrictScopes } from "./store.js";
-import { findAccessToken } from "./tokens.js";
+import { findAccessToken, canonicalScope, BOT_DEFAULT_SCOPE, GRAPH_DEFAULT_SCOPE } from "./tokens.js";
 import { graphError, normalizeODataPath } from "./helpers.js";
 
 const keyPairPromise = generateKeyPair("RS256");
@@ -74,9 +74,9 @@ export async function createBotFrameworkToken(appId: string, serviceUrl: string)
     .sign(privateKey);
 }
 
-const DEFAULT_APP_SCOPES = ["https://graph.microsoft.com/.default", ".default"];
-const BOT_APP_SCOPES = ["https://api.botframework.com/.default", ".default"];
-const SIMULATOR_SCOPES = [...BOT_APP_SCOPES, ...DEFAULT_APP_SCOPES, "ChannelMessage.Send", "ChatMessage.Send"];
+const DEFAULT_APP_SCOPES = [GRAPH_DEFAULT_SCOPE];
+const BOT_APP_SCOPES = [BOT_DEFAULT_SCOPE];
+const SIMULATOR_SCOPES = [BOT_DEFAULT_SCOPE, GRAPH_DEFAULT_SCOPE, "ChannelMessage.Send", "ChatMessage.Send"];
 
 const ROUTE_SCOPES: Record<string, string[]> = {
   "GET /v1.0/me": ["User.Read", "User.Read.All", ...DEFAULT_APP_SCOPES],
@@ -269,7 +269,8 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
           "Bot or application token is required for Bot Connector endpoints.",
         );
       }
-      const hasScope = required.some((scope) => issued.scopes.includes(scope));
+      const grantedScopes = new Set(issued.scopes.map(canonicalScope));
+      const hasScope = required.some((scope) => grantedScopes.has(canonicalScope(scope)));
       if (!hasScope) {
         return graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
       }

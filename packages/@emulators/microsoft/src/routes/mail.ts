@@ -134,6 +134,9 @@ function authorize(c: Context, ms: MicrosoftMs, store: Store, operation: MailOpe
   const requested = (c.req.param("userId") || "me").trim();
 
   if (token.tokenType === "application") {
+    if (token.audience !== "graph") {
+      return accessDenied(c, "The access token was issued for a resource other than Microsoft Graph.");
+    }
     const client = ms.oauthClients.findOneBy("client_id", token.clientId);
     if (!client) {
       return accessDenied(c, "Application tokens require a registered client with a mail app role.");
