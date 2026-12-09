@@ -182,6 +182,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       bots: [botRecord("bot-app-1", `${receiver.url}/api/messages`)],
     });
     const token = await botToken(app, "bot-app-1");
+    const reader = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All");
     const simulated = await post<{ message_id: string; conversation_id: string; delivery: { success: boolean } }>(
       app,
       token,
@@ -215,9 +216,10 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       ],
     });
     expect(reply.status).toBe(200);
+    await expectStatuses(app, [[token, "GET", `${GENERAL_MESSAGES}/${sim.message_id}/replies`, 403]]);
     const replies = await getJson<{ value: GraphMessage[] }>(
       app,
-      token,
+      reader,
       `${GENERAL_MESSAGES}/${sim.message_id}/replies`,
     );
     expect(replies.value.map((message) => [message.id, message.body.content, message.from.application?.id])).toEqual([
@@ -322,17 +324,11 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect(receiver.received).toHaveLength(0);
   });
   it.each([
-    ["permissive", false, "patch-app", "ChannelMessage.Send Chat.ReadWrite", BOT_SCOPE],
-    [
-      "strict",
-      true,
-      "strict-app",
-      "User.ReadBasic.All ChannelMessage.Send Chat.Create Chat.ReadWrite",
-      "ChannelMessage.Send ChatMessage.Send",
-    ],
+    ["permissive", false, "patch-app"],
+    ["strict", true, "strict-app"],
   ] as const)(
-    "returns 200 for %s bot client-credentials message edits",
-    async (_name, strict, client, setupScope, botScope) => {
+    "rejects bot credentials and allows Graph application edits when strict_scopes is %s",
+    async (_name, strict, client) => {
       const botApp = `${client}-bot`;
       const { app } = makeApp({
         strict_scopes: strict,
@@ -346,13 +342,21 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
         oauth_clients: [seedClient(client)],
         bots: [botRecord(botApp)],
       });
-      const setup = await issueUserToken(app, "alice@contoso.com", setupScope, client, `${client}-secret`);
-      const bot = await credentialToken(app, botApp, botScope);
+      const setup = await issueUserToken(
+        app,
+        "alice@contoso.com",
+        "User.ReadBasic.All ChannelMessage.Send Chat.Create Chat.ReadWrite",
+        client,
+        `${client}-secret`,
+      );
+      const bot = await botToken(app, botApp);
+      const graph = await clientToken(app, client);
       for (const target of await createPatchTargets(app, setup)) {
+        expect((await patchMessage(app, target.path, bot, "Edited by bot token")).status, target.path).toBe(403);
         await expectUpdatedPatch(
-          await patchMessage(app, target.path, bot, "Edited by bot token"),
+          await patchMessage(app, target.path, graph, "Edited by Graph application"),
           target.etag,
-          "Edited by bot token",
+          "Edited by Graph application",
         );
       }
     },
@@ -386,6 +390,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
     const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
     const token = await botToken(app, "thread-bot");
+    const reader = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All");
     const chatsBefore = ms.chats.all().length;
     const root = await sendActivity(app, token, "Channel thread root");
     expect([root.status, root.data.id, root.data.serviceUrl]).toEqual([
@@ -396,10 +401,11 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect(ms.chats.all()).toHaveLength(chatsBefore);
     const threadMembers = `${conversationPath(root.data.id)}/members`;
     await expectStatuses(app, [
-      [token, "GET", GENERAL_MESSAGES, 200],
+      [reader, "GET", GENERAL_MESSAGES, 200],
+      [token, "GET", GENERAL_MESSAGES, 403],
       [token, "GET", threadMembers, 200],
     ]);
-    const messages = await getJson<{ value: GraphMessage[] }>(app, token, GENERAL_MESSAGES);
+    const messages = await getJson<{ value: GraphMessage[] }>(app, reader, GENERAL_MESSAGES);
     const rootMessage = messages.value.find((message) => message.id === root.data.activityId);
     expect(rootMessage?.body.content).toBe("Channel thread root");
     const members = await getJson<Array<{ aadObjectId: string }>>(app, token, threadMembers);
@@ -411,7 +417,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect(reply.status).toBe(200);
     const replies = await getJson<{ value: Array<{ id: string; replyToId: string }> }>(
       app,
-      token,
+      reader,
       `${GENERAL_MESSAGES}/${root.data.activityId}/replies`,
     );
     expect(replies.value.find((entry) => entry.id === reply.data.id)?.replyToId).toBe(root.data.activityId);
@@ -465,6 +471,108 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       groupActivity.channelData.channel,
     ]).toEqual([group.data.id, true, "groupChat", undefined]);
     expect(groupActivity.channelData.tenant?.id).toBeDefined();
+  });
+  it("binds simulator application tokens to their own tenant when bot is omitted or blank", async () => {
+    const tenantA = await startReceiver();
+    const tenantB = await startReceiver();
+    const { app, store } = makeApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [ALICE],
+      oauth_clients: [{ ...seedClient("tenant-b-app"), tenant_id: "tenant-b" }],
+      bots: [{ ...botRecord("tenant-a-bot", `${tenantA.url}/api/messages`), tenant_id: "tenant-a" }],
+    });
+    const ms = getMicrosoftStore(store);
+    const appToken = await clientToken(app, "tenant-b-app");
+    const botTokenA = await botToken(app, "tenant-a-bot");
+    const root = await sendActivity(app, botTokenA, "Tenant A root");
+    const messagesBefore = ms.teamsMessages.all().length;
+    const bodies = {
+      message: { text: "cross-tenant message" },
+      invoke: { name: "adaptiveCard/action", value: {} },
+      reaction: { message_id: root.data.activityId, reaction_type: "like" },
+    };
+    for (const kind of ["message", "invoke", "reaction"] as const) {
+      for (const bot of [undefined, "", "   "]) {
+        const res = await simulate(app, appToken, kind, { ...bodies[kind], ...(bot === undefined ? {} : { bot }) });
+        expect(res.status, `${kind} bot=${JSON.stringify(bot)}`).toBe(403);
+      }
+    }
+    expect(ms.teamsMessages.all()).toHaveLength(messagesBefore);
+    expect(tenantA.received).toHaveLength(0);
+
+    ms.bots.insert({
+      app_id: "tenant-b-bot",
+      app_secret: "tenant-b-bot-secret",
+      bot_id: "28:tenant-b-bot",
+      name: "tenant-b-bot",
+      messaging_endpoint: `${tenantB.url}/api/messages`,
+      tenant_id: "tenant-b",
+    });
+    const delivered = await post<{ delivery: { success: boolean } }>(app, appToken, "/_microsoft/simulate/message", {
+      text: "in-tenant message",
+    });
+    expect([delivered.status, delivered.data.delivery.success]).toEqual([200, true]);
+    expect(tenantB.received).toHaveLength(1);
+    expect(tenantA.received).toHaveLength(0);
+  });
+  it("appends bot replies to existing channel thread replies", async () => {
+    const { app, store } = makeApp({ bots: [botRecord("nested-reply-bot")] });
+    const ms = getMicrosoftStore(store);
+    const token = await botToken(app, "nested-reply-bot");
+    const reader = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All");
+    const root = await sendActivity(app, token, "Thread root");
+    const rootId = root.data.activityId;
+    const thread = conversationPath(root.data.id);
+    const reply1 = await post<{ id: string }>(app, token, `${thread}/activities`, {
+      type: "message",
+      text: "First reply",
+    });
+    expect(reply1.status).toBe(200);
+    const nested = await post<{ id: string }>(app, token, `${thread}/activities/${reply1.data.id}`, {
+      type: "message",
+      text: "Reply to a reply",
+    });
+    expect(nested.status).toBe(200);
+    const replies = await getJson<{ value: Array<{ id: string; replyToId: string; body: { content: string } }> }>(
+      app,
+      reader,
+      `${GENERAL_MESSAGES}/${rootId}/replies`,
+    );
+    const stored = replies.value.find((entry) => entry.id === nested.data.id);
+    expect([stored?.replyToId, stored?.body.content]).toEqual([rootId, "Reply to a reply"]);
+
+    const simulated = await post<{ message_id: string; conversation_id: string }>(
+      app,
+      token,
+      "/_microsoft/simulate/message",
+      {
+        bot: "nested-reply-bot",
+        team: TEAM,
+        channel: GENERAL,
+        reply_to_id: reply1.data.id,
+        text: "Simulated reply",
+      },
+    );
+    expect([simulated.status, simulated.data.conversation_id]).toEqual([200, `${GENERAL};messageid=${rootId}`]);
+    expect(ms.teamsMessages.findOneBy("message_id", simulated.data.message_id)?.reply_to_id).toBe(rootId);
+
+    const unknown = await post<{ id: string }>(app, token, `${thread}/activities/999999999`, {
+      type: "message",
+      text: "Unknown parent",
+    });
+    expect(unknown.status).toBe(404);
+    const otherRoot = await sendActivity(app, token, "Other thread root");
+    const otherReply = await post<{ id: string }>(app, token, `${conversationPath(otherRoot.data.id)}/activities`, {
+      type: "message",
+      text: "Other thread reply",
+    });
+    expect(otherReply.status).toBe(200);
+    const crossThread = await post<{ id: string }>(app, token, `${thread}/activities/${otherReply.data.id}`, {
+      type: "message",
+      text: "Cross thread reply",
+    });
+    expect(crossThread.status).toBe(404);
   });
   it("updates its own message and persists simulator invokes", async () => {
     const receiver = await startReceiver();
@@ -533,7 +641,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     const ms = getMicrosoftStore(store);
     const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
     const payload = { isGroup: false, members: [{ aadObjectId: alice.oid }] };
-    const graph = await clientToken(app, "scope-bot", GRAPH_SCOPE);
+    const graph = await clientToken(app, "scope-app", GRAPH_SCOPE);
     const bot = await clientToken(app, "scope-bot", BOT_SCOPE);
     await expectStatuses(app, [
       [graph, "POST", "/v3/conversations", 403, payload],

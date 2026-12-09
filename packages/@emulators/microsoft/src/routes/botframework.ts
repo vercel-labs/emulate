@@ -207,17 +207,14 @@ function resolveSimulatorConversation(
   return { conversation: { chat: findOrCreateBotDmChat(ms, user, bot?.app_id ?? "__default_bot__") } };
 }
 
-function resolveReplyParent(
-  ms: MicrosoftStore,
-  conversation: Conversation,
-  parentId: string,
-): MicrosoftTeamsMessage | undefined {
+/** Resolves the thread root a parent activity belongs to, or null when the parent is outside the conversation. */
+function resolveReplyParent(ms: MicrosoftStore, conversation: Conversation, parentId: string): string | null {
   const parent = ms.teamsMessages.findOneBy("message_id", parentId);
-  if (!parent) return undefined;
+  if (!parent) return null;
   if (conversation.channel) {
-    return parent.channel_id === conversation.channel.channel_id && parent.reply_to_id === null ? parent : undefined;
+    return parent.channel_id === conversation.channel.channel_id ? (parent.reply_to_id ?? parent.message_id) : null;
   }
-  return conversation.chat && parent.chat_id === conversation.chat.chat_id ? parent : undefined;
+  return conversation.chat && parent.chat_id === conversation.chat.chat_id ? parent.message_id : null;
 }
 
 function resolveConnectorConversation(
@@ -282,15 +279,18 @@ function resolveSimulatorContext(
     user = resolveUserRef(ms, requestedUser);
     if (!user) return notFound(c, `User '${requestedUser}' not found.`);
   } else {
-    user = resolveActingUser(c, store);
+    user =
+      (issued?.tokenType === "application" ? ms.users.all().find((u) => u.tenant_id === issued.tenantId) : undefined) ??
+      resolveActingUser(c, store);
     if (!user) return notFound(c, "User not found.");
   }
 
-  const requestedBot = text(body.bot);
+  const requestedBot = typeof body.bot === "string" ? body.bot.trim() : "";
   const tokenBot = issued?.botAppId ? ms.bots.findOneBy("app_id", issued.botAppId) : undefined;
   if (issued?.botAppId && !tokenBot) {
     return denied(c, "A registered bot token is required for this operation.");
   }
+  const applicationToken = issued?.tokenType === "application" && !issued.botAppId;
   let bot = tokenBot;
   if (tokenBot) {
     const requested = requestedBot ? resolveBot(ms, requestedBot) : undefined;
@@ -306,8 +306,16 @@ function resolveSimulatorContext(
     if (issued?.tokenType === "application" && bot.tenant_id !== issued.tenantId) {
       return denied(c, "Application tokens can only simulate activities within their tenant.");
     }
+  } else if (applicationToken) {
+    bot = ms.bots.all().find((entry) => entry.tenant_id === issued!.tenantId);
+    if (!bot && ms.bots.count() > 0) {
+      return denied(c, "Application tokens can only simulate activities within their tenant.");
+    }
   } else {
     bot = resolveBot(ms, undefined);
+  }
+  if (bot && issued?.tokenType === "application" && !issued.botAppId && bot.tenant_id !== issued.tenantId) {
+    return denied(c, "Application tokens can only simulate activities within their tenant.");
   }
 
   const resolved = resolveSimulatorConversation(ms, body, user, bot, message);
@@ -523,9 +531,14 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     if (body instanceof Response) return body;
     if (body.type === "typing") return c.json({ id: generateMessageId() });
     const parents = [rootMessageId, c.req.param("activityId"), text(body.replyToId)].filter((id): id is string => !!id);
-    const missingParent = parents.find((id) => !resolveReplyParent(ms(), target, id));
+    const roots = parents.map((id) => resolveReplyParent(ms(), target, id));
+    const missingParent = parents.find((_, index) => roots[index] === null);
     if (missingParent) return notFound(c, `Activity '${missingParent}' not found.`);
-    const replyToId = parents[0] ?? null;
+    const threadRoots = new Set(roots.filter((root): root is string => root !== null));
+    if (target.channel && threadRoots.size > 1) {
+      return notFound(c, "Activity parents belong to different threads.");
+    }
+    const replyToId = roots[0] ?? null;
     const author = target.caller.bot
       ? { botId: target.caller.bot.bot_id, displayName: target.caller.bot.name }
       : resolveBotAuthorFromContext(c, ms(), body);
@@ -627,9 +640,10 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     const context = resolveSimulatorContext(c, store, ms(), body);
     if (context instanceof Response) return context;
     const { user, bot, conversation } = context;
-    const replyToId = text(body.reply_to_id) ?? null;
-    if (replyToId && !resolveReplyParent(ms(), conversation, replyToId)) {
-      return notFound(c, `Message '${replyToId}' not found.`);
+    const parentId = text(body.reply_to_id) ?? null;
+    const replyToId = parentId ? resolveReplyParent(ms(), conversation, parentId) : null;
+    if (parentId && !replyToId) {
+      return notFound(c, `Message '${parentId}' not found.`);
     }
     const mention =
       bot && (body.mention_bot === true || parsed.content.includes(`<at>${bot.name}</at>`)) ? bot : undefined;
