@@ -3,12 +3,19 @@ import { lookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP, type LookupFunction } from "node:net";
-import type { Store } from "@emulators/core";
-import type { MicrosoftBot, MicrosoftSubscription, MicrosoftTeamsMessage } from "./entities.js";
+import type { InsertInput, Store } from "@emulators/core";
+import type {
+  MicrosoftBot,
+  MicrosoftSubscription,
+  MicrosoftTeamsMessage,
+  MicrosoftWebhookDelivery,
+} from "./entities.js";
 import { createBotFrameworkToken } from "./auth.js";
-import { getMicrosoftStore } from "./store.js";
+import { canonicalSubscriptionResource, channelMembersFor } from "./helpers.js";
+import { getMicrosoftStore, type MicrosoftStore } from "./store.js";
 
 const MAX_CONCURRENT_DELIVERIES = 4;
+const MAX_DELIVERIES = 1000;
 
 /** Largest callback or bot delivery response body the emulator will buffer. */
 export const MAX_CALLBACK_RESPONSE_BYTES = 64 * 1024;
@@ -286,18 +293,12 @@ function sendPinnedRequest(
           }
           chunks.push(buf);
         });
-        res.on("end", () => {
-          finish(() => resolve({ status, text: Buffer.concat(chunks).toString("utf8") }));
-        });
-        res.on("error", (err) => {
-          finish(() => reject(err));
-        });
+        res.on("end", () => finish(() => resolve({ status, text: Buffer.concat(chunks).toString("utf8") })));
+        res.on("error", (err) => finish(() => reject(err)));
       },
     );
 
-    req.on("error", (err) => {
-      finish(() => reject(err));
-    });
+    req.on("error", (err) => finish(() => reject(err)));
 
     if (options.body !== undefined) {
       req.end(options.body);
@@ -350,6 +351,12 @@ function parseResponseText(text: string): unknown {
   }
 }
 
+function recordDelivery(store: Store, delivery: InsertInput<MicrosoftWebhookDelivery>): void {
+  const ms = getMicrosoftStore(store);
+  ms.deliveries.insert(delivery);
+  ms.deliveries.trim(MAX_DELIVERIES);
+}
+
 /** Dispatches a signed Bot Framework Activity payload to a bot messaging endpoint and records the delivery. */
 export async function dispatchBotActivity(
   store: Store,
@@ -357,28 +364,24 @@ export async function dispatchBotActivity(
   bot: MicrosoftBot,
   activity: Record<string, unknown>,
 ): Promise<BotActivityDeliveryResult> {
-  const ms = getMicrosoftStore(store);
   const deliveryId = randomUUID();
   const deliveredAt = new Date().toISOString();
+  const eventType = String(activity.type ?? "message");
 
   if (!bot.messaging_endpoint) {
-    ms.deliveries.insert({
+    const responseBody = { error: "Bot has no messaging_endpoint configured" };
+    recordDelivery(store, {
       delivery_id: deliveryId,
       kind: "bot_activity",
       target_url: "",
-      event_type: String(activity.type ?? "message"),
+      event_type: eventType,
       status_code: null,
       success: false,
       payload: activity,
-      response_body: { error: "Bot has no messaging_endpoint configured" },
+      response_body: responseBody,
       delivered_at: deliveredAt,
     });
-    return {
-      delivery_id: deliveryId,
-      status_code: null,
-      success: false,
-      response_body: { error: "Bot has no messaging_endpoint configured" },
-    };
+    return { delivery_id: deliveryId, status_code: null, success: false, response_body: responseBody };
   }
 
   let statusCode: number | null = null;
@@ -408,11 +411,11 @@ export async function dispatchBotActivity(
     responseBody = { error: error instanceof Error ? error.message : String(error) };
   }
 
-  ms.deliveries.insert({
+  recordDelivery(store, {
     delivery_id: deliveryId,
     kind: "bot_activity",
     target_url: bot.messaging_endpoint,
-    event_type: String(activity.type ?? "message"),
+    event_type: eventType,
     status_code: statusCode,
     success,
     payload: activity,
@@ -429,7 +432,7 @@ export async function dispatchBotActivity(
 }
 
 function matchesSubscriptionResource(subResource: string, message: MicrosoftTeamsMessage): boolean {
-  const normalized = subResource.replace(/^\/+/, "");
+  const normalized = canonicalSubscriptionResource(subResource);
   if (message.scope_type === "channel" && message.team_id && message.channel_id) {
     return (
       normalized === `teams/${message.team_id}/channels/${message.channel_id}/messages` ||
@@ -439,6 +442,22 @@ function matchesSubscriptionResource(subResource: string, message: MicrosoftTeam
   }
   if (message.scope_type === "chat" && message.chat_id) {
     return normalized === `chats/${message.chat_id}/messages` || normalized === "chats/getAllMessages";
+  }
+  return false;
+}
+
+function isAggregateSubscription(subResource: string): boolean {
+  const normalized = canonicalSubscriptionResource(subResource);
+  return normalized === "chats/getAllMessages" || normalized === "teams/getAllMessages";
+}
+
+function creatorCanSeeMessage(ms: MicrosoftStore, creatorOid: string, message: MicrosoftTeamsMessage): boolean {
+  if (message.scope_type === "chat" && message.chat_id) {
+    return ms.chatMembers.findBy("chat_id", message.chat_id).some((member) => member.user_oid === creatorOid);
+  }
+  if (message.scope_type === "channel" && message.channel_id) {
+    const channel = ms.channels.findOneBy("channel_id", message.channel_id);
+    return Boolean(channel && channelMembersFor(ms, channel).some((member) => member.user_oid === creatorOid));
   }
   return false;
 }
@@ -468,31 +487,21 @@ async function deliverSingleNotification(
     ],
   };
 
-  let statusCode: number | null = null;
-  let success = false;
-  let deliveryInfo: unknown = null;
-
   const result = await postValidatedCallback(store, sub.notification_url, {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
     timeoutMs: 10000,
   });
-  if (result.ok) {
-    statusCode = result.status;
-    success = result.status >= 200 && result.status < 300;
-  } else {
-    deliveryInfo = { error: result.error };
-  }
 
-  getMicrosoftStore(store).deliveries.insert({
+  recordDelivery(store, {
     delivery_id: randomUUID(),
     kind: "graph_notification",
     target_url: sub.notification_url,
     event_type: `chatMessage.${changeType}`,
-    status_code: statusCode,
-    success,
+    status_code: result.ok ? result.status : null,
+    success: result.ok && result.status >= 200 && result.status < 300,
     payload,
-    response_body: deliveryInfo,
+    response_body: result.ok ? null : { error: result.error },
     delivered_at: new Date().toISOString(),
   });
 }
@@ -529,7 +538,10 @@ export function dispatchGraphChangeNotifications(
     if (Number.isFinite(exp) && exp <= now) return false;
     const types = sub.change_type.split(",").map((t) => t.trim().toLowerCase());
     if (!types.includes(changeType)) return false;
-    return matchesSubscriptionResource(sub.resource, message);
+    if (!matchesSubscriptionResource(sub.resource, message)) return false;
+    if (!sub.creator_oid) return true;
+    if (isAggregateSubscription(sub.resource)) return false;
+    return creatorCanSeeMessage(ms, sub.creator_oid, message);
   });
 
   if (matching.length === 0) return;

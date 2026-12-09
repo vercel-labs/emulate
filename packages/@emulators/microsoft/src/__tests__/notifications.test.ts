@@ -1,4 +1,4 @@
-import { createServer as createHttpServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Store } from "@emulators/core";
 import { seedFromConfig, type MicrosoftSeedConfig } from "../index.js";
@@ -9,6 +9,7 @@ import {
   MAX_CALLBACK_RESPONSE_BYTES,
   postValidatedCallback,
 } from "../notifications.js";
+import { BASE, closeActiveServers, startRawServer, startReceiver } from "./test-helpers.js";
 
 const dnsLookupMock = vi.hoisted(() => vi.fn());
 
@@ -21,84 +22,17 @@ vi.mock("node:dns/promises", async (importOriginal) => {
   };
 });
 
-const base = "http://localhost:4005";
-
-const activeServers: Array<{ close: () => Promise<void> }> = [];
+const TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad";
 
 afterEach(async () => {
   dnsLookupMock.mockReset();
-  while (activeServers.length > 0) {
-    await activeServers.pop()!.close();
-  }
+  await closeActiveServers();
 });
-
-async function startReceiver(
-  handler: (req: {
-    method: string;
-    url: string;
-    headers: Record<string, string | string[] | undefined>;
-    body: string;
-  }) => {
-    status?: number;
-    headers?: Record<string, string>;
-    body?: string;
-  },
-  host = "127.0.0.1",
-) {
-  const received: Array<{
-    method: string;
-    url: string;
-    headers: Record<string, string | string[] | undefined>;
-    body: string;
-  }> = [];
-  const server = createHttpServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c) => {
-      chunks.push(c);
-    });
-    req.on("end", () => {
-      const entry = {
-        method: req.method ?? "GET",
-        url: req.url ?? "/",
-        headers: req.headers,
-        body: Buffer.concat(chunks).toString("utf8"),
-      };
-      received.push(entry);
-      const out = handler(entry);
-      res.writeHead(out.status ?? 200, out.headers ?? { "Content-Type": "application/json" });
-      res.end(out.body ?? "{}");
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, host, resolve));
-  const port = (server.address() as { port: number }).port;
-  activeServers.push({
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
-  });
-  const formattedHost = host.includes(":") ? `[${host}]` : host;
-  return { url: `http://${formattedHost}:${port}`, port, received };
-}
 
 function createStore(seedConfig?: MicrosoftSeedConfig) {
   const store = new Store();
-  seedFromConfig(store, base, seedConfig ?? {});
+  seedFromConfig(store, BASE, seedConfig ?? {});
   return store;
-}
-
-async function startRawServer(respond: (res: ServerResponse) => void): Promise<{ url: string; port: number }> {
-  const server = createHttpServer((req, res) => {
-    req.on("error", () => undefined);
-    req.resume();
-    req.on("end", () => {
-      res.on("error", () => undefined);
-      respond(res);
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
-  activeServers.push({
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
-  });
-  return { url: `http://127.0.0.1:${port}`, port };
 }
 
 describe("Microsoft Graph notifications", () => {
@@ -206,7 +140,7 @@ describe("Microsoft Graph notifications", () => {
       notification_url: `${receiver.url}/notify`,
       client_state: "secret-state",
       expiration_date_time: new Date(Date.now() + 3600_000).toISOString(),
-      tenant_id: "9188040d-6c67-4c5b-b112-36a304b66dad",
+      tenant_id: TENANT_ID,
     });
     const message = ms.teamsMessages.insert({
       message_id: "msg-1",
@@ -256,7 +190,89 @@ describe("Microsoft Graph notifications", () => {
     expect(delivery.status_code).toBe(202);
   });
 
-  it("bounds callback response bodies by declared length and by bytes read", async () => {
+  it("filters delegated subscriptions to the creator's chat membership", async () => {
+    const receiver = await startReceiver(() => ({ status: 202, body: "" }));
+    const store = createStore({
+      allowed_callback_hosts: [`127.0.0.1:${receiver.port}`],
+      users: [
+        { email: "alice@contoso.com", name: "Alice" },
+        { email: "bob@contoso.com", name: "Bob" },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const memberChatId = "19:member-chat@thread.v2";
+    const expires = new Date(Date.now() + 3600_000).toISOString();
+
+    ms.chats.insert({
+      chat_id: memberChatId,
+      chat_type: "oneOnOne",
+      topic: null,
+      tenant_id: TENANT_ID,
+      last_updated_at: new Date().toISOString(),
+    });
+    ms.chatMembers.insert({
+      member_id: "member-bob",
+      chat_id: memberChatId,
+      user_oid: bob.oid,
+      display_name: bob.name,
+      email: bob.email,
+      roles: ["owner"],
+    });
+
+    const subscribe = (subscription_id: string, resource: string, creator_oid: string) =>
+      ms.subscriptions.insert({
+        subscription_id,
+        resource,
+        change_type: "created",
+        notification_url: `${receiver.url}/notify`,
+        expiration_date_time: expires,
+        creator_oid,
+        tenant_id: TENANT_ID,
+      });
+
+    subscribe("sub-nonmember-chat", `chats/${memberChatId}/messages`, alice.oid);
+    subscribe("sub-nonmember-all-chats", "chats/getAllMessages", alice.oid);
+    subscribe("sub-nonmember-other-chat", "chats/19:other-chat@thread.v2/messages", alice.oid);
+    subscribe("sub-member-chat", `chats/${memberChatId}/messages`, bob.oid);
+
+    const message = ms.teamsMessages.insert({
+      message_id: "msg-chat-1",
+      scope_type: "chat",
+      chat_id: memberChatId,
+      reply_to_id: null,
+      message_type: "message",
+      subject: null,
+      body: { contentType: "text", content: "Member only" },
+      from_user_oid: bob.oid,
+      from_display_name: "Bob",
+      attachments: [],
+      mentions: [],
+      reactions: [],
+      deleted: false,
+      last_modified_at: null,
+      last_edited_at: null,
+      etag: '"msg-chat-1"',
+    });
+
+    dispatchGraphChangeNotifications(store, message, "created");
+
+    await vi.waitFor(() => {
+      expect(ms.deliveries.all()).toHaveLength(1);
+    });
+    expect(receiver.received).toHaveLength(1);
+    const payload = JSON.parse(receiver.received[0]!.body) as {
+      value: Array<{ subscriptionId: string }>;
+    };
+    expect(payload.value[0]!.subscriptionId).toBe("sub-member-chat");
+    const deliveries = ms.deliveries.all();
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]!.success).toBe(true);
+    expect(deliveries[0]!.target_url).toBe(`${receiver.url}/notify`);
+  });
+
+  it("accepts a callback response body exactly at the size cap", async () => {
     const store = createStore({ allowed_callback_hosts: ["127.0.0.1"] });
     const exact = await startReceiver(() => ({ status: 200, body: "12345678" }));
     const exactResult = await postValidatedCallback(store, `${exact.url}/hook`, {
@@ -266,37 +282,37 @@ describe("Microsoft Graph notifications", () => {
     });
     expect(exactResult.ok).toBe(true);
     if (exactResult.ok) expect(exactResult.text).toBe("12345678");
+  });
 
-    const chunked = await startRawServer((res) => {
-      res.writeHead(200, { "Content-Type": "text/plain", "Transfer-Encoding": "chunked" });
-      res.write("1234");
-      res.write("56789");
-      res.end();
-    });
-    const chunkedResult = await postValidatedCallback(store, `${chunked.url}/hook`, {
+  it.each([
+    {
+      transport: "chunked",
+      respond: (res: ServerResponse) => {
+        res.writeHead(200, { "Content-Type": "text/plain", "Transfer-Encoding": "chunked" });
+        res.write("1234");
+        res.write("56789");
+        res.end();
+      },
+    },
+    {
+      transport: "Content-Length",
+      respond: (res: ServerResponse) => {
+        res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": "9" });
+        res.end("123456789");
+      },
+    },
+  ])("rejects a $transport callback response body that exceeds the byte cap", async ({ respond }) => {
+    const store = createStore({ allowed_callback_hosts: ["127.0.0.1"] });
+    const server = await startRawServer(respond);
+    const result = await postValidatedCallback(store, `${server.url}/hook`, {
       headers: {},
       timeoutMs: 500,
       maxResponseBytes: 8,
     });
-    expect(chunkedResult.ok).toBe(false);
-    if (!chunkedResult.ok) {
-      expect(chunkedResult.kind).toBe("request");
-      expect(chunkedResult.error).toContain("8-byte limit");
-    }
-
-    const declared = await startRawServer((res) => {
-      res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": "9" });
-      res.end("123456789");
-    });
-    const declaredResult = await postValidatedCallback(store, `${declared.url}/hook`, {
-      headers: {},
-      timeoutMs: 500,
-      maxResponseBytes: 8,
-    });
-    expect(declaredResult.ok).toBe(false);
-    if (!declaredResult.ok) {
-      expect(declaredResult.kind).toBe("request");
-      expect(declaredResult.error).toContain("8-byte limit");
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.kind).toBe("request");
+      expect(result.error).toContain("8-byte limit");
     }
   });
 });
@@ -311,7 +327,7 @@ describe("Microsoft bot activity delivery", () => {
       bot_id: "28:delivery-bot",
       name: "Delivery Bot",
       messaging_endpoint: endpoint,
-      tenant_id: "9188040d-6c67-4c5b-b112-36a304b66dad",
+      tenant_id: TENANT_ID,
     });
   }
 
@@ -320,7 +336,7 @@ describe("Microsoft bot activity delivery", () => {
     const store = createStore();
     const bot = seedBot(store, `${receiver.url}/api/messages`);
 
-    const result = await dispatchBotActivity(store, base, bot, activity);
+    const result = await dispatchBotActivity(store, BASE, bot, activity);
 
     expect(result.success).toBe(false);
     expect(result.status_code).toBeNull();
@@ -337,7 +353,7 @@ describe("Microsoft bot activity delivery", () => {
     const store = createStore({ allowed_callback_hosts: ["127.0.0.1"] });
     const bot = seedBot(store, `${receiver.url}/api/messages`);
 
-    const result = await dispatchBotActivity(store, base, bot, activity);
+    const result = await dispatchBotActivity(store, BASE, bot, activity);
 
     expect(result.success).toBe(true);
     expect(result.status_code).toBe(200);
@@ -358,7 +374,7 @@ describe("Microsoft bot activity delivery", () => {
     const store = createStore({ allowed_callback_hosts: ["127.0.0.1"] });
     const bot = seedBot(store, `${receiver.url}/api/messages`);
 
-    const result = await dispatchBotActivity(store, base, bot, activity);
+    const result = await dispatchBotActivity(store, BASE, bot, activity);
 
     expect(result.success).toBe(false);
     expect(JSON.stringify(result.response_body)).toContain("65536-byte limit");
