@@ -101,17 +101,8 @@ function resolveConnectorBot(c: Context, store: RouteContext["store"], ms: Micro
   const token = strictBearerToken(c);
   const issued = token ? findAccessToken(store, token) : undefined;
   if (issued) {
-    if (issued.tokenType !== "application") {
-      return graphError(
-        c,
-        403,
-        "Authorization_RequestDenied",
-        "Bot or application token is required for Bot Connector endpoints.",
-      );
-    }
-    const bot = issued.botAppId
-      ? ms.bots.findOneBy("app_id", issued.botAppId)
-      : ms.bots.findOneBy("app_id", issued.clientId);
+    const bot =
+      issued.tokenType === "application" && issued.botAppId ? ms.bots.findOneBy("app_id", issued.botAppId) : undefined;
     if (!bot) {
       return graphError(
         c,
@@ -126,13 +117,6 @@ function resolveConnectorBot(c: Context, store: RouteContext["store"], ms: Micro
     return graphError(c, 401, "InvalidAuthenticationToken", "Authentication required.");
   }
   return { bot: resolveBot(ms, undefined), authenticated: false };
-}
-
-function authenticatedBot(c: Context, store: RouteContext["store"], ms: MicrosoftStore): MicrosoftBot | undefined {
-  const token = strictBearerToken(c);
-  const issued = token ? findAccessToken(store, token) : undefined;
-  if (issued?.tokenType !== "application") return undefined;
-  return issued.botAppId ? ms.bots.findOneBy("app_id", issued.botAppId) : ms.bots.findOneBy("app_id", issued.clientId);
 }
 
 function botOwnsChat(c: Context, chat: MicrosoftChat | undefined, bot: MicrosoftBot | undefined): Response | null {
@@ -181,29 +165,54 @@ function resolveSimulatorConversation(
   bot: MicrosoftBot | undefined,
   message?: MicrosoftTeamsMessage,
 ): { conversation: SimulatorConversation } | { error: string } {
+  if (message) {
+    if (message.scope_type === "chat") {
+      if (typeof body.team === "string" || typeof body.channel === "string") {
+        return { error: `Message '${message.message_id}' does not belong to a team channel.` };
+      }
+      if (typeof body.chat_id === "string" && body.chat_id !== message.chat_id) {
+        return { error: `Chat '${body.chat_id}' does not match message '${message.message_id}'.` };
+      }
+      const chat = message.chat_id ? ms.chats.findOneBy("chat_id", message.chat_id) : undefined;
+      if (!chat) return { error: `Conversation '${message.chat_id}' not found.` };
+      return { conversation: { chat } };
+    }
+
+    const channel = message.channel_id ? ms.channels.findOneBy("channel_id", message.channel_id) : undefined;
+    if (!channel) return { error: `Conversation '${message.channel_id}' not found.` };
+    if (typeof body.chat_id === "string") {
+      return { error: `Message '${message.message_id}' does not belong to a chat.` };
+    }
+    if (typeof body.channel === "string") {
+      const overriddenChannel = resolveChannelRef(ms, body.channel, message.team_id);
+      if (!overriddenChannel || overriddenChannel.channel_id !== message.channel_id) {
+        return { error: `Channel '${body.channel}' does not match message '${message.message_id}'.` };
+      }
+    }
+    if (typeof body.team === "string") {
+      const overriddenTeam = resolveTeamRef(ms, body.team);
+      if (!overriddenTeam || overriddenTeam.team_id !== message.team_id) {
+        return { error: `Team '${body.team}' does not match message '${message.message_id}'.` };
+      }
+    }
+    const team = ms.teams.findOneBy("team_id", channel.team_id);
+    return { conversation: { channel, team } };
+  }
+
   let team = typeof body.team === "string" ? resolveTeamRef(ms, body.team) : undefined;
   if (typeof body.team === "string" && !team) return { error: `Team '${body.team}' not found.` };
 
-  const explicitChannel =
-    typeof body.channel === "string" ? resolveChannelRef(ms, body.channel, team?.team_id) : undefined;
-  if (typeof body.channel === "string" && !explicitChannel) {
+  const channel = typeof body.channel === "string" ? resolveChannelRef(ms, body.channel, team?.team_id) : undefined;
+  if (typeof body.channel === "string" && !channel) {
     return { error: `Channel '${body.channel}' not found.` };
-  }
-
-  const explicitChat = typeof body.chat_id === "string" ? ms.chats.findOneBy("chat_id", body.chat_id) : undefined;
-  if (typeof body.chat_id === "string" && !explicitChat) return { error: `Chat '${body.chat_id}' not found.` };
-
-  let channel = explicitChannel;
-  if (message?.channel_id) {
-    channel = ms.channels.findOneBy("channel_id", message.channel_id);
-    if (!channel) return { error: `Conversation '${message.channel_id}' not found.` };
   }
 
   let chat: MicrosoftChat | undefined;
   if (!channel) {
-    const messageChat = message?.chat_id ? ms.chats.findOneBy("chat_id", message.chat_id) : undefined;
-    if (message?.chat_id && !messageChat) return { error: `Conversation '${message.chat_id}' not found.` };
-    chat = messageChat ?? explicitChat;
+    if (typeof body.chat_id === "string") {
+      chat = ms.chats.findOneBy("chat_id", body.chat_id);
+      if (!chat) return { error: `Chat '${body.chat_id}' not found.` };
+    }
   }
 
   if (channel && !team) team = ms.teams.findOneBy("team_id", channel.team_id);
@@ -211,6 +220,53 @@ function resolveSimulatorConversation(
   if (!channel && !chat) chat = findOrCreateBotDmChat(ms, user, bot?.app_id ?? "__default_bot__");
 
   return { conversation: { channel, team: channel ? team : undefined, chat } };
+}
+
+/** Resolves the recipient bot for a simulator call, binding bot tokens to their own bot. */
+function resolveSimulatorBot(
+  c: Context,
+  store: RouteContext["store"],
+  ms: MicrosoftStore,
+  requestedBotRef?: string,
+): MicrosoftBot | undefined | Response {
+  const token = strictBearerToken(c);
+  const issued = token ? findAccessToken(store, token) : undefined;
+  if (issued?.botAppId) {
+    const tokenBot = ms.bots.findOneBy("app_id", issued.botAppId);
+    if (!tokenBot) {
+      return graphError(
+        c,
+        403,
+        "Authorization_RequestDenied",
+        "A registered bot token is required for this operation.",
+      );
+    }
+    if (requestedBotRef) {
+      const requested = resolveBot(ms, requestedBotRef);
+      if (!requested || requested.app_id !== tokenBot.app_id || requested.tenant_id !== issued.tenantId) {
+        return graphError(
+          c,
+          403,
+          "Authorization_RequestDenied",
+          "Bot tokens can only simulate activities for their own bot.",
+        );
+      }
+    }
+    return tokenBot;
+  }
+  if (issued && issued.tokenType === "application") {
+    const target = resolveBot(ms, requestedBotRef);
+    if (target && target.tenant_id !== issued.tenantId) {
+      return graphError(
+        c,
+        403,
+        "Authorization_RequestDenied",
+        "Application tokens can only simulate activities within their tenant.",
+      );
+    }
+    return target;
+  }
+  return resolveBot(ms, requestedBotRef);
 }
 
 type SimulatorSender = { user: MicrosoftUser; delegated: boolean };
@@ -346,7 +402,9 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     authed(async (c) => {
       const body = await readJsonBody(c);
       if (body instanceof Response) return body;
-      const bot = authenticatedBot(c, store, ms());
+      const caller = resolveConnectorBot(c, store, ms());
+      if (caller instanceof Response) return caller;
+      const bot = caller.bot;
       const channelData =
         body.channelData && typeof body.channelData === "object"
           ? (body.channelData as Record<string, unknown>)
@@ -497,7 +555,9 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     if (!channel && !chat) {
       return graphError(c, 404, "NotFound", `Conversation '${baseId}' not found.`);
     }
-    const bot = authenticatedBot(c, store, ms());
+    const caller = resolveConnectorBot(c, store, ms());
+    if (caller instanceof Response) return caller;
+    const bot = caller.bot;
     const denied = botOwnsChat(c, chat, bot);
     if (denied) return denied;
 
@@ -606,6 +666,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       const { baseId } = parseConversationRef(c.req.param("conversationId"));
       const members = getConversationMembers(ms(), baseId);
       if (!members) return graphError(c, 404, "NotFound", `Conversation '${baseId}' not found.`);
+      const caller = resolveConnectorBot(c, store, ms());
+      if (caller instanceof Response) return caller;
       return c.json(members);
     }),
   );
@@ -616,6 +678,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       const { baseId } = parseConversationRef(c.req.param("conversationId"));
       const members = getConversationMembers(ms(), baseId);
       if (!members) return graphError(c, 404, "NotFound", `Conversation '${baseId}' not found.`);
+      const caller = resolveConnectorBot(c, store, ms());
+      if (caller instanceof Response) return caller;
       return c.json({ members });
     }),
   );
@@ -626,6 +690,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       const { baseId } = parseConversationRef(c.req.param("conversationId"));
       const members = getConversationMembers(ms(), baseId);
       if (!members) return graphError(c, 404, "NotFound", `Conversation '${baseId}' not found.`);
+      const caller = resolveConnectorBot(c, store, ms());
+      if (caller instanceof Response) return caller;
       return c.json(members);
     }),
   );
@@ -684,7 +750,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       const sender = resolveSimulatorSender(c, store, ms(), body);
       if (sender instanceof Response) return sender;
       const user = sender.user;
-      const bot = resolveBot(ms(), typeof body.bot === "string" ? body.bot : undefined);
+      const bot = resolveSimulatorBot(c, store, ms(), typeof body.bot === "string" ? body.bot : undefined);
+      if (bot instanceof Response) return bot;
       const resolved = resolveSimulatorConversation(ms(), body, user, bot);
       if ("error" in resolved) return graphError(c, 404, "NotFound", resolved.error);
       if (sender.delegated) {
@@ -765,7 +832,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       const sender = resolveSimulatorSender(c, store, ms(), body);
       if (sender instanceof Response) return sender;
       const user = sender.user;
-      const bot = resolveBot(ms(), typeof body.bot === "string" ? body.bot : undefined);
+      const bot = resolveSimulatorBot(c, store, ms(), typeof body.bot === "string" ? body.bot : undefined);
+      if (bot instanceof Response) return bot;
       if (!bot) return graphError(c, 404, "NotFound", "No bot configured.");
 
       let message: MicrosoftTeamsMessage | undefined;
@@ -822,7 +890,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       const sender = resolveSimulatorSender(c, store, ms(), body);
       if (sender instanceof Response) return sender;
       const user = sender.user;
-      const bot = resolveBot(ms(), typeof body.bot === "string" ? body.bot : undefined);
+      const bot = resolveSimulatorBot(c, store, ms(), typeof body.bot === "string" ? body.bot : undefined);
+      if (bot instanceof Response) return bot;
       const resolved = resolveSimulatorConversation(ms(), body, user, bot, message);
       if ("error" in resolved) return graphError(c, 404, "NotFound", resolved.error);
       if (sender.delegated) {
@@ -869,7 +938,13 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       });
 
       const delivery = bot ? await dispatchBotActivity(store, baseUrl, bot, activity) : null;
-      return c.json({ ok: true, message_id: message.message_id, reactions, delivery });
+      return c.json({
+        ok: true,
+        message_id: message.message_id,
+        conversation_id: simulatorConversationId(resolved.conversation, rootMessageId),
+        reactions,
+        delivery,
+      });
     }),
   );
 }

@@ -296,7 +296,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       label: "strict",
       strict: true,
       client: "strict-app",
-      setupScope: "User.Read ChannelMessage.Send Chat.Create Chat.ReadWrite",
+      setupScope: "User.ReadBasic.All ChannelMessage.Send Chat.Create Chat.ReadWrite",
       botScope: "ChannelMessage.Send ChatMessage.Send",
     },
   ])(
@@ -440,9 +440,11 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
   });
 
   it("creates channel threads from channelData.channel.id without creating chats", async () => {
-    const { app, store } = createMicrosoftTestApp();
+    const { app, store } = createMicrosoftTestApp({
+      bots: [{ app_id: "thread-bot", app_secret: "thread-bot-secret", name: "ThreadBot" }],
+    });
     const ms = getMicrosoftStore(store);
-    const token = await issueUserToken(app, "testuser@outlook.com", "Chat.ReadWrite");
+    const token = await botToken(app, "thread-bot");
     const chatsBefore = ms.chats.all().length;
 
     const created = await sendActivity(app, token, "Channel thread root");
@@ -630,10 +632,12 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     });
     expect(reply.status).toBe(200);
 
-    await expectStatus(app, "POST", "/_microsoft/simulate/reaction", 200, {
+    const channelReaction = await apiJson<{ conversation_id: string }>(app, "POST", "/_microsoft/simulate/reaction", {
       token,
       body: { bot: "react-bot", message_id: reply.data.id, reaction_type: "like", action: "add" },
     });
+    expect(channelReaction.status).toBe(200);
+    expect(channelReaction.data.conversation_id).toBe(root.data.id);
     const channelActivity = received[received.length - 1]!;
     expect(channelActivity.conversation.id).toBe(`${GENERAL_CHANNEL_ID};messageid=${root.data.activityId}`);
     expect(channelActivity.conversation.conversationType).toBe("channel");
@@ -650,10 +654,12 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     });
     expect(group.status).toBe(201);
 
-    await expectStatus(app, "POST", "/_microsoft/simulate/reaction", 200, {
+    const groupReaction = await apiJson<{ conversation_id: string }>(app, "POST", "/_microsoft/simulate/reaction", {
       token,
       body: { bot: "react-bot", message_id: group.data.activityId, reaction_type: "heart", action: "add" },
     });
+    expect(groupReaction.status).toBe(200);
+    expect(groupReaction.data.conversation_id).toBe(group.data.id);
     const groupActivity = received[received.length - 1]!;
     expect(groupActivity.conversation.id).toBe(group.data.id);
     expect(groupActivity.conversation.isGroup).toBe(true);
@@ -850,5 +856,150 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     });
     expect(ms.teamsMessages.findOneBy("message_id", message.data.id)!.reactions).toHaveLength(1);
     await vi.waitFor(() => expect(notificationReceiver.received).toHaveLength(1));
+  });
+
+  it("rejects non-bot OAuth client tokens on Bot Connector routes", async () => {
+    const receiver = await startActivityReceiver();
+    const { app, store } = createMicrosoftTestApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+      oauth_clients: [seedClient("oauth-bot-scope")],
+      bots: [
+        {
+          app_id: "connector-bot",
+          app_secret: "connector-bot-secret",
+          name: "ConnectorBot",
+          messaging_endpoint: `${receiver.url}/api/messages`,
+        },
+      ],
+    });
+    const issued = await issueClientCredentialsToken(app, "oauth-bot-scope", "oauth-bot-scope-secret", BOT_SCOPE);
+    expect(issued.status).toBe(200);
+    const ms = getMicrosoftStore(store);
+    const messagesBefore = ms.teamsMessages.all().length;
+
+    for (const path of ["/v3/conversations", `/v3/conversations/${GENERAL_CHANNEL_ID}/activities`]) {
+      const res = await apiJson<{ error: { code: string } }>(app, "POST", path, {
+        token: issued.access_token,
+        body: {
+          channelData: { channel: { id: GENERAL_CHANNEL_ID } },
+          activity: { type: "message", text: "forged by an OAuth client" },
+        },
+      });
+      expect(res.status, path).toBe(403);
+      expect(res.data.error.code, path).toBe("Authorization_RequestDenied");
+    }
+
+    expect(ms.teamsMessages.all()).toHaveLength(messagesBefore);
+    expect(receiver.received).toHaveLength(0);
+  });
+
+  it("rejects channel overrides when reacting to a private chat message", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      teams: [
+        {
+          id: DEFAULT_TEAM_ID,
+          display_name: "Engineering",
+          members: ["testuser@outlook.com", "bob@contoso.com"],
+        },
+      ],
+      chats: [{ id: "19:private-chat@thread.v2", members: ["alice@contoso.com", "testuser@outlook.com"] }],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const chatId = "19:private-chat@thread.v2";
+    ms.teamsMessages.insert({
+      message_id: "private-chat-message",
+      scope_type: "chat",
+      chat_id: chatId,
+      reply_to_id: null,
+      message_type: "message",
+      subject: null,
+      body: { contentType: "text", content: "Private message" },
+      from_user_oid: alice.oid,
+      from_display_name: alice.name,
+      attachments: [],
+      mentions: [],
+      reactions: [],
+      deleted: false,
+      last_modified_at: null,
+      last_edited_at: null,
+      etag: '"private-chat-message"',
+    });
+    expect(ms.chatMembers.findBy("chat_id", chatId).some((member) => member.user_oid === bob.oid)).toBe(false);
+    const token = await issueUserToken(app, "bob@contoso.com", "Chat.ReadWrite");
+
+    const res = await apiJson<{ error: { code: string } }>(app, "POST", "/_microsoft/simulate/reaction", {
+      token,
+      body: {
+        message_id: "private-chat-message",
+        reaction_type: "like",
+        action: "add",
+        channel: GENERAL_CHANNEL_ID,
+      },
+    });
+    expect([400, 404]).toContain(res.status);
+    expect(ms.teamsMessages.findOneBy("message_id", "private-chat-message")!.reactions).toEqual([]);
+    const serialized = JSON.stringify(res.data);
+    expect(serialized).not.toContain(bob.oid);
+    expect(serialized).not.toContain(alice.oid);
+    expect(serialized).not.toContain("reactions");
+  });
+
+  it("binds simulator recipient bots to the authenticated bot token", async () => {
+    const receiverA = await startActivityReceiver();
+    const receiverB = await startActivityReceiver();
+    const { app } = createMicrosoftTestApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      bots: [
+        {
+          app_id: "forge-bot-a",
+          app_secret: "forge-bot-a-secret",
+          name: "ForgeBotA",
+          messaging_endpoint: `${receiverA.url}/api/messages`,
+        },
+        {
+          app_id: "forge-bot-b",
+          app_secret: "forge-bot-b-secret",
+          name: "ForgeBotB",
+          messaging_endpoint: `${receiverB.url}/api/messages`,
+        },
+      ],
+    });
+    const tokenA = await botToken(app, "forge-bot-a");
+
+    for (const path of ["/_microsoft/simulate/invoke", "/_microsoft/simulate/message"]) {
+      const forged = await apiJson<{ error: { code: string } }>(app, "POST", path, {
+        token: tokenA,
+        body: {
+          bot: "forge-bot-b",
+          channel: GENERAL_CHANNEL_ID,
+          text: "forged",
+          name: "adaptiveCard/action",
+          value: {},
+        },
+      });
+      expect(forged.status, path).toBe(403);
+      expect(forged.data.error.code, path).toBe("Authorization_RequestDenied");
+    }
+    expect(receiverB.received).toHaveLength(0);
+
+    const ownMessage = await apiJson<{ delivery: { success: boolean } }>(app, "POST", "/_microsoft/simulate/message", {
+      token: tokenA,
+      body: { bot: "forge-bot-a", channel: GENERAL_CHANNEL_ID, text: "legit" },
+    });
+    expect(ownMessage.status).toBe(200);
+    expect(ownMessage.data.delivery.success).toBe(true);
+
+    const ownInvoke = await apiJson<{ delivery: { success: boolean } }>(app, "POST", "/_microsoft/simulate/invoke", {
+      token: tokenA,
+      body: { bot: "forge-bot-a", name: "adaptiveCard/action", value: {} },
+    });
+    expect(ownInvoke.status).toBe(200);
+    expect(ownInvoke.data.delivery.success).toBe(true);
+    expect(receiverB.received).toHaveLength(0);
+    expect(receiverA.received.length).toBeGreaterThanOrEqual(2);
   });
 });
