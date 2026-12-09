@@ -1167,4 +1167,235 @@ describe("Microsoft Teams emulation", () => {
     );
     expect(receiver.received.length).toBeGreaterThanOrEqual(2);
   });
+
+  it("does not treat replies as root messages", async () => {
+    const { app } = createMicrosoftTestApp();
+    const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Send ChannelMessage.ReadWrite");
+    const messages = `${channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID)}/messages`;
+    const root = await createMessage(app, messages, token, "Root message");
+    expect(root.status).toBe(201);
+    const reply = await createMessage(app, `${messages}/${root.data.id}/replies`, token, "Reply message");
+    expect(reply.status).toBe(201);
+    const replyPath = `${messages}/${reply.data.id}`;
+
+    expect(await status(app, "GET", replyPath, { token })).toBe(404);
+    expect(await status(app, "PATCH", replyPath, { token, body: { body: { content: "Edited reply" } } })).toBe(404);
+    expect(await status(app, "POST", `${replyPath}/softDelete`, { token })).toBe(404);
+    expect(
+      await status(app, "POST", `${replyPath}/replies`, { token, body: { body: { content: "Nested reply" } } }),
+    ).toBe(404);
+
+    expect(await status(app, "GET", `${messages}/${root.data.id}`, { token })).toBe(200);
+    expect(await status(app, "GET", `${messages}/${root.data.id}/replies/${reply.data.id}`, { token })).toBe(200);
+  });
+
+  it("keeps the default General channel immutable but allows deleting a custom General channel", async () => {
+    const { app } = createMicrosoftTestApp();
+    const token = await issueUserToken(
+      app,
+      "testuser@outlook.com",
+      "ChannelSettings.ReadWrite.All Channel.Delete.All Channel.Create",
+    );
+    const general = channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID);
+
+    const renamed = await api(app, "PATCH", general, { token, body: { displayName: "Announcements" } });
+    expect(renamed.status).toBe(204);
+    const afterRename = await apiJson<{ displayName: string }>(app, "GET", general, { token });
+    expect(afterRename.data.displayName).toBe("Announcements");
+    expect(await status(app, "DELETE", general, { token })).toBe(400);
+
+    const custom = await apiJson<{ id: string }>(app, "POST", `/v1.0/teams/${DEFAULT_TEAM_ID}/channels`, {
+      token,
+      body: { displayName: "General", description: "Custom channel named General" },
+    });
+    expect(custom.status).toBe(201);
+    expect(await status(app, "DELETE", channelPath(DEFAULT_TEAM_ID, custom.data.id), { token })).toBe(204);
+  });
+
+  it("requires team and channel owner roles for membership management", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("enroll-app")],
+      teams: [
+        {
+          id: "enroll-team",
+          display_name: "Enrollment",
+          visibility: "private",
+          members: [{ email: "testuser@outlook.com", roles: ["owner"] }, "alice@contoso.com"],
+        },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const enrollmentScopes =
+      "TeamMember.ReadWrite.All TeamSettings.ReadWrite.All ChannelMessage.Read.All ChannelMessage.Send";
+    const ownerToken = await issueUserToken(
+      app,
+      "testuser@outlook.com",
+      enrollmentScopes,
+      "enroll-app",
+      "enroll-app-secret",
+    );
+    const memberToken = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      enrollmentScopes,
+      "enroll-app",
+      "enroll-app-secret",
+    );
+    const outsiderToken = await issueUserToken(
+      app,
+      "bob@contoso.com",
+      enrollmentScopes,
+      "enroll-app",
+      "enroll-app-secret",
+    );
+    const channelId = ms.channels.findBy("team_id", "enroll-team")[0]!.channel_id;
+    const general = channelPath("enroll-team", channelId);
+    const root = await createMessage(app, `${general}/messages`, ownerToken, "Owner root");
+    expect(root.status).toBe(201);
+    const membersBefore = JSON.stringify(ms.teamMembers.findBy("team_id", "enroll-team"));
+    const aliceMember = ms.teamMembers.findBy("team_id", "enroll-team").find((entry) => entry.user_oid === alice.oid)!;
+    const bobMemberBefore = ms.teamMembers.findBy("team_id", "enroll-team").find((entry) => entry.user_oid === bob.oid);
+
+    for (const attempt of [
+      { token: outsiderToken, userId: bob.oid, label: "nonmember" },
+      { token: memberToken, userId: alice.oid, label: "non-owner member" },
+    ]) {
+      for (const roles of [[], ["owner"]]) {
+        const res = await api(app, "POST", "/v1.0/teams/enroll-team/members", {
+          token: attempt.token,
+          body: { userId: attempt.userId, roles },
+        });
+        expect(res.status, `${attempt.label} ${roles.join(",")}`).toBe(403);
+      }
+      expect(
+        (await api(app, "DELETE", `/v1.0/teams/enroll-team/members/${aliceMember.member_id}`, { token: attempt.token }))
+          .status,
+        attempt.label,
+      ).toBe(403);
+    }
+    expect(JSON.stringify(ms.teamMembers.findBy("team_id", "enroll-team"))).toBe(membersBefore);
+    expect(bobMemberBefore).toBeUndefined();
+
+    expect(await status(app, "GET", `${general}/messages`, { token: outsiderToken })).toBe(403);
+    expect(await status(app, "GET", `${general}/messages`, { token: memberToken })).toBe(200);
+    expect(
+      await status(app, "PATCH", "/v1.0/teams/enroll-team", { token: memberToken, body: { displayName: "Hijacked" } }),
+    ).toBe(403);
+
+    const enrolled = await api(app, "POST", "/v1.0/teams/enroll-team/members", {
+      token: ownerToken,
+      body: { userId: bob.oid, roles: [] },
+    });
+    expect(enrolled.status).toBe(201);
+    const bobMember = ms.teamMembers.findBy("team_id", "enroll-team").find((entry) => entry.user_oid === bob.oid)!;
+    expect(bobMember).toBeDefined();
+    expect(
+      (await api(app, "DELETE", `/v1.0/teams/enroll-team/members/${bobMember.member_id}`, { token: ownerToken }))
+        .status,
+    ).toBe(204);
+    expect(
+      (await api(app, "PATCH", "/v1.0/teams/enroll-team", { token: ownerToken, body: { displayName: "Renamed" } }))
+        .status,
+    ).toBe(204);
+  });
+
+  it("requires resource-specific scopes for subscriptions and delivers reply notifications", async () => {
+    const receiver = await startValidationReceiver();
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("mix-app")],
+      chats: [{ members: ["bob@contoso.com", "testuser@outlook.com"] }],
+      teams: [
+        {
+          id: "scope-team",
+          display_name: "Scope",
+          members: [{ email: "testuser@outlook.com", roles: ["owner"] }, "alice@contoso.com"],
+          channels: [{ id: "19:scope@thread.tacv2", display_name: "Scope" }],
+        },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const channelId = "19:scope@thread.tacv2";
+    const chatId = ms.chats.all()[0]!.chat_id;
+    const channelMessages = `teams/scope-team/channels/${channelId}/messages`;
+    ms.teamsMessages.insert({
+      message_id: "scope-root",
+      scope_type: "channel",
+      team_id: "scope-team",
+      channel_id: channelId,
+      reply_to_id: null,
+      message_type: "message",
+      subject: null,
+      body: { contentType: "text", content: "Scope root" },
+      from_user_oid: alice.oid,
+      from_display_name: alice.name,
+      attachments: [],
+      mentions: [],
+      reactions: [],
+      deleted: false,
+      last_modified_at: null,
+      last_edited_at: null,
+      etag: '"scope-root"',
+    });
+
+    const chatOnly = await issueUserToken(app, "alice@contoso.com", "Chat.Read", "mix-app", "mix-app-secret");
+    for (const resource of [channelMessages, `${channelMessages}/scope-root/replies`]) {
+      const res = await subscribe(app, chatOnly, resource, `${receiver.url}/notify`);
+      expect(res.status, resource).toBe(403);
+      expect(res.data.error?.code, resource).toBe("Authorization_RequestDenied");
+    }
+    expect(receiver.received).toHaveLength(0);
+
+    const channelOnly = await issueUserToken(
+      app,
+      "bob@contoso.com",
+      "ChannelMessage.Read.All",
+      "mix-app",
+      "mix-app-secret",
+    );
+    const chatDenied = await subscribe(app, channelOnly, `chats/${chatId}/messages`, `${receiver.url}/notify`);
+    expect(chatDenied.status).toBe(403);
+    expect(chatDenied.data.error?.code).toBe("Authorization_RequestDenied");
+    expect(receiver.received).toHaveLength(0);
+
+    const channelReader = await issueUserToken(
+      app,
+      "testuser@outlook.com",
+      "ChannelMessage.Read.All ChannelMessage.Send",
+      "mix-app",
+      "mix-app-secret",
+    );
+    const subscribed = await subscribe(
+      app,
+      channelReader,
+      `${channelMessages}/scope-root/replies`,
+      `${receiver.url}/notify`,
+    );
+    expect(subscribed.status).toBe(201);
+    expect(receiver.received).toHaveLength(1);
+
+    const reply = await apiJson<GraphMessage>(
+      app,
+      "POST",
+      `${channelPath("scope-team", channelId)}/messages/scope-root/replies`,
+      { token: channelReader, body: { body: { contentType: "text", content: "Reply to root" } } },
+    );
+    expect(reply.status).toBe(201);
+
+    await vi.waitFor(() => {
+      expect(receiver.received.filter((request) => !request.url.includes("validationToken"))).toHaveLength(1);
+    });
+    const notification = receiver.received.find((request) => !request.url.includes("validationToken"))!;
+    const payload = JSON.parse(notification.body) as {
+      value: Array<{ resourceData: { "@odata.id": string } }>;
+    };
+    expect(payload.value[0]!.resourceData["@odata.id"]).toContain(`/replies('${reply.data.id}')`);
+  });
 });

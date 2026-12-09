@@ -149,6 +149,7 @@ function seedDefaults(store: Store, _baseUrl: string): void {
     description: "General team channel",
     membership_type: "standard",
     is_archived: false,
+    is_general: true,
   });
 
   ms.channels.insert({
@@ -245,10 +246,8 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         insertTeamMember(ms, team.team_id, user, typeof spec === "string" ? [] : (spec.roles ?? []));
       }
 
-      const channelSpecs =
-        t.channels && t.channels.length > 0
-          ? t.channels
-          : [{ display_name: "General", description: "General channel" }];
+      const configuredChannels = t.channels && t.channels.length > 0 ? t.channels : null;
+      const channelSpecs = configuredChannels ?? [{ display_name: "General", description: "General channel" }];
       for (const ch of channelSpecs) {
         let channel = ch.id
           ? ms.channels.findOneBy("channel_id", ch.id)
@@ -261,6 +260,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
             description: ch.description ?? "",
             membership_type: ch.membership_type ?? "standard",
             is_archived: false,
+            is_general: configuredChannels === null || ch.id === DEFAULT_GENERAL_CHANNEL_ID,
           });
         }
         if (ch.incoming_webhooks) {

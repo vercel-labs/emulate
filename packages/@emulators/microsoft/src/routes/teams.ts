@@ -4,6 +4,7 @@ import type {
   MicrosoftChannel,
   MicrosoftChat,
   MicrosoftSubscription,
+  MicrosoftTeam,
   MicrosoftTeamsMessage,
   MicrosoftUser,
 } from "../entities.js";
@@ -41,7 +42,7 @@ import {
   postValidatedCallback,
 } from "../notifications.js";
 import { getMicrosoftStore, isMicrosoftStrictScopes, type MicrosoftStore } from "../store.js";
-import { findAccessToken } from "../tokens.js";
+import { canonicalScope, findAccessToken, GRAPH_DEFAULT_SCOPE } from "../tokens.js";
 
 function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string | undefined {
   if (typeof entry.userId === "string" && entry.userId) return entry.userId;
@@ -114,22 +115,34 @@ function getChatsForUser(ms: MicrosoftStore, user: MicrosoftUser) {
   return ms.chats.all().filter((ch) => chatIds.has(ch.chat_id));
 }
 
-type GraphCaller =
+type GraphCaller = (
   | { tokenType: "application"; clientId: string; tenantId: string }
-  | { tokenType: "delegated"; user: MicrosoftUser; clientId: string; tenantId: string };
+  | { tokenType: "delegated"; user: MicrosoftUser; clientId: string; tenantId: string }
+) & { scopes?: string[] };
 
 function resolveGraphCaller(c: Context, store: RouteContext["store"], ms: MicrosoftStore): GraphCaller | Response {
   const presented = bearerToken(c);
   const issued = presented ? findAccessToken(store, presented) : undefined;
   if (issued) {
     if (issued.tokenType === "application") {
-      return { tokenType: "application", clientId: issued.clientId, tenantId: issued.tenantId };
+      return {
+        tokenType: "application",
+        clientId: issued.clientId,
+        tenantId: issued.tenantId,
+        scopes: issued.scopes,
+      };
     }
     const user =
       (issued.userOid ? ms.users.findOneBy("oid", issued.userOid) : undefined) ??
       (issued.userEmail ? resolveUserRef(ms, issued.userEmail) : undefined);
     if (!user) return graphError(c, 401, "InvalidAuthenticationToken", "The access token is invalid.");
-    return { tokenType: "delegated", user, clientId: issued.clientId, tenantId: issued.tenantId };
+    return {
+      tokenType: "delegated",
+      user,
+      clientId: issued.clientId,
+      tenantId: issued.tenantId,
+      scopes: issued.scopes,
+    };
   }
   if (isMicrosoftStrictScopes(store)) {
     return graphError(c, 401, "InvalidAuthenticationToken", "The access token is invalid.");
@@ -177,6 +190,45 @@ function requireChatAccess(
   return { chat, caller };
 }
 
+/** Resolves the caller and team, requiring an owner or member role for delegated tokens. */
+function requireTeamRole(
+  c: Context,
+  store: RouteContext["store"],
+  ms: MicrosoftStore,
+  teamId: string,
+  role: "owner" | "member",
+): { team: MicrosoftTeam; caller: GraphCaller } | Response {
+  const caller = resolveGraphCaller(c, store, ms);
+  if (caller instanceof Response) return caller;
+  const team = ms.teams.findOneBy("team_id", teamId);
+  if (!team) return graphError(c, 404, "NotFound", "Team not found.");
+  if (caller.tokenType === "delegated") {
+    const member = ms.teamMembers.findBy("team_id", team.team_id).find((entry) => entry.user_oid === caller.user.oid);
+    if (role === "owner" && !member?.roles.includes("owner")) {
+      return graphError(c, 403, "ErrorAccessDenied", "Team owner permissions are required for this operation.");
+    }
+    if (role === "member" && !member) {
+      return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of this team.");
+    }
+  }
+  return { team, caller };
+}
+
+function requireChannelOwner(
+  c: Context,
+  ms: MicrosoftStore,
+  channel: MicrosoftChannel,
+  caller: GraphCaller,
+): Response | null {
+  if (caller.tokenType !== "delegated") return null;
+  const isOwner = channelMembersFor(ms, channel).some(
+    (member) => member.user_oid === caller.user.oid && member.roles.includes("owner"),
+  );
+  return isOwner
+    ? null
+    : graphError(c, 403, "ErrorAccessDenied", "Channel owner permissions are required for this operation.");
+}
+
 function requireMessageAuthor(c: Context, caller: GraphCaller, message: MicrosoftTeamsMessage): Response | null {
   if (caller.tokenType === "delegated" && message.from_user_oid !== caller.user.oid) {
     return graphError(c, 403, "ErrorAccessDenied", "Only the message author can modify or delete this message.");
@@ -209,7 +261,7 @@ function chatRoute(store: RouteContext["store"], handler: ChatRouteHandler) {
 function findChannelMessage(ms: MicrosoftStore, teamId: string, channelId: string, messageId: string) {
   return ms.teamsMessages
     .findBy("channel_id", channelId)
-    .find((message) => message.team_id === teamId && message.message_id === messageId);
+    .find((message) => message.team_id === teamId && message.message_id === messageId && message.reply_to_id === null);
 }
 
 function findChannelReply(ms: MicrosoftStore, teamId: string, channelId: string, messageId: string, replyId: string) {
@@ -254,29 +306,70 @@ function subscriptionBelongsToCaller(sub: MicrosoftSubscription, caller: GraphCa
 
 function authorizeSubscriptionResource(
   c: Context,
+  store: RouteContext["store"],
   ms: MicrosoftStore,
-  canonical: string,
-  userOid: string,
+  caller: GraphCaller,
+  resource: string,
 ): Response | null {
+  const canonical = canonicalSubscriptionResource(resource);
+  const delegatedOid = caller.tokenType === "delegated" ? caller.user.oid : null;
+  let scopeKind: "channel" | "chat" | null = null;
+
   if (canonical === "chats/getAllMessages" || canonical === "teams/getAllMessages") {
-    return graphError(c, 403, "ErrorAccessDenied", "Delegated subscriptions cannot target tenant-wide messages.");
+    if (delegatedOid) {
+      return graphError(c, 403, "ErrorAccessDenied", "Delegated subscriptions cannot target tenant-wide messages.");
+    }
+    scopeKind = canonical.startsWith("teams/") ? "channel" : "chat";
+  } else if (/^teams\/[^/]+\/channels\/getAllMessages$/.test(canonical)) {
+    scopeKind = "channel";
+  } else {
+    const replyMatch = canonical.match(/^teams\/([^/]+)\/channels\/([^/]+)\/messages\/([^/]+)\/replies$/);
+    const channelMatch = canonical.match(/^teams\/([^/]+)\/channels\/([^/]+)\/messages$/);
+    const chatMatch = canonical.match(/^chats\/([^/]+)\/messages$/);
+    if (replyMatch) {
+      const [, teamId, channelId, messageId] = replyMatch;
+      const channel = findChannel(ms, teamId!, channelId!);
+      if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
+      if (!findChannelMessage(ms, teamId!, channelId!, messageId!)) {
+        return graphError(c, 404, "NotFound", "Parent message not found.");
+      }
+      if (delegatedOid && !isChannelMember(ms, channel, delegatedOid)) {
+        return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of this channel.");
+      }
+      scopeKind = "channel";
+    } else if (channelMatch) {
+      const channel = findChannel(ms, channelMatch[1]!, channelMatch[2]!);
+      if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
+      if (delegatedOid && !isChannelMember(ms, channel, delegatedOid)) {
+        return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of this channel.");
+      }
+      scopeKind = "channel";
+    } else if (chatMatch) {
+      const chat = ms.chats.findOneBy("chat_id", chatMatch[1]!);
+      if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+      if (delegatedOid) {
+        const isMember = ms.chatMembers
+          .findBy("chat_id", chat.chat_id)
+          .some((member) => member.user_oid === delegatedOid);
+        if (!isMember) return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
+      }
+      scopeKind = "chat";
+    }
   }
-  const chatMatch = canonical.match(/^chats\/([^/]+)\/messages$/);
-  if (chatMatch) {
-    const chat = ms.chats.findOneBy("chat_id", chatMatch[1]!);
-    if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
-    const isMember = ms.chatMembers.findBy("chat_id", chat.chat_id).some((member) => member.user_oid === userOid);
-    return isMember ? null : graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
-  }
-  const channelMatch = canonical.match(/^teams\/([^/]+)\/channels\/([^/]+)\/messages$/);
-  if (channelMatch) {
-    const channel = findChannel(ms, channelMatch[1]!, channelMatch[2]!);
-    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
-    return isChannelMember(ms, channel, userOid)
-      ? null
-      : graphError(c, 403, "ErrorAccessDenied", "The user is not a member of this channel.");
-  }
-  return null;
+
+  if (!scopeKind || !isMicrosoftStrictScopes(store) || !caller.scopes) return null;
+  const granted = new Set(caller.scopes.map(canonicalScope));
+  const hasDefault = granted.has(canonicalScope(GRAPH_DEFAULT_SCOPE));
+  const allowed =
+    scopeKind === "channel"
+      ? hasDefault || granted.has(canonicalScope("ChannelMessage.Read.All"))
+      : hasDefault ||
+        granted.has(canonicalScope("Chat.Read")) ||
+        granted.has(canonicalScope("Chat.ReadWrite")) ||
+        granted.has(canonicalScope("ChatMessage.Read"));
+  return allowed
+    ? null
+    : graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
 }
 
 function visibleChannel(ms: MicrosoftStore, channel: MicrosoftChannel, caller: GraphCaller): boolean {
@@ -440,6 +533,7 @@ export function teamsRoutes(ctx: RouteContext): void {
         description: "General channel",
         membership_type: "standard",
         is_archived: false,
+        is_general: true,
       });
       for (const { user, roles } of members) {
         insertTeamMember(ms(), teamId, user, roles);
@@ -503,8 +597,9 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.patch(
     "/v1.0/teams/:teamId",
     authed(async (c) => {
-      const team = ms().teams.findOneBy("team_id", c.req.param("teamId"));
-      if (!team) return graphError(c, 404, "NotFound", "Team not found.");
+      const access = requireTeamRole(c, store, ms(), c.req.param("teamId"), "owner");
+      if (access instanceof Response) return access;
+      const { team } = access;
       const body = await readJsonBody(c);
       if (body instanceof Response) return body;
       const next = {
@@ -545,8 +640,9 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post(
     "/v1.0/teams/:teamId/members",
     authed(async (c) => {
-      const team = ms().teams.findOneBy("team_id", c.req.param("teamId"));
-      if (!team) return graphError(c, 404, "NotFound", "Team not found.");
+      const access = requireTeamRole(c, store, ms(), c.req.param("teamId"), "owner");
+      if (access instanceof Response) return access;
+      const { team } = access;
       const body = await readJsonBody(c);
       if (body instanceof Response) return body;
       return addConversationMember(c, ms(), { kind: "team", teamId: team.team_id, tenantId: team.tenant_id }, body);
@@ -556,6 +652,8 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.delete(
     "/v1.0/teams/:teamId/members/:membershipId",
     authed((c) => {
+      const access = requireTeamRole(c, store, ms(), c.req.param("teamId"), "owner");
+      if (access instanceof Response) return access;
       const member = ms()
         .teamMembers.findBy("team_id", c.req.param("teamId"))
         .find((entry) => entry.member_id === c.req.param("membershipId"));
@@ -587,8 +685,9 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post(
     "/v1.0/teams/:teamId/channels",
     authed(async (c) => {
-      const team = ms().teams.findOneBy("team_id", c.req.param("teamId"));
-      if (!team) return graphError(c, 404, "NotFound", "Team not found.");
+      const access = requireTeamRole(c, store, ms(), c.req.param("teamId"), "member");
+      if (access instanceof Response) return access;
+      const { team } = access;
       const body = await readJsonBody(c);
       if (body instanceof Response) return body;
       const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
@@ -603,6 +702,7 @@ export function teamsRoutes(ctx: RouteContext): void {
         description: typeof body.description === "string" ? body.description : "",
         membership_type: membershipType,
         is_archived: false,
+        is_general: false,
       });
       const actingUser = resolveActingUser(c, store);
       if (actingUser) {
@@ -637,7 +737,7 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.delete(
     "/v1.0/teams/:teamId/channels/:channelId",
     channelRoute(store, (c, channel) => {
-      if (channel.display_name === "General") {
+      if (channel.is_general) {
         return graphError(c, 400, "BadRequest", "General channel cannot be deleted.");
       }
       for (const message of ms().teamsMessages.findBy("channel_id", channel.channel_id)) {
@@ -676,7 +776,7 @@ export function teamsRoutes(ctx: RouteContext): void {
 
   app.post(
     "/v1.0/teams/:teamId/channels/:channelId/members",
-    channelRoute(store, async (c, channel) => {
+    channelRoute(store, async (c, channel, caller) => {
       if (channel.membership_type === "standard") {
         return graphError(
           c,
@@ -685,6 +785,8 @@ export function teamsRoutes(ctx: RouteContext): void {
           "Cannot modify members of a standard channel; membership is inherited from the team.",
         );
       }
+      const denied = requireChannelOwner(c, ms(), channel, caller);
+      if (denied) return denied;
       const body = await readJsonBody(c);
       if (body instanceof Response) return body;
       return addConversationMember(
@@ -703,7 +805,7 @@ export function teamsRoutes(ctx: RouteContext): void {
 
   app.delete(
     "/v1.0/teams/:teamId/channels/:channelId/members/:membershipId",
-    channelRoute(store, (c, channel) => {
+    channelRoute(store, (c, channel, caller) => {
       if (channel.membership_type === "standard") {
         return graphError(
           c,
@@ -712,6 +814,8 @@ export function teamsRoutes(ctx: RouteContext): void {
           "Cannot modify members of a standard channel; membership is inherited from the team.",
         );
       }
+      const denied = requireChannelOwner(c, ms(), channel, caller);
+      if (denied) return denied;
       const member = ms()
         .channelMembers.findBy("channel_id", channel.channel_id)
         .find((entry) => entry.member_id === c.req.param("membershipId"));
@@ -871,11 +975,13 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.get(
     "/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId",
     channelRoute(store, (c, channel) => {
+      const parent = findChannelMessage(ms(), channel.team_id, channel.channel_id, c.req.param("messageId"));
+      if (!parent) return graphError(c, 404, "NotFound", "Parent message not found.");
       const reply = findChannelReply(
         ms(),
         channel.team_id,
         channel.channel_id,
-        c.req.param("messageId"),
+        parent.message_id,
         c.req.param("replyId"),
       );
       if (!reply) return graphError(c, 404, "NotFound", "Reply not found.");
@@ -886,11 +992,13 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.patch(
     "/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId",
     channelRoute(store, async (c, channel, caller) => {
+      const parent = findChannelMessage(ms(), channel.team_id, channel.channel_id, c.req.param("messageId"));
+      if (!parent) return graphError(c, 404, "NotFound", "Parent message not found.");
       const reply = findChannelReply(
         ms(),
         channel.team_id,
         channel.channel_id,
-        c.req.param("messageId"),
+        parent.message_id,
         c.req.param("replyId"),
       );
       if (!reply) return graphError(c, 404, "NotFound", "Reply not found.");
@@ -905,11 +1013,13 @@ export function teamsRoutes(ctx: RouteContext): void {
   app.post(
     "/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId/softDelete",
     channelRoute(store, (c, channel, caller) => {
+      const parent = findChannelMessage(ms(), channel.team_id, channel.channel_id, c.req.param("messageId"));
+      if (!parent) return graphError(c, 404, "NotFound", "Parent message not found.");
       const reply = findChannelReply(
         ms(),
         channel.team_id,
         channel.channel_id,
-        c.req.param("messageId"),
+        parent.message_id,
         c.req.param("replyId"),
       );
       if (!reply) return graphError(c, 404, "NotFound", "Reply not found.");
@@ -1173,10 +1283,8 @@ export function teamsRoutes(ctx: RouteContext): void {
         return graphError(c, 400, "InvalidRequest", "expirationDateTime must be a valid future ISO 8601 timestamp.");
       }
 
-      if (caller.tokenType === "delegated") {
-        const denied = authorizeSubscriptionResource(c, ms(), canonicalSubscriptionResource(resource), caller.user.oid);
-        if (denied) return denied;
-      }
+      const denied = authorizeSubscriptionResource(c, store, ms(), caller, resource);
+      if (denied) return denied;
 
       const validationToken = randomBytes(16).toString("hex");
       let targetUrl: string;
