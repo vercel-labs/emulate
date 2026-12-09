@@ -11,7 +11,7 @@ import type {
   MicrosoftWebhookDelivery,
 } from "./entities.js";
 import { createBotFrameworkToken } from "./auth.js";
-import { canonicalSubscriptionResource, channelMembersFor } from "./helpers.js";
+import { channelMembersFor, parseSubscriptionResource } from "./helpers.js";
 import { getMicrosoftStore, type MicrosoftStore } from "./store.js";
 
 const MAX_CONCURRENT_DELIVERIES = 4;
@@ -461,28 +461,29 @@ export async function dispatchBotActivity(
   };
 }
 
-function matchesSubscriptionResource(subResource: string, message: MicrosoftTeamsMessage): boolean {
-  const normalized = canonicalSubscriptionResource(subResource);
-  if (message.scope_type === "channel" && message.team_id && message.channel_id) {
-    const base = `teams/${message.team_id}/channels/${message.channel_id}/messages`;
-    if (
-      normalized === base ||
-      normalized === `teams/${message.team_id}/channels/getAllMessages` ||
-      normalized === "teams/getAllMessages"
-    ) {
-      return true;
-    }
-    return message.reply_to_id !== null && normalized === `${base}/${message.reply_to_id}/replies`;
+function matchesSubscriptionResource(resource: string, message: MicrosoftTeamsMessage): boolean {
+  const parsed = parseSubscriptionResource(resource);
+  if (!parsed) return false;
+
+  switch (message.scope_type) {
+    case "chat":
+      if (parsed.kind !== "chat") return false;
+      return parsed.aggregate === "all" || parsed.chatId === message.chat_id;
+    case "channel":
+      if (parsed.kind !== "channel") return false;
+      if (parsed.aggregate === "all") return true;
+      if (parsed.teamId !== message.team_id) return false;
+      if (parsed.aggregate === "team") return true;
+      if (parsed.channelId !== message.channel_id) return false;
+      return parsed.messageId ? message.reply_to_id === parsed.messageId : true;
+    default:
+      return false;
   }
-  if (message.scope_type === "chat" && message.chat_id) {
-    return normalized === `chats/${message.chat_id}/messages` || normalized === "chats/getAllMessages";
-  }
-  return false;
 }
 
-function isAggregateSubscription(subResource: string): boolean {
-  const normalized = canonicalSubscriptionResource(subResource);
-  return normalized === "chats/getAllMessages" || normalized === "teams/getAllMessages";
+function isAggregateSubscription(resource: string): boolean {
+  const parsed = parseSubscriptionResource(resource);
+  return parsed !== null && parsed.aggregate !== "none";
 }
 
 function creatorCanSeeMessage(ms: MicrosoftStore, creatorOid: string, message: MicrosoftTeamsMessage): boolean {
