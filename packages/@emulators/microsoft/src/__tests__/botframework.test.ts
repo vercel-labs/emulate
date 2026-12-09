@@ -1096,4 +1096,208 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect(reaction.status).toBe(200);
     await vi.waitFor(() => expect(receiver.received.length).toBeGreaterThan(0));
   });
+  it("gives bot conversations that name humans a distinct group chat id", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("human-app")],
+      bots: [botRecord("bot-a")],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const humanToken = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "Chat.Create Chat.ReadWrite ChatMessage.Send",
+      "human-app",
+      "human-app-secret",
+    );
+    const humanChat = await post<{ id: string }>(app, humanToken, "/v1.0/chats", {
+      chatType: "oneOnOne",
+      members: [{ userId: alice.oid }, { userId: bob.oid }],
+    });
+    expect(humanChat.status).toBe(201);
+    const humanMessage = await post<{ id: string }>(app, humanToken, `${chatPath(humanChat.data.id)}/messages`, {
+      body: { contentType: "text", content: "Human message" },
+    });
+    expect(humanMessage.status).toBe(201);
+    const botConv = await post<{ id: string; activityId: string }>(
+      app,
+      await botToken(app, "bot-a"),
+      "/v3/conversations",
+      {
+        members: [{ aadObjectId: alice.oid }, { aadObjectId: bob.oid }],
+        activity: { type: "message", text: "Bot message" },
+      },
+    );
+    expect(botConv.status).toBe(201);
+    expect(botConv.data.id).not.toBe(humanChat.data.id);
+    const botChat = ms.chats.findOneBy("chat_id", botConv.data.id)!;
+    expect([botChat.chat_type, botChat.bot_app_id]).toEqual(["group", "bot-a"]);
+    const humanMessages = await getJson<{ value: Array<{ body: { content: string } }> }>(
+      app,
+      humanToken,
+      `${chatPath(humanChat.data.id)}/messages`,
+    );
+    expect(humanMessages.value.map((message) => message.body.content)).toEqual(["Human message"]);
+  });
+  it("rejects simulator senders outside the token tenant before touching state", async () => {
+    const receiver = await startReceiver();
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [
+        { email: "alice@tenant-a.example", name: "Alice", tenant_id: "tenant-a" },
+        { email: "carol@tenant-b.example", name: "Carol", tenant_id: "tenant-b" },
+      ],
+      oauth_clients: [{ ...seedClient("tenant-a-app"), tenant_id: "tenant-a" }],
+      bots: [{ ...botRecord("bot-a", `${receiver.url}/api/messages`), tenant_id: "tenant-a" }],
+      teams: [
+        {
+          id: "team-a",
+          display_name: "team-a",
+          tenant_id: "tenant-a",
+          members: [{ email: "alice@tenant-a.example", roles: ["owner"] }],
+          channels: [channelSeed("19:chan-a@thread.tacv2", "chan-a")],
+        },
+      ],
+      messages: [
+        { team: "team-a", channel: "19:chan-a@thread.tacv2", from: "alice@tenant-a.example", content: "Seed" },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const carol = ms.users.findOneBy("email", "carol@tenant-b.example")!;
+    const seeded = ms.teamsMessages.all()[0]!;
+    const botA = await botToken(app, "bot-a");
+    const bodies = {
+      message: { bot: "bot-a", user: "carol@tenant-b.example", channel: "19:chan-a@thread.tacv2", text: "Foreign" },
+      invoke: {
+        bot: "bot-a",
+        user: "carol@tenant-b.example",
+        message_id: seeded.message_id,
+        name: "adaptiveCard/action",
+        value: {},
+      },
+      reaction: {
+        bot: "bot-a",
+        user: "carol@tenant-b.example",
+        message_id: seeded.message_id,
+        reaction_type: "like",
+        action: "add",
+      },
+    };
+    const messagesBefore = ms.teamsMessages.all().length;
+    for (const kind of ["message", "invoke", "reaction"] as const) {
+      const res = await simulate(app, botA, kind, bodies[kind]);
+      expect(res.status, kind).toBe(403);
+      const data = (await res.json()) as { error: { code: string } };
+      expect(data.error.code, kind).toBe("Authorization_RequestDenied");
+      expect(JSON.stringify(data), kind).not.toContain(carol.oid);
+    }
+    expect(ms.teamsMessages.all()).toHaveLength(messagesBefore);
+    expect(ms.teamsMessages.findOneBy("message_id", seeded.message_id)!.reactions).toEqual([]);
+    expect(receiver.received).toHaveLength(0);
+
+    const emptyTenant = createMicrosoftTestApp({
+      strict_scopes: true,
+      users: [{ email: "carol@tenant-b.example", name: "Carol", tenant_id: "tenant-b" }],
+      oauth_clients: [{ ...seedClient("tenant-a-app"), tenant_id: "tenant-a" }],
+      bots: [{ ...botRecord("bot-a"), tenant_id: "tenant-a" }],
+    });
+    const emptyStore = getMicrosoftStore(emptyTenant.store);
+    const missingUser = await simulate(emptyTenant.app, await botToken(emptyTenant.app, "bot-a"), "message", {
+      text: "No user in the token tenant",
+    });
+    expect(missingUser.status).toBe(403);
+    expect(((await missingUser.json()) as { error: { code: string } }).error.code).toBe("Authorization_RequestDenied");
+    expect(emptyStore.chats.all()).toHaveLength(0);
+  });
+  it("rejects simulator bots outside the token tenant without creating chats", async () => {
+    const receiver = await startReceiver();
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [{ email: "alice@tenant-a.example", name: "Alice", tenant_id: "tenant-a" }],
+      oauth_clients: [{ ...seedClient("client-a"), tenant_id: "tenant-a" }],
+      bots: [{ ...botRecord("bot-b", `${receiver.url}/api/messages`), tenant_id: "tenant-b" }],
+      teams: [
+        {
+          id: "team-a",
+          display_name: "team-a",
+          tenant_id: "tenant-a",
+          members: [{ email: "alice@tenant-a.example", roles: ["owner"] }],
+          channels: [channelSeed("19:chan-a@thread.tacv2", "chan-a")],
+        },
+      ],
+      messages: [
+        { team: "team-a", channel: "19:chan-a@thread.tacv2", from: "alice@tenant-a.example", content: "Seed" },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const seeded = ms.teamsMessages.all()[0]!;
+    const token = await issueUserToken(app, "alice@tenant-a.example", GRAPH_SCOPE, "client-a", "client-a-secret");
+    const chatCountBefore = ms.chats.all().length;
+    const attempts = [
+      ["message", { bot: "bot-b", text: "Foreign bot" }],
+      ["invoke", { bot: "bot-b", name: "adaptiveCard/action", value: {} }],
+      ["reaction", { bot: "bot-b", message_id: seeded.message_id, reaction_type: "like", action: "add" }],
+      ["message", { text: "No bot" }],
+      ["invoke", { name: "adaptiveCard/action", value: {} }],
+      ["reaction", { message_id: seeded.message_id, reaction_type: "like", action: "add" }],
+    ] as const;
+    for (const [kind, body] of attempts) {
+      const res = await simulate(app, token, kind, body);
+      expect(res.status, `${kind} ${JSON.stringify(body)}`).toBe(403);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("Authorization_RequestDenied");
+    }
+    expect(ms.chats.all()).toHaveLength(chatCountBefore);
+    expect(ms.teamsMessages.findOneBy("message_id", seeded.message_id)!.reactions).toEqual([]);
+    expect(receiver.received).toHaveLength(0);
+
+    const humanReceiver = await startReceiver();
+    const humanApp = createMicrosoftTestApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [
+        { email: "alice@tenant-a.example", name: "Alice", tenant_id: "tenant-a" },
+        { email: "bob@tenant-a.example", name: "Bob", tenant_id: "tenant-a" },
+      ],
+      oauth_clients: [{ ...seedClient("client-a"), tenant_id: "tenant-a" }],
+      bots: [{ ...botRecord("bot-a", `${humanReceiver.url}/api/messages`), tenant_id: "tenant-a" }],
+    });
+    const humanStore = getMicrosoftStore(humanApp.store);
+    const alice = humanStore.users.findOneBy("email", "alice@tenant-a.example")!;
+    const bob = humanStore.users.findOneBy("email", "bob@tenant-a.example")!;
+    const graphToken = await issueUserToken(
+      humanApp.app,
+      "alice@tenant-a.example",
+      "Chat.Create Chat.ReadWrite",
+      "client-a",
+      "client-a-secret",
+    );
+    const chat = await post<{ id: string }>(humanApp.app, graphToken, "/v1.0/chats", {
+      chatType: "oneOnOne",
+      members: [{ userId: alice.oid }, { userId: bob.oid }],
+    });
+    expect(chat.status).toBe(201);
+    const simulateToken = await issueUserToken(
+      humanApp.app,
+      "alice@tenant-a.example",
+      GRAPH_SCOPE,
+      "client-a",
+      "client-a-secret",
+    );
+    const humanChatAttempt = await simulate(humanApp.app, simulateToken, "message", {
+      bot: "bot-a",
+      chat_id: chat.data.id,
+      text: "Into a human chat",
+    });
+    expect(humanChatAttempt.status).toBe(403);
+    expect(((await humanChatAttempt.json()) as { error: { code: string } }).error.code).toBe(
+      "Authorization_RequestDenied",
+    );
+    expect(humanStore.teamsMessages.all()).toHaveLength(0);
+    expect(humanReceiver.received).toHaveLength(0);
+  });
 });

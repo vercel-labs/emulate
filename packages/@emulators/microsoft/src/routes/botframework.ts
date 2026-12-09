@@ -282,6 +282,7 @@ function resolveSimulatorContext(
 ): SimulatorContext | Response {
   const token = strictBearerToken(c);
   const issued = token ? findAccessToken(store, token) : undefined;
+  const callerTenantId = issued ? issued.tenantId : undefined;
   const requestedUser = text(body.user);
   let user: MicrosoftUser | undefined;
   let delegated = false;
@@ -297,10 +298,14 @@ function resolveSimulatorContext(
   } else if (requestedUser) {
     user = resolveUserRef(ms, requestedUser);
     if (!user) return notFound(c, `User '${requestedUser}' not found.`);
+    if (callerTenantId && user.tenant_id !== callerTenantId) {
+      return denied(c, "Cannot simulate activities as a user in another tenant.");
+    }
+  } else if (callerTenantId) {
+    user = ms.users.all().find((entry) => entry.tenant_id === callerTenantId);
+    if (!user) return denied(c, "No user exists in the token's tenant.");
   } else {
-    user =
-      (issued?.tokenType === "application" ? ms.users.all().find((u) => u.tenant_id === issued.tenantId) : undefined) ??
-      resolveActingUser(c, store);
+    user = resolveActingUser(c, store);
     if (!user) return notFound(c, "User not found.");
   }
 
@@ -309,7 +314,6 @@ function resolveSimulatorContext(
   if (issued?.botAppId && !tokenBot) {
     return denied(c, "A registered bot token is required for this operation.");
   }
-  const applicationToken = issued?.tokenType === "application" && !issued.botAppId;
   let bot = tokenBot;
   if (tokenBot) {
     const requested = requestedBot ? resolveBot(ms, requestedBot) : undefined;
@@ -319,22 +323,25 @@ function resolveSimulatorContext(
     ) {
       return denied(c, "Bot tokens can only simulate activities for their own bot.");
     }
-  } else if (requestedBot) {
-    bot = resolveBot(ms, requestedBot);
-    if (!bot) return notFound(c, `Bot '${requestedBot}' not found.`);
-    if (issued?.tokenType === "application" && bot.tenant_id !== issued.tenantId) {
-      return denied(c, "Application tokens can only simulate activities within their tenant.");
-    }
-  } else if (applicationToken) {
-    bot = ms.bots.all().find((entry) => entry.tenant_id === issued!.tenantId);
-    if (!bot && ms.bots.count() > 0) {
-      return denied(c, "Application tokens can only simulate activities within their tenant.");
+  } else if (callerTenantId) {
+    if (requestedBot) {
+      bot = resolveBot(ms, requestedBot);
+      if (!bot) return notFound(c, `Bot '${requestedBot}' not found.`);
+      if (bot.tenant_id !== callerTenantId) {
+        return denied(c, "Cannot simulate activities for a bot in another tenant.");
+      }
+    } else {
+      bot = ms.bots.all().find((entry) => entry.tenant_id === callerTenantId);
+      if (!bot && ms.bots.count() > 0) {
+        return denied(c, "Cannot simulate activities for a bot in another tenant.");
+      }
     }
   } else {
-    bot = resolveBot(ms, undefined);
+    bot = resolveBot(ms, requestedBot);
+    if (requestedBot && !bot) return notFound(c, `Bot '${requestedBot}' not found.`);
   }
-  if (bot && issued?.tokenType === "application" && !issued.botAppId && bot.tenant_id !== issued.tenantId) {
-    return denied(c, "Application tokens can only simulate activities within their tenant.");
+  if (bot && callerTenantId && bot.tenant_id !== callerTenantId) {
+    return denied(c, "Cannot simulate activities for a bot in another tenant.");
   }
 
   const resolved = resolveSimulatorConversation(ms, body, user, bot, message);
@@ -345,31 +352,22 @@ function resolveSimulatorContext(
     if (membershipDenied) return membershipDenied;
   }
   if (conversation.chat) {
-    if (issued?.botAppId) {
+    if (callerTenantId && conversation.chat.tenant_id !== callerTenantId) {
+      return denied(c, "This token cannot simulate activities in another tenant.");
+    }
+    if (bot && issued) {
       const chatDenied = botOwnsChat(c, conversation.chat, bot);
       if (chatDenied) return chatDenied;
-    } else if (issued?.tokenType === "application") {
-      if (conversation.chat.tenant_id !== issued.tenantId) {
-        return denied(c, "This token cannot simulate activities in another tenant.");
-      }
-      if (bot && conversation.chat.bot_app_id && conversation.chat.bot_app_id !== bot.app_id) {
-        return denied(c, "This bot is not a participant in this conversation.");
-      }
-    } else if (issued?.tokenType === "delegated" && conversation.chat.tenant_id !== user.tenant_id) {
-      return denied(c, "This token cannot simulate activities in another tenant.");
     }
   }
   if (conversation.channel) {
     const teamTenantId = ms.teams.findOneBy("team_id", conversation.channel.team_id)?.tenant_id;
-    if (issued?.botAppId) {
+    if (callerTenantId && teamTenantId && teamTenantId !== callerTenantId) {
+      return denied(c, "This token cannot simulate activities in another tenant.");
+    }
+    if (bot) {
       const teamDenied = botCanAccessTeam(c, ms, conversation.channel.team_id, bot);
       if (teamDenied) return teamDenied;
-    } else if (issued?.tokenType === "application") {
-      if (teamTenantId && teamTenantId !== issued.tenantId) {
-        return denied(c, "This token cannot simulate activities in another tenant.");
-      }
-    } else if (issued?.tokenType === "delegated" && teamTenantId && teamTenantId !== user.tenant_id) {
-      return denied(c, "This token cannot simulate activities in another tenant.");
     }
   }
   return { user, bot, conversation, tokenBot };
@@ -530,8 +528,15 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         const user = ref ? resolveUserRef(ms(), ref) : undefined;
         if (user) memberUsers.push(user);
       }
-      const acting = memberUsers.length === 0 ? resolveActingUser(c, store) : undefined;
-      if (acting) memberUsers.push(acting);
+      if (memberUsers.length === 0) {
+        const defaultUser = bot
+          ? ms()
+              .users.all()
+              .find((user) => user.tenant_id === bot.tenant_id)
+          : resolveActingUser(c, store);
+        if (bot && !defaultUser) return denied(c, "No user exists in the bot's tenant.");
+        if (defaultUser) memberUsers.push(defaultUser);
+      }
       const botRef = bot?.app_id ?? resolveBotKey(c, ms(), text(asObject(body.bot)?.id));
       if (bot) {
         const requestedTenant = text(asObject(channelData?.tenant)?.id);
@@ -542,7 +547,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
           return denied(c, "This bot is not a participant in this conversation.");
         }
       }
-      const chatType = body.isGroup === true || memberUsers.length > 2 ? "group" : "oneOnOne";
+      const chatType = body.isGroup === true || memberUsers.length > 1 ? "group" : "oneOnOne";
       chat =
         chatType === "oneOnOne" && memberUsers.length === 1
           ? findBotDmChat(ms(), botRef, memberUsers[0]!.oid)
@@ -551,11 +556,13 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         const chatDenied = botOwnsChat(c, chat, bot);
         if (chatDenied) return chatDenied;
       } else {
+        const memberOids = memberUsers.map((user) => user.oid);
+        let newChatId = generateChatId("group", memberOids);
+        while (ms().chats.findOneBy("chat_id", newChatId)) {
+          newChatId = generateChatId("group", memberOids);
+        }
         chat = ms().chats.insert({
-          chat_id: generateChatId(
-            chatType,
-            memberUsers.map((user) => user.oid),
-          ),
+          chat_id: newChatId,
           chat_type: chatType,
           topic: typeof body.topicName === "string" ? body.topicName : null,
           tenant_id: bot
