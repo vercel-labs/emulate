@@ -98,6 +98,8 @@ A removed message arrives as an `@removed` marker:
 
 Delta pages read from a snapshot frozen when the round started, so a message deleted from an earlier page does not shift the rest, and the delta link always resumes from that round's high-water mark. Delta links are signed and bound to one mailbox, folder, and query. A malformed, empty, or tampered token returns `400 InvalidDeltaToken`, and a token used against another mailbox or folder returns `410 SyncStateNotFound`, as does a cursor that predates evicted change history.
 
+Only a round that needs more than one page is kept for its continuation tokens. Kept rounds are bounded per mailbox and overall, and the least recently read round is dropped first, starting with the requesting mailbox. A new round with more changes than one mailbox can keep returns `422 DeltaRoundTooLarge`, with the options of a narrower `$filter` or the paged messages endpoint, instead of `410`, so a client can tell an oversized round from a continuation that was evicted.
+
 Message queries accept a narrow `$filter` subset (`subject eq '...'`, `receivedDateTime` comparisons, and `isRead`, `isDraft`, or `hasAttachments` against `true` or `false`), and `$orderby` on `receivedDateTime`, `sentDateTime`, `subject`, or `isRead` with `asc` or `desc`. Unsupported or malformed expressions return `400 BadRequest`.
 
 ### Send Mail and Attachments
