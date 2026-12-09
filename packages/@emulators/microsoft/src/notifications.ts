@@ -1,0 +1,520 @@
+import { randomUUID } from "crypto";
+import { lookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { isIP, type LookupFunction } from "node:net";
+import type { Store } from "@emulators/core";
+import type { MicrosoftBot, MicrosoftSubscription, MicrosoftTeamsMessage } from "./entities.js";
+import { createBotFrameworkToken } from "./auth.js";
+import { getMicrosoftStore } from "./store.js";
+
+const MAX_CONCURRENT_DELIVERIES = 4;
+
+export interface BotActivityDeliveryResult {
+  delivery_id: string;
+  status_code: number | null;
+  success: boolean;
+  response_body: unknown;
+}
+
+export type CallbackPostResult =
+  | { ok: true; status: number; text: string }
+  | { ok: false; kind: "validation" | "request"; error: string };
+
+interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+function canonicalizeHost(host: string): string {
+  const lower = host.toLowerCase();
+  if (isIP(lower) === 6) {
+    try {
+      return new URL(`http://[${lower}]`).hostname.slice(1, -1);
+    } catch {
+      return lower;
+    }
+  }
+  return lower;
+}
+
+function parseIpv4Mapped(ip: string): number[] | null {
+  const lower = ip.toLowerCase();
+  if (!lower.startsWith("::ffff:")) return null;
+  const rest = lower.slice(7);
+  if (isIP(rest) === 4) {
+    return rest.split(".").map((n) => Number.parseInt(n, 10));
+  }
+  const hexMatch = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (hexMatch) {
+    const hi = Number.parseInt(hexMatch[1]!, 16);
+    const lo = Number.parseInt(hexMatch[2]!, 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
+
+function isAlwaysBlockedIpv4Octets(octets: number[]): boolean {
+  const [a = 0, b = 0] = octets;
+  return a === 0 || (a === 169 && b === 254);
+}
+
+function isDisallowedIpv4Octets(octets: number[], allowPrivate: boolean): boolean {
+  if (isAlwaysBlockedIpv4Octets(octets)) return true;
+  if (allowPrivate) return false;
+  const [a = 0, b = 0, c = 0] = octets;
+  if (a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isIpv6LinkLocal(canonicalIpv6: string): boolean {
+  const first = canonicalIpv6.split(":")[0];
+  if (!first) return false;
+  const value = Number.parseInt(first, 16);
+  return !Number.isNaN(value) && value >= 0xfe80 && value <= 0xfebf;
+}
+
+function isDisallowedIp(ip: string, allowPrivate: boolean): boolean {
+  const canonical = canonicalizeHost(ip);
+  const version = isIP(canonical);
+  if (version === 4) {
+    return isDisallowedIpv4Octets(
+      canonical.split(".").map((n) => Number.parseInt(n, 10)),
+      allowPrivate,
+    );
+  }
+  if (version === 6) {
+    const mapped = parseIpv4Mapped(canonical);
+    if (mapped) return isDisallowedIpv4Octets(mapped, allowPrivate);
+    if (canonical === "::" || isIpv6LinkLocal(canonical)) return true;
+    if (allowPrivate) return false;
+    if (
+      canonical === "::1" ||
+      canonical.startsWith("fc") ||
+      canonical.startsWith("fd") ||
+      canonical.startsWith("ff") ||
+      canonical.startsWith("100::")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseAllowlistEntry(raw: string): { host: string; port?: string } | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("[")) {
+    const match = trimmed.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (!match) return null;
+    return { host: canonicalizeHost(match[1]!), port: match[2] };
+  }
+  if (isIP(trimmed) === 6) {
+    return { host: canonicalizeHost(trimmed) };
+  }
+  const portMatch = trimmed.match(/^([^:]+):(\d+)$/);
+  if (portMatch) {
+    return { host: portMatch[1]!, port: portMatch[2]! };
+  }
+  return { host: trimmed };
+}
+
+function matchesAllowedHost(url: URL, allowlist: string[]): boolean {
+  const hostname = canonicalizeHost(url.hostname.replace(/^\[|\]$/g, ""));
+  const effectivePort = url.port || (url.protocol === "https:" ? "443" : "80");
+  for (const raw of allowlist) {
+    const entry = parseAllowlistEntry(raw);
+    if (!entry) continue;
+    if (entry.port !== undefined && entry.port !== effectivePort) continue;
+    if (entry.host === hostname) return true;
+    if (
+      entry.host.startsWith("*.") &&
+      hostname.endsWith(entry.host.slice(1)) &&
+      hostname.length > entry.host.length - 1
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function resolveValidatedCallback(
+  store: Store,
+  rawUrl: string,
+): Promise<{ ok: true; url: URL; targets: PinnedAddress[] } | { ok: false; error: string }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: "Invalid notificationUrl." };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "notificationUrl must use http or https." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "notificationUrl cannot contain credentials." };
+  }
+
+  const hostname = canonicalizeHost(parsed.hostname.replace(/^\[|\]$/g, ""));
+  const allowlist = store.getData<string[]>("microsoft.allowed_callback_hosts");
+
+  let allowPrivate = false;
+  if (allowlist !== undefined) {
+    if (!matchesAllowedHost(parsed, allowlist)) {
+      return { ok: false, error: "notificationUrl host is not permitted by microsoft.allowed_callback_hosts." };
+    }
+    allowPrivate = true;
+  } else if (hostname === "localhost" || hostname.endsWith(".localhost")) {
+    return {
+      ok: false,
+      error: "Localhost notificationUrl requires explicit configuration in microsoft.allowed_callback_hosts.",
+    };
+  }
+
+  const ipVersion = isIP(hostname);
+  if (ipVersion !== 0) {
+    if (isDisallowedIp(hostname, allowPrivate)) {
+      return { ok: false, error: "notificationUrl points to a disallowed private or loopback address." };
+    }
+    return { ok: true, url: parsed, targets: [{ address: hostname, family: ipVersion as 4 | 6 }] };
+  }
+
+  let resolved: Array<{ address: string; family: number }>;
+  try {
+    resolved = await lookup(hostname, { all: true });
+  } catch {
+    return { ok: false, error: "Could not resolve notificationUrl hostname." };
+  }
+  if (resolved.length === 0 || resolved.some((entry) => isDisallowedIp(entry.address, allowPrivate))) {
+    return { ok: false, error: "notificationUrl resolves to a disallowed private or loopback address." };
+  }
+
+  return {
+    ok: true,
+    url: parsed,
+    targets: resolved.map((entry) => ({ address: entry.address, family: entry.family as 4 | 6 })),
+  };
+}
+
+function sendPinnedRequest(
+  url: URL,
+  targets: PinnedAddress[],
+  options: {
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs: number;
+  },
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = url.protocol === "https:";
+    const transport = isHttps ? httpsRequest : httpRequest;
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    let settled = false;
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+
+    const pinnedLookup: LookupFunction = (_host, lookupOpts, cb) => {
+      if (typeof lookupOpts === "object" && lookupOpts?.all) {
+        cb(
+          null,
+          targets.map((t) => ({ address: t.address, family: t.family })),
+        );
+        return;
+      }
+      const first = targets[0]!;
+      cb(null, first.address, first.family);
+    };
+
+    const req = transport(
+      url,
+      {
+        method: "POST",
+        agent: false,
+        headers: options.headers,
+        signal: AbortSignal.timeout(options.timeoutMs),
+        lookup: pinnedLookup,
+        ...(isHttps && isIP(hostname) === 0 ? { servername: hostname } : {}),
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          finish(() => reject(new Error("Redirects are not allowed.")));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+        });
+        res.on("end", () => {
+          finish(() => resolve({ status, text: Buffer.concat(chunks).toString("utf8") }));
+        });
+        res.on("error", (err) => {
+          finish(() => reject(err));
+        });
+      },
+    );
+
+    req.on("error", (err) => {
+      finish(() => reject(err));
+    });
+
+    if (options.body !== undefined) {
+      req.end(options.body);
+    } else {
+      req.end();
+    }
+  });
+}
+
+/** Validates a subscription callback destination, pins its resolved IP addresses, and sends a POST without redirects. */
+export async function postValidatedCallback(
+  store: Store,
+  rawUrl: string,
+  options: {
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs: number;
+  },
+): Promise<CallbackPostResult> {
+  const resolved = await resolveValidatedCallback(store, rawUrl);
+  if (!resolved.ok) {
+    return { ok: false, kind: "validation", error: resolved.error };
+  }
+  try {
+    const response = await sendPinnedRequest(resolved.url, resolved.targets, options);
+    return { ok: true, status: response.status, text: response.text };
+  } catch (error) {
+    return {
+      ok: false,
+      kind: "request",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function readDeliveryResponse(response: Response): Promise<{
+  statusCode: number;
+  success: boolean;
+  responseBody: unknown;
+}> {
+  const statusCode = response.status;
+  const text = await response.text();
+  let responseBody: unknown = null;
+  if (text) {
+    try {
+      responseBody = JSON.parse(text);
+    } catch {
+      responseBody = text;
+    }
+  }
+  return {
+    statusCode,
+    success: response.ok,
+    responseBody,
+  };
+}
+
+/** Dispatches a signed Bot Framework Activity payload to a bot messaging endpoint and records the delivery. */
+export async function dispatchBotActivity(
+  store: Store,
+  baseUrl: string,
+  bot: MicrosoftBot,
+  activity: Record<string, unknown>,
+): Promise<BotActivityDeliveryResult> {
+  const ms = getMicrosoftStore(store);
+  const deliveryId = randomUUID();
+  const deliveredAt = new Date().toISOString();
+
+  if (!bot.messaging_endpoint) {
+    ms.deliveries.insert({
+      delivery_id: deliveryId,
+      kind: "bot_activity",
+      target_url: "",
+      event_type: String(activity.type ?? "message"),
+      status_code: null,
+      success: false,
+      payload: activity,
+      response_body: { error: "Bot has no messaging_endpoint configured" },
+      delivered_at: deliveredAt,
+    });
+    return {
+      delivery_id: deliveryId,
+      status_code: null,
+      success: false,
+      response_body: { error: "Bot has no messaging_endpoint configured" },
+    };
+  }
+
+  let statusCode: number | null = null;
+  let success = false;
+  let responseBody: unknown = null;
+
+  try {
+    const jwt = await createBotFrameworkToken(bot.app_id, baseUrl);
+    const response = await fetch(bot.messaging_endpoint, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify(activity),
+      signal: AbortSignal.timeout(10000),
+    });
+    statusCode = response.status;
+    const parsed = await readDeliveryResponse(response);
+    success = parsed.success;
+    responseBody = parsed.responseBody;
+  } catch (error) {
+    success = false;
+    responseBody = { error: error instanceof Error ? error.message : String(error) };
+  }
+
+  ms.deliveries.insert({
+    delivery_id: deliveryId,
+    kind: "bot_activity",
+    target_url: bot.messaging_endpoint,
+    event_type: String(activity.type ?? "message"),
+    status_code: statusCode,
+    success,
+    payload: activity,
+    response_body: responseBody,
+    delivered_at: deliveredAt,
+  });
+
+  return {
+    delivery_id: deliveryId,
+    status_code: statusCode,
+    success,
+    response_body: responseBody,
+  };
+}
+
+function matchesSubscriptionResource(subResource: string, message: MicrosoftTeamsMessage): boolean {
+  const normalized = subResource.replace(/^\/+/, "");
+  if (message.scope_type === "channel" && message.team_id && message.channel_id) {
+    return (
+      normalized === `teams/${message.team_id}/channels/${message.channel_id}/messages` ||
+      normalized === `teams/${message.team_id}/channels/getAllMessages` ||
+      normalized === "teams/getAllMessages"
+    );
+  }
+  if (message.scope_type === "chat" && message.chat_id) {
+    return normalized === `chats/${message.chat_id}/messages` || normalized === "chats/getAllMessages";
+  }
+  return false;
+}
+
+async function deliverSingleNotification(
+  store: Store,
+  sub: MicrosoftSubscription,
+  changeType: "created" | "updated" | "deleted",
+  resourcePath: string,
+  messageId: string,
+): Promise<void> {
+  const payload = {
+    value: [
+      {
+        subscriptionId: sub.subscription_id,
+        subscriptionExpirationDateTime: sub.expiration_date_time,
+        changeType,
+        resource: resourcePath,
+        clientState: sub.client_state ?? null,
+        tenantId: sub.tenant_id,
+        resourceData: {
+          "@odata.type": "#Microsoft.Graph.chatMessage",
+          "@odata.id": resourcePath,
+          id: messageId,
+        },
+      },
+    ],
+  };
+
+  let statusCode: number | null = null;
+  let success = false;
+  let deliveryInfo: unknown = null;
+
+  const result = await postValidatedCallback(store, sub.notification_url, {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    timeoutMs: 10000,
+  });
+  if (result.ok) {
+    statusCode = result.status;
+    success = result.status >= 200 && result.status < 300;
+  } else {
+    deliveryInfo = { error: result.error };
+  }
+
+  getMicrosoftStore(store).deliveries.insert({
+    delivery_id: randomUUID(),
+    kind: "graph_notification",
+    target_url: sub.notification_url,
+    event_type: `chatMessage.${changeType}`,
+    status_code: statusCode,
+    success,
+    payload,
+    response_body: deliveryInfo,
+    delivered_at: new Date().toISOString(),
+  });
+}
+
+async function deliverNotificationsBounded(
+  store: Store,
+  subs: MicrosoftSubscription[],
+  changeType: "created" | "updated" | "deleted",
+  resourcePath: string,
+  messageId: string,
+): Promise<void> {
+  let index = 0;
+  const workerCount = Math.min(MAX_CONCURRENT_DELIVERIES, subs.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (index < subs.length) {
+      const sub = subs[index++]!;
+      await deliverSingleNotification(store, sub, changeType, resourcePath, messageId);
+    }
+  });
+  await Promise.all(workers);
+}
+
+/** Schedules non-blocking Microsoft Graph change notification delivery with bounded concurrency. */
+export function dispatchGraphChangeNotifications(
+  store: Store,
+  message: MicrosoftTeamsMessage,
+  changeType: "created" | "updated" | "deleted",
+): void {
+  const ms = getMicrosoftStore(store);
+  const now = Date.now();
+
+  const matching = ms.subscriptions.all().filter((sub) => {
+    const exp = Date.parse(sub.expiration_date_time);
+    if (Number.isFinite(exp) && exp <= now) return false;
+    const types = sub.change_type.split(",").map((t) => t.trim().toLowerCase());
+    if (!types.includes(changeType)) return false;
+    return matchesSubscriptionResource(sub.resource, message);
+  });
+
+  if (matching.length === 0) return;
+
+  const resourcePath =
+    message.scope_type === "channel" && message.team_id && message.channel_id
+      ? message.reply_to_id
+        ? `teams('${message.team_id}')/channels('${message.channel_id}')/messages('${message.reply_to_id}')/replies('${message.message_id}')`
+        : `teams('${message.team_id}')/channels('${message.channel_id}')/messages('${message.message_id}')`
+      : `chats('${message.chat_id}')/messages('${message.message_id}')`;
+
+  void deliverNotificationsBounded(store, matching, changeType, resourcePath, message.message_id);
+}
