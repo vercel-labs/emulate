@@ -250,6 +250,145 @@ describe("Microsoft Teams auth model", () => {
     expect(botScopeWithGraphSecret.status).toBe(401);
   });
 
+  it("matches Graph resource-prefixed delegated scopes under strict scopes", async () => {
+    const { app } = createAuthApp({
+      strict_scopes: true,
+      oauth_clients: [
+        {
+          client_id: "scope-app",
+          client_secret: "scope-secret",
+          name: "Scope App",
+          redirect_uris: [redirectUri],
+        },
+      ],
+    });
+
+    for (const scope of ["https://graph.microsoft.com/User.Read", "HTTPS://GRAPH.MICROSOFT.COM/user.read"]) {
+      const token = await issueDelegatedToken(app, "testuser@outlook.com", scope, "scope-app", "scope-secret");
+      const me = await app.request(`${base}/v1.0/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(me.status, scope).toBe(200);
+    }
+
+    const botScopeDelegated = await issueDelegatedToken(
+      app,
+      "testuser@outlook.com",
+      "https://api.botframework.com/.default",
+      "scope-app",
+      "scope-secret",
+    );
+    const denied = await app.request(`${base}/v1.0/me`, {
+      headers: { Authorization: `Bearer ${botScopeDelegated}` },
+    });
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as { error: { code: string } }).error.code).toBe("Authorization_RequestDenied");
+  });
+
+  it("rejects Bot Framework application tokens on Graph routes under strict scopes", async () => {
+    const { app, store } = createAuthApp({
+      strict_scopes: true,
+      oauth_clients: [
+        {
+          client_id: "graph-client",
+          client_secret: "graph-client-secret",
+          name: "Graph Client",
+          redirect_uris: [redirectUri],
+        },
+      ],
+    });
+    getMicrosoftStore(store).bots.insert({
+      app_id: "scope-bot",
+      app_secret: "scope-bot-secret",
+      bot_id: "28:scope-bot",
+      name: "Scope Bot",
+      tenant_id: DEFAULT_TENANT_ID,
+    });
+
+    const botToken = await issueClientCredentialsToken(
+      app,
+      "scope-bot",
+      "scope-bot-secret",
+      "https://api.botframework.com/.default",
+    );
+    const users = await app.request(`${base}/v1.0/users`, {
+      headers: { Authorization: `Bearer ${botToken}` },
+    });
+    expect(users.status).toBe(403);
+    expect(((await users.json()) as { error: { code: string } }).error.code).toBe("Authorization_RequestDenied");
+  });
+
+  it("keeps Bot Framework credentials out of a shared OAuth client's mailbox", async () => {
+    const { app, store } = createAuthApp({
+      oauth_clients: [
+        {
+          client_id: "shared-mail-app",
+          client_secret: "graph-secret",
+          name: "Shared Mail App",
+          redirect_uris: [redirectUri],
+          app_roles: ["Mail.ReadWrite", "Mail.Send"],
+        },
+        {
+          client_id: "graph-only-app",
+          client_secret: "graph-only-secret",
+          name: "Graph Only App",
+          redirect_uris: [redirectUri],
+          app_roles: ["Mail.ReadWrite", "Mail.Send"],
+        },
+      ],
+    });
+    getMicrosoftStore(store).bots.insert({
+      app_id: "shared-mail-app",
+      app_secret: "bot-secret",
+      bot_id: "28:shared-mail-app",
+      name: "Shared Mail Bot",
+      tenant_id: DEFAULT_TENANT_ID,
+    });
+
+    const botToken = await issueClientCredentialsToken(
+      app,
+      "shared-mail-app",
+      "bot-secret",
+      "https://api.botframework.com/.default",
+    );
+    for (const request of [
+      { path: "/v1.0/users/testuser@outlook.com/mailFolders", method: "GET" },
+      { path: "/v1.0/users/testuser@outlook.com/messages", method: "POST" },
+      { path: "/v1.0/users/testuser@outlook.com/sendMail", method: "POST" },
+    ]) {
+      const res = await app.request(`${base}${request.path}`, {
+        method: request.method,
+        headers: { Authorization: `Bearer ${botToken}`, "Content-Type": "application/json" },
+        body: request.method === "POST" ? JSON.stringify({}) : undefined,
+      });
+      expect(res.status, request.path).toBe(403);
+      expect(((await res.json()) as { error: { code: string } }).error.code, request.path).toBe("ErrorAccessDenied");
+    }
+
+    const graphToken = await issueClientCredentialsToken(
+      app,
+      "shared-mail-app",
+      "graph-secret",
+      "https://graph.microsoft.com/.default",
+    );
+    const allowed = await app.request(`${base}/v1.0/users/testuser@outlook.com/mailFolders`, {
+      headers: { Authorization: `Bearer ${graphToken}` },
+    });
+    expect(allowed.status).toBe(200);
+
+    const botScopeClientToken = await issueClientCredentialsToken(
+      app,
+      "graph-only-app",
+      "graph-only-secret",
+      "https://api.botframework.com/.default",
+    );
+    const botAudienceDenied = await app.request(`${base}/v1.0/users/testuser@outlook.com/mailFolders`, {
+      headers: { Authorization: `Bearer ${botScopeClientToken}` },
+    });
+    expect(botAudienceDenied.status).toBe(403);
+    expect(((await botAudienceDenied.json()) as { error: { code: string } }).error.code).toBe("ErrorAccessDenied");
+  });
+
   it("rejects application tokens on /v1.0/me and revokes delegated tokens across Graph and Mail", async () => {
     const { app } = createAuthApp({
       strict_scopes: true,
