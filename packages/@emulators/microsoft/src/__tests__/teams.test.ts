@@ -1,869 +1,460 @@
-import { createServer as createHttpServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Hono, Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
-import { getMicrosoftStore, microsoftPlugin, seedFromConfig, type MicrosoftSeedConfig } from "../index.js";
+import { getMicrosoftStore } from "../index.js";
+import { MAX_REQUEST_BODY_BYTES } from "../mail.js";
 import { MAX_VALIDATION_RESPONSE_BYTES } from "../notifications.js";
+import {
+  BASE,
+  DEFAULT_TEAM_ID,
+  GENERAL_CHANNEL_ID,
+  REDIRECT_URI,
+  api,
+  apiJson,
+  channelPath,
+  chatPath,
+  closeActiveServers,
+  createMicrosoftTestApp,
+  createPatchTargets,
+  expectEmptyPatch,
+  expectNullJsonBodyRejected,
+  expectUpdatedPatch,
+  issueClientCredentialsToken,
+  issueDelegatedTokens,
+  issueUserToken,
+  patchMessage,
+  revokeAccessToken,
+  startRawServer,
+  startReceiver,
+} from "./test-helpers.js";
 
-const base = "http://localhost:4005";
+type TestApp = ReturnType<typeof createMicrosoftTestApp>["app"];
 
-function createTeamsApp(seedConfig?: MicrosoftSeedConfig) {
-  const store = new Store();
-  const webhooks = new WebhookDispatcher();
-  const tokenMap: TokenMap = new Map();
-  const app = new Hono();
-  app.use("*", authMiddleware(tokenMap));
-  microsoftPlugin.register(app as any, store, webhooks, base, tokenMap);
-  microsoftPlugin.seed?.(store, base);
-  if (seedConfig) {
-    seedFromConfig(store, base, seedConfig);
-  }
-  return { app, store, tokenMap };
+interface GraphMessage {
+  id: string;
+  etag: string;
+  replyToId: string | null;
+  body: { contentType: string; content: string };
+  lastEditedDateTime: string | null;
 }
 
-async function issueDelegatedTokens(
-  app: Hono,
-  email: string,
-  scope: string,
-  clientId = "client-1",
-  clientSecret = "secret-1",
-) {
-  const authRes = await app.request(`${base}/oauth2/v2.0/authorize/callback`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      email,
-      redirect_uri: "http://localhost:3000/callback",
-      scope,
-      state: "s",
-      nonce: "",
-      client_id: clientId,
-      response_mode: "query",
-      code_challenge: "",
-      code_challenge_method: "",
-    }).toString(),
-  });
-  const code = new URL(authRes.headers.get("location")!).searchParams.get("code")!;
-  const tokRes = await app.request(`${base}/oauth2/v2.0/token`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "authorization_code",
-      code,
-      client_id: clientId,
-      client_secret: clientSecret,
-      redirect_uri: "http://localhost:3000/callback",
-    }).toString(),
-  });
-  const body = (await tokRes.json()) as {
-    access_token: string;
-    refresh_token: string;
+interface GraphCollection<T> {
+  value: T[];
+  "@odata.count"?: number;
+  "@odata.nextLink"?: string;
+}
+
+const TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad";
+const GRAPH_SCOPE = "https://graph.microsoft.com/.default";
+const ALICE = { email: "alice@contoso.com", name: "Alice" };
+const BOB = { email: "bob@contoso.com", name: "Bob" };
+
+const future = () => new Date(Date.now() + 3_600_000).toISOString();
+
+function seedClient(clientId: string) {
+  return {
+    client_id: clientId,
+    client_secret: `${clientId}-secret`,
+    name: clientId,
+    redirect_uris: [REDIRECT_URI],
   };
-  return { accessToken: body.access_token, refreshToken: body.refresh_token };
 }
 
-async function issueUserToken(
-  app: Hono,
-  email: string,
-  scope: string,
-  clientId = "client-1",
-  clientSecret = "secret-1",
-) {
-  return (await issueDelegatedTokens(app, email, scope, clientId, clientSecret)).accessToken;
+function startValidationReceiver(host = "127.0.0.1") {
+  return startReceiver((req) => {
+    const validationToken = new URL(req.url, "http://127.0.0.1").searchParams.get("validationToken");
+    return validationToken
+      ? { status: 200, headers: { "Content-Type": "text/plain" }, body: validationToken }
+      : { status: 202, body: "" };
+  }, host);
 }
 
-async function issueClientCredentialsToken(
-  app: Hono,
-  clientId: string,
-  clientSecret: string,
-  scope: string,
-  tenant = "",
-) {
-  const path = tenant ? `/${tenant}/oauth2/v2.0/token` : "/oauth2/v2.0/token";
-  const res = await app.request(`${base}${path}`, {
-    method: "POST",
+function subscribe(app: TestApp, token: string, resource: string, notificationUrl: string, clientState?: string) {
+  return apiJson<{ id?: string; clientState?: string; error?: { code: string; message: string } }>(
+    app,
+    "POST",
+    "/v1.0/subscriptions",
+    {
+      token,
+      body: {
+        changeType: "created",
+        notificationUrl,
+        resource,
+        expirationDateTime: future(),
+        ...(clientState ? { clientState } : {}),
+      },
+    },
+  );
+}
+
+async function refreshAccessToken(app: TestApp, refreshToken: string, clientId: string, clientSecret: string) {
+  const res = await api(app, "POST", "/oauth2/v2.0/token", {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
-      grant_type: "client_credentials",
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
       client_id: clientId,
       client_secret: clientSecret,
-      scope,
     }).toString(),
   });
   expect(res.status).toBe(200);
   return ((await res.json()) as { access_token: string }).access_token;
 }
 
-async function createPatchTargets(app: Hono, store: Store, token: string) {
-  const ms = getMicrosoftStore(store);
-  const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
-  const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
-  const teamId = "00000000-0000-4000-8000-000000000001";
-  const channelId = "19:general@thread.tacv2";
-  const headers = {
-    Authorization: `Bearer ${token}`,
-    "Content-Type": "application/json",
-  };
-
-  const messageRes = await app.request(`${base}/v1.0/teams/${teamId}/channels/${channelId}/messages`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      body: { contentType: "text", content: "Original message" },
-    }),
-  });
-  expect(messageRes.status).toBe(201);
-  const message = (await messageRes.json()) as { id: string; etag: string };
-
-  const replyRes = await app.request(
-    `${base}/v1.0/teams/${teamId}/channels/${channelId}/messages/${message.id}/replies`,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        body: { contentType: "text", content: "Original reply" },
-      }),
-    },
-  );
-  expect(replyRes.status).toBe(201);
-  const reply = (await replyRes.json()) as { id: string; etag: string };
-
-  const chatRes = await app.request(`${base}/v1.0/chats`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      chatType: "oneOnOne",
-      members: [{ userId: alice.oid }, { userId: bob.oid }],
-    }),
-  });
-  expect(chatRes.status).toBe(201);
-  const chat = (await chatRes.json()) as { id: string };
-
-  const chatMessageRes = await app.request(`${base}/v1.0/chats/${encodeURIComponent(chat.id)}/messages`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      body: { contentType: "text", content: "Original chat message" },
-    }),
-  });
-  expect(chatMessageRes.status).toBe(201);
-  const chatMessage = (await chatMessageRes.json()) as {
-    id: string;
-    etag: string;
-  };
-
-  return [
-    {
-      path: `${base}/v1.0/teams/${teamId}/channels/${channelId}/messages/${message.id}`,
-      etag: message.etag,
-    },
-    {
-      path: `${base}/v1.0/teams/${teamId}/channels/${channelId}/messages/${message.id}/replies/${reply.id}`,
-      etag: reply.etag,
-    },
-    {
-      path: `${base}/v1.0/chats/${encodeURIComponent(chat.id)}/messages/${chatMessage.id}`,
-      etag: chatMessage.etag,
-    },
-  ];
+async function status(app: TestApp, method: string, path: string, opts?: Parameters<typeof api>[3]) {
+  return (await api(app, method, path, opts)).status;
 }
 
-function patchMessage(app: Hono, path: string, token: string, content: string) {
-  return app.request(path, {
-    method: "PATCH",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ body: { contentType: "text", content } }),
-  });
+function createMessage(app: TestApp, path: string, token: string, content: string) {
+  return apiJson<GraphMessage>(app, "POST", path, { token, body: { body: { contentType: "text", content } } });
 }
 
-async function expectEmptyPatch(res: { status: number; text(): Promise<string> }) {
-  expect(res.status).toBe(204);
-  expect(await res.text()).toBe("");
+async function editMessage(app: TestApp, path: string, token: string, content: string) {
+  return (await patchMessage(app, path, token, content)).status;
 }
 
-async function expectUpdatedPatch(
-  res: { status: number; json(): Promise<unknown> },
-  content: string,
-  previousEtag: string,
-) {
-  expect(res.status).toBe(200);
-  const body = (await res.json()) as {
-    body: { content: string };
-    etag: string;
-    lastEditedDateTime: string;
-  };
-  expect(body.body.content).toBe(content);
-  expect(body.etag).not.toBe(previousEtag);
-  expect(body.lastEditedDateTime).toBeTruthy();
+async function deleteMessage(app: TestApp, path: string, token: string) {
+  return (await api(app, "POST", `${path}/softDelete`, { token })).status;
 }
-
-const activeServers: Array<{ close: () => Promise<void> }> = [];
 
 afterEach(async () => {
-  while (activeServers.length > 0) {
-    await activeServers.pop()!.close();
-  }
+  await closeActiveServers();
 });
 
-async function startReceiver(
-  handler: (req: {
-    method: string;
-    url: string;
-    headers: Record<string, string | string[] | undefined>;
-    body: string;
-  }) => {
-    status?: number;
-    headers?: Record<string, string>;
-    body?: string;
-  },
-  host = "127.0.0.1",
-) {
-  const received: Array<{
-    method: string;
-    url: string;
-    headers: Record<string, string | string[] | undefined>;
-    body: string;
-  }> = [];
-  const server = createHttpServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c) => {
-      chunks.push(c);
-    });
-    req.on("end", () => {
-      const entry = {
-        method: req.method ?? "GET",
-        url: req.url ?? "/",
-        headers: req.headers,
-        body: Buffer.concat(chunks).toString("utf8"),
-      };
-      received.push(entry);
-      const out = handler(entry);
-      res.writeHead(out.status ?? 200, out.headers ?? { "Content-Type": "application/json" });
-      res.end(out.body ?? "{}");
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, host, resolve));
-  const port = (server.address() as { port: number }).port;
-  activeServers.push({
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
-  });
-  const formattedHost = host.includes(":") ? `[${host}]` : host;
-  return { url: `http://${formattedHost}:${port}`, port, received };
-}
-
 describe("Microsoft Teams emulation", () => {
-  it("seeds default Engineering team and General/Random channels", async () => {
-    const { app } = createTeamsApp();
+  it("seeds the default Engineering team and General/Random channels", async () => {
+    const { app } = createMicrosoftTestApp();
     const token = await issueUserToken(app, "testuser@outlook.com", "openid User.Read Team.ReadBasic.All");
 
-    const teamsRes = await app.request(`${base}/v1.0/me/joinedTeams`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(teamsRes.status).toBe(200);
-    const teamsBody = (await teamsRes.json()) as {
-      value: Array<{ id: string; displayName: string }>;
-    };
-    expect(teamsBody.value).toHaveLength(1);
-    expect(teamsBody.value[0]!.displayName).toBe("Engineering");
+    const teams = await apiJson<GraphCollection<{ id: string; displayName: string }>>(
+      app,
+      "GET",
+      "/v1.0/me/joinedTeams",
+      { token },
+    );
+    expect(teams.status).toBe(200);
+    expect(teams.data.value).toHaveLength(1);
+    expect(teams.data.value[0]!.id).toBe(DEFAULT_TEAM_ID);
+    expect(teams.data.value[0]!.displayName).toBe("Engineering");
 
-    const channelsRes = await app.request(`${base}/v1.0/teams/${teamsBody.value[0]!.id}/channels`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(channelsRes.status).toBe(200);
-    const channelsBody = (await channelsRes.json()) as {
-      value: Array<{ id: string; displayName: string }>;
-    };
-    expect(channelsBody.value.map((c) => c.displayName)).toEqual(["General", "Random"]);
+    const channels = await apiJson<GraphCollection<{ displayName: string }>>(
+      app,
+      "GET",
+      `/v1.0/teams/${DEFAULT_TEAM_ID}/channels`,
+      { token },
+    );
+    expect(channels.status).toBe(200);
+    expect(channels.data.value.map((channel) => channel.displayName)).toEqual(["General", "Random"]);
   });
 
-  it("supports Graph teams, channels, members, messages, replies, softDelete, and $top pagination", async () => {
-    const { app } = createTeamsApp({
-      users: [
-        { email: "alice@contoso.com", name: "Alice" },
-        { email: "bob@contoso.com", name: "Bob" },
-      ],
-    });
-    const token = await issueUserToken(
-      app,
-      "alice@contoso.com",
-      "openid Team.Create Channel.Create ChannelMessage.Send",
-    );
+  it("supports teams, channels, members, messages, replies, softDelete, and newest-first pagination", async () => {
+    const { app } = createMicrosoftTestApp({ users: [ALICE, BOB] });
+    const token = await issueUserToken(app, "alice@contoso.com", "Team.Create Channel.Create ChannelMessage.Send");
 
-    const createTeamRes = await app.request(`${base}/v1.0/teams`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        displayName: "Platform",
-        description: "Core platform",
-        visibility: "private",
-      }),
+    const created = await api(app, "POST", "/v1.0/teams", {
+      token,
+      body: { displayName: "Platform", description: "Core platform", visibility: "private" },
     });
-    expect(createTeamRes.status).toBe(202);
-    const location = createTeamRes.headers.get("location");
+    expect(created.status).toBe(202);
+    const location = created.headers.get("location")!;
+    expect(location.startsWith(BASE)).toBe(true);
     expect(location).toContain("/v1.0/teams(");
-    const opRes = await app.request(location!, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(opRes.status).toBe(200);
-    const op = (await opRes.json()) as {
-      status: string;
-      targetResourceId: string;
-    };
-    expect(op.status).toBe("succeeded");
-    const teamRes = await app.request(`${base}/v1.0/teams/${op.targetResourceId}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(teamRes.status).toBe(200);
-    const team = (await teamRes.json()) as { id: string; displayName: string };
 
-    const usersRes = await app.request(`${base}/v1.0/users`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const users = ((await usersRes.json()) as { value: Array<{ id: string; mail: string }> }).value;
-    const bob = users.find((u) => u.mail === "bob@contoso.com")!;
+    const operation = await apiJson<{ status: string; targetResourceId: string }>(app, "GET", location, { token });
+    expect(operation.status).toBe(200);
+    expect(operation.data.status).toBe("succeeded");
+    const teamId = operation.data.targetResourceId;
+    const team = await apiJson<{ displayName: string }>(app, "GET", `/v1.0/teams/${teamId}`, { token });
+    expect(team.data.displayName).toBe("Platform");
 
-    const addMemberRes = await app.request(`${base}/v1.0/teams/${team.id}/members`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
+    const users = await apiJson<GraphCollection<{ id: string; mail: string }>>(app, "GET", "/v1.0/users", { token });
+    const bob = users.data.value.find((user) => user.mail === "bob@contoso.com")!;
+    const member = await api(app, "POST", `/v1.0/teams/${teamId}/members`, {
+      token,
+      body: {
         "@odata.type": "#microsoft.graph.aadUserConversationMember",
         roles: [],
         "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${bob.id}')`,
-      }),
-    });
-    expect(addMemberRes.status).toBe(201);
-
-    const createChanRes = await app.request(`${base}/v1.0/teams/${team.id}/channels`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        displayName: "Alerts",
-        description: "Prod alerts",
-      }),
     });
-    expect(createChanRes.status).toBe(201);
-    const channel = (await createChanRes.json()) as { id: string };
+    expect(member.status).toBe(201);
 
-    for (let i = 1; i <= 3; i++) {
-      const mRes = await app.request(`${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          body: { contentType: "text", content: `Message ${i}` },
-        }),
+    const channel = await apiJson<{ id: string }>(app, "POST", `/v1.0/teams/${teamId}/channels`, {
+      token,
+      body: { displayName: "Alerts", description: "Prod alerts" },
+    });
+    expect(channel.status).toBe(201);
+    const messages = `${channelPath(teamId, channel.data.id)}/messages`;
+
+    for (const index of [1, 2, 3]) {
+      const posted = await api(app, "POST", messages, {
+        token,
+        body: { body: { contentType: "text", content: `Message ${index}` } },
       });
-      expect(mRes.status).toBe(201);
+      expect(posted.status).toBe(201);
     }
 
-    const page1Res = await app.request(`${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages?$top=2`, {
-      headers: { Authorization: `Bearer ${token}` },
+    const page1 = await apiJson<GraphCollection<GraphMessage>>(app, "GET", `${messages}?$top=2`, { token });
+    expect(page1.data.value).toHaveLength(2);
+    expect(page1.data.value.map((message) => message.body.content)).toEqual(["Message 3", "Message 2"]);
+    expect(new URL(page1.data["@odata.nextLink"]!).searchParams.get("$skiptoken")).toBe("2");
+
+    const page2 = await apiJson<GraphCollection<GraphMessage>>(app, "GET", page1.data["@odata.nextLink"]!, {
+      token,
     });
-    const page1 = (await page1Res.json()) as {
-      value: Array<{ id: string; body: { content: string } }>;
-      "@odata.nextLink"?: string;
-    };
-    expect(page1.value).toHaveLength(2);
-    expect(page1.value.map((m) => m.body.content)).toEqual(["Message 3", "Message 2"]);
-    expect(new URL(page1["@odata.nextLink"]!).searchParams.get("$skiptoken")).toBe("2");
+    expect(page2.data.value).toHaveLength(1);
+    expect(page2.data.value[0]!.body.content).toBe("Message 1");
 
-    const page2Res = await app.request(page1["@odata.nextLink"]!, {
-      headers: { Authorization: `Bearer ${token}` },
+    const oldestId = page2.data.value[0]!.id;
+    const replies = `${messages}/${oldestId}/replies`;
+    const reply = await apiJson<GraphMessage>(app, "POST", replies, {
+      token,
+      body: { body: { contentType: "html", content: "<b>Ack 1</b>" } },
     });
-    const page2 = (await page2Res.json()) as {
-      value: Array<{ id: string; body: { content: string } }>;
-    };
-    expect(page2.value).toHaveLength(1);
-    expect(page2.value[0]!.body.content).toBe("Message 1");
-
-    const oldestId = page2.value[0]!.id;
-    const replyRes = await app.request(
-      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/replies`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          body: { contentType: "html", content: "<b>Ack 1</b>" },
-        }),
-      },
-    );
-    expect(replyRes.status).toBe(201);
-    const reply = (await replyRes.json()) as { id: string; replyToId: string };
-    expect(reply.replyToId).toBe(oldestId);
-
-    const reply2Res = await app.request(
-      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/replies`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          body: { contentType: "text", content: "Ack 2" },
-        }),
-      },
-    );
-    expect(reply2Res.status).toBe(201);
-
-    const latestReplyRes = await app.request(
-      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/replies?$top=1`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    );
-    const latestReplies = (
-      (await latestReplyRes.json()) as {
-        value: Array<{ body: { content: string } }>;
-      }
-    ).value;
-    expect(latestReplies).toHaveLength(1);
-    expect(latestReplies[0]!.body.content).toBe("Ack 2");
-
-    const patchRes = await app.request(`${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        body: { contentType: "text", content: "Message 1 (edited)" },
-      }),
+    expect(reply.status).toBe(201);
+    expect(reply.data.replyToId).toBe(oldestId);
+    const second = await api(app, "POST", replies, {
+      token,
+      body: { body: { contentType: "text", content: "Ack 2" } },
     });
-    expect(patchRes.status).toBe(204);
+    expect(second.status).toBe(201);
 
-    const getPatchedRes = await app.request(
-      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    );
-    expect(getPatchedRes.status).toBe(200);
-    const patched = (await getPatchedRes.json()) as {
-      body: { content: string };
-      lastEditedDateTime: string;
-    };
-    expect(patched.body.content).toBe("Message 1 (edited)");
-    expect(patched.lastEditedDateTime).toBeTruthy();
+    const latestReplies = await apiJson<GraphCollection<GraphMessage>>(app, "GET", `${replies}?$top=1`, { token });
+    expect(latestReplies.data.value).toHaveLength(1);
+    expect(latestReplies.data.value[0]!.body.content).toBe("Ack 2");
 
-    const afterEditRes = await app.request(`${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages?$top=1`, {
-      headers: { Authorization: `Bearer ${token}` },
+    const patch = await api(app, "PATCH", `${messages}/${oldestId}`, {
+      token,
+      body: { body: { contentType: "text", content: "Message 1 (edited)" } },
     });
-    const afterEdit = (
-      (await afterEditRes.json()) as {
-        value: Array<{ body: { content: string } }>;
-      }
-    ).value;
-    expect(afterEdit[0]!.body.content).toBe("Message 1 (edited)");
+    expect(patch.status).toBe(204);
+    const patched = await apiJson<GraphMessage>(app, "GET", `${messages}/${oldestId}`, { token });
+    expect(patched.data.body.content).toBe("Message 1 (edited)");
+    expect(patched.data.lastEditedDateTime).toBeTruthy();
+    const afterEdit = await apiJson<GraphCollection<GraphMessage>>(app, "GET", `${messages}?$top=1`, { token });
+    expect(afterEdit.data.value[0]!.body.content).toBe("Message 1 (edited)");
 
-    const delReplyRes = await app.request(
-      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/replies/${reply.id}/softDelete`,
-      { method: "POST", headers: { Authorization: `Bearer ${token}` } },
-    );
-    expect(delReplyRes.status).toBe(204);
-
-    const delRes = await app.request(
-      `${base}/v1.0/teams/${team.id}/channels/${channel.id}/messages/${oldestId}/softDelete`,
-      { method: "POST", headers: { Authorization: `Bearer ${token}` } },
-    );
-    expect(delRes.status).toBe(204);
+    expect((await api(app, "POST", `${replies}/${reply.data.id}/softDelete`, { token })).status).toBe(204);
+    expect((await api(app, "POST", `${messages}/${oldestId}/softDelete`, { token })).status).toBe(204);
   });
 
-  it("supports Graph 1:1 and group chats and deduplicates oneOnOne chats", async () => {
-    const { app, store } = createTeamsApp({
-      users: [
-        { email: "alice@contoso.com", name: "Alice" },
-        { email: "bob@contoso.com", name: "Bob" },
-      ],
-    });
+  it("supports 1:1 and group chats and deduplicates oneOnOne chats", async () => {
+    const { app, store } = createMicrosoftTestApp({ users: [ALICE, BOB] });
     const ms = getMicrosoftStore(store);
     const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
     const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
     const token = await issueUserToken(app, "alice@contoso.com", "Chat.ReadWrite");
-
-    const createPayload = {
+    const payload = {
       chatType: "oneOnOne",
       members: [
-        {
-          "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${alice.oid}')`,
-        },
-        {
-          "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${bob.oid}')`,
-        },
+        { "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${alice.oid}')` },
+        { "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${bob.oid}')` },
       ],
     };
-    const r1 = await app.request(`${base}/v1.0/chats`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(createPayload),
-    });
-    const r2 = await app.request(`${base}/v1.0/chats`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(createPayload),
-    });
-    const c1 = (await r1.json()) as { id: string };
-    const c2 = (await r2.json()) as { id: string };
-    expect(c1.id).toBe(c2.id);
 
-    const msgRes = await app.request(`${base}/v1.0/chats/${encodeURIComponent(c1.id)}/messages`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        body: { contentType: "text", content: "Hey Bob" },
-      }),
-    });
-    expect(msgRes.status).toBe(201);
-    const firstChatMsg = (await msgRes.json()) as { id: string };
+    const first = await apiJson<{ id: string }>(app, "POST", "/v1.0/chats", { token, body: payload });
+    const second = await apiJson<{ id: string }>(app, "POST", "/v1.0/chats", { token, body: payload });
+    expect(first.data.id).toBe(second.data.id);
 
-    const msg2Res = await app.request(`${base}/v1.0/chats/${encodeURIComponent(c1.id)}/messages`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        body: { contentType: "text", content: "Second ping" },
-      }),
+    const firstMessage = await apiJson<GraphMessage>(app, "POST", `${chatPath(first.data.id)}/messages`, {
+      token,
+      body: { body: { contentType: "text", content: "Hey Bob" } },
     });
-    expect(msg2Res.status).toBe(201);
+    expect(firstMessage.status).toBe(201);
+    const secondMessage = await api(app, "POST", `${chatPath(first.data.id)}/messages`, {
+      token,
+      body: { body: { contentType: "text", content: "Second ping" } },
+    });
+    expect(secondMessage.status).toBe(201);
 
-    const latestChatMsgRes = await app.request(`${base}/v1.0/chats/${encodeURIComponent(c1.id)}/messages?$top=1`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const latestChatMsgs = (
-      (await latestChatMsgRes.json()) as {
-        value: Array<{ body: { content: string } }>;
-      }
-    ).value;
-    expect(latestChatMsgs).toHaveLength(1);
-    expect(latestChatMsgs[0]!.body.content).toBe("Second ping");
+    const latest = await apiJson<GraphCollection<GraphMessage>>(
+      app,
+      "GET",
+      `${chatPath(first.data.id)}/messages?$top=1`,
+      { token },
+    );
+    expect(latest.data.value).toHaveLength(1);
+    expect(latest.data.value[0]!.body.content).toBe("Second ping");
 
-    await app.request(`${base}/v1.0/chats/${encodeURIComponent(c1.id)}/messages/${firstChatMsg.id}`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        body: { contentType: "text", content: "Hey Bob (edited)" },
-      }),
+    const patch = await api(app, "PATCH", `${chatPath(first.data.id)}/messages/${firstMessage.data.id}`, {
+      token,
+      body: { body: { contentType: "text", content: "Hey Bob (edited)" } },
     });
-    const editedChatTopRes = await app.request(`${base}/v1.0/chats/${encodeURIComponent(c1.id)}/messages?$top=1`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const editedChatTop = (
-      (await editedChatTopRes.json()) as {
-        value: Array<{ body: { content: string } }>;
-      }
-    ).value;
-    expect(editedChatTop[0]!.body.content).toBe("Hey Bob (edited)");
+    expect(patch.status).toBe(204);
+    const edited = await apiJson<GraphCollection<GraphMessage>>(
+      app,
+      "GET",
+      `${chatPath(first.data.id)}/messages?$top=1`,
+      { token },
+    );
+    expect(edited.data.value[0]!.body.content).toBe("Hey Bob (edited)");
 
-    const listChatsRes = await app.request(`${base}/v1.0/me/chats`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const chats = ((await listChatsRes.json()) as { value: Array<{ id: string }> }).value;
-    expect(chats.some((ch) => ch.id === c1.id)).toBe(true);
+    const myChats = await apiJson<GraphCollection<{ id: string }>>(app, "GET", "/v1.0/me/chats", { token });
+    expect(myChats.data.value.some((chat) => chat.id === first.data.id)).toBe(true);
   });
 
   it("scopes delegated chat listings and chat resources to chat membership", async () => {
-    const { app, store } = createTeamsApp({
+    const { app, store } = createMicrosoftTestApp({
       strict_scopes: true,
-      users: [
-        { email: "alice@contoso.com", name: "Alice" },
-        { email: "bob@contoso.com", name: "Bob" },
-      ],
-      oauth_clients: [
-        {
-          client_id: "chat-app",
-          client_secret: "chat-secret",
-          name: "Chat App",
-          redirect_uris: ["http://localhost:3000/callback"],
-        },
-      ],
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("chat-app")],
       chats: [{ members: ["bob@contoso.com", "testuser@outlook.com"] }],
     });
     const ms = getMicrosoftStore(store);
     const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
     const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const seededChat = ms.chats.all()[0]!;
     const aliceToken = await issueUserToken(
       app,
       "alice@contoso.com",
       "Chat.ReadWrite Chat.Create",
       "chat-app",
-      "chat-secret",
+      "chat-app-secret",
     );
-    const appToken = await issueClientCredentialsToken(
-      app,
-      "chat-app",
-      "chat-secret",
-      "https://graph.microsoft.com/.default",
-    );
+    const appToken = await issueClientCredentialsToken(app, "chat-app", "chat-app-secret", GRAPH_SCOPE);
+    expect(appToken.status).toBe(200);
 
-    const createRes = await app.request(`${base}/v1.0/chats`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ chatType: "oneOnOne", members: [{ userId: alice.oid }, { userId: bob.oid }] }),
+    const created = await apiJson<{ id: string }>(app, "POST", "/v1.0/chats", {
+      token: aliceToken,
+      body: { chatType: "oneOnOne", members: [{ userId: alice.oid }, { userId: bob.oid }] },
     });
-    expect(createRes.status).toBe(201);
-    const aliceChat = (await createRes.json()) as { id: string };
-    const seededChat = ms.chats.all().find((chat) => chat.chat_id !== aliceChat.id)!;
+    expect(created.status).toBe(201);
 
-    const aliceChatsRes = await app.request(`${base}/v1.0/chats`, {
-      headers: { Authorization: `Bearer ${aliceToken}` },
+    const aliceChats = await apiJson<GraphCollection<{ id: string }>>(app, "GET", "/v1.0/chats", {
+      token: aliceToken,
     });
-    expect(aliceChatsRes.status).toBe(200);
-    const aliceChats = ((await aliceChatsRes.json()) as { value: Array<{ id: string }> }).value;
-    expect(aliceChats.map((chat) => chat.id)).toEqual([aliceChat.id]);
+    expect(aliceChats.status).toBe(200);
+    expect(aliceChats.data.value.map((chat) => chat.id)).toEqual([created.data.id]);
 
-    const bobChatsRes = await app.request(`${base}/v1.0/users/${bob.oid}/chats`, {
-      headers: { Authorization: `Bearer ${aliceToken}` },
+    expect((await api(app, "GET", `/v1.0/users/${bob.oid}/chats`, { token: aliceToken })).status).toBe(403);
+
+    const ownChats = await apiJson<GraphCollection<{ id: string }>>(app, "GET", `/v1.0/users/${alice.oid}/chats`, {
+      token: aliceToken,
     });
-    expect(bobChatsRes.status).toBe(403);
-    expect(((await bobChatsRes.json()) as { error: { code: string } }).error.code).toBe("ErrorAccessDenied");
+    expect(ownChats.data.value.map((chat) => chat.id)).toEqual([created.data.id]);
 
-    const ownChatsRes = await app.request(`${base}/v1.0/users/${alice.oid}/chats`, {
-      headers: { Authorization: `Bearer ${aliceToken}` },
+    const appChats = await apiJson<GraphCollection<{ id: string }>>(app, "GET", "/v1.0/chats", {
+      token: appToken.access_token,
     });
-    expect(ownChatsRes.status).toBe(200);
-    expect(((await ownChatsRes.json()) as { value: Array<{ id: string }> }).value.map((chat) => chat.id)).toEqual([
-      aliceChat.id,
-    ]);
+    expect(appChats.data.value.map((chat) => chat.id).sort()).toEqual([created.data.id, seededChat.chat_id].sort());
 
-    const appChatsRes = await app.request(`${base}/v1.0/chats`, {
-      headers: { Authorization: `Bearer ${appToken}` },
+    const appBobChats = await apiJson<GraphCollection<{ id: string }>>(app, "GET", `/v1.0/users/${bob.oid}/chats`, {
+      token: appToken.access_token,
     });
-    expect(appChatsRes.status).toBe(200);
-    const appChats = ((await appChatsRes.json()) as { value: Array<{ id: string }> }).value;
-    expect(appChats.map((chat) => chat.id).sort()).toEqual([aliceChat.id, seededChat.chat_id].sort());
+    expect(appBobChats.data.value.map((chat) => chat.id).sort()).toEqual([created.data.id, seededChat.chat_id].sort());
 
-    const appBobChatsRes = await app.request(`${base}/v1.0/users/${bob.oid}/chats`, {
-      headers: { Authorization: `Bearer ${appToken}` },
-    });
-    expect(appBobChatsRes.status).toBe(200);
-    expect(
-      ((await appBobChatsRes.json()) as { value: Array<{ id: string }> }).value.map((chat) => chat.id).sort(),
-    ).toEqual([aliceChat.id, seededChat.chat_id].sort());
-
-    const memberMessages = await app.request(`${base}/v1.0/chats/${encodeURIComponent(aliceChat.id)}/messages`, {
-      headers: { Authorization: `Bearer ${aliceToken}` },
-    });
-    expect(memberMessages.status).toBe(200);
-
-    const nonMemberMessages = await app.request(
-      `${base}/v1.0/chats/${encodeURIComponent(seededChat.chat_id)}/messages`,
-      { headers: { Authorization: `Bearer ${aliceToken}` } },
-    );
-    expect(nonMemberMessages.status).toBe(403);
-
-    const appMeChats = await app.request(`${base}/v1.0/me/chats`, {
-      headers: { Authorization: `Bearer ${appToken}` },
-    });
-    expect(appMeChats.status).toBe(403);
-
-    const unissued = await app.request(`${base}/v1.0/chats`, {
-      headers: { Authorization: "Bearer not-issued" },
-    });
-    expect(unissued.status).toBe(401);
+    expect((await api(app, "GET", `${chatPath(created.data.id)}/messages`, { token: aliceToken })).status).toBe(200);
+    expect((await api(app, "GET", `${chatPath(seededChat.chat_id)}/messages`, { token: aliceToken })).status).toBe(403);
+    expect((await api(app, "GET", "/v1.0/me/chats", { token: appToken.access_token })).status).toBe(403);
+    expect((await api(app, "GET", "/v1.0/chats", { token: "not-issued" })).status).toBe(401);
   });
 
-  it("validates Graph subscriptions with validationToken and delivers change notifications", async () => {
-    const receiver = await startReceiver((req) => {
-      const url = new URL(req.url, "http://127.0.0.1");
-      const token = url.searchParams.get("validationToken");
-      if (token) {
-        return {
-          status: 200,
-          headers: { "Content-Type": "text/plain" },
-          body: token,
-        };
-      }
-      return { status: 202, body: "" };
-    });
-
-    const { app } = createTeamsApp({
-      allowed_callback_hosts: ["127.0.0.1"],
-    });
+  it("validates subscriptions and delivers change notifications", async () => {
+    const receiver = await startValidationReceiver();
+    const { app } = createMicrosoftTestApp({ allowed_callback_hosts: ["127.0.0.1"] });
     const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All ChannelMessage.Send");
+    const resource = `teams/${DEFAULT_TEAM_ID}/channels/${GENERAL_CHANNEL_ID}/messages`;
 
-    const badSubRes = await app.request(`${base}/v1.0/subscriptions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        changeType: "created",
-        notificationUrl: "http://127.0.0.1:1/unreachable",
-        resource: "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages",
-        expirationDateTime: new Date(Date.now() + 3600_000).toISOString(),
-      }),
-    });
-    expect(badSubRes.status).toBe(400);
+    expect((await subscribe(app, token, resource, "http://127.0.0.1:1/unreachable")).status).toBe(400);
 
-    const subRes = await app.request(`${base}/v1.0/subscriptions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        changeType: "created,updated",
-        notificationUrl: `${receiver.url}/notify`,
-        resource: "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages",
-        expirationDateTime: new Date(Date.now() + 3600_000).toISOString(),
-        clientState: "secret-state",
-      }),
-    });
-    expect(subRes.status).toBe(201);
+    const sub = await subscribe(app, token, resource, `${receiver.url}/notify`, "secret-state");
+    expect(sub.status).toBe(201);
 
-    await app.request(
-      `${base}/v1.0/teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          body: { contentType: "text", content: "Notify me" },
-        }),
-      },
+    const posted = await apiJson<GraphMessage>(
+      app,
+      "POST",
+      `${channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID)}/messages`,
+      { token, body: { body: { contentType: "text", content: "Notify me" } } },
     );
+    expect(posted.status).toBe(201);
 
     await vi.waitFor(() => {
-      expect(receiver.received.filter((r) => !r.url.includes("validationToken"))).toHaveLength(1);
+      expect(receiver.received.filter((request) => !request.url.includes("validationToken"))).toHaveLength(1);
     });
-    const notifications = receiver.received.filter((r) => !r.url.includes("validationToken"));
+    const notifications = receiver.received.filter((request) => !request.url.includes("validationToken"));
     const payload = JSON.parse(notifications[0]!.body) as {
       value: Array<{
+        subscriptionId: string;
         changeType: string;
-        clientState: string;
+        clientState: string | null;
         resource: string;
         resourceData: { "@odata.id": string };
       }>;
     };
+    expect(payload.value[0]!.subscriptionId).toBe(sub.data.id);
     expect(payload.value[0]!.changeType).toBe("created");
     expect(payload.value[0]!.clientState).toBe("secret-state");
     expect(payload.value[0]!.resource).toContain("messages");
 
-    const fetchNotified = await app.request(`${base}/v1.0/${payload.value[0]!.resource}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(fetchNotified.status).toBe(200);
-    const notifiedMsg = (await fetchNotified.json()) as {
-      body: { content: string };
-    };
-    expect(notifiedMsg.body.content).toBe("Notify me");
-
-    const fetchODataId = await app.request(`${base}/v1.0/${payload.value[0]!.resourceData["@odata.id"]}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(fetchODataId.status).toBe(200);
+    const notified = await api(app, "GET", `/v1.0/${payload.value[0]!.resource}`, { token });
+    expect(notified.status).toBe(200);
+    expect(((await notified.json()) as GraphMessage).body.content).toBe("Notify me");
+    expect((await api(app, "GET", `/v1.0/${payload.value[0]!.resourceData["@odata.id"]}`, { token })).status).toBe(200);
   });
 
-  it("returns 204 with an empty body for delegated channel, reply, and chat message edits", async () => {
-    const { app, store } = createTeamsApp({
-      users: [
-        { email: "alice@contoso.com", name: "Alice" },
-        { email: "bob@contoso.com", name: "Bob" },
-      ],
-    });
-    const delegated = await issueDelegatedTokens(app, "alice@contoso.com", "ChannelMessage.Send Chat.ReadWrite");
-    const targets = await createPatchTargets(app, store, delegated.accessToken);
-
-    for (const target of targets) {
-      await expectEmptyPatch(
-        await patchMessage(app, target.path, delegated.accessToken, "Edited with authorization code"),
-      );
-    }
-
-    const refreshRes = await app.request(`${base}/oauth2/v2.0/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: delegated.refreshToken,
-        client_id: "client-1",
-        client_secret: "secret-1",
-      }).toString(),
-    });
-    expect(refreshRes.status).toBe(200);
-    const refreshed = ((await refreshRes.json()) as { access_token: string }).access_token;
-
-    for (const target of targets) {
-      await expectEmptyPatch(await patchMessage(app, target.path, refreshed, "Edited with refresh token"));
-    }
-  });
-
-  it("returns 200 with the updated message for OAuth-client client-credentials edits", async () => {
-    const { app, store } = createTeamsApp({
-      users: [
-        { email: "alice@contoso.com", name: "Alice" },
-        { email: "bob@contoso.com", name: "Bob" },
-      ],
-      oauth_clients: [
+  it.each(["delegated", "refreshed"] as const)("returns 204 with an empty body for %s message edits", async (kind) => {
+    const { app } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      teams: [
         {
-          client_id: "patch-app",
-          client_secret: "patch-app-secret",
-          name: "Patch App",
-          redirect_uris: ["http://localhost:3000/callback"],
+          id: DEFAULT_TEAM_ID,
+          display_name: "Engineering",
+          members: ["testuser@outlook.com", "alice@contoso.com"],
         },
       ],
+      oauth_clients: [seedClient("patch-app")],
     });
-    const setupToken = await issueUserToken(
+    const delegated = await issueDelegatedTokens(
       app,
       "alice@contoso.com",
       "ChannelMessage.Send Chat.ReadWrite",
       "patch-app",
       "patch-app-secret",
     );
-    const appToken = await issueClientCredentialsToken(
+    const token =
+      kind === "delegated"
+        ? delegated.access_token
+        : await refreshAccessToken(app, delegated.refresh_token, "patch-app", "patch-app-secret");
+    const targets = await createPatchTargets(app, delegated.access_token);
+    for (const target of targets) {
+      await expectEmptyPatch(await patchMessage(app, target.path, token, `Edited with ${kind} token`));
+    }
+  });
+
+  it("returns 200 with the updated message for client-credentials message edits", async () => {
+    const { app } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      teams: [
+        {
+          id: DEFAULT_TEAM_ID,
+          display_name: "Engineering",
+          members: ["testuser@outlook.com", "alice@contoso.com"],
+        },
+      ],
+      oauth_clients: [seedClient("patch-app")],
+    });
+    const setup = await issueUserToken(
       app,
+      "alice@contoso.com",
+      "ChannelMessage.Send Chat.ReadWrite",
       "patch-app",
       "patch-app-secret",
-      "https://graph.microsoft.com/.default",
     );
+    const appToken = await issueClientCredentialsToken(app, "patch-app", "patch-app-secret", GRAPH_SCOPE);
+    expect(appToken.status).toBe(200);
 
-    const targets = await createPatchTargets(app, store, setupToken);
+    const targets = await createPatchTargets(app, setup);
     for (const target of targets) {
-      const res = await patchMessage(app, target.path, appToken, "Edited by application token");
-      await expectUpdatedPatch(res, "Edited by application token", target.etag);
+      await expectUpdatedPatch(
+        await patchMessage(app, target.path, appToken.access_token, "Edited by application token"),
+        target.etag,
+        "Edited by application token",
+      );
     }
   });
 
   it("revokes a delegated token across Teams endpoints", async () => {
-    const { app } = createTeamsApp({
+    const { app } = createMicrosoftTestApp({
       strict_scopes: true,
-      oauth_clients: [
-        {
-          client_id: "principal-app",
-          client_secret: "principal-app-secret",
-          name: "Principal App",
-          redirect_uris: ["http://localhost:3000/callback"],
-        },
-      ],
+      oauth_clients: [seedClient("principal-app")],
     });
     const delegated = await issueDelegatedTokens(
       app,
@@ -873,100 +464,60 @@ describe("Microsoft Teams emulation", () => {
       "principal-app-secret",
     );
 
-    const teamsBefore = await app.request(`${base}/v1.0/teams`, {
-      headers: { Authorization: `Bearer ${delegated.accessToken}` },
-    });
-    expect(teamsBefore.status).toBe(200);
-
-    const revoke = await app.request(`${base}/oauth2/v2.0/revoke`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ token: delegated.accessToken }).toString(),
-    });
-    expect(revoke.status).toBe(200);
-
-    const teamsAfter = await app.request(`${base}/v1.0/teams`, {
-      headers: { Authorization: `Bearer ${delegated.accessToken}` },
-    });
-    expect(teamsAfter.status).toBe(401);
+    expect((await api(app, "GET", "/v1.0/teams", { token: delegated.access_token })).status).toBe(200);
+    expect((await revokeAccessToken(app, delegated.access_token)).status).toBe(200);
+    expect((await api(app, "GET", "/v1.0/teams", { token: delegated.access_token })).status).toBe(401);
   });
 
-  it("delivers Graph change notifications asynchronously without blocking committed writes", async () => {
-    const slowReceived: string[] = [];
-    const slowServer = createHttpServer((req, res) => {
-      const u = new URL(req.url ?? "/", "http://127.0.0.1");
-      const vt = u.searchParams.get("validationToken");
-      if (vt) {
-        res.writeHead(200, { "Content-Type": "text/plain" });
-        res.end(vt);
-        return;
-      }
+  it("delivers change notifications without blocking committed writes", async () => {
+    const completed: number[] = [];
+    const slow = await startRawServer((res) => {
       setTimeout(() => {
-        slowReceived.push(u.pathname);
+        completed.push(Date.now());
         res.writeHead(202);
         res.end();
-      }, 220);
+      }, 200);
     });
-    await new Promise<void>((r) => slowServer.listen(0, "127.0.0.1", r));
-    const slowPort = (slowServer.address() as { port: number }).port;
-    activeServers.push({
-      close: () => new Promise<void>((resolve, reject) => slowServer.close((err) => (err ? reject(err) : resolve()))),
-    });
+    const { app, store } = createMicrosoftTestApp({ allowed_callback_hosts: ["127.0.0.1"] });
+    const ms = getMicrosoftStore(store);
+    const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Send ChannelMessage.Read.All");
 
-    const { app } = createTeamsApp({
-      allowed_callback_hosts: [`127.0.0.1:${slowPort}`],
-    });
-    const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All ChannelMessage.Send");
-    const resource = "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages";
-
-    for (const path of ["/sub1", "/sub2"]) {
-      const subRes = await app.request(`${base}/v1.0/subscriptions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          changeType: "created",
-          notificationUrl: `http://127.0.0.1:${slowPort}${path}`,
-          resource,
-          expirationDateTime: new Date(Date.now() + 3600_000).toISOString(),
-        }),
+    for (const suffix of ["sub1", "sub2"]) {
+      ms.subscriptions.insert({
+        subscription_id: `sub-async-${suffix}`,
+        resource: `teams/${DEFAULT_TEAM_ID}/channels/${GENERAL_CHANNEL_ID}/messages`,
+        change_type: "created",
+        notification_url: `${slow.url}/${suffix}`,
+        expiration_date_time: future(),
+        tenant_id: TENANT,
       });
-      expect(subRes.status).toBe(201);
     }
 
-    const start = Date.now();
-    const msgRes = await app.request(`${base}/v1.0/${resource}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        body: { contentType: "text", content: "Fast write" },
-      }),
-    });
-    const elapsed = Date.now() - start;
-    expect(msgRes.status).toBe(201);
-    expect(elapsed).toBeLessThan(150);
+    const write = await apiJson<GraphMessage>(
+      app,
+      "POST",
+      `${channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID)}/messages`,
+      { token, body: { body: { contentType: "text", content: "Fast write" } } },
+    );
+    expect(write.status).toBe(201);
+    expect(ms.deliveries.all()).toHaveLength(0);
 
     await vi.waitFor(() => {
-      expect(slowReceived).toHaveLength(2);
+      expect(ms.deliveries.all()).toHaveLength(2);
     });
+    expect(completed).toHaveLength(2);
+    expect(ms.deliveries.all().every((delivery) => delivery.success)).toBe(true);
   });
 
-  it("enforces standard channel, 1:1 chat, seed IDs, and subscription expiry/redirects", async () => {
-    const { app, store } = createTeamsApp({
+  it("enforces standard-channel, oneOnOne, seed-ID, expiry, and redirect rules", async () => {
+    const { app, store } = createMicrosoftTestApp({
       allowed_callback_hosts: ["127.0.0.1"],
-      users: [
-        { email: "alice@contoso.com", name: "Alice" },
-        { email: "bob@contoso.com", name: "Bob" },
-      ],
+      users: [ALICE, BOB],
       teams: [
         {
           id: "custom-team-id",
           display_name: "Engineering",
+          members: [{ email: "testuser@outlook.com", roles: ["owner"] }, "alice@contoso.com", "bob@contoso.com"],
           channels: [
             {
               id: "19:custom-general@thread.tacv2",
@@ -986,102 +537,68 @@ describe("Microsoft Teams emulation", () => {
     expect(ms.teams.findOneBy("team_id", "custom-team-id")).toBeDefined();
     expect(ms.channels.findOneBy("channel_id", "19:custom-general@thread.tacv2")).toBeDefined();
 
-    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const me = ms.users.findOneBy("email", "testuser@outlook.com")!;
     const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
     const token = await issueUserToken(
       app,
-      "alice@contoso.com",
+      "testuser@outlook.com",
       "ChannelMember.ReadWrite.All Channel.Delete.All Chat.ReadWrite",
     );
 
-    const stdMemberRes = await app.request(
-      `${base}/v1.0/teams/custom-team-id/channels/19:custom-general@thread.tacv2/members`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ userId: bob.oid }),
-      },
+    const standardMember = await api(
+      app,
+      "POST",
+      `${channelPath("custom-team-id", "19:custom-general@thread.tacv2")}/members`,
+      { token, body: { userId: bob.oid } },
     );
-    expect(stdMemberRes.status).toBe(400);
+    expect(standardMember.status).toBe(400);
 
-    const chatRes = await app.request(`${base}/v1.0/chats`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        chatType: "oneOnOne",
-        members: [{ userId: alice.oid }, { userId: bob.oid }],
-      }),
+    const chat = await apiJson<{ id: string }>(app, "POST", "/v1.0/chats", {
+      token,
+      body: { chatType: "oneOnOne", members: [{ userId: me.oid }, { userId: bob.oid }] },
     });
-    const chat = (await chatRes.json()) as { id: string };
-    const chatAddMember = await app.request(`${base}/v1.0/chats/${encodeURIComponent(chat.id)}/members`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ userId: "testuser@outlook.com" }),
-    });
-    expect(chatAddMember.status).toBe(400);
+    expect(
+      (await api(app, "POST", `${chatPath(chat.data.id)}/members`, { token, body: { userId: bob.oid } })).status,
+    ).toBe(400);
 
-    const delChannel = await app.request(`${base}/v1.0/teams/custom-team-id/channels/19:ephemeral@thread.tacv2`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(delChannel.status).toBe(204);
+    expect(
+      (await api(app, "DELETE", channelPath("custom-team-id", "19:ephemeral@thread.tacv2"), { token })).status,
+    ).toBe(204);
 
-    const badExpiry = await app.request(`${base}/v1.0/subscriptions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
+    const badExpiry = await api(app, "POST", "/v1.0/subscriptions", {
+      token,
+      body: {
         changeType: "created",
         notificationUrl: "http://127.0.0.1:9999/notify",
         resource: "teams/custom-team-id/channels/19:custom-general@thread.tacv2/messages",
         expirationDateTime: "2020-01-01T00:00:00.000Z",
-      }),
+      },
     });
     expect(badExpiry.status).toBe(400);
 
-    const redirectServer = await startReceiver(() => ({
+    const redirect = await startReceiver(() => ({
       status: 302,
       headers: { Location: "http://127.0.0.1:1/private" },
       body: "",
     }));
-    const redirectSub = await app.request(`${base}/v1.0/subscriptions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        changeType: "created",
-        notificationUrl: `${redirectServer.url}/redir`,
-        resource: "teams/custom-team-id/channels/19:custom-general@thread.tacv2/messages",
-        expirationDateTime: new Date(Date.now() + 3600_000).toISOString(),
-      }),
-    });
+    const redirectSub = await subscribe(
+      app,
+      token,
+      "teams/custom-team-id/channels/19:custom-general@thread.tacv2/messages",
+      `${redirect.url}/redir`,
+    );
     expect(redirectSub.status).toBe(400);
   });
 
   it("cascades channel deletion and removes channel-scoped records", async () => {
-    const { app, store } = createTeamsApp({
+    const { app, store } = createMicrosoftTestApp({
       allowed_callback_hosts: ["127.0.0.1"],
-      users: [
-        { email: "alice@contoso.com", name: "Alice" },
-        { email: "bob@contoso.com", name: "Bob" },
-      ],
+      users: [ALICE, BOB],
       teams: [
         {
           id: "cascade-team",
           display_name: "Cascade",
+          members: [{ email: "testuser@outlook.com", roles: ["owner"] }, "alice@contoso.com", "bob@contoso.com"],
           channels: [
             { id: "19:cascade-general@thread.tacv2", display_name: "General" },
             {
@@ -1096,110 +613,78 @@ describe("Microsoft Teams emulation", () => {
       ],
     });
     const ms = getMicrosoftStore(store);
+    const me = ms.users.findOneBy("email", "testuser@outlook.com")!;
     const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    for (const channelId of ["19:cascade-doomed@thread.tacv2", "19:cascade-members@thread.tacv2"]) {
+      ms.channelMembers.insert({
+        member_id: `cm-${channelId}`,
+        team_id: "cascade-team",
+        channel_id: channelId,
+        user_oid: me.oid,
+        display_name: me.name,
+        email: me.email,
+        roles: ["owner"],
+      });
+    }
     const token = await issueUserToken(
       app,
-      "alice@contoso.com",
+      "testuser@outlook.com",
       "Channel.Delete.All ChannelMessage.Send ChannelMessage.Read ChannelMessage.ReadWrite ChannelMember.ReadWrite.All",
     );
-    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
-    const generalId = "19:cascade-general@thread.tacv2";
     const doomedId = "19:cascade-doomed@thread.tacv2";
+    const generalId = "19:cascade-general@thread.tacv2";
     const membersId = "19:cascade-members@thread.tacv2";
-    const doomedPath = `${base}/v1.0/teams/cascade-team/channels/${encodeURIComponent(doomedId)}`;
+    const doomed = channelPath("cascade-team", doomedId);
 
-    const messageRes = await app.request(`${doomedPath}/messages`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ body: { contentType: "text", content: "Root" } }),
+    const message = await apiJson<{ id: string }>(app, "POST", `${doomed}/messages`, {
+      token,
+      body: { body: { contentType: "text", content: "Root" } },
     });
-    expect(messageRes.status).toBe(201);
-    const message = (await messageRes.json()) as { id: string };
-
-    const replyRes = await app.request(`${doomedPath}/messages/${message.id}/replies`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ body: { contentType: "text", content: "Reply" } }),
+    expect(message.status).toBe(201);
+    const reply = await apiJson<{ id: string }>(app, "POST", `${doomed}/messages/${message.data.id}/replies`, {
+      token,
+      body: { body: { contentType: "text", content: "Reply" } },
     });
-    expect(replyRes.status).toBe(201);
-    const reply = (await replyRes.json()) as { id: string };
+    expect(reply.status).toBe(201);
+    expect((await api(app, "POST", `${doomed}/members`, { token, body: { userId: bob.oid } })).status).toBe(201);
+    expect(
+      (
+        await api(app, "POST", `${channelPath("cascade-team", membersId)}/members`, {
+          token,
+          body: { userId: bob.oid },
+        })
+      ).status,
+    ).toBe(201);
 
-    const doomedMemberRes = await app.request(`${doomedPath}/members`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ userId: bob.oid }),
-    });
-    expect(doomedMemberRes.status).toBe(201);
-
-    const membersChannelRes = await app.request(
-      `${base}/v1.0/teams/cascade-team/channels/${encodeURIComponent(membersId)}/members`,
-      { method: "POST", headers, body: JSON.stringify({ userId: bob.oid }) },
-    );
-    expect(membersChannelRes.status).toBe(201);
-
-    const receiver = await startReceiver((req) => {
-      const validationToken = new URL(req.url, "http://127.0.0.1").searchParams.get("validationToken");
-      return validationToken
-        ? { status: 200, headers: { "Content-Type": "text/plain" }, body: validationToken }
-        : { status: 202, body: "" };
-    });
-    const expirationDateTime = new Date(Date.now() + 3600_000).toISOString();
+    const receiver = await startValidationReceiver();
     const doomedSubscriptions = [
       `teams/cascade-team/channels/${doomedId}/messages`,
       `teams('cascade-team')/channels('${doomedId}')/messages`,
     ];
     for (const resource of [...doomedSubscriptions, `teams/cascade-team/channels/${generalId}/messages`]) {
-      const subRes = await app.request(`${base}/v1.0/subscriptions`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          changeType: "created",
-          notificationUrl: `${receiver.url}/hook`,
-          resource,
-          expirationDateTime,
-        }),
-      });
-      expect(subRes.status).toBe(201);
+      expect((await subscribe(app, token, resource, `${receiver.url}/hook`)).status).toBe(201);
     }
 
-    const deleteChannelRes = await app.request(doomedPath, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(deleteChannelRes.status).toBe(204);
+    expect((await api(app, "DELETE", doomed, { token })).status).toBe(204);
 
-    const closedRequests: Array<{ method: string; path: string; body?: string }> = [
-      { method: "GET", path: doomedPath },
-      { method: "GET", path: `${doomedPath}/messages` },
-      { method: "GET", path: `${doomedPath}/messages/${message.id}` },
-      {
-        method: "PATCH",
-        path: `${doomedPath}/messages/${message.id}`,
-        body: JSON.stringify({ body: { contentType: "text", content: "Edited" } }),
-      },
-      { method: "POST", path: `${doomedPath}/messages/${message.id}/softDelete` },
-      { method: "GET", path: `${doomedPath}/messages/${message.id}/replies` },
-      {
-        method: "POST",
-        path: `${doomedPath}/messages/${message.id}/replies`,
-        body: JSON.stringify({ body: { contentType: "text", content: "Another reply" } }),
-      },
-      { method: "GET", path: `${doomedPath}/messages/${message.id}/replies/${reply.id}` },
-      {
-        method: "PATCH",
-        path: `${doomedPath}/messages/${message.id}/replies/${reply.id}`,
-        body: JSON.stringify({ body: { contentType: "text", content: "Edited reply" } }),
-      },
-      { method: "POST", path: `${doomedPath}/messages/${message.id}/replies/${reply.id}/softDelete` },
-      { method: "GET", path: `${doomedPath}/members` },
+    const messagePath = `${doomed}/messages/${message.data.id}`;
+    const replyPath = `${messagePath}/replies/${reply.data.id}`;
+    const closed: Array<{ method: string; path: string; body?: unknown }> = [
+      { method: "GET", path: doomed },
+      { method: "GET", path: `${doomed}/messages` },
+      { method: "GET", path: messagePath },
+      { method: "PATCH", path: messagePath, body: { body: { content: "Edited" } } },
+      { method: "POST", path: `${messagePath}/softDelete` },
+      { method: "GET", path: `${messagePath}/replies` },
+      { method: "POST", path: `${messagePath}/replies`, body: { body: { content: "Another reply" } } },
+      { method: "GET", path: replyPath },
+      { method: "PATCH", path: replyPath, body: { body: { content: "Edited reply" } } },
+      { method: "POST", path: `${replyPath}/softDelete` },
+      { method: "GET", path: `${doomed}/members` },
     ];
-    for (const closed of closedRequests) {
-      const res = await app.request(closed.path, {
-        method: closed.method,
-        headers: closed.body ? headers : { Authorization: `Bearer ${token}` },
-        ...(closed.body ? { body: closed.body } : {}),
-      });
-      expect(res.status, `${closed.method} ${closed.path}`).toBe(404);
+    for (const request of closed) {
+      const options = { token, ...(request.body ? { body: request.body } : {}) };
+      expect(await status(app, request.method, request.path, options), `${request.method} ${request.path}`).toBe(404);
     }
 
     expect(ms.teamsMessages.findBy("channel_id", doomedId)).toHaveLength(0);
@@ -1207,128 +692,91 @@ describe("Microsoft Teams emulation", () => {
     expect(ms.incomingWebhooks.findOneBy("webhook_id", "wh_doomed")).toBeUndefined();
     expect(ms.channels.findOneBy("channel_id", doomedId)).toBeUndefined();
 
-    const remainingResources = ms.subscriptions.all().map((subscription) => subscription.resource);
-    expect(remainingResources).toContain(`teams/cascade-team/channels/${generalId}/messages`);
+    const remaining = ms.subscriptions.all().map((subscription) => subscription.resource);
+    expect(remaining).toContain(`teams/cascade-team/channels/${generalId}/messages`);
     for (const resource of doomedSubscriptions) {
-      expect(remainingResources).not.toContain(resource);
+      expect(remaining).not.toContain(resource);
     }
 
-    const bobTeamMember = ms.teamMembers
-      .findBy("team_id", "cascade-team")
-      .find((member) => member.user_oid === bob.oid)!;
-    const deleteMemberRes = await app.request(`${base}/v1.0/teams/cascade-team/members/${bobTeamMember.member_id}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(deleteMemberRes.status).toBe(204);
+    const bobMember = ms.teamMembers.findBy("team_id", "cascade-team").find((member) => member.user_oid === bob.oid)!;
+    expect(
+      (await api(app, "DELETE", `/v1.0/teams/cascade-team/members/${bobMember.member_id}`, { token })).status,
+    ).toBe(204);
     expect(
       ms.channelMembers.findBy("user_oid", bob.oid).filter((member) => member.team_id === "cascade-team"),
     ).toHaveLength(0);
   });
 
-  it("creates a team with explicit members and preserves the acting-user fallback", async () => {
-    const { app, store } = createTeamsApp({
-      users: [
-        { email: "alice@contoso.com", name: "Alice" },
-        { email: "bob@contoso.com", name: "Bob" },
-      ],
-    });
+  it("creates teams with explicit members and preserves the acting-user fallback", async () => {
+    const { app, store } = createMicrosoftTestApp({ users: [ALICE, BOB] });
     const ms = getMicrosoftStore(store);
     const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
     const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
     const testuser = ms.users.findOneBy("email", "testuser@outlook.com")!;
     const token = await issueUserToken(app, "bob@contoso.com", "Team.Create");
-    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+    const createTeam = async (body: unknown) => {
+      const res = await api(app, "POST", "/v1.0/teams", { token, body });
+      expect(res.status).toBe(202);
+      const operation = await apiJson<{ targetResourceId: string }>(app, "GET", res.headers.get("location")!, {
+        token,
+      });
+      return operation.data.targetResourceId;
+    };
 
-    const createRes = await app.request(`${base}/v1.0/teams`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        displayName: "Explicit Team",
-        members: [
-          {
-            "@odata.type": "#microsoft.graph.aadUserConversationMember",
-            roles: ["owner"],
-            "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${alice.oid}')`,
-          },
-          { userId: bob.oid, roles: [] },
-        ],
-      }),
+    const teamId = await createTeam({
+      displayName: "Explicit Team",
+      members: [
+        {
+          "@odata.type": "#microsoft.graph.aadUserConversationMember",
+          roles: ["owner"],
+          "user@odata.bind": `https://graph.microsoft.com/v1.0/users('${alice.oid}')`,
+        },
+        { userId: bob.oid, roles: [] },
+      ],
     });
-    expect(createRes.status).toBe(202);
-    const operationRes = await app.request(createRes.headers.get("location")!, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(operationRes.status).toBe(200);
-    const operation = (await operationRes.json()) as { targetResourceId: string };
-
-    const membersRes = await app.request(`${base}/v1.0/teams/${operation.targetResourceId}/members`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(membersRes.status).toBe(200);
-    const members = (
-      (await membersRes.json()) as {
-        value: Array<{ userId: string; roles: string[] }>;
-      }
-    ).value;
-    expect(members).toHaveLength(2);
-    expect(members.find((member) => member.userId === alice.oid)?.roles).toEqual(["owner"]);
-    expect(members.find((member) => member.userId === bob.oid)?.roles).toEqual([]);
-    expect(members.some((member) => member.userId === testuser.oid)).toBe(false);
+    const members = await apiJson<GraphCollection<{ userId: string; roles: string[] }>>(
+      app,
+      "GET",
+      `/v1.0/teams/${teamId}/members`,
+      { token },
+    );
+    expect(members.status).toBe(200);
+    expect(members.data.value).toHaveLength(2);
+    expect(members.data.value.find((member) => member.userId === alice.oid)?.roles).toEqual(["owner"]);
+    expect(members.data.value.find((member) => member.userId === bob.oid)?.roles).toEqual([]);
+    expect(members.data.value.some((member) => member.userId === testuser.oid)).toBe(false);
     expect(
       ms.channelMembers
-        .findBy("team_id", operation.targetResourceId)
+        .findBy("team_id", teamId)
         .map((member) => member.user_oid)
         .sort(),
     ).toEqual([alice.oid, bob.oid].sort());
 
-    const promotedRes = await app.request(`${base}/v1.0/teams`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        displayName: "Promoted Team",
-        members: [{ userId: alice.oid, roles: [] }],
-      }),
+    const promotedId = await createTeam({
+      displayName: "Promoted Team",
+      members: [{ userId: alice.oid, roles: [] }],
     });
-    expect(promotedRes.status).toBe(202);
-    const promotedOperationRes = await app.request(promotedRes.headers.get("location")!, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const promotedOperation = (await promotedOperationRes.json()) as { targetResourceId: string };
-    const promotedMembers = ms.teamMembers.findBy("team_id", promotedOperation.targetResourceId);
-    expect(promotedMembers).toHaveLength(1);
-    expect(promotedMembers[0]!.user_oid).toBe(alice.oid);
-    expect(promotedMembers[0]!.roles).toEqual(["owner"]);
+    const promoted = ms.teamMembers.findBy("team_id", promotedId);
+    expect(promoted).toHaveLength(1);
+    expect(promoted[0]!.user_oid).toBe(alice.oid);
+    expect(promoted[0]!.roles).toEqual(["owner"]);
 
-    const fallbackRes = await app.request(`${base}/v1.0/teams`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ displayName: "Fallback Team" }),
-    });
-    expect(fallbackRes.status).toBe(202);
-    const fallbackOperationRes = await app.request(fallbackRes.headers.get("location")!, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const fallbackOperation = (await fallbackOperationRes.json()) as { targetResourceId: string };
-    const fallbackMembers = ms.teamMembers.findBy("team_id", fallbackOperation.targetResourceId);
-    expect(fallbackMembers).toHaveLength(1);
-    expect(fallbackMembers[0]!.user_oid).toBe(bob.oid);
-    expect(fallbackMembers[0]!.roles).toEqual(["owner"]);
+    const fallbackId = await createTeam({ displayName: "Fallback Team" });
+    const fallback = ms.teamMembers.findBy("team_id", fallbackId);
+    expect(fallback).toHaveLength(1);
+    expect(fallback[0]!.user_oid).toBe(bob.oid);
+    expect(fallback[0]!.roles).toEqual(["owner"]);
 
-    const unknownRes = await app.request(`${base}/v1.0/teams`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        displayName: "Ghost Team",
-        members: [{ userId: "missing@contoso.com" }],
-      }),
+    const unknown = await api(app, "POST", "/v1.0/teams", {
+      token,
+      body: { displayName: "Ghost Team", members: [{ userId: "missing@contoso.com" }] },
     });
-    expect(unknownRes.status).toBe(404);
+    expect(unknown.status).toBe(404);
     expect(ms.teams.all().some((team) => team.display_name === "Ghost Team")).toBe(false);
   });
 
   it("rejects oversized subscription validation responses", async () => {
-    const { app } = createTeamsApp({ allowed_callback_hosts: ["127.0.0.1"] });
+    const { app } = createMicrosoftTestApp({ allowed_callback_hosts: ["127.0.0.1"] });
     const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All");
     const receiver = await startReceiver((req) => {
       const validationToken = new URL(req.url, "http://127.0.0.1").searchParams.get("validationToken");
@@ -1338,29 +786,23 @@ describe("Microsoft Teams emulation", () => {
         body: validationToken ? validationToken.padEnd(MAX_VALIDATION_RESPONSE_BYTES + 1, "x") : "",
       };
     });
-    const res = await app.request(`${base}/v1.0/subscriptions`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        changeType: "created",
-        notificationUrl: `${receiver.url}/hook`,
-        resource: "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages",
-        expirationDateTime: new Date(Date.now() + 3600_000).toISOString(),
-      }),
-    });
+    const res = await subscribe(
+      app,
+      token,
+      `teams/${DEFAULT_TEAM_ID}/channels/${GENERAL_CHANNEL_ID}/messages`,
+      `${receiver.url}/hook`,
+    );
     expect(res.status).toBe(400);
-    const body = (await res.json()) as { error: { code: string; message: string } };
-    expect(body.error.code).toBe("ValidationError");
-    expect(body.error.message).toContain("exceeded");
+    expect(res.data.error?.code).toBe("ValidationError");
+    expect(res.data.error?.message).toContain("exceeded");
   });
 
-  it("blocks private, loopback, and metadata callback destinations unless explicitly allowlisted", async () => {
-    const { app } = createTeamsApp();
+  it("blocks private, loopback, and metadata callbacks unless allowlisted", async () => {
+    const { app } = createMicrosoftTestApp();
     const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Read.All");
-    const resource = "teams/00000000-0000-4000-8000-000000000001/channels/19:general@thread.tacv2/messages";
-    const exp = new Date(Date.now() + 3600_000).toISOString();
+    const resource = `teams/${DEFAULT_TEAM_ID}/channels/${GENERAL_CHANNEL_ID}/messages`;
 
-    for (const blockedUrl of [
+    for (const blocked of [
       "http://127.0.0.1:8080/internal",
       "http://localhost:3000/webhook",
       "http://10.0.0.5/internal",
@@ -1370,200 +812,359 @@ describe("Microsoft Teams emulation", () => {
       "http://[::1]:8080/internal",
       "http://[::ffff:127.0.0.1]:8080/internal",
     ]) {
-      const res = await app.request(`${base}/v1.0/subscriptions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          changeType: "created",
-          notificationUrl: blockedUrl,
-          resource,
-          expirationDateTime: exp,
-        }),
-      });
-      expect(res.status, blockedUrl).toBe(400);
+      expect((await subscribe(app, token, resource, blocked)).status, blocked).toBe(400);
     }
 
-    const receiver = await startReceiver((req) => {
-      const vt = new URL(req.url, "http://127.0.0.1").searchParams.get("validationToken");
-      return vt ? { status: 200, headers: { "Content-Type": "text/plain" }, body: vt } : { status: 202, body: "" };
-    });
-    const allowedPort = new URL(receiver.url).port;
-    const scoped = createTeamsApp({
-      allowed_callback_hosts: [`127.0.0.1:${allowedPort}`],
-    });
+    const receiver = await startValidationReceiver();
+    const scoped = createMicrosoftTestApp({ allowed_callback_hosts: [`127.0.0.1:${receiver.port}`] });
     const scopedToken = await issueUserToken(scoped.app, "testuser@outlook.com", "ChannelMessage.Read.All");
+    expect((await subscribe(scoped.app, scopedToken, resource, "http://127.0.0.1:9999/other")).status).toBe(400);
+    expect((await subscribe(scoped.app, scopedToken, resource, `${receiver.url}/hook`)).status).toBe(201);
 
-    const wrongPort = await scoped.app.request(`${base}/v1.0/subscriptions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${scopedToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        changeType: "created",
-        notificationUrl: "http://127.0.0.1:9999/other",
-        resource,
-        expirationDateTime: exp,
-      }),
-    });
-    expect(wrongPort.status).toBe(400);
+    const ipv6Receiver = await startValidationReceiver("::1");
+    const ipv6 = createMicrosoftTestApp({ allowed_callback_hosts: ["::1"] });
+    const ipv6Token = await issueUserToken(ipv6.app, "testuser@outlook.com", "ChannelMessage.Read.All");
+    expect((await subscribe(ipv6.app, ipv6Token, resource, `${ipv6Receiver.url}/hook`)).status).toBe(201);
 
-    const okSub = await scoped.app.request(`${base}/v1.0/subscriptions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${scopedToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        changeType: "created",
-        notificationUrl: `${receiver.url}/hook`,
-        resource,
-        expirationDateTime: exp,
-      }),
-    });
-    expect(okSub.status).toBe(201);
-
-    const ipv6Receiver = await startReceiver((req) => {
-      const vt = new URL(req.url, "http://[::1]").searchParams.get("validationToken");
-      return vt ? { status: 200, headers: { "Content-Type": "text/plain" }, body: vt } : { status: 202, body: "" };
-    }, "::1");
-    const ipv6Scoped = createTeamsApp({
-      allowed_callback_hosts: ["::1"],
-    });
-    const ipv6Token = await issueUserToken(ipv6Scoped.app, "testuser@outlook.com", "ChannelMessage.Read.All");
-    const ipv6Sub = await ipv6Scoped.app.request(`${base}/v1.0/subscriptions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ipv6Token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        changeType: "created",
-        notificationUrl: `${ipv6Receiver.url}/hook`,
-        resource,
-        expirationDateTime: exp,
-      }),
-    });
-    expect(ipv6Sub.status).toBe(201);
-
-    const ipv6PortScoped = createTeamsApp({
-      allowed_callback_hosts: [`[::1]:${ipv6Receiver.port}`],
-    });
-    const ipv6PortToken = await issueUserToken(ipv6PortScoped.app, "testuser@outlook.com", "ChannelMessage.Read.All");
-    const ipv6PortSub = await ipv6PortScoped.app.request(`${base}/v1.0/subscriptions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ipv6PortToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        changeType: "created",
-        notificationUrl: `${ipv6Receiver.url}/hook`,
-        resource,
-        expirationDateTime: exp,
-      }),
-    });
-    expect(ipv6PortSub.status).toBe(201);
+    const ipv6Port = createMicrosoftTestApp({ allowed_callback_hosts: [`[::1]:${ipv6Receiver.port}`] });
+    const ipv6PortToken = await issueUserToken(ipv6Port.app, "testuser@outlook.com", "ChannelMessage.Read.All");
+    expect((await subscribe(ipv6Port.app, ipv6PortToken, resource, `${ipv6Receiver.url}/hook`)).status).toBe(201);
   });
 
   it("returns 4xx rather than 500 for null JSON bodies and encoded percent route parameters", async () => {
-    const { app } = createTeamsApp();
+    const { app } = createMicrosoftTestApp();
     const token = await issueUserToken(app, "testuser@outlook.com", "Team.Create Chat.ReadWrite");
 
-    for (const req of [
-      { path: "/v1.0/teams", method: "POST" },
-      {
-        path: "/v1.0/teams/00000000-0000-4000-8000-000000000001",
-        method: "PATCH",
-      },
-      { path: "/v1.0/chats", method: "POST" },
-    ]) {
-      const res = await app.request(`${base}${req.path}`, {
-        method: req.method,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
-        body: "null",
-      });
-      expect(res.status, `${req.method} ${req.path}`).toBe(400);
-    }
+    await expectNullJsonBodyRejected(app, token, [
+      { method: "POST", path: "/v1.0/teams" },
+      { method: "PATCH", path: `/v1.0/teams/${DEFAULT_TEAM_ID}` },
+      { method: "POST", path: "/v1.0/chats" },
+    ]);
 
-    const badChat = await app.request(`${base}/v1.0/chats/%25`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    expect(badChat.status).toBe(404);
+    expect((await api(app, "GET", "/v1.0/chats/%25", { token })).status).toBe(404);
   });
 
   it("enforces operation scopes for Teams create and poll under strict scopes", async () => {
-    const { app } = createTeamsApp({
-      strict_scopes: true,
+    const { app } = createMicrosoftTestApp({ strict_scopes: true });
+    const token = await issueUserToken(app, "testuser@outlook.com", "TeamSettings.ReadWrite.All");
+
+    const created = await api(app, "POST", "/v1.0/teams", {
+      token,
+      body: { displayName: "SettingsCreated" },
     });
-    const settingsToken = await issueUserToken(app, "testuser@outlook.com", "TeamSettings.ReadWrite.All");
-    const createBySettings = await app.request(`${base}/v1.0/teams`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${settingsToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ displayName: "SettingsCreated" }),
-    });
-    expect(createBySettings.status).toBe(202);
-    const pollBySettings = await app.request(createBySettings.headers.get("location")!, {
-      headers: { Authorization: `Bearer ${settingsToken}` },
-    });
-    expect(pollBySettings.status).toBe(200);
+    expect(created.status).toBe(202);
+    expect((await api(app, "GET", created.headers.get("location")!, { token })).status).toBe(200);
   });
 
   it("returns 204 No Content when updating teams and channels", async () => {
-    const { app } = createTeamsApp();
+    const { app } = createMicrosoftTestApp();
     const token = await issueUserToken(
       app,
       "testuser@outlook.com",
       "TeamSettings.ReadWrite.All ChannelSettings.ReadWrite.All",
     );
-    const teamId = "00000000-0000-4000-8000-000000000001";
-    const channelId = "19:general@thread.tacv2";
 
-    const patchTeam = await app.request(`${base}/v1.0/teams/${teamId}`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ displayName: "Platform", description: "Platform engineering" }),
+    const teamPatch = await api(app, "PATCH", `/v1.0/teams/${DEFAULT_TEAM_ID}`, {
+      token,
+      body: { displayName: "Platform", description: "Platform engineering" },
     });
-    expect(patchTeam.status).toBe(204);
-    expect(await patchTeam.text()).toBe("");
+    expect(teamPatch.status).toBe(204);
+    expect(await teamPatch.text()).toBe("");
+    const team = await apiJson<{ displayName: string; description: string }>(
+      app,
+      "GET",
+      `/v1.0/teams/${DEFAULT_TEAM_ID}`,
+      { token },
+    );
+    expect(team.data.displayName).toBe("Platform");
+    expect(team.data.description).toBe("Platform engineering");
 
-    const fetchedTeam = (await (
-      await app.request(`${base}/v1.0/teams/${teamId}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-    ).json()) as { displayName: string; description: string };
-    expect(fetchedTeam.displayName).toBe("Platform");
-    expect(fetchedTeam.description).toBe("Platform engineering");
-
-    const patchChannel = await app.request(`${base}/v1.0/teams/${teamId}/channels/${channelId}`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ displayName: "Announcements", description: "Team announcements" }),
+    const channelPatch = await api(app, "PATCH", channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID), {
+      token,
+      body: { displayName: "Announcements", description: "Team announcements" },
     });
-    expect(patchChannel.status).toBe(204);
-    expect(await patchChannel.text()).toBe("");
+    expect(channelPatch.status).toBe(204);
+    expect(await channelPatch.text()).toBe("");
+    const channel = await apiJson<{ displayName: string; description: string }>(
+      app,
+      "GET",
+      channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID),
+      { token },
+    );
+    expect(channel.data.displayName).toBe("Announcements");
+    expect(channel.data.description).toBe("Team announcements");
+  });
 
-    const fetchedChannel = (await (
-      await app.request(`${base}/v1.0/teams/${teamId}/channels/${channelId}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-    ).json()) as { displayName: string; description: string };
-    expect(fetchedChannel.displayName).toBe("Announcements");
-    expect(fetchedChannel.description).toBe("Team announcements");
+  it("caps oversized OData-keyed mail bodies with 413", async () => {
+    const { app } = createMicrosoftTestApp({ oauth_clients: [seedClient("mail-app")] });
+    const delegated = await issueDelegatedTokens(
+      app,
+      "testuser@outlook.com",
+      "Mail.ReadWrite",
+      "mail-app",
+      "mail-app-secret",
+    );
+
+    const oversized = await api(app, "POST", "/v1.0/users('testuser@outlook.com')/messages", {
+      token: delegated.access_token,
+      body: "x".repeat(MAX_REQUEST_BODY_BYTES + 1),
+    });
+    expect(oversized.status).toBe(413);
+
+    const unknown = await api(app, "POST", "/v1.0/users('nobody@contoso.com')/messages", {
+      token: delegated.access_token,
+      body: { subject: "x" },
+    });
+    expect(unknown.status).toBe(404);
+  });
+
+  it("scopes subscription ownership to the creating caller", async () => {
+    const receiver = await startValidationReceiver();
+    const { app, store } = createMicrosoftTestApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("client-a"), seedClient("client-b")],
+      chats: [{ members: ["testuser@outlook.com", "bob@contoso.com"] }],
+    });
+    const chatId = getMicrosoftStore(store).chats.all()[0]!.chat_id;
+    const tokenA = await issueUserToken(app, "testuser@outlook.com", "Chat.ReadWrite", "client-a", "client-a-secret");
+    const tokenB = await issueUserToken(app, "alice@contoso.com", "Chat.ReadWrite", "client-b", "client-b-secret");
+
+    const created = await subscribe(
+      app,
+      tokenA,
+      `chats/${chatId}/messages`,
+      `${receiver.url}/notify`,
+      "client-a-state",
+    );
+    expect(created.status).toBe(201);
+    const subscriptionId = created.data.id!;
+
+    const listB = await apiJson<GraphCollection<{ id: string; clientState?: string }>>(
+      app,
+      "GET",
+      "/v1.0/subscriptions",
+      { token: tokenB },
+    );
+    expect(listB.status).toBe(200);
+    expect(listB.data.value).toHaveLength(0);
+    expect(JSON.stringify(listB.data)).not.toContain("client-a-state");
+    expect(JSON.stringify(listB.data)).not.toContain(receiver.url);
+
+    const patchB = await api(app, "PATCH", `/v1.0/subscriptions/${subscriptionId}`, {
+      token: tokenB,
+      body: { expirationDateTime: future() },
+    });
+    expect(patchB.status).toBe(403);
+    expect((await api(app, "DELETE", `/v1.0/subscriptions/${subscriptionId}`, { token: tokenB })).status).toBe(403);
+
+    const listA = await apiJson<GraphCollection<{ id: string; clientState?: string }>>(
+      app,
+      "GET",
+      "/v1.0/subscriptions",
+      { token: tokenA },
+    );
+    expect(listA.data.value.map((subscription) => subscription.id)).toEqual([subscriptionId]);
+    expect(listA.data.value[0]!.clientState).toBe("client-a-state");
+
+    const renewA = await api(app, "PATCH", `/v1.0/subscriptions/${subscriptionId}`, {
+      token: tokenA,
+      body: { expirationDateTime: future() },
+    });
+    expect(renewA.status).toBe(200);
+    expect((await api(app, "DELETE", `/v1.0/subscriptions/${subscriptionId}`, { token: tokenA })).status).toBe(204);
+  });
+
+  it("enforces channel membership for delegated users", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      teams: [
+        {
+          id: "team-sec",
+          display_name: "Security",
+          members: ["alice@contoso.com"],
+          channels: [
+            { id: "19:sec-public@thread.tacv2", display_name: "Public", membership_type: "standard" },
+            { id: "19:sec-private@thread.tacv2", display_name: "Private", membership_type: "private" },
+          ],
+        },
+      ],
+      oauth_clients: [seedClient("alice-app"), seedClient("bob-app"), seedClient("sec-app")],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    for (const channelId of ["19:sec-public@thread.tacv2", "19:sec-private@thread.tacv2"]) {
+      ms.channelMembers.insert({
+        member_id: `cm-${channelId}`,
+        team_id: "team-sec",
+        channel_id: channelId,
+        user_oid: alice.oid,
+        display_name: alice.name,
+        email: alice.email,
+        roles: ["owner"],
+      });
+    }
+    const aliceToken = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "ChannelMessage.Send ChannelMessage.Read.All",
+      "alice-app",
+      "alice-app-secret",
+    );
+    const bobToken = await issueUserToken(
+      app,
+      "bob@contoso.com",
+      "ChannelMessage.Send ChannelMessage.Read.All",
+      "bob-app",
+      "bob-app-secret",
+    );
+    const appToken = await issueClientCredentialsToken(app, "sec-app", "sec-app-secret", GRAPH_SCOPE);
+    expect(appToken.status).toBe(200);
+
+    for (const channelId of ["19:sec-public@thread.tacv2", "19:sec-private@thread.tacv2"]) {
+      const base = channelPath("team-sec", channelId);
+      const root = await createMessage(app, `${base}/messages`, aliceToken, "Member root");
+      expect(root.status).toBe(201);
+      expect(await status(app, "GET", `${base}/messages`, { token: bobToken })).toBe(403);
+      expect((await createMessage(app, `${base}/messages`, bobToken, "Intruder")).status).toBe(403);
+      expect(
+        (await createMessage(app, `${base}/messages/${root.data.id}/replies`, bobToken, "Intruder reply")).status,
+      ).toBe(403);
+      expect(await status(app, "GET", `${base}/messages`, { token: aliceToken })).toBe(200);
+      expect((await createMessage(app, `${base}/messages`, appToken.access_token, "Application root")).status).toBe(
+        201,
+      );
+    }
+  });
+
+  it("restricts message edits to the author", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      teams: [
+        {
+          id: "team-shared",
+          display_name: "Shared",
+          members: ["testuser@outlook.com", "alice@contoso.com"],
+        },
+      ],
+      oauth_clients: [seedClient("shared-app")],
+      chats: [{ members: ["testuser@outlook.com", "alice@contoso.com"] }],
+    });
+    const ms = getMicrosoftStore(store);
+    const channelId = ms.channels.findBy("team_id", "team-shared")[0]!.channel_id;
+    const chatId = ms.chats.all()[0]!.chat_id;
+    const authorToken = await issueUserToken(
+      app,
+      "testuser@outlook.com",
+      "Chat.ReadWrite ChannelMessage.Send ChannelMessage.ReadWrite",
+      "shared-app",
+      "shared-app-secret",
+    );
+    const participantToken = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "Chat.ReadWrite ChannelMessage.Send ChannelMessage.ReadWrite",
+      "shared-app",
+      "shared-app-secret",
+    );
+    const appToken = await issueClientCredentialsToken(app, "shared-app", "shared-app-secret", GRAPH_SCOPE);
+    expect(appToken.status).toBe(200);
+
+    const chatBase = chatPath(chatId);
+    const chatMessage = await createMessage(app, `${chatBase}/messages`, authorToken, "Author message");
+    expect(chatMessage.status).toBe(201);
+    const chatMessagePath = `${chatBase}/messages/${chatMessage.data.id}`;
+
+    expect(await editMessage(app, chatMessagePath, participantToken, "Hijacked")).toBe(403);
+    expect(await deleteMessage(app, chatMessagePath, participantToken)).toBe(403);
+    expect((await apiJson<GraphMessage>(app, "GET", chatMessagePath, { token: authorToken })).data.body.content).toBe(
+      "Author message",
+    );
+
+    expect(await editMessage(app, chatMessagePath, authorToken, "Author edit")).toBe(204);
+    const afterAuthorEdit = await apiJson<GraphMessage>(app, "GET", chatMessagePath, { token: authorToken });
+    await expectUpdatedPatch(
+      await patchMessage(app, chatMessagePath, appToken.access_token, "Application edit"),
+      afterAuthorEdit.data.etag,
+      "Application edit",
+    );
+    expect(await deleteMessage(app, chatMessagePath, authorToken)).toBe(204);
+
+    const channelBase = channelPath("team-shared", channelId);
+    const channelMessage = await createMessage(app, `${channelBase}/messages`, authorToken, "Channel author");
+    expect(channelMessage.status).toBe(201);
+    const channelMessagePath = `${channelBase}/messages/${channelMessage.data.id}`;
+    const reply = await createMessage(app, `${channelMessagePath}/replies`, authorToken, "Author reply");
+    expect(reply.status).toBe(201);
+    const replyPath = `${channelMessagePath}/replies/${reply.data.id}`;
+
+    expect(await editMessage(app, channelMessagePath, participantToken, "Hijacked")).toBe(403);
+    expect(await deleteMessage(app, channelMessagePath, participantToken)).toBe(403);
+    expect(await editMessage(app, replyPath, participantToken, "Hijacked reply")).toBe(403);
+    expect(await deleteMessage(app, replyPath, participantToken)).toBe(403);
+
+    expect(
+      (await apiJson<GraphMessage>(app, "GET", channelMessagePath, { token: authorToken })).data.body.content,
+    ).toBe("Channel author");
+    expect(await editMessage(app, channelMessagePath, authorToken, "Author channel edit")).toBe(204);
+    expect(await editMessage(app, replyPath, authorToken, "Author reply edit")).toBe(204);
+  });
+
+  it("restricts delegated subscriptions to resources the caller can access", async () => {
+    const receiver = await startValidationReceiver();
+    const { app, store } = createMicrosoftTestApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("caller-app"), seedClient("app-client")],
+      chats: [
+        { members: ["testuser@outlook.com", "bob@contoso.com"] },
+        { members: ["alice@contoso.com", "bob@contoso.com"] },
+      ],
+      teams: [
+        {
+          id: "team-other",
+          display_name: "Other",
+          members: ["alice@contoso.com"],
+          channels: [{ id: "19:other-private@thread.tacv2", display_name: "Private", membership_type: "private" }],
+        },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const me = ms.users.findOneBy("email", "testuser@outlook.com")!;
+    const ownChat = ms.chats
+      .all()
+      .find((chat) => ms.chatMembers.findBy("chat_id", chat.chat_id).some((member) => member.user_oid === me.oid))!;
+    const foreignChat = ms.chats
+      .all()
+      .find((chat) => !ms.chatMembers.findBy("chat_id", chat.chat_id).some((member) => member.user_oid === me.oid))!;
+    const token = await issueUserToken(
+      app,
+      "testuser@outlook.com",
+      "Chat.ReadWrite ChannelMessage.Read.All",
+      "caller-app",
+      "caller-app-secret",
+    );
+
+    for (const resource of [
+      "chats/getAllMessages",
+      "teams/getAllMessages",
+      `chats/${foreignChat.chat_id}/messages`,
+      "teams/team-other/channels/19:other-private@thread.tacv2/messages",
+    ]) {
+      expect((await subscribe(app, token, resource, `${receiver.url}/notify`)).status, resource).toBe(403);
+    }
+    expect(receiver.received).toHaveLength(0);
+
+    expect((await subscribe(app, token, `chats/${ownChat.chat_id}/messages`, `${receiver.url}/notify`)).status).toBe(
+      201,
+    );
+    expect(receiver.received).toHaveLength(1);
+
+    const appToken = await issueClientCredentialsToken(app, "app-client", "app-client-secret", GRAPH_SCOPE);
+    expect(appToken.status).toBe(200);
+    expect((await subscribe(app, appToken.access_token, "chats/getAllMessages", `${receiver.url}/notify`)).status).toBe(
+      201,
+    );
+    expect(receiver.received.length).toBeGreaterThanOrEqual(2);
   });
 });
