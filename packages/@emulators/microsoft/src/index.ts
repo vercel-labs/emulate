@@ -365,6 +365,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         chat_type: chatType,
         topic: chatType === "oneOnOne" ? null : (ch.topic ?? null),
         tenant_id: resolved[0]!.tenant_id,
+        ...(ch.bot_app_id ? { bot_app_id: ch.bot_app_id } : {}),
         last_updated_at: now,
       });
       for (const user of resolved) {

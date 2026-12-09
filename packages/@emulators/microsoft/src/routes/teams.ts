@@ -29,6 +29,7 @@ import {
   insertChatMember,
   insertTeamMember,
   insertTeamsMessage,
+  isChatMember,
   normalizeODataPath,
   odataCollectionResponse,
   parseSubscriptionResource,
@@ -65,21 +66,25 @@ type MessageTarget =
 type GraphCaller = (
   | { tokenType: "application"; clientId: string; tenantId: string }
   | { tokenType: "delegated"; user: MicrosoftUser; clientId: string; tenantId: string }
-) & { scopes?: string[] };
+) & { scopes?: string[]; roles: string[] };
 
-const CHANNEL_MESSAGE_EDIT_SCOPES = [
-  GRAPH_DEFAULT_SCOPE,
-  "ChannelMessage.ReadWrite",
-  "ChannelMessage.UpdatePolicyViolation.All",
-  "Group.ReadWrite.All",
-];
+const CHANNEL_MESSAGE_APP_EDIT_SCOPES = ["ChannelMessage.UpdatePolicyViolation.All", "Group.ReadWrite.All"];
 
-const CHAT_MESSAGE_EDIT_SCOPES = [
-  GRAPH_DEFAULT_SCOPE,
-  "Chat.ReadWrite",
-  "Chat.UpdatePolicyViolation.All",
-  "Chat.ReadWrite.All",
-];
+const CHAT_MESSAGE_APP_EDIT_SCOPES = ["Chat.UpdatePolicyViolation.All", "Chat.ReadWrite.All"];
+
+const CHANNEL_SUBSCRIPTION_SCOPES = ["ChannelMessage.Read.All"];
+
+const CHAT_ALL_SUBSCRIPTION_ROLES = ["Chat.Read.All"];
+
+const CHAT_SUBSCRIPTION_SCOPES = ["Chat.Read", "Chat.ReadWrite", "ChatMessage.Read"];
+
+const CHANNEL_SUBSCRIPTION_ROLES = ["ChannelMessage.Read.All", "ChannelMessage.Read.Group"];
+
+const CHAT_SUBSCRIPTION_ROLES = ["Chat.Read.All", "ChatMessage.Read.Chat"];
+
+const USER_CHAT_SUBSCRIPTION_SCOPES = ["Chat.Read", "Chat.ReadWrite"];
+
+const USER_CHAT_SUBSCRIPTION_ROLES = ["Chat.Read.All", "Chat.ReadWrite.All"];
 
 function requireSameTenant(c: Context, caller: GraphCaller, resourceTenantId: string | undefined): Response | null {
   if (caller.clientId === "__permissive__" || !resourceTenantId || resourceTenantId === caller.tenantId) return null;
@@ -171,7 +176,13 @@ function resolveGraphCaller(c: Context, store: Store, ms: MicrosoftStore): Graph
       return graphError(c, 403, "ErrorAccessDenied", "A Microsoft Graph token is required.");
     }
     if (issued.tokenType === "application") {
-      return { tokenType: "application", clientId: issued.clientId, tenantId: issued.tenantId, scopes: issued.scopes };
+      return {
+        tokenType: "application",
+        clientId: issued.clientId,
+        tenantId: issued.tenantId,
+        scopes: issued.scopes,
+        roles: issued.roles,
+      };
     }
     const user =
       (issued.userOid ? ms.users.findOneBy("oid", issued.userOid) : undefined) ??
@@ -183,6 +194,7 @@ function resolveGraphCaller(c: Context, store: Store, ms: MicrosoftStore): Graph
       clientId: issued.clientId,
       tenantId: issued.tenantId,
       scopes: issued.scopes,
+      roles: issued.roles,
     };
   }
   if (isMicrosoftStrictScopes(store)) {
@@ -190,7 +202,13 @@ function resolveGraphCaller(c: Context, store: Store, ms: MicrosoftStore): Graph
   }
   const fallback = resolveActingUser(c, store);
   if (!fallback) return graphError(c, 401, "InvalidAuthenticationToken", "The access token is invalid.");
-  return { tokenType: "delegated", user: fallback, clientId: "__permissive__", tenantId: fallback.tenant_id };
+  return {
+    tokenType: "delegated",
+    user: fallback,
+    clientId: "__permissive__",
+    tenantId: fallback.tenant_id,
+    roles: [],
+  };
 }
 
 function delegatedUser(c: Context, caller: GraphCaller): MicrosoftUser | Response {
@@ -237,7 +255,7 @@ function requireChatAccess(
   if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
   const tenantDenied = requireSameTenant(c, caller, chat.tenant_id);
   if (tenantDenied) return tenantDenied;
-  if (caller.tokenType === "delegated" && !isChatMember(ms, chat, caller.user.oid)) {
+  if (caller.tokenType === "delegated" && !isChatMember(ms, chatId, caller.user.oid)) {
     return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
   }
   return { chat, caller };
@@ -292,8 +310,24 @@ function requireMessageAuthor(c: Context, caller: GraphCaller, message: Microsof
 }
 
 function requireMessageEditScope(c: Context, caller: GraphCaller, message: MicrosoftTeamsMessage): Response | null {
-  if (caller.tokenType !== "application" || !caller.scopes) return null;
-  const allowed = message.scope_type === "chat" ? CHAT_MESSAGE_EDIT_SCOPES : CHANNEL_MESSAGE_EDIT_SCOPES;
+  if (caller.tokenType !== "application" || caller.roles.length === 0) return null;
+  const allowed = message.scope_type === "chat" ? CHAT_MESSAGE_APP_EDIT_SCOPES : CHANNEL_MESSAGE_APP_EDIT_SCOPES;
+  const granted = new Set(caller.roles.map(canonicalScope));
+  return allowed.some((scope) => granted.has(canonicalScope(scope)))
+    ? null
+    : graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
+}
+
+function requireApplicationRoles(c: Context, caller: GraphCaller, allowed: string[]): Response | null {
+  if (caller.tokenType !== "application" || caller.roles.length === 0) return null;
+  const granted = new Set(caller.roles.map(canonicalScope));
+  return allowed.some((scope) => granted.has(canonicalScope(scope)))
+    ? null
+    : graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
+}
+
+function requireDelegatedScopes(c: Context, store: Store, caller: GraphCaller, allowed: string[]): Response | null {
+  if (caller.tokenType !== "delegated" || !isMicrosoftStrictScopes(store) || !caller.scopes) return null;
   const granted = new Set(caller.scopes.map(canonicalScope));
   return allowed.some((scope) => granted.has(canonicalScope(scope)))
     ? null
@@ -331,10 +365,6 @@ function findChatMessage(ms: MicrosoftStore, chatId: string, messageId: string) 
 
 function isChannelMember(ms: MicrosoftStore, channel: MicrosoftChannel, oid: string): boolean {
   return channelMembersFor(ms, channel).some((member) => member.user_oid === oid);
-}
-
-function isChatMember(ms: MicrosoftStore, chat: MicrosoftChat, oid: string): boolean {
-  return ms.chatMembers.findBy("chat_id", chat.chat_id).some((member) => member.user_oid === oid);
 }
 
 function teamTenantId(ms: MicrosoftStore, teamId: string): string {
@@ -392,33 +422,32 @@ function authorizeSubscriptionResource(
   const parsed = parseSubscriptionResource(resource);
   if (!parsed) return graphError(c, 400, "InvalidRequest", "Unsupported subscription resource.");
 
-  if (isMicrosoftStrictScopes(store) && caller.scopes) {
-    const granted = new Set(caller.scopes.map(canonicalScope));
-    const allowed =
-      parsed.kind === "channel"
-        ? [GRAPH_DEFAULT_SCOPE, "ChannelMessage.Read.All"]
-        : [GRAPH_DEFAULT_SCOPE, "Chat.Read", "Chat.ReadWrite", "ChatMessage.Read"];
-    if (!allowed.some((scope) => granted.has(canonicalScope(scope)))) {
-      return graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
+  if (parsed.aggregate === "all") {
+    if (caller.tokenType === "delegated") {
+      return graphError(c, 403, "ErrorAccessDenied", "Delegated tokens cannot subscribe to tenant-wide message feeds.");
     }
+    return requireApplicationRoles(
+      c,
+      caller,
+      parsed.kind === "channel" ? CHANNEL_SUBSCRIPTION_SCOPES : CHAT_ALL_SUBSCRIPTION_ROLES,
+    );
   }
 
-  if (parsed.aggregate !== "none") {
+  if (parsed.aggregate === "user") {
+    const user = resolveUserRef(ms, parsed.userId);
+    if (!user) return graphError(c, 404, "NotFound", "User not found.");
+    const denied = requireSameTenant(c, caller, user.tenant_id);
+    if (denied) return denied;
     if (caller.tokenType === "delegated") {
-      return graphError(
-        c,
-        403,
-        "ErrorAccessDenied",
-        "Delegated tokens cannot subscribe to tenant-wide or team-wide message feeds.",
-      );
+      if (user.oid !== caller.user.oid) {
+        return graphError(c, 403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
+      }
+      const granted = new Set((caller.scopes ?? []).map(canonicalScope));
+      return USER_CHAT_SUBSCRIPTION_SCOPES.some((scope) => granted.has(canonicalScope(scope)))
+        ? null
+        : graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
     }
-    if (parsed.kind === "channel" && parsed.aggregate === "team") {
-      const team = resolveTeamRef(ms, parsed.teamId);
-      if (!team) return graphError(c, 404, "NotFound", "Team not found.");
-      const denied = requireSameTenant(c, caller, team.tenant_id);
-      if (denied) return denied;
-    }
-    return null;
+    return requireApplicationRoles(c, caller, USER_CHAT_SUBSCRIPTION_ROLES);
   }
 
   if (parsed.kind === "channel") {
@@ -428,23 +457,26 @@ function authorizeSubscriptionResource(
     if (teamDenied) return teamDenied;
     const channel = findChannel(ms, parsed.teamId, parsed.channelId);
     if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
-    if (parsed.messageId && !findChannelMessage(ms, parsed.teamId, parsed.channelId, parsed.messageId)) {
-      return graphError(c, 404, "NotFound", "Parent message not found.");
+    if (caller.tokenType === "delegated") {
+      if (!isChannelMember(ms, channel, caller.user.oid)) {
+        return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the channel.");
+      }
+      return requireDelegatedScopes(c, store, caller, [...CHANNEL_SUBSCRIPTION_SCOPES, GRAPH_DEFAULT_SCOPE]);
     }
-    if (caller.tokenType === "delegated" && !isChannelMember(ms, channel, caller.user.oid)) {
-      return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of this channel.");
-    }
-    return null;
+    return requireApplicationRoles(c, caller, CHANNEL_SUBSCRIPTION_ROLES);
   }
 
   const chat = ms.chats.findOneBy("chat_id", parsed.chatId);
   if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
   const chatDenied = requireSameTenant(c, caller, chat.tenant_id);
   if (chatDenied) return chatDenied;
-  if (caller.tokenType === "delegated" && !isChatMember(ms, chat, caller.user.oid)) {
-    return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
+  if (caller.tokenType === "delegated") {
+    if (!isChatMember(ms, chat.chat_id, caller.user.oid)) {
+      return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
+    }
+    return requireDelegatedScopes(c, store, caller, [...CHAT_SUBSCRIPTION_SCOPES, GRAPH_DEFAULT_SCOPE]);
   }
-  return null;
+  return requireApplicationRoles(c, caller, CHAT_SUBSCRIPTION_ROLES);
 }
 
 function visibleChannel(ms: MicrosoftStore, channel: MicrosoftChannel, caller: GraphCaller): boolean {
@@ -518,10 +550,44 @@ async function editMessage(
   caller: GraphCaller,
   message: MicrosoftTeamsMessage,
 ) {
-  const denied = requireMessageEditScope(c, caller, message) ?? requireMessageAuthor(c, caller, message);
+  if (caller.tokenType === "application") {
+    const denied = requireMessageEditScope(c, caller, message);
+    if (denied) return denied;
+    const body = await readJsonBody(c);
+    if (body instanceof Response) return body;
+    const keys = Object.keys(body);
+    const policyViolation = body.policyViolation;
+    const policyOnly =
+      keys.length === 1 &&
+      keys[0] === "policyViolation" &&
+      (policyViolation === null || (typeof policyViolation === "object" && !Array.isArray(policyViolation)));
+    if (!policyOnly) {
+      return graphError(
+        c,
+        403,
+        "ErrorAccessDenied",
+        "Application permissions can only update the policyViolation property of a chatMessage.",
+      );
+    }
+    return c.json(
+      formatGraphMessage(
+        updateMessagePolicyViolation(ms, store, message, policyViolation as Record<string, unknown> | null),
+      ),
+    );
+  }
+
+  const denied = requireMessageAuthor(c, caller, message);
   if (denied) return denied;
   const body = await readJsonBody(c);
   if (body instanceof Response) return body;
+  if ("policyViolation" in body) {
+    return graphError(
+      c,
+      403,
+      "ErrorAccessDenied",
+      "Delegated permissions cannot update the policyViolation property of a chatMessage.",
+    );
+  }
   return patchMessageResponse(c, store, updateMessageRecord(ms, store, message, body));
 }
 
@@ -532,7 +598,10 @@ function softDeleteTargetMessage(
   caller: GraphCaller,
   message: MicrosoftTeamsMessage,
 ): Response {
-  const denied = requireMessageEditScope(c, caller, message) ?? requireMessageAuthor(c, caller, message);
+  if (caller.tokenType === "application") {
+    return graphError(c, 403, "ErrorAccessDenied", "Application permissions are not supported for softDelete.");
+  }
+  const denied = requireMessageAuthor(c, caller, message);
   if (denied) return denied;
   softDeleteMessage(store, ms, message);
   return c.body(null, 204);
@@ -546,15 +615,6 @@ function listMembers(c: Context, baseUrl: string, suffix: string, members: AnyMe
   return c.json(odataCollectionResponse(c, baseUrl, suffix, members, (member) => formatGraphMember(member, tenantId)));
 }
 
-function messageAuthor(ms: MicrosoftStore, caller: GraphCaller) {
-  return caller.tokenType === "delegated"
-    ? { from_user_oid: caller.user.oid, from_display_name: caller.user.name }
-    : {
-        from_app_id: caller.clientId,
-        from_display_name: ms.oauthClients.findOneBy("client_id", caller.clientId)?.name ?? caller.clientId,
-      };
-}
-
 async function createMessage(
   c: Context,
   store: Store,
@@ -562,6 +622,14 @@ async function createMessage(
   caller: GraphCaller,
   target: MessageTarget,
 ): Promise<Response> {
+  if (caller.tokenType === "application") {
+    return graphError(
+      c,
+      403,
+      "ErrorAccessDenied",
+      "Application permissions are not supported for sending Teams messages. Use delegated permissions or a Bot Framework bot.",
+    );
+  }
   const body = await readJsonBody(c);
   if (body instanceof Response) return body;
   const parsed = parseMessageBody(body);
@@ -576,7 +644,8 @@ async function createMessage(
     reply_to_id: target.scope === "channel" ? (target.replyTo?.message_id ?? null) : null,
     subject: parsed.subject,
     body: parsed.body,
-    ...messageAuthor(ms, caller),
+    from_user_oid: caller.user.oid,
+    from_display_name: caller.user.name,
     attachments: parsed.attachments,
     mentions: parsed.mentions,
   });
@@ -1097,7 +1166,7 @@ export function teamsRoutes(ctx: RouteContext): void {
           );
         });
       if (existing) {
-        if (caller.tokenType === "delegated" && !isChatMember(ms(), existing, caller.user.oid)) {
+        if (caller.tokenType === "delegated" && !isChatMember(ms(), existing.chat_id, caller.user.oid)) {
           return graphError(c, 403, "ErrorAccessDenied", "The signed-in user must be included in the chat members.");
         }
         return odataEntity(c, baseUrl, "chats/$entity", formatGraphChat(existing), 201);
@@ -1192,6 +1261,36 @@ export function teamsRoutes(ctx: RouteContext): void {
     return softDeleteTargetMessage(c, store, ms(), caller, message);
   });
 
+  asCaller("post", "/v1.0/users/:userId/chats/:chatId/messages/:messageId/softDelete", (c, caller) => {
+    const current = delegatedUser(c, caller);
+    if (current instanceof Response) return current;
+    const target = resolveUserRef(ms(), c.req.param("userId"));
+    if (!target) return graphError(c, 404, "Request_ResourceNotFound", "User not found.");
+    const tenantDenied = requireSameTenant(c, caller, target.tenant_id);
+    if (tenantDenied) return tenantDenied;
+    if (target.oid !== current.oid) {
+      return graphError(c, 403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
+    }
+    const access = requireChatAccess(c, store, ms(), c.req.param("chatId"));
+    if (access instanceof Response) return access;
+    if (!isChatMember(ms(), access.chat.chat_id, target.oid)) {
+      return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
+    }
+    const message = findChatMessage(ms(), access.chat.chat_id, c.req.param("messageId"));
+    if (!message) return graphError(c, 404, "NotFound", "Message not found.");
+    return softDeleteTargetMessage(c, store, ms(), caller, message);
+  });
+
+  asCaller("post", "/v1.0/me/chats/:chatId/messages/:messageId/softDelete", (c, caller) => {
+    const current = delegatedUser(c, caller);
+    if (current instanceof Response) return current;
+    const access = requireChatAccess(c, store, ms(), c.req.param("chatId"));
+    if (access instanceof Response) return access;
+    const message = findChatMessage(ms(), access.chat.chat_id, c.req.param("messageId"));
+    if (!message) return graphError(c, 404, "NotFound", "Message not found.");
+    return softDeleteTargetMessage(c, store, ms(), caller, message);
+  });
+
   asCaller("get", "/v1.0/subscriptions", (c, caller) => {
     const subscriptions = ms()
       .subscriptions.all()
@@ -1218,8 +1317,45 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!validExpiration(expirationDateTime)) {
       return graphError(c, 400, "InvalidRequest", "expirationDateTime must be a valid future ISO 8601 timestamp.");
     }
+    if (body.includeResourceData === true && (!field("encryptionCertificate") || !field("encryptionCertificateId"))) {
+      return graphError(
+        c,
+        400,
+        "InvalidRequest",
+        "encryptionCertificate and encryptionCertificateId are required when includeResourceData is true.",
+      );
+    }
     const denied = authorizeSubscriptionResource(c, store, ms(), caller, resource);
     if (denied) return denied;
+    const normalizedChanges = changeType
+      .split(",")
+      .map((type) => type.trim().toLowerCase())
+      .sort()
+      .join(",");
+    const duplicate = ms()
+      .subscriptions.all()
+      .find((subscription) => {
+        const expires = Date.parse(subscription.expiration_date_time);
+        if (Number.isFinite(expires) && expires <= Date.now()) return false;
+        return (
+          subscription.tenant_id === caller.tenantId &&
+          subscription.owner_client_id === caller.clientId &&
+          canonicalSubscriptionResource(subscription.resource) === canonicalSubscriptionResource(resource) &&
+          subscription.change_type
+            .split(",")
+            .map((type) => type.trim().toLowerCase())
+            .sort()
+            .join(",") === normalizedChanges
+        );
+      });
+    if (duplicate) {
+      return graphError(
+        c,
+        409,
+        "Conflict",
+        `Subscription Id ${duplicate.subscription_id} already exists for the requested combination.`,
+      );
+    }
     const validationToken = randomBytes(16).toString("hex");
     const targetUrl = withValidationToken(c, notificationUrl, validationToken);
     if (targetUrl instanceof Response) return targetUrl;
@@ -1276,6 +1412,21 @@ export function teamsRoutes(ctx: RouteContext): void {
     ms().subscriptions.delete(subscription.id);
     return c.body(null, 204);
   });
+}
+
+function updateMessagePolicyViolation(
+  ms: MicrosoftStore,
+  store: Store,
+  message: MicrosoftTeamsMessage,
+  policyViolation: Record<string, unknown> | null,
+): MicrosoftTeamsMessage {
+  const updated = ms.teamsMessages.update(message.id, {
+    policy_violation: policyViolation,
+    last_modified_at: new Date().toISOString(),
+    etag: `"${generateMessageId()}"`,
+  })!;
+  dispatchGraphChangeNotifications(store, updated, "updated");
+  return updated;
 }
 
 function updateMessageRecord(
