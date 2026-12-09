@@ -50,6 +50,9 @@ importers:
       '@emulators/core':
         specifier: workspace:*
         version: link:../../packages/@emulators/core
+      '@emulators/discord':
+        specifier: workspace:*
+        version: link:../../packages/@emulators/discord
       '@emulators/expo':
         specifier: workspace:*
         version: link:../../packages/@emulators/expo
