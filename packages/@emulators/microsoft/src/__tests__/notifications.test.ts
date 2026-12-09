@@ -3,10 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Store } from "@emulators/core";
 import { seedFromConfig, type MicrosoftSeedConfig } from "../index.js";
 import { getMicrosoftStore } from "../store.js";
-import {
-  dispatchGraphChangeNotifications,
-  postValidatedCallback,
-} from "../notifications.js";
+import { dispatchGraphChangeNotifications, postValidatedCallback } from "../notifications.js";
 
 const dnsLookupMock = vi.hoisted(() => vi.fn());
 
@@ -15,9 +12,7 @@ vi.mock("node:dns/promises", async (importOriginal) => {
   return {
     ...actual,
     lookup: (...args: Parameters<typeof actual.lookup>) =>
-      dnsLookupMock.getMockImplementation()
-        ? dnsLookupMock(...args)
-        : actual.lookup(...args),
+      dnsLookupMock.getMockImplementation() ? dnsLookupMock(...args) : actual.lookup(...args),
   };
 });
 
@@ -65,20 +60,14 @@ async function startReceiver(
       };
       received.push(entry);
       const out = handler(entry);
-      res.writeHead(
-        out.status ?? 200,
-        out.headers ?? { "Content-Type": "application/json" },
-      );
+      res.writeHead(out.status ?? 200, out.headers ?? { "Content-Type": "application/json" });
       res.end(out.body ?? "{}");
     });
   });
   await new Promise<void>((resolve) => server.listen(0, host, resolve));
   const port = (server.address() as { port: number }).port;
   activeServers.push({
-    close: () =>
-      new Promise<void>((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve())),
-      ),
+    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
   });
   const formattedHost = host.includes(":") ? `[${host}]` : host;
   return { url: `http://${formattedHost}:${port}`, port, received };
@@ -95,49 +84,36 @@ describe("Microsoft Graph notifications", () => {
     const privateStore = createStore({
       allowed_callback_hosts: ["10.0.0.5", "169.254.169.254"],
     });
-    const privateResult = await postValidatedCallback(
-      privateStore,
-      "http://10.0.0.5:8080/hook",
-      {
-        headers: {},
-        timeoutMs: 50,
-      },
-    );
+    const privateResult = await postValidatedCallback(privateStore, "http://10.0.0.5:8080/hook", {
+      headers: {},
+      timeoutMs: 50,
+    });
     expect(privateResult.ok).toBe(false);
     if (!privateResult.ok) {
       expect(privateResult.kind).toBe("request");
     }
 
-    const metadataResult = await postValidatedCallback(
-      privateStore,
-      "http://169.254.169.254/latest/meta-data",
-      {
-        headers: {},
-        timeoutMs: 50,
-      },
-    );
+    const metadataResult = await postValidatedCallback(privateStore, "http://169.254.169.254/latest/meta-data", {
+      headers: {},
+      timeoutMs: 50,
+    });
     expect(metadataResult.ok).toBe(false);
     if (!metadataResult.ok) {
       expect(metadataResult.kind).toBe("validation");
     }
 
     const rebindTrap = await startReceiver((req) => {
-      const vt = new URL(req.url, "http://127.0.0.1").searchParams.get(
-        "validationToken",
-      );
-      return vt
-        ? { status: 200, headers: { "Content-Type": "text/plain" }, body: vt }
-        : { status: 202, body: "" };
+      const vt = new URL(req.url, "http://127.0.0.1").searchParams.get("validationToken");
+      return vt ? { status: 200, headers: { "Content-Type": "text/plain" }, body: vt } : { status: 202, body: "" };
     });
     const unallowlisted = createStore();
     dnsLookupMock
       .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }])
       .mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }]);
-    const rebindResult = await postValidatedCallback(
-      unallowlisted,
-      `http://rebind.test:${rebindTrap.port}/hook`,
-      { headers: {}, timeoutMs: 100 },
-    );
+    const rebindResult = await postValidatedCallback(unallowlisted, `http://rebind.test:${rebindTrap.port}/hook`, {
+      headers: {},
+      timeoutMs: 100,
+    });
     expect(rebindResult.ok).toBe(false);
     expect(dnsLookupMock).toHaveBeenCalledTimes(1);
     expect(rebindTrap.received).toHaveLength(0);
@@ -150,14 +126,10 @@ describe("Microsoft Graph notifications", () => {
       body: "",
     }));
     const store = createStore({ allowed_callback_hosts: ["127.0.0.1"] });
-    const result = await postValidatedCallback(
-      store,
-      `${redirectServer.url}/redir`,
-      {
-        headers: {},
-        timeoutMs: 500,
-      },
-    );
+    const result = await postValidatedCallback(store, `${redirectServer.url}/redir`, {
+      headers: {},
+      timeoutMs: 500,
+    });
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.kind).toBe("request");
@@ -167,9 +139,7 @@ describe("Microsoft Graph notifications", () => {
 
   it("allows allowlisted IPv6 callback destinations", async () => {
     const receiver = await startReceiver((req) => {
-      const vt = new URL(req.url, "http://[::1]").searchParams.get(
-        "validationToken",
-      );
+      const vt = new URL(req.url, "http://[::1]").searchParams.get("validationToken");
       return vt
         ? {
             status: 200,
@@ -179,14 +149,10 @@ describe("Microsoft Graph notifications", () => {
         : { status: 202, body: "" };
     }, "::1");
 
-    const blocked = await postValidatedCallback(
-      createStore(),
-      `${receiver.url}/hook`,
-      {
-        headers: {},
-        timeoutMs: 500,
-      },
-    );
+    const blocked = await postValidatedCallback(createStore(), `${receiver.url}/hook`, {
+      headers: {},
+      timeoutMs: 500,
+    });
     expect(blocked.ok).toBe(false);
     if (!blocked.ok) {
       expect(blocked.kind).toBe("validation");
@@ -258,12 +224,8 @@ describe("Microsoft Graph notifications", () => {
     expect(payload.value[0]!.subscriptionId).toBe("sub-1");
     expect(payload.value[0]!.changeType).toBe("created");
     expect(payload.value[0]!.clientState).toBe("secret-state");
-    expect(payload.value[0]!.resource).toBe(
-      "teams('team-1')/channels('19:general@thread.tacv2')/messages('msg-1')",
-    );
-    expect(payload.value[0]!.resourceData["@odata.id"]).toBe(
-      payload.value[0]!.resource,
-    );
+    expect(payload.value[0]!.resource).toBe("teams('team-1')/channels('19:general@thread.tacv2')/messages('msg-1')");
+    expect(payload.value[0]!.resourceData["@odata.id"]).toBe(payload.value[0]!.resource);
     expect(payload.value[0]!.resourceData.id).toBe("msg-1");
 
     const delivery = ms.deliveries.all()[0]!;
