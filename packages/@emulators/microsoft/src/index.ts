@@ -3,6 +3,7 @@ import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteCo
 import { getMicrosoftStore } from "./store.js";
 import { generateOid, DEFAULT_TENANT_ID } from "./helpers.js";
 import { microsoftAuthMiddleware } from "./auth.js";
+import { bindTokenMap } from "./tokens.js";
 import { oauthRoutes } from "./routes/oauth.js";
 import { mailRoutes } from "./routes/mail.js";
 
@@ -163,6 +164,7 @@ export const microsoftPlugin: ServicePlugin = {
   name: "microsoft",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
+    bindTokenMap(store, tokenMap);
     app.use("*", microsoftAuthMiddleware(app, store));
     oauthRoutes(ctx);
     mailRoutes(ctx);
