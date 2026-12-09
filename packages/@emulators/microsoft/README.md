@@ -34,9 +34,9 @@ npm install @emulators/microsoft
 - `PATCH /v1.0/me/messages/:messageId`: update a message
 - `DELETE /v1.0/me/messages/:messageId`: move a message to Deleted Items
 - `GET/POST/PATCH /v1.0/teams`, `GET /v1.0/me/joinedTeams`, `GET/POST/PATCH/DELETE /v1.0/teams/:teamId/channels`: Teams and channels
-- `GET/POST/PATCH /v1.0/teams/:teamId/channels/:channelId/messages`, `.../replies`, `.../softDelete`: channel messages and thread replies
-- `GET/POST/PATCH /v1.0/chats`, `GET /v1.0/me/chats`, `GET/POST/PATCH /v1.0/chats/:chatId/messages`: 1:1 and group chats
-- `GET/POST/PATCH/DELETE /v1.0/subscriptions`: Graph change notifications with `validationToken` handshake
+- `GET/POST/PATCH /v1.0/teams/:teamId/channels/:channelId/messages`, `.../replies`, `.../softDelete`: channel messages and thread replies. Message `POST` and `softDelete` are delegated-only; delegated `PATCH` updates content with `204 No Content`, application `PATCH` updates only `policyViolation` with `200 OK`
+- `GET/POST/PATCH /v1.0/chats`, `GET /v1.0/me/chats`, `GET/POST/PATCH /v1.0/chats/:chatId/messages`: 1:1 and group chats. Chat message `POST` and `softDelete` are delegated-only; `softDelete` is available at `POST /v1.0/chats/:chatId/messages/:messageId/softDelete`, `POST /v1.0/users/:userId/chats/:chatId/messages/:messageId/softDelete`, and `POST /v1.0/me/chats/:chatId/messages/:messageId/softDelete`. Delegated `PATCH` updates content with `204 No Content`, application `PATCH` updates only `policyViolation` with `200 OK`
+- `GET/POST/PATCH/DELETE /v1.0/subscriptions`: Graph change notifications with `validationToken` handshake and the five official `chatMessage` resources (`teams/getAllMessages`, `teams/:teamId/channels/:channelId/messages` for roots and replies, `chats/getAllMessages`, `chats/:chatId/messages`, and `users/:userId/chats/getAllMessages`), `409 Conflict` on duplicates, and required encryption certificate fields when `includeResourceData` is true
 - `POST /v3/conversations`, `POST/PUT/DELETE /v3/conversations/:id/activities/:activityId?`, `GET /v3/conversations/:id/members`: Bot Framework v3 Connector API
 - `POST /webhooks/teams/:webhookId`: channel incoming webhooks
 - `POST /_microsoft/simulate/message`, `POST /_microsoft/simulate/invoke`, `POST /_microsoft/simulate/reaction`: inbound Teams activity simulators
@@ -46,7 +46,7 @@ npm install @emulators/microsoft
 
 ## Auth
 
-OIDC authorization code flow with PKCE support and client credentials grants for both OAuth clients and seeded Bots. When OAuth clients are configured, refresh tokens can only be used with the client that received them and valid client credentials. Legacy refresh records without a stored client binding remain supported. Set `microsoft.strict_scopes: true` in seed config to enforce issued tokens and Microsoft Graph or Bot Framework scopes.
+OIDC authorization code flow with PKCE support and client credentials grants for both OAuth clients and seeded Bots. `grant_type=client_credentials` accepts a single `/.default` scope (`https://graph.microsoft.com/.default`, `https://api.botframework.com/.default`, or `.default`), and Graph application tokens carry the `app_roles` configured on the client. When OAuth clients are configured, refresh tokens can only be used with the client that received them and valid client credentials. Legacy refresh records without a stored client binding remain supported. Set `microsoft.strict_scopes: true` in seed config to enforce issued tokens and Microsoft Graph or Bot Framework scopes.
 
 ## Mail
 
@@ -102,7 +102,7 @@ microsoft:
 
 ## Teams, Bot Framework, and Inspector
 
-`POST /v3/conversations` targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`.
+`POST /v3/conversations` creates a 1:1 bot DM, or targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). Proactive group chat creation returns `400 BadRequest`; seed `bot_app_id` on an existing group chat to emulate a bot installed there. The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`.
 
 Delegated tokens reach only chats they belong to on `/v1.0/me/chats`, `/v1.0/users/:userId/chats`, and chat resource routes; application tokens retain cross-user access. Deleting a channel removes its messages, replies, members, incoming webhooks, and subscriptions.
 

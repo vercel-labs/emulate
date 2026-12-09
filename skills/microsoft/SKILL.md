@@ -152,6 +152,7 @@ microsoft:
       topic: Launch Room
       members:
         - testuser@outlook.com
+      bot_app_id: bot-app-id
   bots:
     - app_id: bot-app-id
       app_secret: bot-app-secret
@@ -275,7 +276,7 @@ grant_type=client_credentials&\
 scope=https://graph.microsoft.com/.default"
 ```
 
-Returns an `access_token` only (no `refresh_token` or `id_token`).
+Returns an `access_token` only (no `refresh_token` or `id_token`). The request accepts a single `/.default` scope: `https://graph.microsoft.com/.default`, `https://api.botframework.com/.default`, or `.default`. Any other scope, or more than one scope, returns `400 invalid_scope`. Graph application tokens carry the app roles configured under `app_roles` on the OAuth client.
 
 ### Refresh Token
 
@@ -425,6 +426,10 @@ Also supports `POST /v1.0/teams` (`202 Accepted` with pollable `Location` operat
 
 Delegated tokens reach only chats they belong to on `/v1.0/me/chats`, `/v1.0/users/:userId/chats`, and chat resource routes; application tokens retain cross-user access. Deleting a channel removes its messages, replies, members, incoming webhooks, and subscriptions.
 
+Message `POST` and `softDelete` are delegated-only on channel messages, channel replies, and chat messages; application tokens get `403 ErrorAccessDenied`. Chat `softDelete` supports `POST /v1.0/users/:userId/chats/:chatId/messages/:messageId/softDelete`, `POST /v1.0/me/chats/:chatId/messages/:messageId/softDelete`, and `POST /v1.0/chats/:chatId/messages/:messageId/softDelete`. Delegated `PATCH` updates message content and returns `204 No Content`. Application `PATCH` updates only `policyViolation` and returns `200 OK`.
+
+`GET/POST /v1.0/subscriptions` supports the five official Graph v1.0 `chatMessage` resources: `teams/getAllMessages`, `teams/:teamId/channels/:channelId/messages` (root messages and replies), `chats/getAllMessages`, `chats/:chatId/messages`, and `users/:userId/chats/getAllMessages`. Any other resource returns `400 InvalidRequest`. A duplicate active subscription returns `409 Conflict`, and `includeResourceData: true` requires `encryptionCertificate` and `encryptionCertificateId`.
+
 ### Bot Framework v3, Incoming Webhooks, and Simulators
 
 ```bash
@@ -458,7 +463,7 @@ curl -X POST http://localhost:4005/_microsoft/simulate/reaction \
   -d '{"bot": "bot-app-id", "message_id": "<messageId>", "reaction_type": "like", "action": "add"}'
 ```
 
-`POST /v3/conversations` targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`. Set `microsoft.allowed_callback_hosts` for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks (responses capped at 64 KiB).
+`POST /v3/conversations` creates a 1:1 bot DM, or targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). Proactive group chat creation returns `400 BadRequest`; seed `bot_app_id` on an existing group chat to emulate a bot installed there. The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`. Set `microsoft.allowed_callback_hosts` for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks (responses capped at 64 KiB).
 
 ### Inspector
 
