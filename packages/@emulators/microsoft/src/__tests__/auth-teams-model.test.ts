@@ -363,6 +363,32 @@ describe("Microsoft Teams auth model", () => {
     });
     expect(otherTenant.status).toBe(403);
     expect(otherTenant.data.error.code).toBe("ErrorAccessDenied");
+
+    const { app: permissiveApp } = createMicrosoftTestApp({
+      users: [
+        { email: "alice@tenant-a.example", name: "Alice", tenant_id: "tenant-a" },
+        { email: "bob@tenant-b.example", name: "Bob", tenant_id: "tenant-b" },
+      ],
+      oauth_clients: [
+        {
+          client_id: "tenant-a-app",
+          client_secret: "tenant-a-secret",
+          name: "Tenant A App",
+          redirect_uris: [REDIRECT_URI],
+          tenant_id: "tenant-a",
+        },
+      ],
+    });
+    const permissiveToken = await issueClientCredentialsToken(
+      permissiveApp,
+      "tenant-a-app",
+      "tenant-a-secret",
+      "User.Read.All",
+    );
+    const tokenSchemeRes = await permissiveApp.request("/v1.0/users/bob@tenant-b.example", {
+      headers: { Authorization: `token ${permissiveToken.access_token}` },
+    });
+    expect(tokenSchemeRes.status).toBe(403);
   });
 
   it("rejects an encoded off-origin tenant in the authorize path", async () => {

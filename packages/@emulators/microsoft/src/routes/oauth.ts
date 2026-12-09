@@ -14,11 +14,11 @@ import {
 import { getMicrosoftStore } from "../store.js";
 import {
   DEFAULT_TENANT_ID,
+  bearerToken,
   formatGraphUser,
   graphError,
   odataCollectionResponse,
   resolveUserRef,
-  strictBearerToken,
 } from "../helpers.js";
 import { BOT_FRAMEWORK_ISSUER, createMicrosoftIdToken, getMicrosoftPublicJwk } from "../auth.js";
 import {
@@ -683,7 +683,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
   });
 
   app.get("/v1.0/users", (c) => {
-    const token = strictBearerToken(c);
+    const token = bearerToken(c);
     const issued = token ? findAccessToken(store, token) : undefined;
     const users = issued ? ms.users.all().filter((user) => user.tenant_id === issued.tenantId) : ms.users.all();
     return c.json(odataCollectionResponse(c, baseUrl, "users", users, (user) => formatGraphUser(user)));
@@ -691,7 +691,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
 
   app.get("/v1.0/users/:id", (c) => {
     const userId = c.req.param("id");
-    const token = strictBearerToken(c);
+    const token = bearerToken(c);
     const issued = token ? findAccessToken(store, token) : undefined;
     const user = resolveUserRef(ms, userId);
     if (!user) {
