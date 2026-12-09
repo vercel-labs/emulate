@@ -1591,4 +1591,54 @@ describe("Microsoft Teams emulation", () => {
     const all = await apiJson<GraphCollection<GraphTeam>>(app, "GET", "/v1.0/teams", { token });
     expect(all.data.value.map((team) => team.id)).toEqual(["team-a"]);
   });
+  it("requires the delegated caller to be a chat member before deduping or creating", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      users: [ALICE, BOB, { email: "charlie@contoso.com", name: "Charlie" }],
+      oauth_clients: [seedClient("chat-app")],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
+    const bob = ms.users.findOneBy("email", "bob@contoso.com")!;
+    const aliceToken = await delegatedToken(app, "alice@contoso.com", "Chat.Create", "chat-app");
+    const members = [{ userId: alice.oid }, { userId: bob.oid }];
+    const existing = await apiJson<{ id: string; createdDateTime: string; lastUpdatedDateTime: string }>(
+      app,
+      "POST",
+      "/v1.0/chats",
+      { token: aliceToken, body: { chatType: "oneOnOne", members } },
+    );
+    expect(existing.status).toBe(201);
+
+    const charlieToken = await delegatedToken(app, "charlie@contoso.com", "Chat.Create", "chat-app");
+    for (const chatType of ["oneOnOne", "group"] as const) {
+      const denied = await apiJson<{ error: { code: string; message: string } }>(app, "POST", "/v1.0/chats", {
+        token: charlieToken,
+        body: { chatType, members },
+      });
+      expect(denied.status, chatType).toBe(403);
+      expect(denied.data.error.code, chatType).toBe("ErrorAccessDenied");
+      const serialized = JSON.stringify(denied.data);
+      expect(serialized, chatType).not.toContain(existing.data.id);
+      expect(serialized, chatType).not.toContain(existing.data.createdDateTime);
+      expect(serialized, chatType).not.toContain(existing.data.lastUpdatedDateTime);
+    }
+    expect(ms.chats.all()).toHaveLength(1);
+
+    const memberRetry = await apiJson<{ id: string }>(app, "POST", "/v1.0/chats", {
+      token: aliceToken,
+      body: { chatType: "oneOnOne", members },
+    });
+    expect(memberRetry.status).toBe(201);
+    expect(memberRetry.data.id).toBe(existing.data.id);
+    expect(ms.chats.all()).toHaveLength(1);
+
+    const applicationRetry = await apiJson<{ id: string }>(app, "POST", "/v1.0/chats", {
+      token: await clientToken(app, "chat-app", "Chat.Create"),
+      body: { chatType: "oneOnOne", members },
+    });
+    expect(applicationRetry.status).toBe(201);
+    expect(applicationRetry.data.id).toBe(existing.data.id);
+    expect(ms.chats.all()).toHaveLength(1);
+  });
 });
