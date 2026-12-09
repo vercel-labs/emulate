@@ -31,7 +31,9 @@ import {
   insertTeamsMessage,
   normalizeODataPath,
   odataCollectionResponse,
+  parseSubscriptionResource,
   readJsonBody,
+  resolveTeamRef,
   resolveUserRef,
   sortMessagesNewestFirst,
   strictBearerToken,
@@ -133,10 +135,13 @@ function getChatsForUser(ms: MicrosoftStore, user: MicrosoftUser) {
 function resolveGraphCaller(c: Context, store: Store, ms: MicrosoftStore): GraphCaller | Response {
   const presented = bearerToken(c);
   const issued = presented ? findAccessToken(store, presented) : undefined;
-  if (issued?.tokenType === "application") {
-    return { tokenType: "application", clientId: issued.clientId, tenantId: issued.tenantId, scopes: issued.scopes };
-  }
   if (issued) {
+    if (issued.audience !== "graph" || issued.botAppId) {
+      return graphError(c, 403, "ErrorAccessDenied", "A Microsoft Graph token is required.");
+    }
+    if (issued.tokenType === "application") {
+      return { tokenType: "application", clientId: issued.clientId, tenantId: issued.tenantId, scopes: issued.scopes };
+    }
     const user =
       (issued.userOid ? ms.users.findOneBy("oid", issued.userOid) : undefined) ??
       (issued.userEmail ? resolveUserRef(ms, issued.userEmail) : undefined);
@@ -330,53 +335,53 @@ function authorizeSubscriptionResource(
   caller: GraphCaller,
   resource: string,
 ): Response | null {
-  const canonical = canonicalSubscriptionResource(resource);
-  const delegatedOid = caller.tokenType === "delegated" ? caller.user.oid : null;
-  let scopeKind: "channel" | "chat" | null = null;
+  const parsed = parseSubscriptionResource(resource);
+  if (!parsed) return graphError(c, 400, "InvalidRequest", "Unsupported subscription resource.");
 
-  if (canonical === "chats/getAllMessages" || canonical === "teams/getAllMessages") {
-    if (delegatedOid) {
-      return graphError(c, 403, "ErrorAccessDenied", "Delegated subscriptions cannot target tenant-wide messages.");
-    }
-    scopeKind = canonical.startsWith("teams/") ? "channel" : "chat";
-  } else {
-    const reply = canonical.match(/^teams\/([^/]+)\/channels\/([^/]+)\/messages\/([^/]+)\/replies$/);
-    const channelTarget = reply ?? canonical.match(/^teams\/([^/]+)\/channels\/([^/]+)\/messages$/);
-    if (channelTarget) {
-      const [, teamId, channelId] = channelTarget;
-      const channel = findChannel(ms, teamId!, channelId!);
-      if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
-      if (reply && !findChannelMessage(ms, teamId!, channelId!, reply[3]!)) {
-        return graphError(c, 404, "NotFound", "Parent message not found.");
-      }
-      if (delegatedOid && !isChannelMember(ms, channel, delegatedOid)) {
-        return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of this channel.");
-      }
-      scopeKind = "channel";
-    } else {
-      const chatTarget = canonical.match(/^chats\/([^/]+)\/messages$/);
-      if (chatTarget) {
-        const chat = ms.chats.findOneBy("chat_id", chatTarget[1]!);
-        if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
-        if (delegatedOid && !isChatMember(ms, chat, delegatedOid)) {
-          return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
-        }
-        scopeKind = "chat";
-      }
+  if (isMicrosoftStrictScopes(store) && caller.scopes) {
+    const granted = new Set(caller.scopes.map(canonicalScope));
+    const allowed =
+      parsed.kind === "channel"
+        ? [GRAPH_DEFAULT_SCOPE, "ChannelMessage.Read.All"]
+        : [GRAPH_DEFAULT_SCOPE, "Chat.Read", "Chat.ReadWrite", "ChatMessage.Read"];
+    if (!allowed.some((scope) => granted.has(canonicalScope(scope)))) {
+      return graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
     }
   }
 
-  if (!scopeKind || !isMicrosoftStrictScopes(store) || !caller.scopes) return null;
-  const granted = new Set(caller.scopes.map(canonicalScope));
-  const allowed =
-    scopeKind === "channel"
-      ? [GRAPH_DEFAULT_SCOPE, "ChannelMessage.Read.All"].some((scope) => granted.has(canonicalScope(scope)))
-      : [GRAPH_DEFAULT_SCOPE, "Chat.Read", "Chat.ReadWrite", "ChatMessage.Read"].some((scope) =>
-          granted.has(canonicalScope(scope)),
-        );
-  return allowed
-    ? null
-    : graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
+  if (parsed.aggregate !== "none") {
+    if (caller.tokenType === "delegated") {
+      return graphError(
+        c,
+        403,
+        "ErrorAccessDenied",
+        "Delegated tokens cannot subscribe to tenant-wide or team-wide message feeds.",
+      );
+    }
+    if (parsed.kind === "channel" && parsed.aggregate === "team" && !resolveTeamRef(ms, parsed.teamId)) {
+      return graphError(c, 404, "NotFound", "Team not found.");
+    }
+    return null;
+  }
+
+  if (parsed.kind === "channel") {
+    const channel = findChannel(ms, parsed.teamId, parsed.channelId);
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
+    if (parsed.messageId && !findChannelMessage(ms, parsed.teamId, parsed.channelId, parsed.messageId)) {
+      return graphError(c, 404, "NotFound", "Parent message not found.");
+    }
+    if (caller.tokenType === "delegated" && !isChannelMember(ms, channel, caller.user.oid)) {
+      return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of this channel.");
+    }
+    return null;
+  }
+
+  const chat = ms.chats.findOneBy("chat_id", parsed.chatId);
+  if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+  if (caller.tokenType === "delegated" && !isChatMember(ms, chat, caller.user.oid)) {
+    return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
+  }
+  return null;
 }
 
 function visibleChannel(ms: MicrosoftStore, channel: MicrosoftChannel, caller: GraphCaller): boolean {
@@ -1155,7 +1160,8 @@ function updateMessageRecord(
 
 function patchMessageResponse(c: Context, store: Store, updated: MicrosoftTeamsMessage) {
   const token = strictBearerToken(c);
-  if (token && findAccessToken(store, token)?.tokenType === "application") {
+  const issued = token ? findAccessToken(store, token) : undefined;
+  if (issued?.tokenType === "application" && issued.audience === "graph" && !issued.botAppId) {
     return c.json(formatGraphMessage(updated));
   }
   return c.body(null, 204);
