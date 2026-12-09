@@ -402,4 +402,22 @@ describe("Microsoft Teams auth model", () => {
     expect(res.status).toBe(400);
     expect(await res.text()).not.toContain("//evil.com");
   });
+
+  it("evicts expired issued tokens from both Microsoft metadata and the core TokenMap in permissive mode", async () => {
+    const { app, store, tokenMap } = createMicrosoftTestApp({
+      users: [{ email: "alice@contoso.com", name: "Alice" }],
+      oauth_clients: [oauthClient("expiry-app", "expiry-secret", "Expiry App")],
+    });
+    const issued = await issueDelegatedTokens(app, "alice@contoso.com", "User.Read", "expiry-app", "expiry-secret");
+    expect(tokenMap.has(issued.access_token)).toBe(true);
+
+    const tokens = store.getData<Map<string, { expiresAt: number }>>("microsoft.oauth.accessTokens")!;
+    tokens.get(issued.access_token)!.expiresAt = Date.now() - 1000;
+
+    const meRes = await api(app, "GET", "/v1.0/me", { token: issued.access_token });
+    expect(meRes.status).toBe(401);
+    expect(tokenMap.has(issued.access_token)).toBe(false);
+    const usersRes = await api(app, "GET", "/v1.0/users", { token: issued.access_token });
+    expect(usersRes.status).toBe(401);
+  });
 });

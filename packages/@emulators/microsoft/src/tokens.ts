@@ -1,9 +1,15 @@
-import type { Store } from "@emulators/core";
+import type { Store, TokenMap } from "@emulators/core";
 import type { MicrosoftOAuthClient } from "./entities.js";
 
 const ACCESS_TOKENS_KEY = "microsoft.oauth.accessTokens";
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
 const GRAPH_SCOPE_PREFIX = "https://graph.microsoft.com/";
+const boundTokenMaps = new WeakMap<Store, TokenMap>();
+
+/** Binds the core TokenMap to a Microsoft store so token expiration and revocation stay synchronized. */
+export function bindTokenMap(store: Store, tokenMap?: TokenMap): void {
+  if (tokenMap) boundTokenMaps.set(store, tokenMap);
+}
 
 /** Mail app roles that a registered application can be granted. */
 export const MAIL_APP_ROLES = ["Mail.Read", "Mail.ReadWrite", "Mail.Send"] as const;
@@ -77,11 +83,24 @@ function accessTokens(store: Store): Map<string, MicrosoftAccessToken> {
   return tokens;
 }
 
-function pruneExpired(tokens: Map<string, MicrosoftAccessToken>): void {
+function pruneExpired(store: Store, tokens: Map<string, MicrosoftAccessToken>): boolean {
   const now = Date.now();
+  const tokenMap = boundTokenMaps.get(store);
+  let removed = false;
   for (const [token, record] of tokens) {
-    if (record.expiresAt <= now) tokens.delete(token);
+    if (record.expiresAt <= now) {
+      tokens.delete(token);
+      tokenMap?.delete(token);
+      removed = true;
+    }
   }
+  return removed;
+}
+
+/** Evicts expired Microsoft access tokens from both the Microsoft store and the bound core TokenMap. */
+export function pruneExpiredAccessTokens(store: Store): void {
+  const tokens = accessTokens(store);
+  if (pruneExpired(store, tokens)) store.setData(ACCESS_TOKENS_KEY, tokens);
 }
 
 export function registerAccessToken(
@@ -89,7 +108,7 @@ export function registerAccessToken(
   record: Omit<MicrosoftAccessToken, "expiresAt"> & { expiresAt?: number },
 ): MicrosoftAccessToken {
   const tokens = accessTokens(store);
-  pruneExpired(tokens);
+  pruneExpired(store, tokens);
   const stored: MicrosoftAccessToken = {
     ...record,
     expiresAt: record.expiresAt ?? Date.now() + ACCESS_TOKEN_TTL_MS,
@@ -106,6 +125,7 @@ export function findAccessToken(store: Store, token: string): MicrosoftAccessTok
   if (!record) return undefined;
   if (record.expiresAt <= Date.now()) {
     tokens.delete(token);
+    boundTokenMaps.get(store)?.delete(token);
     store.setData(ACCESS_TOKENS_KEY, tokens);
     return undefined;
   }
@@ -114,6 +134,7 @@ export function findAccessToken(store: Store, token: string): MicrosoftAccessTok
 
 export function revokeAccessToken(store: Store, token: string): void {
   const tokens = accessTokens(store);
+  boundTokenMaps.get(store)?.delete(token);
   if (tokens.delete(token)) store.setData(ACCESS_TOKENS_KEY, tokens);
 }
 

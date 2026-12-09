@@ -2,8 +2,14 @@ import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import type { AppEnv, Context, Hono, MiddlewareHandler, Store } from "@emulators/core";
 import type { MicrosoftUser } from "./entities.js";
 import { getMicrosoftStore, isMicrosoftStrictScopes } from "./store.js";
-import { findAccessToken, canonicalScope, BOT_DEFAULT_SCOPE, GRAPH_DEFAULT_SCOPE } from "./tokens.js";
-import { graphError, normalizeODataPath, strictBearerToken } from "./helpers.js";
+import {
+  findAccessToken,
+  pruneExpiredAccessTokens,
+  canonicalScope,
+  BOT_DEFAULT_SCOPE,
+  GRAPH_DEFAULT_SCOPE,
+} from "./tokens.js";
+import { bearerToken, graphError, normalizeODataPath, strictBearerToken } from "./helpers.js";
 
 const keyPairPromise = generateKeyPair("RS256");
 
@@ -184,12 +190,29 @@ function requiresStrictMicrosoftAuth(path: string): boolean {
 /** Enforces strict issued-token, principal, and scope validation when `microsoft.strict_scopes` is true. */
 export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
+    pruneExpiredAccessTokens(store);
+    const normalizedPath = normalizeODataPath(c.req.path);
+    const presented = bearerToken(c);
+    if (
+      presented.startsWith("microsoft_") &&
+      !findAccessToken(store, presented) &&
+      requiresStrictMicrosoftAuth(normalizedPath)
+    ) {
+      if (normalizedPath === "/oidc/userinfo") {
+        return c.json(
+          { error: "invalid_token", error_description: "The access token has expired or is invalid." },
+          401,
+        );
+      }
+      return graphError(c, 401, "InvalidAuthenticationToken", "The access token has expired or is invalid.");
+    }
+
     if (!isMicrosoftStrictScopes(store)) {
       await next();
       return;
     }
 
-    const route = app.matchedRoute(c.req.method, normalizeODataPath(c.req.path));
+    const route = app.matchedRoute(c.req.method, normalizedPath);
     if (!route || !requiresStrictMicrosoftAuth(route.path)) {
       await next();
       return;
