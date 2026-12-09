@@ -1300,4 +1300,91 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect(humanStore.teamsMessages.all()).toHaveLength(0);
     expect(humanReceiver.received).toHaveLength(0);
   });
+  it("accepts the token authorization scheme on Connector and simulator routes", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("token-app")],
+      teams: [
+        {
+          id: TEAM,
+          display_name: TEAM,
+          members: [{ email: "alice@contoso.com", roles: ["owner"] }, "bob@contoso.com"],
+        },
+      ],
+      bots: twoBots(),
+    });
+    const ms = getMicrosoftStore(store);
+    const aliceToken = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      "ChannelMessage.Send",
+      "token-app",
+      "token-app-secret",
+    );
+    const aliceMessage = await post<{ id: string }>(app, aliceToken, GENERAL_MESSAGES, {
+      body: { contentType: "text", content: "Alice message" },
+    });
+    expect(aliceMessage.status).toBe(201);
+    const botAToken = await botToken(app, "bot-a");
+    const botAMessage = await sendActivity(app, botAToken, "Bot A message");
+    expect(botAMessage.status).toBe(201);
+    const bobToken = await issueUserToken(
+      app,
+      "bob@contoso.com",
+      "ChannelMessage.Send",
+      "token-app",
+      "token-app-secret",
+    );
+    const botBToken = await botToken(app, "bot-b");
+    const withTokenScheme = (jwt: string, body?: unknown) => ({
+      headers: { Authorization: `token ${jwt}` },
+      ...(body === undefined ? {} : { body }),
+    });
+    const activityPath = (id: string) => `${GENERAL_CONVERSATION}/activities/${id}`;
+
+    for (const jwt of [bobToken, botBToken]) {
+      for (const id of [aliceMessage.data.id, botAMessage.data.activityId]) {
+        const edited = await apiJson<{ error?: { code: string } }>(
+          app,
+          "PUT",
+          activityPath(id),
+          withTokenScheme(jwt, { text: "Hijacked" }),
+        );
+        expect(edited.status, `${id} put`).toBe(403);
+        expect(edited.data.error?.code, `${id} put`).toBe("Authorization_RequestDenied");
+        const deleted = await apiJson<{ error?: { code: string } }>(
+          app,
+          "DELETE",
+          activityPath(id),
+          withTokenScheme(jwt),
+        );
+        expect(deleted.status, `${id} delete`).toBe(403);
+        expect(deleted.data.error?.code, `${id} delete`).toBe("Authorization_RequestDenied");
+      }
+    }
+
+    const messagesBefore = ms.teamsMessages.all().length;
+    const impersonation = await apiJson<{ error?: { code: string } }>(
+      app,
+      "POST",
+      "/_microsoft/simulate/message",
+      withTokenScheme(bobToken, { user: "alice@contoso.com", text: "Impersonated" }),
+    );
+    expect(impersonation.status).toBe(403);
+    expect(impersonation.data.error?.code).toBe("Authorization_RequestDenied");
+    expect(ms.teamsMessages.all()).toHaveLength(messagesBefore);
+    const aliceRecord = ms.teamsMessages.findOneBy("message_id", aliceMessage.data.id)!;
+    expect([aliceRecord.body.content, aliceRecord.deleted]).toEqual(["Alice message", false]);
+    const botARecord = ms.teamsMessages.findOneBy("message_id", botAMessage.data.activityId)!;
+    expect([botARecord.body.content, botARecord.deleted]).toEqual(["Bot A message", false]);
+
+    const ownUpdate = await apiJson<{ id: string }>(
+      app,
+      "PUT",
+      activityPath(botAMessage.data.activityId),
+      withTokenScheme(botAToken, { text: "Bot A edit" }),
+    );
+    expect(ownUpdate.status).toBe(200);
+    expect(ms.teamsMessages.findOneBy("message_id", botAMessage.data.activityId)!.body.content).toBe("Bot A edit");
+  });
 });
