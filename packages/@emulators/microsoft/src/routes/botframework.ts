@@ -544,41 +544,45 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         if (bot && !defaultUser) return denied(c, "No user exists in the bot's tenant.");
         if (defaultUser) memberUsers.push(defaultUser);
       }
+      if (body.isGroup === true || memberUsers.length > 1) {
+        return graphError(
+          c,
+          400,
+          "BadRequest",
+          "Proactive messaging cannot create a new group chat in Microsoft Teams.",
+        );
+      }
+      const member = memberUsers[0]!;
       const botRef = bot?.app_id ?? resolveBotKey(c, ms(), text(asObject(body.bot)?.id));
       if (bot) {
         const requestedTenant = text(asObject(channelData?.tenant)?.id);
         if (requestedTenant && requestedTenant !== bot.tenant_id) {
           return denied(c, "This bot does not have access to conversations in another tenant.");
         }
-        if (memberUsers.some((user) => user.tenant_id !== bot.tenant_id)) {
+        if (member.tenant_id !== bot.tenant_id) {
           return denied(c, "This bot is not a participant in this conversation.");
         }
       }
-      const chatType = body.isGroup === true || memberUsers.length > 1 ? "group" : "oneOnOne";
-      chat =
-        chatType === "oneOnOne" && memberUsers.length === 1
-          ? findBotDmChat(ms(), botRef, memberUsers[0]!.oid)
-          : undefined;
+      chat = findBotDmChat(ms(), botRef, member.oid);
       if (chat) {
         const chatDenied = botOwnsChat(c, chat, bot);
         if (chatDenied) return chatDenied;
       } else {
-        const memberOids = memberUsers.map((user) => user.oid);
-        let newChatId = generateChatId("group", memberOids);
+        let newChatId = generateChatId("oneOnOne", [member.oid]);
         while (ms().chats.findOneBy("chat_id", newChatId)) {
-          newChatId = generateChatId("group", memberOids);
+          newChatId = generateChatId("oneOnOne", [member.oid]);
         }
         chat = ms().chats.insert({
           chat_id: newChatId,
-          chat_type: chatType,
-          topic: typeof body.topicName === "string" ? body.topicName : null,
+          chat_type: "oneOnOne",
+          topic: null,
           tenant_id: bot
             ? bot.tenant_id
-            : (text(asObject(channelData?.tenant)?.id) ?? memberUsers[0]?.tenant_id ?? DEFAULT_TENANT_ID),
+            : (text(asObject(channelData?.tenant)?.id) ?? member.tenant_id ?? DEFAULT_TENANT_ID),
           bot_app_id: botRef,
           last_updated_at: new Date().toISOString(),
         });
-        for (const user of memberUsers) insertChatMember(ms(), chat.chat_id, user, ["owner"]);
+        insertChatMember(ms(), chat.chat_id, member, ["owner"]);
       }
       scope = { chat_id: chat.chat_id };
       conversationId = chat.chat_id;
