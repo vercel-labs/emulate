@@ -128,8 +128,25 @@ function resolveConnectorBot(c: Context, store: Store, ms: MicrosoftStore): Conn
 }
 
 function botOwnsChat(c: Context, chat: MicrosoftChat | undefined, bot: MicrosoftBot | undefined): Response | null {
-  if (!chat?.bot_app_id || !bot || chat.bot_app_id === bot.app_id) return null;
-  return graphError(c, 403, "Authorization_RequestDenied", "This bot is not a participant in this conversation.");
+  if (!chat || !bot) return null;
+  if (chat.tenant_id !== bot.tenant_id || chat.bot_app_id !== bot.app_id) {
+    return denied(c, "This bot is not a participant in this conversation.");
+  }
+  return null;
+}
+
+function botCanAccessTeam(
+  c: Context,
+  ms: MicrosoftStore,
+  teamId: string,
+  bot: MicrosoftBot | undefined,
+): Response | null {
+  if (!bot) return null;
+  const team = ms.teams.findOneBy("team_id", teamId);
+  if (team && team.tenant_id !== bot.tenant_id) {
+    return denied(c, "This bot does not have access to teams in another tenant.");
+  }
+  return null;
 }
 
 function requireActivityOwnership(
@@ -232,8 +249,10 @@ function resolveConnectorConversation(
   if (activityId && !activity) return notFound(c, `Activity '${activityId}' not found.`);
   const caller = resolveConnectorBot(c, store, ms);
   if (caller instanceof Response) return caller;
-  const denied = botOwnsChat(c, chat, caller.bot);
-  return denied ?? { channel, chat, caller, activity };
+  const channelDenied = channel ? botCanAccessTeam(c, ms, channel.team_id, caller.bot) : null;
+  if (channelDenied) return channelDenied;
+  const chatDenied = botOwnsChat(c, chat, caller.bot);
+  return chatDenied ?? { channel, chat, caller, activity };
 }
 
 function conversationMessage(
@@ -322,11 +341,36 @@ function resolveSimulatorContext(
   if ("error" in resolved) return graphError(c, 404, "NotFound", resolved.error);
   const { conversation } = resolved;
   if (delegated) {
-    const denied = requireSimulatorMembership(c, ms, conversation, user);
-    if (denied) return denied;
+    const membershipDenied = requireSimulatorMembership(c, ms, conversation, user);
+    if (membershipDenied) return membershipDenied;
   }
-  if (tokenBot && conversation.chat?.bot_app_id && conversation.chat.bot_app_id !== tokenBot.app_id) {
-    return graphError(c, 403, "Authorization_RequestDenied", "This bot is not a participant in this conversation.");
+  if (conversation.chat) {
+    if (issued?.botAppId) {
+      const chatDenied = botOwnsChat(c, conversation.chat, bot);
+      if (chatDenied) return chatDenied;
+    } else if (issued?.tokenType === "application") {
+      if (conversation.chat.tenant_id !== issued.tenantId) {
+        return denied(c, "This token cannot simulate activities in another tenant.");
+      }
+      if (bot && conversation.chat.bot_app_id && conversation.chat.bot_app_id !== bot.app_id) {
+        return denied(c, "This bot is not a participant in this conversation.");
+      }
+    } else if (issued?.tokenType === "delegated" && conversation.chat.tenant_id !== user.tenant_id) {
+      return denied(c, "This token cannot simulate activities in another tenant.");
+    }
+  }
+  if (conversation.channel) {
+    const teamTenantId = ms.teams.findOneBy("team_id", conversation.channel.team_id)?.tenant_id;
+    if (issued?.botAppId) {
+      const teamDenied = botCanAccessTeam(c, ms, conversation.channel.team_id, bot);
+      if (teamDenied) return teamDenied;
+    } else if (issued?.tokenType === "application") {
+      if (teamTenantId && teamTenantId !== issued.tenantId) {
+        return denied(c, "This token cannot simulate activities in another tenant.");
+      }
+    } else if (issued?.tokenType === "delegated" && teamTenantId && teamTenantId !== user.tenant_id) {
+      return denied(c, "This token cannot simulate activities in another tenant.");
+    }
   }
   return { user, bot, conversation, tokenBot };
 }
@@ -474,6 +518,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       if (teamRef && !team) return notFound(c, `Team '${teamRef}' not found.`);
       const channel = resolveChannelRef(ms(), channelRef, team?.team_id);
       if (!channel) return notFound(c, `Channel '${channelRef}' not found.`);
+      const teamDenied = botCanAccessTeam(c, ms(), channel.team_id, bot);
+      if (teamDenied) return teamDenied;
       scope = { team_id: channel.team_id, channel_id: channel.channel_id };
       conversationId = channel.channel_id;
     } else {
@@ -487,14 +533,23 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       const acting = memberUsers.length === 0 ? resolveActingUser(c, store) : undefined;
       if (acting) memberUsers.push(acting);
       const botRef = bot?.app_id ?? resolveBotKey(c, ms(), text(asObject(body.bot)?.id));
+      if (bot) {
+        const requestedTenant = text(asObject(channelData?.tenant)?.id);
+        if (requestedTenant && requestedTenant !== bot.tenant_id) {
+          return denied(c, "This bot does not have access to conversations in another tenant.");
+        }
+        if (memberUsers.some((user) => user.tenant_id !== bot.tenant_id)) {
+          return denied(c, "This bot is not a participant in this conversation.");
+        }
+      }
       const chatType = body.isGroup === true || memberUsers.length > 2 ? "group" : "oneOnOne";
       chat =
         chatType === "oneOnOne" && memberUsers.length === 1
           ? findBotDmChat(ms(), botRef, memberUsers[0]!.oid)
           : undefined;
       if (chat) {
-        const denied = botOwnsChat(c, chat, bot);
-        if (denied) return denied;
+        const chatDenied = botOwnsChat(c, chat, bot);
+        if (chatDenied) return chatDenied;
       } else {
         chat = ms().chats.insert({
           chat_id: generateChatId(
@@ -503,8 +558,10 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
           ),
           chat_type: chatType,
           topic: typeof body.topicName === "string" ? body.topicName : null,
-          tenant_id: text(asObject(channelData?.tenant)?.id) ?? memberUsers[0]?.tenant_id ?? DEFAULT_TENANT_ID,
-          ...(chatType === "oneOnOne" && memberUsers.length === 1 ? { bot_app_id: botRef } : {}),
+          tenant_id: bot
+            ? bot.tenant_id
+            : (text(asObject(channelData?.tenant)?.id) ?? memberUsers[0]?.tenant_id ?? DEFAULT_TENANT_ID),
+          bot_app_id: botRef,
           last_updated_at: new Date().toISOString(),
         });
         for (const user of memberUsers) insertChatMember(ms(), chat.chat_id, user, ["owner"]);
