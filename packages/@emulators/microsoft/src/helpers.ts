@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "crypto";
-import type { Context } from "@emulators/core";
+import type { Context, InsertInput } from "@emulators/core";
 import type {
   MicrosoftChannel,
   MicrosoftChannelMember,
@@ -62,6 +62,23 @@ export async function readJsonObject(c: Context): Promise<Record<string, unknown
   return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
 }
 
+/** Reads the bearer value from the Authorization header, accepting the `Bearer` and `token` schemes. */
+export function bearerToken(c: Context): string {
+  const header = (c.req.header("Authorization") ?? "").trim();
+  const match = /^(?:Bearer|token)\s+(.+)$/i.exec(header);
+  return match ? match[1].trim() : "";
+}
+
+/** Reads a strictly formatted `Bearer <token>` value from the Authorization header. */
+export function strictBearerToken(c: Context): string | undefined {
+  return c.req.header("Authorization")?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+}
+
+/** Reads the request body as a JSON object, returning a Graph-shaped 400 response when it is not one. */
+export async function readJsonBody(c: Context): Promise<Record<string, unknown> | Response> {
+  return (await readJsonObject(c)) ?? graphError(c, 400, "BadRequest", "Request body must be a JSON object.");
+}
+
 /** Sorts Teams messages newest-first by lastModifiedDateTime, breaking ties with the monotonic etag sequence. */
 export function compareMessagesNewestFirst(a: MicrosoftTeamsMessage, b: MicrosoftTeamsMessage): number {
   const timeDiff = Date.parse(b.last_modified_at ?? b.created_at) - Date.parse(a.last_modified_at ?? a.created_at);
@@ -71,8 +88,31 @@ export function compareMessagesNewestFirst(a: MicrosoftTeamsMessage, b: Microsof
   return (Number.isFinite(seqB) ? seqB : Number(b.message_id)) - (Number.isFinite(seqA) ? seqA : Number(a.message_id));
 }
 
+/** Returns a newest-first copy of the messages, computing each sort key once. */
+export function sortMessagesNewestFirst(messages: MicrosoftTeamsMessage[]): MicrosoftTeamsMessage[] {
+  return messages
+    .map((message) => {
+      const sequence = Number(message.etag.replace(/^"|"$/g, ""));
+      return {
+        message,
+        time: Date.parse(message.last_modified_at ?? message.created_at),
+        sequence: Number.isFinite(sequence) ? sequence : Number(message.message_id),
+      };
+    })
+    .sort((a, b) => {
+      const timeDiff = b.time - a.time;
+      return timeDiff !== 0 ? timeDiff : b.sequence - a.sequence;
+    })
+    .map((entry) => entry.message);
+}
+
 /** Returns a Microsoft Graph-shaped error response. */
-export function graphError(c: Context, status: 400 | 401 | 403 | 404 | 409, code: string, message: string) {
+export function graphError(
+  c: Context,
+  status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 422,
+  code: string,
+  message: string,
+) {
   return c.json({ error: { code, message } }, status);
 }
 
@@ -100,6 +140,16 @@ export function resolveChannelRef(
       .find((ch) => ch.channel_id === channelRef || ch.display_name === channelRef);
   }
   return ms.channels.findOneBy("channel_id", channelRef);
+}
+
+/** Returns the members of a channel, inheriting the team roster for standard channels. */
+export function channelMembersFor(
+  ms: MicrosoftStore,
+  channel: MicrosoftChannel,
+): MicrosoftTeamMember[] | MicrosoftChannelMember[] {
+  return channel.membership_type === "standard"
+    ? ms.teamMembers.findBy("team_id", channel.team_id)
+    : ms.channelMembers.findBy("channel_id", channel.channel_id);
 }
 
 /** Formats a MicrosoftUser into a Graph user resource. */
@@ -151,6 +201,11 @@ export function normalizeODataPath(pathname: string): string {
       return `/${entity}/${encodeURIComponent(decoded)}`;
     },
   );
+}
+
+/** Canonicalizes a subscription resource path so OData key segments compare as plain paths. */
+export function canonicalSubscriptionResource(resource: string): string {
+  return resource.replace(/^\/+/, "").replace(/\/?\((['"])([^'"]+)\1\)/g, "/$2");
 }
 
 /** Formats a MicrosoftTeam into a Graph team resource. */
@@ -271,15 +326,99 @@ export function formatGraphSubscription(sub: MicrosoftSubscription): Record<stri
   };
 }
 
-/** Builds an OData collection response with optional $top / $skiptoken pagination. */
-export function odataCollectionResponse(
+/** Inserts a team membership for the given user. */
+export function insertTeamMember(
+  ms: MicrosoftStore,
+  teamId: string,
+  user: MicrosoftUser,
+  roles: string[],
+): MicrosoftTeamMember {
+  return ms.teamMembers.insert({
+    member_id: randomUUID(),
+    team_id: teamId,
+    user_oid: user.oid,
+    display_name: user.name,
+    email: user.email,
+    roles,
+  });
+}
+
+/** Inserts a channel membership for the given user. */
+export function insertChannelMember(
+  ms: MicrosoftStore,
+  scope: { teamId: string; channelId: string },
+  user: MicrosoftUser,
+  roles: string[],
+): MicrosoftChannelMember {
+  return ms.channelMembers.insert({
+    member_id: randomUUID(),
+    team_id: scope.teamId,
+    channel_id: scope.channelId,
+    user_oid: user.oid,
+    display_name: user.name,
+    email: user.email,
+    roles,
+  });
+}
+
+/** Inserts a chat membership for the given user. */
+export function insertChatMember(
+  ms: MicrosoftStore,
+  chatId: string,
+  user: MicrosoftUser,
+  roles: string[],
+): MicrosoftChatMember {
+  return ms.chatMembers.insert({
+    member_id: randomUUID(),
+    chat_id: chatId,
+    user_oid: user.oid,
+    display_name: user.name,
+    email: user.email,
+    roles,
+  });
+}
+
+type TeamsMessageFields = Omit<
+  InsertInput<MicrosoftTeamsMessage>,
+  "message_type" | "reactions" | "deleted" | "last_modified_at" | "last_edited_at" | "etag"
+>;
+
+/** Inserts a Teams message with the default message type, reactions, timestamps, and quoted message etag. */
+export function insertTeamsMessage(ms: MicrosoftStore, fields: TeamsMessageFields): MicrosoftTeamsMessage {
+  return ms.teamsMessages.insert({
+    message_id: fields.message_id,
+    scope_type: fields.scope_type,
+    ...(fields.team_id !== undefined ? { team_id: fields.team_id } : {}),
+    ...(fields.channel_id !== undefined ? { channel_id: fields.channel_id } : {}),
+    ...(fields.chat_id !== undefined ? { chat_id: fields.chat_id } : {}),
+    reply_to_id: fields.reply_to_id,
+    message_type: "message",
+    subject: fields.subject,
+    body: fields.body,
+    ...(fields.from_user_oid !== undefined ? { from_user_oid: fields.from_user_oid } : {}),
+    ...(fields.from_bot_id !== undefined ? { from_bot_id: fields.from_bot_id } : {}),
+    from_display_name: fields.from_display_name,
+    attachments: fields.attachments,
+    mentions: fields.mentions,
+    reactions: [],
+    deleted: false,
+    last_modified_at: null,
+    last_edited_at: null,
+    etag: `"${fields.message_id}"`,
+  });
+}
+
+/** Builds an OData collection response with optional $top / $skiptoken pagination, mapping only the requested page. */
+export function odataCollectionResponse<T, R = Record<string, unknown>>(
   c: Context,
   baseUrl: string,
   contextSuffix: string,
-  items: Array<Record<string, unknown>>,
+  items: T[],
+  map?: (item: T) => R,
 ): Record<string, unknown> {
-  const topRaw = c.req.query("$top");
-  const skipRaw = c.req.query("$skiptoken");
+  const url = new URL(c.req.url);
+  const topRaw = url.searchParams.get("$top");
+  const skipRaw = url.searchParams.get("$skiptoken");
   const top = topRaw ? Math.max(1, Math.min(100, Number.parseInt(topRaw, 10) || 50)) : undefined;
   const skip = skipRaw ? Math.max(0, Number.parseInt(skipRaw, 10) || 0) : 0;
 
@@ -289,7 +428,6 @@ export function odataCollectionResponse(
 
   let nextLink: string | undefined;
   if (hasMore) {
-    const url = new URL(c.req.url);
     url.searchParams.set("$top", String(top));
     url.searchParams.set("$skiptoken", String(nextSkip));
     nextLink = `${baseUrl}${url.pathname}${url.search}`;
@@ -298,7 +436,7 @@ export function odataCollectionResponse(
   return {
     "@odata.context": `${baseUrl}/v1.0/$metadata#${contextSuffix}`,
     "@odata.count": items.length,
-    value: sliced,
+    value: map ? sliced.map(map) : sliced,
     ...(nextLink ? { "@odata.nextLink": nextLink } : {}),
   };
 }

@@ -209,6 +209,7 @@ export interface MicrosoftSubscription extends Entity {
   client_state?: string;
   expiration_date_time: string;
   creator_oid?: string;
+  owner_client_id?: string;
   tenant_id: string;
 }
 
