@@ -65,6 +65,25 @@ type GraphCaller = (
   | { tokenType: "delegated"; user: MicrosoftUser; clientId: string; tenantId: string }
 ) & { scopes?: string[] };
 
+const CHANNEL_MESSAGE_EDIT_SCOPES = [
+  GRAPH_DEFAULT_SCOPE,
+  "ChannelMessage.ReadWrite",
+  "ChannelMessage.UpdatePolicyViolation.All",
+  "Group.ReadWrite.All",
+];
+
+const CHAT_MESSAGE_EDIT_SCOPES = [
+  GRAPH_DEFAULT_SCOPE,
+  "Chat.ReadWrite",
+  "Chat.UpdatePolicyViolation.All",
+  "Chat.ReadWrite.All",
+];
+
+function requireSameTenant(c: Context, caller: GraphCaller, resourceTenantId: string | undefined): Response | null {
+  if (caller.clientId === "__permissive__" || !resourceTenantId || resourceTenantId === caller.tenantId) return null;
+  return graphError(c, 403, "ErrorAccessDenied", "Access to resources in another tenant is denied.");
+}
+
 function extractUserRefFromMemberPayload(entry: Record<string, unknown>): string | undefined {
   if (typeof entry.userId === "string" && entry.userId) return entry.userId;
   if (typeof entry.email === "string" && entry.email) return entry.email;
@@ -185,6 +204,8 @@ function requireChannelAccess(
   if (caller instanceof Response) return caller;
   const channel = findChannel(ms, teamId, channelId);
   if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
+  const tenantDenied = requireSameTenant(c, caller, teamTenantId(ms, teamId));
+  if (tenantDenied) return tenantDenied;
   if (caller.tokenType === "delegated" && !isChannelMember(ms, channel, caller.user.oid)) {
     return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of this channel.");
   }
@@ -202,6 +223,8 @@ function requireChatAccess(
   if (caller instanceof Response) return caller;
   const chat = ms.chats.findOneBy("chat_id", chatId);
   if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+  const tenantDenied = requireSameTenant(c, caller, chat.tenant_id);
+  if (tenantDenied) return tenantDenied;
   if (caller.tokenType === "delegated" && !isChatMember(ms, chat, caller.user.oid)) {
     return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
   }
@@ -220,6 +243,8 @@ function requireTeamRole(
   if (caller instanceof Response) return caller;
   const team = ms.teams.findOneBy("team_id", teamId);
   if (!team) return graphError(c, 404, "NotFound", "Team not found.");
+  const tenantDenied = requireSameTenant(c, caller, team.tenant_id);
+  if (tenantDenied) return tenantDenied;
   if (caller.tokenType === "delegated") {
     const member = ms.teamMembers.findBy("team_id", team.team_id).find((entry) => entry.user_oid === caller.user.oid);
     if (role === "owner" && !member?.roles.includes("owner")) {
@@ -252,6 +277,15 @@ function requireMessageAuthor(c: Context, caller: GraphCaller, message: Microsof
     return graphError(c, 403, "ErrorAccessDenied", "Only the message author can modify or delete this message.");
   }
   return null;
+}
+
+function requireMessageEditScope(c: Context, caller: GraphCaller, message: MicrosoftTeamsMessage): Response | null {
+  if (caller.tokenType !== "application" || !caller.scopes) return null;
+  const allowed = message.scope_type === "chat" ? CHAT_MESSAGE_EDIT_SCOPES : CHANNEL_MESSAGE_EDIT_SCOPES;
+  const granted = new Set(caller.scopes.map(canonicalScope));
+  return allowed.some((scope) => granted.has(canonicalScope(scope)))
+    ? null
+    : graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
 }
 
 function standardChannelMembersError(c: Context): Response {
@@ -300,8 +334,16 @@ function findChannel(ms: MicrosoftStore, teamId: string, channelId: string) {
   return ms.channels.findBy("team_id", teamId).find((channel) => channel.channel_id === channelId);
 }
 
-function findTeam(c: Context, ms: MicrosoftStore, teamId = c.req.param("teamId")): MicrosoftTeam | Response {
-  return ms.teams.findOneBy("team_id", teamId) ?? graphError(c, 404, "NotFound", "Team not found.");
+function findTeam(
+  c: Context,
+  ms: MicrosoftStore,
+  caller: GraphCaller,
+  teamId = c.req.param("teamId"),
+): MicrosoftTeam | Response {
+  const team = ms.teams.findOneBy("team_id", teamId);
+  if (!team) return graphError(c, 404, "NotFound", "Team not found.");
+  const denied = requireSameTenant(c, caller, team.tenant_id);
+  return denied ?? team;
 }
 
 /** Reports whether a subscription resource targets the given channel. */
@@ -358,13 +400,20 @@ function authorizeSubscriptionResource(
         "Delegated tokens cannot subscribe to tenant-wide or team-wide message feeds.",
       );
     }
-    if (parsed.kind === "channel" && parsed.aggregate === "team" && !resolveTeamRef(ms, parsed.teamId)) {
-      return graphError(c, 404, "NotFound", "Team not found.");
+    if (parsed.kind === "channel" && parsed.aggregate === "team") {
+      const team = resolveTeamRef(ms, parsed.teamId);
+      if (!team) return graphError(c, 404, "NotFound", "Team not found.");
+      const denied = requireSameTenant(c, caller, team.tenant_id);
+      if (denied) return denied;
     }
     return null;
   }
 
   if (parsed.kind === "channel") {
+    const team = resolveTeamRef(ms, parsed.teamId);
+    if (!team) return graphError(c, 404, "NotFound", "Team not found.");
+    const teamDenied = requireSameTenant(c, caller, team.tenant_id);
+    if (teamDenied) return teamDenied;
     const channel = findChannel(ms, parsed.teamId, parsed.channelId);
     if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     if (parsed.messageId && !findChannelMessage(ms, parsed.teamId, parsed.channelId, parsed.messageId)) {
@@ -378,6 +427,8 @@ function authorizeSubscriptionResource(
 
   const chat = ms.chats.findOneBy("chat_id", parsed.chatId);
   if (!chat) return graphError(c, 404, "NotFound", "Chat not found.");
+  const chatDenied = requireSameTenant(c, caller, chat.tenant_id);
+  if (chatDenied) return chatDenied;
   if (caller.tokenType === "delegated" && !isChatMember(ms, chat, caller.user.oid)) {
     return graphError(c, 403, "ErrorAccessDenied", "The user is not a member of the chat.");
   }
@@ -394,11 +445,19 @@ type MemberTarget =
   | { kind: "channel"; teamId: string; channelId: string; tenantId: string }
   | { kind: "chat"; chatId: string; tenantId: string };
 
-function addConversationMember(c: Context, ms: MicrosoftStore, target: MemberTarget, body: Record<string, unknown>) {
+function addConversationMember(
+  c: Context,
+  caller: GraphCaller,
+  ms: MicrosoftStore,
+  target: MemberTarget,
+  body: Record<string, unknown>,
+) {
   const userRef = extractUserRefFromMemberPayload(body);
   if (!userRef) return graphError(c, 400, "BadRequest", "user@odata.bind or userId is required.");
   const user = resolveUserRef(ms, userRef);
   if (!user) return graphError(c, 404, "NotFound", `User '${userRef}' not found.`);
+  const tenantDenied = requireSameTenant(c, caller, user.tenant_id);
+  if (tenantDenied) return tenantDenied;
   const roles = Array.isArray(body.roles) ? body.roles.filter((role): role is string => typeof role === "string") : [];
   const rows: AnyMember[] =
     target.kind === "team"
@@ -447,7 +506,7 @@ async function editMessage(
   caller: GraphCaller,
   message: MicrosoftTeamsMessage,
 ) {
-  const denied = requireMessageAuthor(c, caller, message);
+  const denied = requireMessageEditScope(c, caller, message) ?? requireMessageAuthor(c, caller, message);
   if (denied) return denied;
   const body = await readJsonBody(c);
   if (body instanceof Response) return body;
@@ -461,7 +520,7 @@ function softDeleteTargetMessage(
   caller: GraphCaller,
   message: MicrosoftTeamsMessage,
 ): Response {
-  const denied = requireMessageAuthor(c, caller, message);
+  const denied = requireMessageEditScope(c, caller, message) ?? requireMessageAuthor(c, caller, message);
   if (denied) return denied;
   softDeleteMessage(store, ms, message);
   return c.body(null, 204);
@@ -589,33 +648,49 @@ export function teamsRoutes(ctx: RouteContext): void {
   asCaller("get", "/v1.0/me/joinedTeams", (c, caller) => {
     const user = delegatedUser(c, caller);
     if (user instanceof Response) return user;
-    return c.json(odataCollectionResponse(c, baseUrl, "teams", getJoinedTeamsForUser(ms(), user), formatGraphTeam));
+    const teams = getJoinedTeamsForUser(ms(), user).filter((team) => team.tenant_id === caller.tenantId);
+    return c.json(odataCollectionResponse(c, baseUrl, "teams", teams, formatGraphTeam));
   });
 
-  route("get", "/v1.0/users/:userId/joinedTeams", (c) => {
+  asCaller("get", "/v1.0/users/:userId/joinedTeams", (c, caller) => {
     const user = resolveUserRef(ms(), c.req.param("userId"));
     if (!user) return graphError(c, 404, "Request_ResourceNotFound", "User not found.");
+    const denied = requireSameTenant(c, caller, user.tenant_id);
+    if (denied) return denied;
     return c.json(odataCollectionResponse(c, baseUrl, "teams", getJoinedTeamsForUser(ms(), user), formatGraphTeam));
   });
 
-  route("get", "/v1.0/teams", (c) =>
-    c.json(odataCollectionResponse(c, baseUrl, "teams", ms().teams.all(), formatGraphTeam)),
-  );
+  asCaller("get", "/v1.0/teams", (c, caller) => {
+    const teams =
+      caller.clientId === "__permissive__"
+        ? ms().teams.all()
+        : ms()
+            .teams.all()
+            .filter((team) => team.tenant_id === caller.tenantId);
+    return c.json(odataCollectionResponse(c, baseUrl, "teams", teams, formatGraphTeam));
+  });
 
-  route("post", "/v1.0/teams", async (c) => {
+  asCaller("post", "/v1.0/teams", async (c, caller) => {
     const body = await readJsonBody(c);
     if (body instanceof Response) return body;
     const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
     if (!displayName) return graphError(c, 400, "BadRequest", "displayName is required.");
     const members = resolveInitialMembers(ms(), body.members, resolveActingUser(c, store));
     if (!members.ok) return graphError(c, 404, "NotFound", `User '${members.unknownUserRef}' not found.`);
+    for (const member of members.members) {
+      const denied = requireSameTenant(c, caller, member.user.tenant_id);
+      if (denied) return denied;
+    }
     const teamId = randomUUID();
     ms().teams.insert({
       team_id: teamId,
       display_name: displayName,
       description: typeof body.description === "string" ? body.description : "",
       visibility: body.visibility === "private" ? "private" : "public",
-      tenant_id: members.members[0]?.user.tenant_id ?? DEFAULT_TENANT_ID,
+      tenant_id:
+        caller.clientId !== "__permissive__"
+          ? caller.tenantId
+          : (members.members[0]?.user.tenant_id ?? DEFAULT_TENANT_ID),
       is_archived: false,
     });
     const general = ms().channels.insert({
@@ -646,8 +721,8 @@ export function teamsRoutes(ctx: RouteContext): void {
     return c.body(null, 202);
   });
 
-  route("get", "/v1.0/teams/:teamId/operations", (c) => {
-    const team = findTeam(c, ms());
+  asCaller("get", "/v1.0/teams/:teamId/operations", (c, caller) => {
+    const team = findTeam(c, ms(), caller);
     if (team instanceof Response) return team;
     return c.json(
       odataCollectionResponse(
@@ -660,17 +735,19 @@ export function teamsRoutes(ctx: RouteContext): void {
     );
   });
 
-  route("get", "/v1.0/teams/:teamId/operations/:operationId", (c) => {
+  asCaller("get", "/v1.0/teams/:teamId/operations/:operationId", (c, caller) => {
+    const team = findTeam(c, ms(), caller);
+    if (team instanceof Response) return team;
     const operationId = c.req.param("operationId");
     const operation = ms()
-      .teamOperations.findBy("team_id", c.req.param("teamId"))
+      .teamOperations.findBy("team_id", team.team_id)
       .find((entry) => entry.operation_id === operationId);
     if (!operation) return graphError(c, 404, "NotFound", "Operation not found.");
     return c.json(formatGraphTeamOperation(operation, baseUrl));
   });
 
-  route("get", "/v1.0/teams/:teamId", (c) => {
-    const team = findTeam(c, ms());
+  asCaller("get", "/v1.0/teams/:teamId", (c, caller) => {
+    const team = findTeam(c, ms(), caller);
     return team instanceof Response ? team : odataEntity(c, baseUrl, "teams/$entity", formatGraphTeam(team));
   });
 
@@ -689,17 +766,23 @@ export function teamsRoutes(ctx: RouteContext): void {
     return c.body(null, 204);
   });
 
-  route("get", "/v1.0/teams/:teamId/members", (c) => {
-    const team = findTeam(c, ms());
+  asCaller("get", "/v1.0/teams/:teamId/members", (c, caller) => {
+    const team = findTeam(c, ms(), caller);
     if (team instanceof Response) return team;
     const members = ms().teamMembers.findBy("team_id", team.team_id);
     return listMembers(c, baseUrl, `teams('${team.team_id}')/members`, members, team.tenant_id);
   });
 
-  asTeam("owner", "post", "/v1.0/teams/:teamId/members", async (c, team) => {
+  asTeam("owner", "post", "/v1.0/teams/:teamId/members", async (c, team, caller) => {
     const body = await readJsonBody(c);
     if (body instanceof Response) return body;
-    return addConversationMember(c, ms(), { kind: "team", teamId: team.team_id, tenantId: team.tenant_id }, body);
+    return addConversationMember(
+      c,
+      caller,
+      ms(),
+      { kind: "team", teamId: team.team_id, tenantId: team.tenant_id },
+      body,
+    );
   });
 
   asTeam("owner", "delete", "/v1.0/teams/:teamId/members/:membershipId", (c, team) => {
@@ -716,7 +799,7 @@ export function teamsRoutes(ctx: RouteContext): void {
   });
 
   asCaller("get", "/v1.0/teams/:teamId/channels", (c, caller) => {
-    const team = findTeam(c, ms());
+    const team = findTeam(c, ms(), caller);
     if (team instanceof Response) return team;
     const channels = ms()
       .channels.findBy("team_id", team.team_id)
@@ -808,7 +891,7 @@ export function teamsRoutes(ctx: RouteContext): void {
       channelId: channel.channel_id,
       tenantId: teamTenantId(ms(), channel.team_id),
     };
-    return addConversationMember(c, ms(), target, body);
+    return addConversationMember(c, caller, ms(), target, body);
   });
 
   asChannel("delete", "/v1.0/teams/:teamId/channels/:channelId/members/:membershipId", (c, channel, caller) => {
@@ -915,27 +998,51 @@ export function teamsRoutes(ctx: RouteContext): void {
     },
   );
 
+  const sameTenantChats = (caller: GraphCaller, chats: MicrosoftChat[]) =>
+    chats.filter((chat) => caller.clientId === "__permissive__" || chat.tenant_id === caller.tenantId);
+
   asCaller("get", "/v1.0/me/chats", (c, caller) => {
     const user = delegatedUser(c, caller);
     if (user instanceof Response) return user;
-    return c.json(odataCollectionResponse(c, baseUrl, "chats", getChatsForUser(ms(), user), formatGraphChat));
+    return c.json(
+      odataCollectionResponse(
+        c,
+        baseUrl,
+        "chats",
+        sameTenantChats(caller, getChatsForUser(ms(), user)),
+        formatGraphChat,
+      ),
+    );
   });
 
   asCaller("get", "/v1.0/users/:userId/chats", (c, caller) => {
     const user = resolveUserRef(ms(), c.req.param("userId"));
     if (!user) return graphError(c, 404, "Request_ResourceNotFound", "User not found.");
+    const denied = requireSameTenant(c, caller, user.tenant_id);
+    if (denied) return denied;
     if (caller.tokenType === "delegated" && user.oid !== caller.user.oid) {
       return graphError(c, 403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
     }
-    return c.json(odataCollectionResponse(c, baseUrl, "chats", getChatsForUser(ms(), user), formatGraphChat));
+    return c.json(
+      odataCollectionResponse(
+        c,
+        baseUrl,
+        "chats",
+        sameTenantChats(caller, getChatsForUser(ms(), user)),
+        formatGraphChat,
+      ),
+    );
   });
 
   asCaller("get", "/v1.0/chats", (c, caller) => {
-    const chats = caller.tokenType === "delegated" ? getChatsForUser(ms(), caller.user) : ms().chats.all();
+    const chats = sameTenantChats(
+      caller,
+      caller.tokenType === "delegated" ? getChatsForUser(ms(), caller.user) : ms().chats.all(),
+    );
     return c.json(odataCollectionResponse(c, baseUrl, "chats", chats, formatGraphChat));
   });
 
-  route("post", "/v1.0/chats", async (c) => {
+  asCaller("post", "/v1.0/chats", async (c, caller) => {
     const body = await readJsonBody(c);
     if (body instanceof Response) return body;
     const chatType = body.chatType === "group" ? "group" : body.chatType === "meeting" ? "meeting" : "oneOnOne";
@@ -946,6 +1053,10 @@ export function teamsRoutes(ctx: RouteContext): void {
     });
     if (!resolved.ok) return graphError(c, 404, "NotFound", `User '${resolved.unknownUserRef}' not found.`);
     const members = resolved.members;
+    for (const member of members) {
+      const denied = requireSameTenant(c, caller, member.user.tenant_id);
+      if (denied) return denied;
+    }
     if (chatType === "oneOnOne" && members.length !== 2) {
       return graphError(c, 400, "BadRequest", "A oneOnOne chat requires exactly two distinct members.");
     }
@@ -970,7 +1081,8 @@ export function teamsRoutes(ctx: RouteContext): void {
       ),
       chat_type: chatType,
       topic: chatType === "oneOnOne" ? null : topic,
-      tenant_id: members[0]?.user.tenant_id ?? DEFAULT_TENANT_ID,
+      tenant_id:
+        caller.clientId !== "__permissive__" ? caller.tenantId : (members[0]?.user.tenant_id ?? DEFAULT_TENANT_ID),
       last_updated_at: new Date().toISOString(),
     });
     for (const { user, roles } of members) insertChatMember(ms(), chat.chat_id, user, roles);
@@ -998,11 +1110,17 @@ export function teamsRoutes(ctx: RouteContext): void {
     ),
   );
 
-  asChat("post", "/v1.0/chats/:chatId/members", async (c, chat) => {
+  asChat("post", "/v1.0/chats/:chatId/members", async (c, chat, caller) => {
     if (chat.chat_type === "oneOnOne") return oneOnOneMembersError(c);
     const body = await readJsonBody(c);
     if (body instanceof Response) return body;
-    return addConversationMember(c, ms(), { kind: "chat", chatId: chat.chat_id, tenantId: chat.tenant_id }, body);
+    return addConversationMember(
+      c,
+      caller,
+      ms(),
+      { kind: "chat", chatId: chat.chat_id, tenantId: chat.tenant_id },
+      body,
+    );
   });
 
   asChat("delete", "/v1.0/chats/:chatId/members/:membershipId", (c, chat) => {
