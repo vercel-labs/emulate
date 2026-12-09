@@ -301,7 +301,7 @@ describe("Microsoft Teams emulation", () => {
     const { app, store } = createMicrosoftTestApp({
       strict_scopes: true,
       users: [ALICE, BOB],
-      oauth_clients: [seedClient("chat-app")],
+      oauth_clients: [{ ...seedClient("chat-app"), app_roles: ["Chat.Read.All"] }],
       chats: [{ members: ["bob@contoso.com", "testuser@outlook.com"] }],
     });
     const ms = getMicrosoftStore(store);
@@ -1176,7 +1176,7 @@ describe("Microsoft Teams emulation", () => {
     const { app, store } = createMicrosoftTestApp({
       strict_scopes: strict,
       users: [ALICE],
-      oauth_clients: [seedClient("shared-audience-app")],
+      oauth_clients: [{ ...seedClient("shared-audience-app"), app_roles: ["Chat.ReadWrite.All"] }],
       chats: [{ members: ["testuser@outlook.com", "alice@contoso.com"] }],
     });
     const ms = getMicrosoftStore(store);
@@ -1214,7 +1214,7 @@ describe("Microsoft Teams emulation", () => {
       strict_scopes: true,
       allowed_callback_hosts: ["127.0.0.1"],
       users: [ALICE],
-      oauth_clients: [seedClient("feed-app")],
+      oauth_clients: [{ ...seedClient("feed-app"), app_roles: ["ChannelMessage.Read.All"] }],
       teams: [
         teamSeed(
           "feed-team",
@@ -1400,8 +1400,16 @@ describe("Microsoft Teams emulation", () => {
         { email: "dave@tenant-b.example", name: "Dave", tenant_id: "tenant-b" },
       ],
       oauth_clients: [
-        { ...seedClient("tenant-a-app"), tenant_id: "tenant-a" },
-        { ...seedClient("tenant-b-app"), tenant_id: "tenant-b" },
+        {
+          ...seedClient("tenant-a-app"),
+          tenant_id: "tenant-a",
+          app_roles: ["Team.ReadBasic.All", "ChannelMessage.Read.All", "Chat.Read.All"],
+        },
+        {
+          ...seedClient("tenant-b-app"),
+          tenant_id: "tenant-b",
+          app_roles: ["Team.ReadBasic.All", "ChannelMessage.Read.All", "Chat.Read.All"],
+        },
       ],
       teams: [
         {
@@ -1795,7 +1803,7 @@ describe("Microsoft Teams emulation", () => {
     const { app, store } = createMicrosoftTestApp({
       strict_scopes: true,
       users: [ALICE, BOB, { email: "charlie@contoso.com", name: "Charlie" }],
-      oauth_clients: [seedClient("chat-app")],
+      oauth_clients: [{ ...seedClient("chat-app"), app_roles: ["Chat.ReadWrite.All"] }],
     });
     const ms = getMicrosoftStore(store);
     const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
@@ -1840,5 +1848,261 @@ describe("Microsoft Teams emulation", () => {
     expect(applicationRetry.status).toBe(201);
     expect(applicationRetry.data.id).toBe(existing.data.id);
     expect(ms.chats.all()).toHaveLength(1);
+  });
+
+  it("rejects edits and replies on soft-deleted messages", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("deleted-app")],
+      chats: [{ members: ["testuser@outlook.com", "alice@contoso.com"] }],
+    });
+    const ms = getMicrosoftStore(store);
+    const token = await delegatedToken(
+      app,
+      "testuser@outlook.com",
+      "ChannelMessage.Send ChannelMessage.ReadWrite Chat.ReadWrite",
+      "deleted-app",
+    );
+    const base = channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID);
+    const root = await createMessage(app, `${base}/messages`, token, "Deleted root");
+    expect(root.status).toBe(201);
+    const reply = await createMessage(app, `${base}/messages/${root.data.id}/replies`, token, "Deleted reply");
+    expect(reply.status).toBe(201);
+    const chatBase = chatPath(ms.chats.all()[0]!.chat_id);
+    const chatMessage = await createMessage(app, `${chatBase}/messages`, token, "Deleted chat message");
+    expect(chatMessage.status).toBe(201);
+
+    const rootPath = `${base}/messages/${root.data.id}`;
+    const replyPath = `${rootPath}/replies/${reply.data.id}`;
+    const chatMessagePath = `${chatBase}/messages/${chatMessage.data.id}`;
+    for (const path of [rootPath, replyPath, chatMessagePath]) {
+      expect(await deleteMessage(app, path, token), path).toBe(204);
+    }
+
+    const messagesBefore = ms.teamsMessages.count();
+    for (const path of [rootPath, replyPath, chatMessagePath]) {
+      const edited = await apiJson<{ error: { code: string; message: string } }>(app, "PATCH", path, {
+        token,
+        body: { body: { contentType: "text", content: "Resurrected" } },
+      });
+      expect(edited.status, path).toBe(400);
+      expect(edited.data.error.code, path).toBe("BadRequest");
+      expect(edited.data.error.message, path).toBe("Cannot update a deleted message.");
+    }
+    const replyToDeleted = await apiJson<{ error: { code: string; message: string } }>(
+      app,
+      "POST",
+      `${rootPath}/replies`,
+      { token, body: { body: { contentType: "text", content: "Late reply" } } },
+    );
+    expect(replyToDeleted.status).toBe(400);
+    expect(replyToDeleted.data.error.code).toBe("BadRequest");
+    expect(replyToDeleted.data.error.message).toBe("Cannot reply to a deleted message.");
+    expect(ms.teamsMessages.count()).toBe(messagesBefore);
+
+    const rootAfter = await apiJson<GraphMessage & { deletedDateTime: string | null }>(app, "GET", rootPath, {
+      token,
+    });
+    expect(rootAfter.status).toBe(200);
+    expect(rootAfter.data.body.content).toBe("");
+    expect(rootAfter.data.deletedDateTime).toBeTruthy();
+
+    const appEdit = await apiJson<{ error: { code: string; message: string } }>(app, "PATCH", rootPath, {
+      token: await clientToken(app, "deleted-app"),
+      body: { policyViolation: { reason: "spam" } },
+    });
+    expect(appEdit.status).toBe(400);
+    expect(appEdit.data.error.message).toBe("Cannot update a deleted message.");
+  });
+
+  it("serializes concurrent subscription creation for the same caller and resource", async () => {
+    const callback = await startRawServer((res) => {
+      const validationToken = new URL(res.req.url ?? "/", "http://127.0.0.1").searchParams.get("validationToken");
+      setTimeout(() => {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(validationToken ?? "");
+      }, 60);
+    });
+    const { app, store } = createMicrosoftTestApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [ALICE],
+      oauth_clients: [seedClient("race-app")],
+      chats: [{ members: ["testuser@outlook.com", "alice@contoso.com"] }],
+    });
+    const ms = getMicrosoftStore(store);
+    const token = await delegatedToken(app, "testuser@outlook.com", "Chat.ReadWrite", "race-app");
+    const resource = `chats/${ms.chats.all()[0]!.chat_id}/messages`;
+    const results = await Promise.all([
+      subscribe(app, token, resource, `${callback.url}/notify`),
+      subscribe(app, token, resource, `${callback.url}/notify`),
+    ]);
+
+    expect(results.map((result) => result.status).sort()).toEqual([201, 409]);
+    const conflict = results.find((result) => result.status === 409)!;
+    expect(conflict.data.error?.code).toBe("Conflict");
+    expect(ms.subscriptions.all().filter((subscription) => subscription.resource === resource)).toHaveLength(1);
+  });
+
+  it("accepts RSC application roles on channel subscriptions under strict scopes", async () => {
+    const receiver = await startValidationReceiver();
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      users: [ALICE],
+      oauth_clients: [{ ...seedClient("rsc-app"), app_roles: ["ChannelMessage.Read.Group"] }],
+      teams: [
+        teamSeed(
+          "rsc-team",
+          [{ email: "testuser@outlook.com", roles: ["owner"] }],
+          [channelSeed("19:rsc@thread.tacv2", "RSC")],
+        ),
+      ],
+      chats: [{ members: ["testuser@outlook.com", "alice@contoso.com"] }],
+    });
+    const token = await clientToken(app, "rsc-app");
+    const notificationUrl = `${receiver.url}/notify`;
+    const channelFeed = await subscribe(
+      app,
+      token,
+      "teams/rsc-team/channels/19:rsc@thread.tacv2/messages",
+      notificationUrl,
+    );
+    expect(channelFeed.status).toBe(201);
+
+    const chatResource = `chats/${getMicrosoftStore(store).chats.all()[0]!.chat_id}/messages`;
+    for (const resource of ["teams/getAllMessages", chatResource]) {
+      const denied = await subscribe(app, token, resource, notificationUrl);
+      expect(denied.status, resource).toBe(403);
+      expect(denied.data.error?.code, resource).toBe("Authorization_RequestDenied");
+    }
+  });
+
+  it("requires team or channel ownership to delete a channel in permissive and strict modes", async () => {
+    const seedChannels = (prefix: string) => [
+      channelSeed(`19:${prefix}-standard@thread.tacv2`, "Standard"),
+      channelSeed(`19:${prefix}-private@thread.tacv2`, "Private", {
+        membership_type: "private",
+        members: [
+          { user: "alice@contoso.com", roles: ["owner"] },
+          { user: "bob@contoso.com", roles: [] },
+        ],
+      }),
+    ];
+
+    const permissive = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("perm-delete-app")],
+      teams: [
+        teamSeed(
+          "perm-delete-team",
+          [{ email: "alice@contoso.com", roles: ["owner"] }, { email: "bob@contoso.com" }],
+          seedChannels("perm"),
+        ),
+      ],
+    });
+    const strict = createMicrosoftTestApp({
+      strict_scopes: true,
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("strict-delete-app")],
+      teams: [
+        teamSeed(
+          "strict-delete-team",
+          [{ email: "alice@contoso.com", roles: ["owner"] }, { email: "bob@contoso.com" }],
+          seedChannels("strict"),
+        ),
+      ],
+    });
+
+    for (const { app, team, prefix } of [
+      { app: permissive.app, team: "perm-delete-team", prefix: "perm" },
+      { app: strict.app, team: "strict-delete-team", prefix: "strict" },
+    ]) {
+      const client = prefix === "perm" ? "perm-delete-app" : "strict-delete-app";
+      const scopes = "Channel.Delete.All";
+      const memberToken = await delegatedToken(app, "bob@contoso.com", scopes, client);
+      const ownerToken = await delegatedToken(app, "alice@contoso.com", scopes, client);
+      const standard = channelPath(team, `19:${prefix}-standard@thread.tacv2`);
+      const privateChannel = channelPath(team, `19:${prefix}-private@thread.tacv2`);
+
+      const memberStandard = await apiJson<{ error: { code: string; message: string } }>(app, "DELETE", standard, {
+        token: memberToken,
+      });
+      expect(memberStandard.status, team).toBe(403);
+      expect(memberStandard.data.error.code).toBe("ErrorAccessDenied");
+      expect(memberStandard.data.error.message).toBe("Team owner permissions are required for this operation.");
+
+      const memberPrivate = await apiJson<{ error: { code: string; message: string } }>(app, "DELETE", privateChannel, {
+        token: memberToken,
+      });
+      expect(memberPrivate.status, team).toBe(403);
+      expect(memberPrivate.data.error.code).toBe("ErrorAccessDenied");
+      expect(memberPrivate.data.error.message).toBe("Only channel owners can delete a private channel.");
+
+      expect((await api(app, "DELETE", standard, { token: ownerToken })).status, team).toBe(204);
+      expect((await api(app, "DELETE", privateChannel, { token: ownerToken })).status, team).toBe(204);
+    }
+  });
+
+  it("prevents removing the last owner of a team or private channel", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("owner-guard-app")],
+      teams: [
+        teamSeed(
+          "guard-team",
+          [{ email: "testuser@outlook.com", roles: ["owner"] }, { email: "alice@contoso.com" }],
+          [
+            channelSeed("19:guard-private@thread.tacv2", "Private", {
+              membership_type: "private",
+              members: [{ user: "testuser@outlook.com", roles: ["owner"] }],
+            }),
+          ],
+        ),
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const token = await delegatedToken(
+      app,
+      "testuser@outlook.com",
+      "TeamMember.ReadWrite.All ChannelMember.ReadWrite.All TeamSettings.ReadWrite.All",
+      "owner-guard-app",
+    );
+    const teamMembers = () => ms.teamMembers.findBy("team_id", "guard-team");
+    const teamOwner = teamMembers().find((member) => member.roles.includes("owner"))!;
+
+    const removedLastOwner = await apiJson<{ error: { code: string; message: string } }>(
+      app,
+      "DELETE",
+      `/v1.0/teams/guard-team/members/${teamOwner.member_id}`,
+      { token },
+    );
+    expect(removedLastOwner.status).toBe(400);
+    expect(removedLastOwner.data.error.code).toBe("BadRequest");
+    expect(removedLastOwner.data.error.message).toBe("Cannot remove the last owner.");
+    expect(teamMembers().filter((member) => member.roles.includes("owner"))).toHaveLength(1);
+    expect(
+      (await api(app, "PATCH", "/v1.0/teams/guard-team", { token, body: { displayName: "Guard Renamed" } })).status,
+    ).toBe(204);
+
+    const channelMembers = () => ms.channelMembers.findBy("channel_id", "19:guard-private@thread.tacv2");
+    const channelOwner = channelMembers().find((member) => member.roles.includes("owner"))!;
+    const removedChannelOwner = await apiJson<{ error: { code: string; message: string } }>(
+      app,
+      "DELETE",
+      `/v1.0/teams/guard-team/channels/19:guard-private@thread.tacv2/members/${channelOwner.member_id}`,
+      { token },
+    );
+    expect(removedChannelOwner.status).toBe(400);
+    expect(removedChannelOwner.data.error.message).toBe("Cannot remove the last owner.");
+    expect(channelMembers().filter((member) => member.roles.includes("owner"))).toHaveLength(1);
+
+    const added = await api(app, "POST", "/v1.0/teams/guard-team/members", {
+      token,
+      body: { userId: userOid(ms, "bob@contoso.com"), roles: ["owner"] },
+    });
+    expect(added.status).toBe(201);
+    expect((await api(app, "DELETE", `/v1.0/teams/guard-team/members/${teamOwner.member_id}`, { token })).status).toBe(
+      204,
+    );
   });
 });
