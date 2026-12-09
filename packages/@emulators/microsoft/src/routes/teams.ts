@@ -86,6 +86,52 @@ const USER_CHAT_SUBSCRIPTION_SCOPES = ["Chat.Read", "Chat.ReadWrite"];
 
 const USER_CHAT_SUBSCRIPTION_ROLES = ["Chat.Read.All", "Chat.ReadWrite.All"];
 
+const inFlightSubscriptions = new WeakMap<Store, Set<string>>();
+
+function inFlightSubscriptionKeys(store: Store): Set<string> {
+  let keys = inFlightSubscriptions.get(store);
+  if (!keys) {
+    keys = new Set();
+    inFlightSubscriptions.set(store, keys);
+  }
+  return keys;
+}
+
+function normalizeChangeType(value: string): string {
+  return value
+    .split(",")
+    .map((type) => type.trim().toLowerCase())
+    .sort()
+    .join(",");
+}
+
+function findDuplicateSubscription(
+  ms: MicrosoftStore,
+  caller: GraphCaller,
+  resource: string,
+  normalizedChanges: string,
+) {
+  return ms.subscriptions.all().find((subscription) => {
+    const expires = Date.parse(subscription.expiration_date_time);
+    if (Number.isFinite(expires) && expires <= Date.now()) return false;
+    return (
+      subscription.tenant_id === caller.tenantId &&
+      subscription.owner_client_id === caller.clientId &&
+      canonicalSubscriptionResource(subscription.resource) === canonicalSubscriptionResource(resource) &&
+      normalizeChangeType(subscription.change_type) === normalizedChanges
+    );
+  });
+}
+
+function duplicateSubscriptionError(c: Context, subscription: MicrosoftSubscription): Response {
+  return graphError(
+    c,
+    409,
+    "Conflict",
+    `Subscription Id ${subscription.subscription_id} already exists for the requested combination.`,
+  );
+}
+
 function requireSameTenant(c: Context, caller: GraphCaller, resourceTenantId: string | undefined): Response | null {
   if (caller.clientId === "__permissive__" || !resourceTenantId || resourceTenantId === caller.tenantId) return null;
   return graphError(c, 403, "ErrorAccessDenied", "Access to resources in another tenant is denied.");
@@ -287,6 +333,10 @@ function requireTeamRole(
   return { team, caller };
 }
 
+function channelMemberIsOwner(ms: MicrosoftStore, channel: MicrosoftChannel, oid: string): boolean {
+  return channelMembersFor(ms, channel).some((member) => member.user_oid === oid && member.roles.includes("owner"));
+}
+
 function requireChannelOwner(
   c: Context,
   ms: MicrosoftStore,
@@ -294,10 +344,7 @@ function requireChannelOwner(
   caller: GraphCaller,
 ): Response | null {
   if (caller.tokenType !== "delegated") return null;
-  const isOwner = channelMembersFor(ms, channel).some(
-    (member) => member.user_oid === caller.user.oid && member.roles.includes("owner"),
-  );
-  return isOwner
+  return channelMemberIsOwner(ms, channel, caller.user.oid)
     ? null
     : graphError(c, 403, "ErrorAccessDenied", "Channel owner permissions are required for this operation.");
 }
@@ -309,8 +356,14 @@ function requireMessageAuthor(c: Context, caller: GraphCaller, message: Microsof
   return null;
 }
 
-function requireMessageEditScope(c: Context, caller: GraphCaller, message: MicrosoftTeamsMessage): Response | null {
-  if (caller.tokenType !== "application" || caller.roles.length === 0) return null;
+function requireMessageEditScope(
+  c: Context,
+  store: Store,
+  caller: GraphCaller,
+  message: MicrosoftTeamsMessage,
+): Response | null {
+  if (caller.tokenType !== "application") return null;
+  if (caller.roles.length === 0 && !isMicrosoftStrictScopes(store)) return null;
   const allowed = message.scope_type === "chat" ? CHAT_MESSAGE_APP_EDIT_SCOPES : CHANNEL_MESSAGE_APP_EDIT_SCOPES;
   const granted = new Set(caller.roles.map(canonicalScope));
   return allowed.some((scope) => granted.has(canonicalScope(scope)))
@@ -318,8 +371,9 @@ function requireMessageEditScope(c: Context, caller: GraphCaller, message: Micro
     : graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
 }
 
-function requireApplicationRoles(c: Context, caller: GraphCaller, allowed: string[]): Response | null {
-  if (caller.tokenType !== "application" || caller.roles.length === 0) return null;
+function requireApplicationRoles(c: Context, store: Store, caller: GraphCaller, allowed: string[]): Response | null {
+  if (caller.tokenType !== "application") return null;
+  if (caller.roles.length === 0 && !isMicrosoftStrictScopes(store)) return null;
   const granted = new Set(caller.roles.map(canonicalScope));
   return allowed.some((scope) => granted.has(canonicalScope(scope)))
     ? null
@@ -428,6 +482,7 @@ function authorizeSubscriptionResource(
     }
     return requireApplicationRoles(
       c,
+      store,
       caller,
       parsed.kind === "channel" ? CHANNEL_SUBSCRIPTION_SCOPES : CHAT_ALL_SUBSCRIPTION_ROLES,
     );
@@ -447,7 +502,7 @@ function authorizeSubscriptionResource(
         ? null
         : graphError(c, 403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
     }
-    return requireApplicationRoles(c, caller, USER_CHAT_SUBSCRIPTION_ROLES);
+    return requireApplicationRoles(c, store, caller, USER_CHAT_SUBSCRIPTION_ROLES);
   }
 
   if (parsed.kind === "channel") {
@@ -463,7 +518,7 @@ function authorizeSubscriptionResource(
       }
       return requireDelegatedScopes(c, store, caller, [...CHANNEL_SUBSCRIPTION_SCOPES, GRAPH_DEFAULT_SCOPE]);
     }
-    return requireApplicationRoles(c, caller, CHANNEL_SUBSCRIPTION_ROLES);
+    return requireApplicationRoles(c, store, caller, CHANNEL_SUBSCRIPTION_ROLES);
   }
 
   const chat = ms.chats.findOneBy("chat_id", parsed.chatId);
@@ -476,7 +531,7 @@ function authorizeSubscriptionResource(
     }
     return requireDelegatedScopes(c, store, caller, [...CHAT_SUBSCRIPTION_SCOPES, GRAPH_DEFAULT_SCOPE]);
   }
-  return requireApplicationRoles(c, caller, CHAT_SUBSCRIPTION_ROLES);
+  return requireApplicationRoles(c, store, caller, CHAT_SUBSCRIPTION_ROLES);
 }
 
 function visibleChannel(ms: MicrosoftStore, channel: MicrosoftChannel, caller: GraphCaller): boolean {
@@ -533,6 +588,18 @@ function removeMember<M extends AnyMember>(
   return c.body(null, 204);
 }
 
+function ensureNotLastOwner(
+  c: Context,
+  memberships: Array<{ roles: string[] }>,
+  target: { roles: string[] },
+): Response | null {
+  if (!target.roles.includes("owner")) return null;
+  if (memberships.filter((member) => member.roles.includes("owner")).length <= 1) {
+    return graphError(c, 400, "BadRequest", "Cannot remove the last owner.");
+  }
+  return null;
+}
+
 function softDeleteMessage(store: Store, ms: MicrosoftStore, message: MicrosoftTeamsMessage): void {
   const updated = ms.teamsMessages.update(message.id, {
     deleted: true,
@@ -550,8 +617,9 @@ async function editMessage(
   caller: GraphCaller,
   message: MicrosoftTeamsMessage,
 ) {
+  if (message.deleted) return graphError(c, 400, "BadRequest", "Cannot update a deleted message.");
   if (caller.tokenType === "application") {
-    const denied = requireMessageEditScope(c, caller, message);
+    const denied = requireMessageEditScope(c, store, caller, message);
     if (denied) return denied;
     const body = await readJsonBody(c);
     if (body instanceof Response) return body;
@@ -870,10 +938,11 @@ export function teamsRoutes(ctx: RouteContext): void {
 
   asTeam("owner", "delete", "/v1.0/teams/:teamId/members/:membershipId", (c, team) => {
     const membershipId = c.req.param("membershipId");
-    const member = ms()
-      .teamMembers.findBy("team_id", team.team_id)
-      .find((entry) => entry.member_id === membershipId);
+    const members = ms().teamMembers.findBy("team_id", team.team_id);
+    const member = members.find((entry) => entry.member_id === membershipId);
     if (!member) return graphError(c, 404, "NotFound", "Team member not found.");
+    const denied = ensureNotLastOwner(c, members, member);
+    if (denied) return denied;
     ms().teamMembers.delete(member.id);
     for (const channelMember of ms().channelMembers.findBy("user_oid", member.user_oid)) {
       if (channelMember.team_id === member.team_id) ms().channelMembers.delete(channelMember.id);
@@ -935,8 +1004,18 @@ export function teamsRoutes(ctx: RouteContext): void {
     return c.body(null, 204);
   });
 
-  asChannel("delete", "/v1.0/teams/:teamId/channels/:channelId", (c, channel) => {
+  asChannel("delete", "/v1.0/teams/:teamId/channels/:channelId", (c, channel, caller) => {
     if (channel.is_general) return graphError(c, 400, "BadRequest", "General channel cannot be deleted.");
+    if (caller.tokenType !== "application") {
+      if (channel.membership_type === "private" && caller.clientId !== "__permissive__") {
+        if (!channelMemberIsOwner(ms(), channel, caller.user.oid)) {
+          return graphError(c, 403, "ErrorAccessDenied", "Only channel owners can delete a private channel.");
+        }
+      } else {
+        const ownerCheck = requireTeamRole(c, store, ms(), channel.team_id, "owner");
+        if (ownerCheck instanceof Response) return ownerCheck;
+      }
+    }
     for (const message of ms().teamsMessages.findBy("channel_id", channel.channel_id)) {
       ms().teamsMessages.delete(message.id);
     }
@@ -984,9 +1063,14 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (channel.membership_type === "standard") return standardChannelMembersError(c);
     const denied = requireChannelOwner(c, ms(), channel, caller);
     if (denied) return denied;
+    const members = ms().channelMembers.findBy("channel_id", channel.channel_id);
+    const member = members.find((entry) => entry.member_id === c.req.param("membershipId"));
+    if (!member) return graphError(c, 404, "NotFound", "Channel member not found.");
+    const lastOwnerDenied = ensureNotLastOwner(c, members, member);
+    if (lastOwnerDenied) return lastOwnerDenied;
     return removeMember(
       c,
-      ms().channelMembers.findBy("channel_id", channel.channel_id),
+      members,
       c.req.param("membershipId"),
       (id) => ms().channelMembers.delete(id),
       "Channel member not found.",
@@ -1044,6 +1128,7 @@ export function teamsRoutes(ctx: RouteContext): void {
   asChannel("post", "/v1.0/teams/:teamId/channels/:channelId/messages/:messageId/replies", (c, channel, caller) => {
     const parent = findChannelMessage(ms(), channel.team_id, channel.channel_id, c.req.param("messageId"));
     if (!parent) return graphError(c, 404, "NotFound", "Parent message not found.");
+    if (parent.deleted) return graphError(c, 400, "BadRequest", "Cannot reply to a deleted message.");
     return createMessage(c, store, baseUrl, caller, {
       scope: "channel",
       teamId: channel.team_id,
@@ -1327,68 +1412,54 @@ export function teamsRoutes(ctx: RouteContext): void {
     }
     const denied = authorizeSubscriptionResource(c, store, ms(), caller, resource);
     if (denied) return denied;
-    const normalizedChanges = changeType
-      .split(",")
-      .map((type) => type.trim().toLowerCase())
-      .sort()
-      .join(",");
-    const duplicate = ms()
-      .subscriptions.all()
-      .find((subscription) => {
-        const expires = Date.parse(subscription.expiration_date_time);
-        if (Number.isFinite(expires) && expires <= Date.now()) return false;
-        return (
-          subscription.tenant_id === caller.tenantId &&
-          subscription.owner_client_id === caller.clientId &&
-          canonicalSubscriptionResource(subscription.resource) === canonicalSubscriptionResource(resource) &&
-          subscription.change_type
-            .split(",")
-            .map((type) => type.trim().toLowerCase())
-            .sort()
-            .join(",") === normalizedChanges
-        );
+    const normalizedChanges = normalizeChangeType(changeType);
+    const duplicate = findDuplicateSubscription(ms(), caller, resource, normalizedChanges);
+    if (duplicate) return duplicateSubscriptionError(c, duplicate);
+    const dedupeKey = `${caller.tenantId ?? ""}|${caller.clientId ?? ""}|${canonicalSubscriptionResource(resource)}|${normalizedChanges}`;
+    const inFlight = inFlightSubscriptionKeys(store);
+    if (inFlight.has(dedupeKey)) {
+      return graphError(c, 409, "Conflict", "A subscription for the requested combination is already being created.");
+    }
+    inFlight.add(dedupeKey);
+    try {
+      const validationToken = randomBytes(16).toString("hex");
+      const targetUrl = withValidationToken(c, notificationUrl, validationToken);
+      if (targetUrl instanceof Response) return targetUrl;
+      const validation = await postValidatedCallback(store, targetUrl, {
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        timeoutMs: 5000,
+        maxResponseBytes: MAX_VALIDATION_RESPONSE_BYTES,
+        description: "notificationUrl",
       });
-    if (duplicate) {
-      return graphError(
-        c,
-        409,
-        "Conflict",
-        `Subscription Id ${duplicate.subscription_id} already exists for the requested combination.`,
-      );
+      if (!validation.ok) {
+        if (validation.kind === "validation") return graphError(c, 400, "InvalidRequest", validation.error);
+        return graphError(c, 400, "ValidationError", `Subscription validation request failed: ${validation.error}`);
+      }
+      if (validation.status < 200 || validation.status >= 300 || validation.text.trim() !== validationToken) {
+        return graphError(
+          c,
+          400,
+          "ValidationError",
+          "Subscription validation request failed. Notification endpoint must return HTTP 200 with the validationToken.",
+        );
+      }
+      const raced = findDuplicateSubscription(ms(), caller, resource, normalizedChanges);
+      if (raced) return duplicateSubscriptionError(c, raced);
+      const subscription = ms().subscriptions.insert({
+        subscription_id: randomUUID(),
+        resource,
+        change_type: changeType,
+        notification_url: notificationUrl,
+        client_state: typeof body.clientState === "string" ? body.clientState : undefined,
+        expiration_date_time: expirationDateTime,
+        owner_client_id: caller.clientId,
+        creator_oid: caller.tokenType === "delegated" ? caller.user.oid : undefined,
+        tenant_id: caller.tenantId,
+      });
+      return odataEntity(c, baseUrl, "subscriptions/$entity", formatGraphSubscription(subscription), 201);
+    } finally {
+      inFlight.delete(dedupeKey);
     }
-    const validationToken = randomBytes(16).toString("hex");
-    const targetUrl = withValidationToken(c, notificationUrl, validationToken);
-    if (targetUrl instanceof Response) return targetUrl;
-    const validation = await postValidatedCallback(store, targetUrl, {
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
-      timeoutMs: 5000,
-      maxResponseBytes: MAX_VALIDATION_RESPONSE_BYTES,
-      description: "notificationUrl",
-    });
-    if (!validation.ok) {
-      if (validation.kind === "validation") return graphError(c, 400, "InvalidRequest", validation.error);
-      return graphError(c, 400, "ValidationError", `Subscription validation request failed: ${validation.error}`);
-    }
-    if (validation.status < 200 || validation.status >= 300 || validation.text.trim() !== validationToken) {
-      return graphError(
-        c,
-        400,
-        "ValidationError",
-        "Subscription validation request failed. Notification endpoint must return HTTP 200 with the validationToken.",
-      );
-    }
-    const subscription = ms().subscriptions.insert({
-      subscription_id: randomUUID(),
-      resource,
-      change_type: changeType,
-      notification_url: notificationUrl,
-      client_state: typeof body.clientState === "string" ? body.clientState : undefined,
-      expiration_date_time: expirationDateTime,
-      owner_client_id: caller.clientId,
-      creator_oid: caller.tokenType === "delegated" ? caller.user.oid : undefined,
-      tenant_id: caller.tenantId,
-    });
-    return odataEntity(c, baseUrl, "subscriptions/$entity", formatGraphSubscription(subscription), 201);
   });
 
   asCaller("patch", "/v1.0/subscriptions/:id", async (c, caller) => {
