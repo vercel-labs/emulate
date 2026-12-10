@@ -1,5 +1,5 @@
 import type { Context, RouteContext } from "@emulators/core";
-import type { SlackUser, SlackUsergroup } from "../entities.js";
+import type { SlackChannel, SlackUser, SlackUsergroup } from "../entities.js";
 import { getSlackStore, type SlackStore } from "../store.js";
 import { generateSlackId, parseSlackBody, requireSlackScopes, slackError, slackOk } from "../helpers.js";
 
@@ -20,6 +20,10 @@ export interface UsergroupFields {
   checkHandle?: boolean;
 }
 
+function isPublicUsergroupDefaultChannel(channel: SlackChannel | undefined): channel is SlackChannel {
+  return Boolean(channel && channel.is_channel && !channel.is_private && !channel.is_im && !channel.is_mpim);
+}
+
 /** Returns the Slack error code for invalid user group fields, or null when they are valid. */
 export function validateUsergroupFields(ss: SlackStore, fields: UsergroupFields): UsergroupValidationError | null {
   if (!fields.name.trim()) return "missing_subteam_name";
@@ -38,7 +42,9 @@ export function validateUsergroupFields(ss: SlackStore, fields: UsergroupFields)
     if (taken) return "handle_already_exists";
   }
 
-  if (!fields.channels.every((channelId) => ss.channels.findOneBy("channel_id", channelId) !== undefined)) {
+  if (
+    !fields.channels.every((channelId) => isPublicUsergroupDefaultChannel(ss.channels.findOneBy("channel_id", channelId)))
+  ) {
     return "invalid_channel_provided";
   }
 
@@ -64,12 +70,12 @@ export function isEligibleUsergroupMember(user: SlackUser, teamId?: string): boo
   return true;
 }
 
-/** Adds active user group members to the group's default channels. */
+/** Adds active user group members to the group's public default channels. */
 export function syncUsergroupMembersToDefaultChannels(ss: SlackStore, userIds: string[], channelIds: string[]): void {
   const members = new Set(userIds);
   for (const channelId of new Set(channelIds)) {
     const channel = ss.channels.findOneBy("channel_id", channelId);
-    if (!channel) continue;
+    if (!isPublicUsergroupDefaultChannel(channel)) continue;
     const next = [...new Set([...channel.members, ...members])];
     if (next.length === channel.members.length) continue;
     ss.channels.update(channel.id, { members: next, num_members: next.length });

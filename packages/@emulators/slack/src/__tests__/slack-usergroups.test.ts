@@ -433,4 +433,55 @@ describe("Slack plugin - seedFromConfig usergroups", () => {
       );
     }
   });
+
+  it("rejects private channels and direct messages as default channels", async () => {
+    const ss = getSlackStore(store);
+    const now = Math.floor(Date.now() / 1000);
+    const privateChannel = ss.channels.insert({
+      channel_id: "C000000901",
+      team_id: "T000000001",
+      name: "secret-ops",
+      is_channel: true,
+      is_private: true,
+      is_archived: false,
+      topic: { value: "", creator: "U000000002", last_set: now },
+      purpose: { value: "", creator: "U000000002", last_set: now },
+      members: ["U000000002"],
+      creator: "U000000002",
+      num_members: 1,
+    });
+    const dmChannel = ss.channels.insert({
+      channel_id: "D000000902",
+      team_id: "T000000001",
+      name: "dm-other",
+      is_channel: false,
+      is_private: true,
+      is_im: true,
+      is_archived: false,
+      topic: { value: "", creator: "U000000002", last_set: now },
+      purpose: { value: "", creator: "U000000002", last_set: now },
+      members: ["U000000002", "U000000003"],
+      creator: "U000000002",
+      num_members: 2,
+    });
+
+    expect(
+      await call(app, "usergroups.create", { name: "Private Default", channels: privateChannel.channel_id }),
+    ).toMatchObject({ ok: false, error: "invalid_channel_provided" });
+    expect(
+      await call(app, "usergroups.create", { name: "DM Default", channels: dmChannel.channel_id }),
+    ).toMatchObject({ ok: false, error: "invalid_channel_provided" });
+
+    const created = await call(app, "usergroups.create", { name: "Public Only", handle: "public-only" });
+    expect(created.ok).toBe(true);
+    expect(
+      await call(app, "usergroups.update", { usergroup: created.usergroup.id, channels: privateChannel.channel_id }),
+    ).toMatchObject({ ok: false, error: "invalid_channel_provided" });
+    expect(
+      await call(app, "usergroups.update", { usergroup: created.usergroup.id, channels: dmChannel.channel_id }),
+    ).toMatchObject({ ok: false, error: "invalid_channel_provided" });
+
+    expect(ss.channels.findOneBy("channel_id", privateChannel.channel_id)!.members).toEqual(["U000000002"]);
+    expect(ss.channels.findOneBy("channel_id", dmChannel.channel_id)!.members).toEqual(["U000000002", "U000000003"]);
+  });
 });
