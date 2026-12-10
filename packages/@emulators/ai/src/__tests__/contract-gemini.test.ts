@@ -119,6 +119,19 @@ describe("gemini contract", () => {
     expect(image.usageMetadata.serviceTier).toBe("priority");
   });
 
+  it("reports video prompt tokens separately", async () => {
+    const video = (await (
+      await generate("gemini-3-flash", {
+        contents: [
+          { parts: [{ text: "describe" }, { inlineData: { mimeType: "video/mp4", data: "AAAAIGZ0eXBpc29t" } }] },
+        ],
+      })
+    ).json()) as { usageMetadata: GeminiUsage };
+    const details = video.usageMetadata.promptTokensDetails ?? [];
+    expect(details.map((detail) => detail.modality).sort()).toEqual(["TEXT", "VIDEO"]);
+    expect(details.reduce((sum, detail) => sum + detail.tokenCount, 0)).toBe(video.usageMetadata.promptTokenCount);
+  });
+
   it("returns function calls with a thought signature when a tool is forced", async () => {
     const parts = await partsOf(
       await generate("gemini-3-flash", {
@@ -227,6 +240,50 @@ describe("gemini contract", () => {
         serviceTier: "standard",
       });
     }
+  });
+
+  it("signs one call per turn across hidden and visible reasoning", async () => {
+    await setRules([
+      {
+        id: "interleaved",
+        match: {},
+        reply: [
+          { type: "tool_call", id: "call_a", name: "find_order", arguments: { orderNumber: "A-1" } },
+          { type: "reasoning", text: "consider the parcel" },
+          { type: "tool_call", id: "call_b", name: "track_parcel", arguments: { parcelId: "P-1" } },
+        ],
+      },
+    ]);
+    const hidden = await chunksOf(
+      await generate("gemini-3-flash", { contents: [{ parts: [{ text: "where" }] }] }, true),
+    );
+    const signed = {
+      functionCall: { id: "call_a", name: "find_order", args: { orderNumber: "A-1" } },
+      thoughtSignature: expect.any(String),
+    };
+    const unsigned = { functionCall: { id: "call_b", name: "track_parcel", args: { parcelId: "P-1" } } };
+    expect(hidden).toHaveLength(2);
+    expect(hidden[0].candidates[0].content.parts).toEqual([signed, unsigned]);
+    expect(hidden[1].candidates[0].content.parts).toEqual([{ text: "" }]);
+    expect(hidden.some((chunk) => chunk.candidates[0].content.parts.some((part) => part.thought === true))).toBe(false);
+    const visible = await chunksOf(
+      await generate(
+        "gemini-3-flash",
+        {
+          contents: [{ parts: [{ text: "where" }] }],
+          generationConfig: { thinkingConfig: { includeThoughts: true } },
+        },
+        true,
+      ),
+    );
+    const visibleCalls = visible.filter((chunk) =>
+      chunk.candidates[0].content.parts.some((part) => part.functionCall !== undefined),
+    );
+    expect(visibleCalls).toHaveLength(2);
+    expect(visibleCalls[0].candidates[0].content.parts).toEqual([signed]);
+    expect(visibleCalls[1].candidates[0].content.parts).toEqual([unsigned]);
+    expect(visible.some((chunk) => chunk.candidates[0].content.parts.some((part) => part.thought === true))).toBe(true);
+    expect(visible.at(-1)?.candidates[0].content.parts).toEqual([{ text: "" }]);
   });
 
   it("reads snake_case field names and keeps schema property names", async () => {

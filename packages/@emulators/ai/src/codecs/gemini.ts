@@ -319,12 +319,13 @@ export function geminiFinish(finish: FinishReason): string {
   return "STOP";
 }
 
-type PromptModality = "TEXT" | "IMAGE" | "AUDIO" | "DOCUMENT";
+type PromptModality = "TEXT" | "IMAGE" | "VIDEO" | "AUDIO" | "DOCUMENT";
 
 /** The prompt modality a normalized input part counts toward. */
 function promptModality(part: InputPart): PromptModality {
   if (part.type !== "file") return "TEXT";
   if (part.mediaType.startsWith("image/")) return "IMAGE";
+  if (part.mediaType.startsWith("video/")) return "VIDEO";
   if (part.mediaType.startsWith("audio/")) return "AUDIO";
   return "DOCUMENT";
 }
@@ -339,7 +340,7 @@ function promptWeight(part: InputPart): number {
 
 /** Splits the prompt token estimate across the modalities present in the request, summing to the total. */
 function promptTokensDetails(decoded: Decoded, input: number) {
-  const order: PromptModality[] = ["TEXT", "IMAGE", "AUDIO", "DOCUMENT"];
+  const order: PromptModality[] = ["TEXT", "IMAGE", "VIDEO", "AUDIO", "DOCUMENT"];
   const weights = new Map<PromptModality, number>();
   for (const message of decoded.request.messages) {
     for (const part of message.parts) {
@@ -467,8 +468,11 @@ function streamFrames(reply: Reply, decoded: Decoded): SseFrame[] {
       ...(content === undefined ? {} : { content }),
     });
   let calls: Json[] = [];
+  let signedCall = false;
   const flushCalls = () => {
-    if (calls.length > 0) push(signTurn(calls, extras.responseId), "functionCall");
+    if (calls.length === 0) return;
+    push(signedCall ? calls : signTurn(calls, extras.responseId), "functionCall");
+    signedCall = true;
     calls = [];
   };
   for (const event of reply.events) {
@@ -476,12 +480,13 @@ function streamFrames(reply: Reply, decoded: Decoded): SseFrame[] {
       calls.push(functionCallPart(event.id, event.name, event.arguments));
       continue;
     }
+    if (event.type === "reasoning" && !extras.includeThoughts) continue;
     flushCalls();
     if (event.type === "text" || event.type === "refusal")
       textChunks(event.text).forEach((piece) => push([{ text: piece }], piece));
     else if (event.type === "object")
       jsonChunks(JSON.stringify(event.value)).forEach((piece) => push([{ text: piece }], piece));
-    else if (event.type === "reasoning" && extras.includeThoughts)
+    else if (event.type === "reasoning")
       textChunks(event.text).forEach((piece) => push([{ text: piece, thought: true }], piece));
   }
   flushCalls();
