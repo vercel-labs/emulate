@@ -1,4 +1,3 @@
-import { randomBytes } from "crypto";
 import type { Context, RouteContext, Store, WebhookDispatcher } from "@emulators/core";
 import { createCallbackEgressPolicy, parseCallbackHttpUrl } from "@emulators/core";
 import { getCalendarById } from "./calendar-helpers.js";
@@ -14,8 +13,21 @@ const deliveryTimeoutMs = 5000;
 const callbackEgressPolicy = createCallbackEgressPolicy();
 const notifiedStores = new WeakSet<Store>();
 
-function createResourceId(): string {
-  return randomBytes(16).toString("hex");
+function createResourceId(userEmail: string, calendarId: string): string {
+  const input = `${userEmail}\n${calendarId}`;
+  let hash = 0xcbf29ce484222325n;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= BigInt(input.charCodeAt(index));
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+function isLoopbackCallbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host === "::1" || host.startsWith("::ffff:127.")) return true;
+  return /^127(?:\.\d{1,3}){3}$/.test(host);
 }
 
 function channelHeaders(
@@ -161,7 +173,16 @@ export function calendarNotificationRoutes({ app, store, webhooks, baseUrl }: Ro
         "INVALID_ARGUMENT",
       );
     }
-    if (await webhooks.findBlockedAddress(address, callbackEgressPolicy)) {
+    if (address.protocol === "http:" && !isLoopbackCallbackHost(address.hostname)) {
+      return googleApiError(
+        c,
+        400,
+        "Remote callback addresses must use HTTPS; HTTP is allowed on loopback hosts only.",
+        "invalidArgument",
+        "INVALID_ARGUMENT",
+      );
+    }
+    if (await webhooks.findBlockedAddress(address, callbackEgressPolicy, AbortSignal.timeout(deliveryTimeoutMs))) {
       return googleApiError(
         c,
         400,
@@ -189,7 +210,7 @@ export function calendarNotificationRoutes({ app, store, webhooks, baseUrl }: Ro
 
     const channel = gs.calendarChannels.insert({
       channel_id: channelId,
-      resource_id: createResourceId(),
+      resource_id: createResourceId(email, calendar.google_id),
       resource_uri: `${resourceBase}/calendar/v3/calendars/${calendar.google_id}/events`,
       user_email: email,
       calendar_google_id: calendar.google_id,

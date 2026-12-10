@@ -82,10 +82,11 @@ accepts a channel `id` of up to 64 characters, `type` `web_hook` or `webhook`, a
 `token` of up to 256 characters, and an optional `expiration` in milliseconds or `params.ttl` in seconds,
 capped at seven days. Registration returns an `api#channel` and sends one `sync` notification; every
 committed create, update, or delete then sends an `exists` notification with the `X-Goog-*` headers plus
-the expiration or token headers when set. Callback addresses must be absolute HTTP or HTTPS URLs without
-embedded credentials; private, carrier-grade NAT, link-local, unique-local, and metadata addresses are
-refused, while loopback receivers stay available for local tests. Delivery waits for the receiver with a
-five second timeout and no retries, and a failure is recorded without undoing the write.
+the expiration or token headers when set. Callback addresses must be absolute URLs without embedded
+credentials. HTTP callbacks are allowed on loopback hosts for local testing; remote addresses require
+HTTPS, and private, carrier-grade NAT, link-local, unique-local, and metadata addresses are refused.
+Delivery waits for the receiver with a five second timeout and no retries, and a failure is recorded
+without undoing the write.
 `POST /calendar/v3/channels/stop` requires the matching `id` and `resourceId` and ends delivery.
 
 - `GET /discovery/v1/apis/calendar/v3/rest` - public Calendar v3 REST discovery document

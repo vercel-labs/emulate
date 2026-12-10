@@ -572,10 +572,11 @@ curl "http://localhost:4002/calendar/v3/calendars/primary/events?syncToken=$SYNC
 Register a channel to receive a callback for committed event writes. The emulator answers with an
 `api#channel`, sends one `sync` notification right away, and then sends `exists` for each create,
 update, or delete. A channel `id` is limited to 64 characters, a `token` to 256 characters, and the
-lifetime to seven days. Callback addresses must be absolute HTTP or HTTPS URLs without embedded
-credentials; private, link-local, and metadata addresses are refused while loopback receivers work for
-local tests. Delivery waits up to five seconds, never retries, and never undoes the write. Start the
-emulator with `npx emulate google` and point the callback at a local HTTP server.
+lifetime to seven days. Callback addresses must be absolute URLs without embedded credentials. HTTP
+callbacks are allowed on loopback hosts for local testing; remote addresses require HTTPS, and private,
+link-local, and metadata addresses are refused. Delivery waits up to five seconds, never retries, and
+never undoes the write. Start the emulator with `npx emulate google` and point the callback at a local
+HTTP server.
 
 ```bash
 # Start watching one calendar

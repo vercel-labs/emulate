@@ -15,6 +15,7 @@ import { getGoogleStore, googlePlugin, seedFromConfig } from "../index.js";
 const base = "http://localhost:4000";
 const eventsPath = "/calendar/v3/calendars/room/events";
 const calendarReadScope = "https://www.googleapis.com/auth/calendar.readonly";
+const freeBusyScope = "https://www.googleapis.com/auth/calendar.events.freebusy";
 const gmailReadScope = "https://www.googleapis.com/auth/gmail.readonly";
 
 async function listen(server: Server): Promise<number> {
@@ -299,9 +300,10 @@ describe("Calendar watch channels", () => {
         { ...valid, id: "bad-type", type: "socket" },
         { ...valid, id: "file-url", address: "file:///tmp/callback" },
         { ...valid, id: "credentials", address: "http://user:pass@127.0.0.1/callback" },
-        { ...valid, id: "metadata", address: "http://169.254.169.254/latest/meta-data" },
-        { ...valid, id: "private", address: "http://10.0.0.5/hook" },
-        { ...valid, id: "ula", address: "http://[fd00::1]/hook" },
+        { ...valid, id: "metadata", address: "https://169.254.169.254/latest/meta-data" },
+        { ...valid, id: "private", address: "https://10.0.0.5/hook" },
+        { ...valid, id: "ula", address: "https://[fd00::1]/hook" },
+        { ...valid, id: "remote-http", address: "http://example.com/hook" },
         { ...valid, id: "past-expiration", expiration: 1 },
       ]) {
         const response = await request(`${eventsPath}/watch`, { method: "POST", body });
@@ -352,6 +354,53 @@ describe("Calendar watch channels", () => {
       const channel = (await watch.json()) as { expiration: string };
       expect(Number(channel.expiration)).toBeLessThanOrEqual(Date.now() + 60_000);
       expect(Number(channel.expiration)).toBeGreaterThan(Date.now());
+    } finally {
+      await receiver.close();
+    }
+  });
+
+  it("shares one resourceId across overlapping watches and stops them independently", async () => {
+    const receiver = await startReceiver();
+    try {
+      const { request } = createTestApp();
+      const first = await request(`${eventsPath}/watch`, {
+        method: "POST",
+        body: { id: "watch-a", type: "web_hook", address: receiver.address },
+      });
+      const second = await request(`${eventsPath}/watch`, {
+        method: "POST",
+        body: { id: "watch-b", type: "web_hook", address: receiver.address },
+      });
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      const firstChannel = (await first.json()) as { id: string; resourceId: string };
+      const secondChannel = (await second.json()) as { id: string; resourceId: string };
+      expect(firstChannel.resourceId).toBe(secondChannel.resourceId);
+      expect(firstChannel.resourceId).toMatch(/^[0-9a-f]{16}$/);
+
+      expect(
+        (
+          await request("/calendar/v3/channels/stop", {
+            method: "POST",
+            body: { id: firstChannel.id, resourceId: firstChannel.resourceId },
+          })
+        ).status,
+      ).toBe(204);
+      const before = receiver.messages.length;
+      expect(
+        (
+          await request(eventsPath, {
+            method: "POST",
+            body: { summary: "After one stop", start: { date: "2026-09-07" }, end: { date: "2026-09-08" } },
+          })
+        ).status,
+      ).toBe(200);
+      expect(receiver.messages).toHaveLength(before + 1);
+      expect(receiver.messages.at(-1)!.headers).toMatchObject({
+        "x-goog-channel-id": "watch-b",
+        "x-goog-message-number": "2",
+        "x-goog-resource-state": "exists",
+      });
     } finally {
       await receiver.close();
     }
@@ -442,6 +491,7 @@ describe("Calendar watch channels", () => {
         accessTokens: [
           ["readonly-token", { email: "owner@example.com", scopes: [calendarReadScope] }],
           ["gmail-token", { email: "owner@example.com", scopes: [gmailReadScope] }],
+          ["freebusy-token", { email: "owner@example.com", scopes: [freeBusyScope] }],
         ],
       });
       const body = { id: "strict-channel", type: "web_hook", address: receiver.address };
@@ -460,6 +510,24 @@ describe("Calendar watch channels", () => {
         (await request("/calendar/v3/channels/stop", { method: "POST", body: channel, token: "readonly-token" }))
           .status,
       ).toBe(204);
+
+      const freeBusyWatch = await request(`${eventsPath}/watch`, {
+        method: "POST",
+        body: { id: "freebusy-channel", type: "web_hook", address: receiver.address },
+        token: "freebusy-token",
+      });
+      expect(freeBusyWatch.status).toBe(200);
+      const freeBusyChannel = (await freeBusyWatch.json()) as { id: string; resourceId: string };
+      expect(
+        (
+          await request("/calendar/v3/channels/stop", {
+            method: "POST",
+            body: freeBusyChannel,
+            token: "freebusy-token",
+          })
+        ).status,
+      ).toBe(204);
+      expect((await request(eventsPath, { token: "freebusy-token" })).status).toBe(403);
     } finally {
       await receiver.close();
     }

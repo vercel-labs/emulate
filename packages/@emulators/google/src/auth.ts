@@ -28,6 +28,7 @@ const calendarRead = googleScopes(
   "calendar.app.created",
 );
 const calendarWrite = googleScopes("calendar", "calendar.events", "calendar.events.owned", "calendar.app.created");
+const calendarWatch = [...calendarRead, ...googleScopes("calendar.events.freebusy")];
 
 // OAuth scope alternatives for the supported methods. Upload aliases share the same requirements.
 const routeScopes: Record<string, string[]> = {
@@ -50,8 +51,8 @@ const routeScopes: Record<string, string[]> = {
   "PATCH /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
   "PUT /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
   "DELETE /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
-  "POST /calendar/v3/calendars/:calendarId/events/watch": calendarRead,
-  "POST /calendar/v3/channels/stop": calendarRead,
+  "POST /calendar/v3/calendars/:calendarId/events/watch": calendarWatch,
+  "POST /calendar/v3/channels/stop": calendarWatch,
   "POST /calendar/v3/freeBusy": googleScopes(
     "calendar",
     "calendar.readonly",

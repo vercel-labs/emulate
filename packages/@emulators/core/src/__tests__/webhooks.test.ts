@@ -907,4 +907,31 @@ describe("WebhookDispatcher sendPinned", () => {
       }),
     ).rejects.toThrow(/blocked egress/);
   });
+
+  it("stops waiting for a stalled resolver when the timeout expires", async () => {
+    const dispatcher = new WebhookDispatcher({ resolver: () => new Promise<never>(() => {}) });
+    const started = Date.now();
+    await expect(
+      dispatcher.sendPinned({
+        url: new URL("http://127.0.0.1:9/hook"),
+        headers: {},
+        policy: createCallbackEgressPolicy(),
+        timeoutMs: 50,
+      }),
+    ).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("gives up on a stalled blocked-address lookup when the signal aborts", async () => {
+    const dispatcher = new WebhookDispatcher({ resolver: () => new Promise<never>(() => {}) });
+    const started = Date.now();
+    await expect(
+      dispatcher.findBlockedAddress(
+        new URL("http://receiver.example/hook"),
+        createCallbackEgressPolicy(),
+        AbortSignal.timeout(50),
+      ),
+    ).resolves.toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
 });

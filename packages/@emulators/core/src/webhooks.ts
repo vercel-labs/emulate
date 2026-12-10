@@ -232,6 +232,25 @@ async function sendToValidatedAddress(
   throw lastError instanceof Error ? lastError : new Error(`no reachable address for ${request.url.hostname}`);
 }
 
+/** Settles a lookup with the signal so a stalled resolver cannot outlive the delivery timeout. */
+async function resolveWithinSignal<T>(lookup: Promise<T>, signal: AbortSignal): Promise<T> {
+  const reason = (): Error =>
+    signal.reason instanceof Error ? signal.reason : new Error("The callback address lookup was aborted.");
+  if (signal.aborted) throw reason();
+
+  let onAbort = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(reason());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([lookup, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 const BLOCKED_CALLBACK_HOSTS = new Set(["metadata", "metadata.google.internal"]);
 
 /** Only absolute HTTP(S) URLs without embedded credentials can receive callbacks. */
@@ -556,12 +575,14 @@ export class WebhookDispatcher {
 
   /**
    * Reports the first resolved address the policy refuses, so a caller can turn away a request URL before it is
-   * stored. An unresolvable name is left to the delivery attempt, which refuses to connect without an address.
+   * stored. An unresolvable or abandoned name is left to the delivery attempt, which refuses to connect without
+   * an address.
    */
-  async findBlockedAddress(url: URL, policy: WebhookEgressPolicy): Promise<string | undefined> {
+  async findBlockedAddress(url: URL, policy: WebhookEgressPolicy, signal?: AbortSignal): Promise<string | undefined> {
     let addresses: WebhookResolvedAddress[];
     try {
-      addresses = await this.resolveAddresses(url.hostname);
+      const lookup = this.resolveAddresses(url.hostname);
+      addresses = signal ? await resolveWithinSignal(lookup, signal) : await lookup;
     } catch {
       return undefined;
     }
@@ -581,7 +602,7 @@ export class WebhookDispatcher {
     let body: string | undefined = options.body;
 
     for (let hop = 0; ; hop++) {
-      const addresses = await this.resolveAddresses(target.hostname);
+      const addresses = await resolveWithinSignal(this.resolveAddresses(target.hostname), signal);
       const refused = addresses.find((address) => !options.policy.allowsAddress(target, address.address));
       if (refused) throw new Error(`blocked egress address for ${target.hostname}`);
 

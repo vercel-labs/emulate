@@ -111,7 +111,7 @@ Google Calendar synchronization:
 
 Google Calendar notifications:
   Watch channels send a sync callback on registration and an exists callback after every committed write.
-  Callback addresses are validated and pinned; loopback receivers stay allowed for local tests.
+  Callback addresses are validated and pinned; loopback HTTP receivers stay allowed, remote ones need HTTPS.
   channels/stop needs the matching id and resourceId, and callback failures never undo an event write.
 
 Google Calendar discovery:
