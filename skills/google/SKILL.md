@@ -509,6 +509,11 @@ curl http://localhost:4002/calendar/v3/users/me/calendarList \
 
 ### Events
 
+`PATCH` updates only the fields you send and keeps the rest, while `PUT` replaces the whole event and
+therefore requires `start` and `end`. A client-supplied event ID must be 5 to 1024 base32hex
+characters, and reusing an ID in the same calendar returns 409. Strict scope mode accepts
+`calendar.events` for writes and `calendar.events.readonly` or `calendar.events.freebusy` for reads.
+
 ```bash
 # List events (filter by time range, search, order)
 curl "http://localhost:4002/calendar/v3/calendars/primary/events?\
@@ -524,6 +529,22 @@ curl -X POST http://localhost:4002/calendar/v3/calendars/primary/events \
 # Delete event
 curl -X DELETE http://localhost:4002/calendar/v3/calendars/primary/events/evt_kickoff \
   -H "Authorization: Bearer $TOKEN"
+
+# Read one event
+curl http://localhost:4002/calendar/v3/calendars/primary/events/evt_kickoff \
+  -H "Authorization: Bearer $TOKEN"
+
+# Update the fields you send and keep the rest
+curl -X PATCH http://localhost:4002/calendar/v3/calendars/primary/events/evt_kickoff \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"summary": "Team Meeting (moved)"}'
+
+# Replace the whole event
+curl -X PUT http://localhost:4002/calendar/v3/calendars/primary/events/evt_kickoff \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"summary": "Team Meeting", "start": {"dateTime": "2025-01-11T14:00:00Z"}, "end": {"dateTime": "2025-01-11T15:00:00Z"}}'
 ```
 
 ### FreeBusy

@@ -98,6 +98,12 @@ AWS API coverage:
   aws.backend.url forwards S3, SQS, IAM, STS, and KMS to an AWS-compatible endpoint; Cognito stays local.
   The URL cannot include credentials.
 
+Google Calendar events:
+  Single events support GET, partial PATCH updates, and full PUT replacements; PUT requires start and end.
+  Creation accepts client IDs of 5 to 1024 base32hex characters, and a duplicate ID in one calendar returns 409.
+  Writes advance updated and etag; gzip bodies and POST with X-HTTP-Method-Override: PATCH are accepted.
+  Recurring event writes return 400 because recurrence expansion and the instances API are not supported.
+
 Google Calendar discovery:
   GET /discovery/v1/apis/calendar/v3/rest returns the public discovery document for the emulated Calendar v3 surface.
 

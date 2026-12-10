@@ -69,10 +69,22 @@ Google authentication is permissive by default for local bearer-token workflows.
 
 ## Calendar
 
+Calendar events support single-event reads, partial `PATCH` updates, and full `PUT` replacements.
+Fields you omit from a `PATCH` keep their current values, while `PUT` replaces the whole event and
+requires `start` and `end`. Creation accepts a client event ID of 5 to 1024 base32hex characters
+(lowercase `a` to `v` and digits `0` to `9`); an ID already used in the same calendar returns 409,
+and the same ID may be used in a different calendar. Event writes advance `updated` and `etag`.
+Gzip request bodies are decoded up to 2 MiB, and `POST` with `X-HTTP-Method-Override: PATCH` updates
+an event. Recurring event writes return 400 because recurrence expansion and the instances API are
+not supported.
+
 - `GET /discovery/v1/apis/calendar/v3/rest` - public Calendar v3 REST discovery document
 - `GET /calendar/v3/users/:userId/calendarList` - list calendars
 - `GET /calendar/v3/calendars/:calendarId/events` - list events
 - `POST /calendar/v3/calendars/:calendarId/events` - create event
+- `GET /calendar/v3/calendars/:calendarId/events/:eventId` - read an event
+- `PATCH /calendar/v3/calendars/:calendarId/events/:eventId` - update supplied event fields
+- `PUT /calendar/v3/calendars/:calendarId/events/:eventId` - replace an event
 - `DELETE /calendar/v3/calendars/:calendarId/events/:eventId` - delete event
 - `POST /calendar/v3/freeBusy` - query free/busy
 
