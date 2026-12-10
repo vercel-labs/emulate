@@ -13,6 +13,7 @@ const DEFAULT_MAX_RESULTS = 250;
 const MAX_MAX_RESULTS = 2500;
 const SYNC_TOKEN_INVALID = "Sync token is no longer valid, a full sync is required.";
 const PAGE_TOKEN_INVALID = "Invalid page token.";
+const TOMBSTONE_PREFIX = "d:";
 
 const encoder = new TextEncoder();
 
@@ -51,6 +52,17 @@ interface SyncBucket {
 interface SyncState {
   version: number;
   buckets: SyncBucket[];
+}
+
+interface DeltaWindow {
+  baseSeq: number;
+  afterSeq: number;
+  maxSeq: number;
+  limit: number;
+}
+
+interface DeltaCursor extends DeltaWindow {
+  epoch: string;
 }
 
 /** The query parameters that shape one Calendar `events.list` request. */
@@ -130,7 +142,7 @@ function serveFullSync(
   options: CalendarSyncOptions,
   limit: number,
 ): CalendarSyncResult {
-  const bucket = findOrCreateBucket(state, userEmail, calendarId);
+  const { bucket, created } = findOrCreateBucket(state, userEmail, calendarId);
   const events = getMatchingCalendarEvents(gs, userEmail, calendarId, {
     showDeleted: options.showDeleted,
     timeMin: options.timeMin,
@@ -138,29 +150,26 @@ function serveFullSync(
     q: options.q,
     orderBy: options.orderBy,
   });
+  const keys = [...collectTombstoneKeys(bucket, options, events), ...events.map((event) => event.google_id)];
   const updated = calendarUpdatedAt(gs, bucket);
 
-  if (events.length <= limit) {
-    writeState(store, state);
+  if (keys.length <= limit) {
+    if (created) writeState(store, state);
     return {
       ok: true,
-      items: events.map((event) => formatCalendarEventResource(gs, event)),
+      items: resolvePageKeys(gs, bucket, keys),
       updated,
       nextSyncToken: syncTokenFor(bucket, bucket.nextSeq),
     };
   }
 
-  const page = createPage(
-    bucket,
-    events.map((event) => event.google_id),
-    buildFingerprint(options),
-  );
-  writeState(store, state);
+  const page = createPage(bucket, keys, buildFingerprint(options, limit));
+  if (created || page) writeState(store, state);
   if (!page) return failure(400, "The result set is too large to page through.");
 
   return {
     ok: true,
-    items: events.slice(0, limit).map((event) => formatCalendarEventResource(gs, event)),
+    items: resolvePageKeys(gs, bucket, keys.slice(0, limit)),
     updated,
     nextPageToken: fullPageToken(bucket, page.id, limit),
   };
@@ -181,7 +190,12 @@ function serveDelta(
   if (!token) return failure(410, SYNC_TOKEN_INVALID);
   if (!isServableToken(bucket, token.seq, token.epoch)) return failure(410, SYNC_TOKEN_INVALID);
 
-  return buildDeltaPage(gs, bucket, token.seq, token.seq, limit);
+  return buildDeltaPage(gs, bucket, {
+    baseSeq: token.seq,
+    afterSeq: token.seq,
+    maxSeq: bucket.nextSeq,
+    limit,
+  });
 }
 
 function resumePage(
@@ -217,15 +231,10 @@ function resumeFullSync(
   if (!bucket || bucket.epoch !== cursor.epoch) return failure(400, PAGE_TOKEN_INVALID);
 
   const page = bucket.pages.find((candidate) => candidate.id === cursor.pageId);
-  if (!page || page.fingerprint !== buildFingerprint(options)) return failure(400, PAGE_TOKEN_INVALID);
+  if (!page || page.fingerprint !== buildFingerprint(options, limit)) return failure(400, PAGE_TOKEN_INVALID);
   if (cursor.offset < 1 || cursor.offset >= page.eventIds.length) return failure(400, PAGE_TOKEN_INVALID);
 
-  const items: Record<string, unknown>[] = [];
-  for (const eventId of page.eventIds.slice(cursor.offset, cursor.offset + limit)) {
-    const event = resolveLiveEvent(gs, userEmail, calendarId, eventId);
-    if (event) items.push(formatCalendarEventResource(gs, event));
-  }
-
+  const items = resolvePageKeys(gs, bucket, page.eventIds.slice(cursor.offset, cursor.offset + limit));
   const hasMore = cursor.offset + limit < page.eventIds.length;
   return {
     ok: true,
@@ -242,7 +251,7 @@ function resumeDeltaPage(
   userEmail: string,
   calendarId: string,
   rawSyncToken: string | null | undefined,
-  cursor: { epoch: string; baseSeq: number; afterSeq: number },
+  cursor: DeltaCursor,
   limit: number,
 ): CalendarSyncResult {
   if (rawSyncToken == null) return failure(400, PAGE_TOKEN_INVALID);
@@ -253,25 +262,22 @@ function resumeDeltaPage(
   const token = parseSyncToken(rawSyncToken);
   if (!token || token.seq !== cursor.baseSeq) return failure(400, PAGE_TOKEN_INVALID);
   if (!isServableToken(bucket, token.seq, token.epoch)) return failure(410, SYNC_TOKEN_INVALID);
-  if (cursor.afterSeq < token.seq) return failure(400, PAGE_TOKEN_INVALID);
+  if (cursor.afterSeq < cursor.baseSeq) return failure(400, PAGE_TOKEN_INVALID);
+  if (cursor.limit !== limit) return failure(400, PAGE_TOKEN_INVALID);
+  if (cursor.maxSeq < cursor.baseSeq || cursor.maxSeq > bucket.nextSeq) return failure(400, PAGE_TOKEN_INVALID);
 
-  return buildDeltaPage(gs, bucket, token.seq, cursor.afterSeq, limit);
+  return buildDeltaPage(gs, bucket, cursor);
 }
 
-function buildDeltaPage(
-  gs: GoogleStore,
-  bucket: SyncBucket,
-  baseSeq: number,
-  afterSeq: number,
-  limit: number,
-): CalendarSyncResult {
+function buildDeltaPage(gs: GoogleStore, bucket: SyncBucket, cursor: DeltaWindow): CalendarSyncResult {
+  const { baseSeq, afterSeq, maxSeq, limit } = cursor;
   if (afterSeq < bucket.evictedThrough) return failure(410, SYNC_TOKEN_INVALID);
 
-  const pending = bucket.entries.filter((entry) => entry.seq > afterSeq);
+  const pending = bucket.entries.filter((entry) => entry.seq > afterSeq && entry.seq <= maxSeq);
   const page = pending.slice(0, limit);
   const items = page.map((entry) => formatEntry(gs, bucket, entry));
   const hasMore = pending.length > page.length;
-  const cursor = page.length > 0 ? page[page.length - 1].seq : afterSeq;
+  const nextAfterSeq = page.length > 0 ? page[page.length - 1].seq : afterSeq;
 
   const updated = calendarUpdatedAt(gs, bucket);
   if (hasMore) {
@@ -279,7 +285,7 @@ function buildDeltaPage(
       ok: true,
       items,
       updated,
-      nextPageToken: deltaPageToken(bucket, baseSeq, cursor),
+      nextPageToken: deltaPageToken(bucket, baseSeq, nextAfterSeq, maxSeq, limit),
     };
   }
 
@@ -287,13 +293,13 @@ function buildDeltaPage(
     ok: true,
     items,
     updated,
-    nextSyncToken: syncTokenFor(bucket, bucket.nextSeq),
+    nextSyncToken: syncTokenFor(bucket, maxSeq),
   };
 }
 
 function recordCalendarEventChange(store: Store, change: CalendarEventChange): void {
   const state = readState(store);
-  const bucket = findOrCreateBucket(state, change.userEmail, change.calendarId);
+  const { bucket } = findOrCreateBucket(state, change.userEmail, change.calendarId);
   bucket.nextSeq += 1;
   bucket.updatedAt = change.type === "deleted" ? new Date().toISOString() : change.event.updated_at;
   appendEntry(bucket, buildEntry(store, change, bucket.nextSeq));
@@ -372,6 +378,40 @@ function formatEntry(gs: GoogleStore, bucket: SyncBucket, entry: SyncLogEntry): 
   return event ? formatCalendarEventResource(gs, event) : entry.payload;
 }
 
+function collectTombstoneKeys(
+  bucket: SyncBucket,
+  options: CalendarSyncOptions,
+  events: GoogleCalendarEvent[],
+): string[] {
+  if (options.showDeleted !== "true") return [];
+  if (options.q != null || options.timeMin != null || options.timeMax != null) return [];
+
+  const liveIds = new Set(events.map((event) => event.google_id));
+  return bucket.entries
+    .filter((entry) => entry.kind === "deleted" && !liveIds.has(entry.eventId))
+    .map((entry) => `${TOMBSTONE_PREFIX}${entry.eventId}`);
+}
+
+function resolvePageKeys(gs: GoogleStore, bucket: SyncBucket, keys: string[]): Record<string, unknown>[] {
+  const items: Record<string, unknown>[] = [];
+  for (const key of keys) {
+    const item = resolvePageKey(gs, bucket, key);
+    if (item) items.push(item);
+  }
+
+  return items;
+}
+
+function resolvePageKey(gs: GoogleStore, bucket: SyncBucket, key: string): Record<string, unknown> | undefined {
+  if (key.startsWith(TOMBSTONE_PREFIX)) {
+    const eventId = key.slice(TOMBSTONE_PREFIX.length);
+    return bucket.entries.find((entry) => entry.kind === "deleted" && entry.eventId === eventId)?.payload;
+  }
+
+  const event = resolveLiveEvent(gs, bucket.userEmail, bucket.calendarId, key);
+  return event ? formatCalendarEventResource(gs, event) : undefined;
+}
+
 function calendarUpdatedAt(gs: GoogleStore, bucket: SyncBucket): string {
   if (bucket.updatedAt) return bucket.updatedAt;
   let latest = gs.calendars
@@ -403,9 +443,13 @@ function findBucket(state: SyncState, userEmail: string, calendarId: string): Sy
   return state.buckets.find((bucket) => bucket.userEmail === userEmail && bucket.calendarId === calendarId);
 }
 
-function findOrCreateBucket(state: SyncState, userEmail: string, calendarId: string): SyncBucket {
+function findOrCreateBucket(
+  state: SyncState,
+  userEmail: string,
+  calendarId: string,
+): { bucket: SyncBucket; created: boolean } {
   const existing = findBucket(state, userEmail, calendarId);
-  if (existing) return existing;
+  if (existing) return { bucket: existing, created: false };
 
   const bucket: SyncBucket = {
     userEmail,
@@ -419,7 +463,7 @@ function findOrCreateBucket(state: SyncState, userEmail: string, calendarId: str
     pages: [],
   };
   state.buckets.push(bucket);
-  return bucket;
+  return { bucket, created: true };
 }
 
 function readState(store: Store): SyncState {
@@ -543,13 +587,14 @@ function hasIncompatibleParameter(options: CalendarSyncOptions): boolean {
   );
 }
 
-function buildFingerprint(options: CalendarSyncOptions): string {
+function buildFingerprint(options: CalendarSyncOptions, limit: number): string {
   return JSON.stringify([
     options.timeMin ?? null,
     options.timeMax ?? null,
     options.q ?? null,
     options.orderBy ?? null,
     options.showDeleted === "true",
+    limit,
   ]);
 }
 
@@ -557,8 +602,8 @@ function fullPageToken(bucket: SyncBucket, pageId: string, offset: number): stri
   return `p1.${bucket.epoch}.${pageId}.${offset}`;
 }
 
-function deltaPageToken(bucket: SyncBucket, baseSeq: number, afterSeq: number): string {
-  return `p2.${bucket.epoch}.${baseSeq}.${afterSeq}`;
+function deltaPageToken(bucket: SyncBucket, baseSeq: number, afterSeq: number, maxSeq: number, limit: number): string {
+  return `p2.${bucket.epoch}.${baseSeq}.${afterSeq}.${maxSeq}.${limit}`;
 }
 
 function syncTokenFor(bucket: SyncBucket, seq: number): string {
@@ -575,14 +620,17 @@ function parseFullPageToken(raw: string): { epoch: string; pageId: string; offse
   return { epoch: parts[1], pageId: parts[2], offset };
 }
 
-function parseDeltaPageToken(raw: string): { epoch: string; baseSeq: number; afterSeq: number } | null {
+function parseDeltaPageToken(raw: string): DeltaCursor | null {
   const parts = raw.split(".");
-  if (parts.length !== 4 || parts[0] !== "p2" || !parts[1]) return null;
+  if (parts.length !== 6 || parts[0] !== "p2" || !parts[1]) return null;
 
   const baseSeq = parseCounter(parts[2]);
   const afterSeq = parseCounter(parts[3]);
-  if (baseSeq === null || afterSeq === null) return null;
-  return { epoch: parts[1], baseSeq, afterSeq };
+  const maxSeq = parseCounter(parts[4]);
+  const limit = parseCounter(parts[5]);
+  if (baseSeq === null || afterSeq === null || maxSeq === null || limit === null) return null;
+
+  return { epoch: parts[1], baseSeq, afterSeq, maxSeq, limit };
 }
 
 function parseSyncToken(raw: string): { epoch: string; seq: number } | null {

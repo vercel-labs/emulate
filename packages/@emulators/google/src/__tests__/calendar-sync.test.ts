@@ -350,4 +350,75 @@ describe("Calendar incremental synchronization", () => {
 
     expect(retainedStateBytes(store)).toBe(before);
   });
+
+  it("freezes the delta ceiling so a concurrent write is not duplicated", async () => {
+    const { app } = createApp();
+    const token = await firstSyncToken(app);
+    for (const id of ["ceiling01", "ceiling02"]) {
+      const created = await request(app, eventsPath, { method: "POST", body: { id, summary: id, start, end } });
+      expect(created.status).toBe(200);
+    }
+
+    const first = await list(app, syncPath(token, "maxResults=1"));
+    expect(first.body.items.map((event) => event.id)).toEqual(["ceiling01"]);
+    const pageToken = first.body.nextPageToken as string;
+
+    const patched = await request(app, `${eventsPath}/ceiling01`, { method: "PATCH", body: { summary: "Updated" } });
+    expect(patched.status).toBe(200);
+
+    const second = await list(app, syncPath(token, `maxResults=1&pageToken=${encodeURIComponent(pageToken)}`));
+    expect(second.body.items.map((event) => event.id)).toEqual(["ceiling02"]);
+    expect(second.body.nextPageToken).toBeUndefined();
+
+    const next = await list(app, syncPath(second.body.nextSyncToken as string));
+    expect(next.body.items).toEqual([expect.objectContaining({ id: "ceiling01", summary: "Updated" })]);
+  });
+
+  it("lists API deleted events as cancelled when showDeleted is true", async () => {
+    const { app } = createApp();
+    expect((await request(app, `${eventsPath}/aevent1`, { method: "DELETE" })).status).toBe(204);
+
+    const withoutDeleted = await list(app, `${eventsPath}?maxResults=250`);
+    expect(withoutDeleted.body.items.map((event) => event.id)).toEqual(["bevent1", "cevent1"]);
+
+    const withDeleted = await list(app, `${eventsPath}?maxResults=250&showDeleted=true`);
+    expect(withDeleted.body.items.map((event) => event.id)).toEqual(["aevent1", "bevent1", "cevent1"]);
+    expect(withDeleted.body.items[0]).toEqual({ kind: "calendar#event", id: "aevent1", status: "cancelled" });
+
+    const explicit = await list(app, `${eventsPath}?maxResults=250&showDeleted=false`);
+    expect(explicit.body.items.map((event) => event.id)).toEqual(["bevent1", "cevent1"]);
+  });
+
+  it("reuses an existing bucket without writing store data again", async () => {
+    const { app, store } = createApp();
+    expect((await list(app, `${eventsPath}?maxResults=250`)).status).toBe(200);
+
+    const writes = store.writes;
+    const generation = store.generation;
+    for (let index = 0; index < 5; index += 1) {
+      expect((await list(app, `${eventsPath}?maxResults=250`)).status).toBe(200);
+    }
+
+    expect(store.writes).toBe(writes);
+    expect(store.generation).toBe(generation);
+  });
+
+  it("rejects a continuation that changes maxResults", async () => {
+    const { app } = createApp();
+    const full = await list(app, `${eventsPath}?maxResults=2`);
+    const pageToken = encodeURIComponent(full.body.nextPageToken as string);
+    expect((await list(app, `${eventsPath}?maxResults=2&pageToken=${pageToken}`)).status).toBe(200);
+    expect((await list(app, `${eventsPath}?maxResults=3&pageToken=${pageToken}`)).status).toBe(400);
+
+    const token = await firstSyncToken(app);
+    for (const id of ["delta001", "delta002"]) {
+      const created = await request(app, eventsPath, { method: "POST", body: { id, summary: id, start, end } });
+      expect(created.status).toBe(200);
+    }
+
+    const delta = await list(app, syncPath(token, "maxResults=1"));
+    const deltaPageToken = encodeURIComponent(delta.body.nextPageToken as string);
+    expect((await list(app, syncPath(token, `maxResults=2&pageToken=${deltaPageToken}`))).status).toBe(400);
+    expect((await list(app, syncPath(token, `maxResults=1&pageToken=${deltaPageToken}`))).status).toBe(200);
+  });
 });
