@@ -1,5 +1,5 @@
 import type { Context, RouteContext } from "@emulators/core";
-import type { SlackUsergroup } from "../entities.js";
+import type { SlackUser, SlackUsergroup } from "../entities.js";
 import { getSlackStore, type SlackStore } from "../store.js";
 import { generateSlackId, parseSlackBody, requireSlackScopes, slackError, slackOk } from "../helpers.js";
 
@@ -17,6 +17,7 @@ export interface UsergroupFields {
   handle: string;
   channels: string[];
   excludeId?: number;
+  checkHandle?: boolean;
 }
 
 /** Returns the Slack error code for invalid user group fields, or null when they are valid. */
@@ -28,7 +29,7 @@ export function validateUsergroupFields(ss: SlackStore, fields: UsergroupFields)
     return "name_already_exists";
   }
 
-  if (fields.handle) {
+  if (fields.handle && fields.checkHandle !== false) {
     if (!HANDLE_PATTERN.test(fields.handle)) return "bad_handle";
     const taken =
       ss.usergroups.all().some((group) => group.id !== fields.excludeId && group.handle === fields.handle) ||
@@ -53,6 +54,26 @@ export function isUsergroupDisabled(group: SlackUsergroup): boolean {
 export function findVisibleUsergroup(ss: SlackStore, id: string, includeDisabled: boolean): SlackUsergroup | undefined {
   const group = id ? ss.usergroups.findOneBy("usergroup_id", id) : undefined;
   return group && (includeDisabled || !isUsergroupDisabled(group)) ? group : undefined;
+}
+
+/** Reports whether a user may belong to a user group in the workspace. */
+export function isEligibleUsergroupMember(user: SlackUser, teamId?: string): boolean {
+  if (user.deleted || user.is_bot) return false;
+  if (user.is_restricted || user.is_ultra_restricted || user.is_stranger) return false;
+  if (teamId && user.team_id !== teamId) return false;
+  return true;
+}
+
+/** Adds active user group members to the group's default channels. */
+export function syncUsergroupMembersToDefaultChannels(ss: SlackStore, userIds: string[], channelIds: string[]): void {
+  const members = new Set(userIds);
+  for (const channelId of new Set(channelIds)) {
+    const channel = ss.channels.findOneBy("channel_id", channelId);
+    if (!channel) continue;
+    const next = [...new Set([...channel.members, ...members])];
+    if (next.length === channel.members.length) continue;
+    ss.channels.update(channel.id, { members: next, num_members: next.length });
+  }
 }
 
 export function usergroupsRoutes(ctx: RouteContext): void {
@@ -88,7 +109,12 @@ export function usergroupsRoutes(ctx: RouteContext): void {
     const body = await parseSlackBody(c);
     const name = stringField(body.name).trim();
     const handle = stringField(body.handle).trim();
-    const channels = listField(body.channels);
+    let channels: string[] = [];
+    if (Object.prototype.hasOwnProperty.call(body, "channels")) {
+      const parsed = parseChannelsField(body.channels);
+      if (!parsed) return slackError(c, "invalid_arguments");
+      channels = parsed;
+    }
     const validationError = validateUsergroupFields(ss(), { name, handle, channels });
     if (validationError) return slackError(c, validationError);
 
@@ -126,27 +152,37 @@ export function usergroupsRoutes(ctx: RouteContext): void {
 
     const name = stringField(body.name).trim();
     const handle = stringField(body.handle).trim();
-    const channels = Object.prototype.hasOwnProperty.call(body, "channels") ? listField(body.channels) : group.channels;
+    const hasChannels = Object.prototype.hasOwnProperty.call(body, "channels");
+    let channels = group.channels;
+    if (hasChannels) {
+      const parsed = parseChannelsField(body.channels);
+      if (!parsed) return slackError(c, "invalid_arguments");
+      channels = parsed;
+    }
     const nextName = name && name !== group.name ? name : group.name;
-    const nextHandle = handle && handle !== group.handle ? handle : group.handle;
+    const handleChanged = handle !== "" && handle.toLowerCase() !== group.handle.toLowerCase();
+    const nextHandle = handleChanged ? handle : group.handle;
 
     const validationError = validateUsergroupFields(ss(), {
       name: nextName,
       handle: nextHandle,
       channels,
       excludeId: group.id,
+      checkHandle: handleChanged,
     });
     if (validationError) return slackError(c, validationError);
 
     const updates: Partial<SlackUsergroup> = {};
     if (nextName !== group.name) updates.name = nextName;
-    if (nextHandle !== group.handle) updates.handle = nextHandle;
+    if (handleChanged) updates.handle = handle;
     if (Object.prototype.hasOwnProperty.call(body, "description")) {
       updates.description = stringField(body.description);
     }
-    if (Object.prototype.hasOwnProperty.call(body, "channels")) updates.channels = channels;
+    if (hasChannels) updates.channels = channels;
 
-    return usergroupResponse(c, touch(group, authUser, updates), body);
+    const updated = touch(group, authUser, updates);
+    if (hasChannels) syncUsergroupMembersToDefaultChannels(ss(), updated.users, updated.channels);
+    return usergroupResponse(c, updated, body);
   });
 
   app.post("/api/usergroups.disable", async (c) => {
@@ -202,10 +238,18 @@ export function usergroupsRoutes(ctx: RouteContext): void {
 
     const users = listField(body.users);
     if (users.length === 0) return slackError(c, "no_users_provided");
-    const resolved = users.map(resolveActiveUserId);
-    if (resolved.some((userId) => userId === undefined)) return slackError(c, "invalid_users");
+    const resolved: SlackUser[] = [];
+    for (const userId of users) {
+      const user = ss().users.findOneBy("user_id", userId);
+      if (!user || user.deleted) return slackError(c, "invalid_users");
+      resolved.push(user);
+    }
+    const teamId = ss().teams.all()[0]?.team_id ?? "T000000001";
+    if (resolved.some((user) => !isEligibleUsergroupMember(user, teamId))) return slackError(c, "invalid_user");
 
-    return usergroupResponse(c, touch(group, authUser, { users: [...new Set(resolved as string[])] }), body);
+    const updated = touch(group, authUser, { users: [...new Set(resolved.map((user) => user.user_id))] });
+    syncUsergroupMembersToDefaultChannels(ss(), updated.users, updated.channels);
+    return usergroupResponse(c, updated, body);
   });
 
   function findUsergroup(id: string): SlackUsergroup | undefined {
@@ -225,11 +269,6 @@ export function usergroupsRoutes(ctx: RouteContext): void {
     now = Math.floor(Date.now() / 1000),
   ): SlackUsergroup {
     return ss().usergroups.update(group.id, { ...updates, date_update: now, updated_by: getAuthUserId(authUser) })!;
-  }
-
-  function resolveActiveUserId(userId: string): string | undefined {
-    const user = ss().users.findOneBy("user_id", userId);
-    return user && !user.deleted ? user.user_id : undefined;
   }
 }
 
@@ -272,4 +311,10 @@ function booleanField(value: unknown): boolean {
 function listField(value: unknown): string[] {
   const items = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
   return [...new Set(items.map((item) => String(item).trim()).filter(Boolean))];
+}
+
+function parseChannelsField(value: unknown): string[] | undefined {
+  if (typeof value === "string") return listField(value);
+  if (Array.isArray(value) && value.every((item) => typeof item === "string")) return listField(value);
+  return undefined;
 }

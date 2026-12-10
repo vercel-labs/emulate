@@ -42,6 +42,8 @@ export interface SlackUser extends Entity {
   user_id: string;
   team_id: string;
   is_stranger?: boolean;
+  is_restricted?: boolean;
+  is_ultra_restricted?: boolean;
   name: string;
   real_name: string;
   email: string;

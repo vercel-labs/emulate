@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { Store } from "@emulators/core";
 import { getSlackStore, seedFromConfig, slackPlugin } from "../index.js";
+import type { SlackUser } from "../entities.js";
 import { createSlackTestApp, slackTestBaseUrl as base, slackTestToken, type SlackTestApp } from "./helpers.js";
 
 type CallOptions = {
@@ -9,7 +10,7 @@ type CallOptions = {
   token?: string | null;
 };
 
-function addUser(store: Store, userId: string, name: string, deleted = false) {
+function addUser(store: Store, userId: string, name: string, overrides: Partial<SlackUser> = {}) {
   getSlackStore(store).users.insert({
     user_id: userId,
     team_id: "T000000001",
@@ -18,8 +19,9 @@ function addUser(store: Store, userId: string, name: string, deleted = false) {
     email: `${name}@emulate.dev`,
     is_admin: false,
     is_bot: false,
-    deleted,
+    deleted: false,
     profile: { display_name: name, real_name: name, email: `${name}@emulate.dev`, image_48: "", image_192: "" },
+    ...overrides,
   });
 }
 
@@ -64,7 +66,10 @@ describe("Slack plugin - usergroups", () => {
     ({ app, store } = createSlackTestApp());
     addUser(store, "U000000002", "carol");
     addUser(store, "U000000003", "dave");
-    addUser(store, "U000000004", "gone", true);
+    addUser(store, "U000000004", "gone", { deleted: true });
+    addUser(store, "U000000005", "botty", { is_bot: true });
+    addUser(store, "U000000006", "guest", { is_restricted: true });
+    addUser(store, "U000000007", "partner", { is_stranger: true, team_id: "T_PARTNER" });
   });
 
   async function createGroup(fields: Record<string, unknown> = {}) {
@@ -172,6 +177,86 @@ describe("Slack plugin - usergroups", () => {
     );
   });
 
+  it("rejects bots, guests, strangers, and inactive members without changing membership", async () => {
+    const group = await createGroup();
+    await call(app, "usergroups.users.update", { usergroup: group.id, users: "U000000002,U000000003" });
+
+    for (const user of ["U000000005", "U000000006", "U000000007"]) {
+      expect(
+        (await call(app, "usergroups.users.update", { usergroup: group.id, users: `U000000002,${user}` })).error,
+      ).toBe("invalid_user");
+      expect((await call(app, "usergroups.users.list", { usergroup: group.id })).users).toEqual([
+        "U000000002",
+        "U000000003",
+      ]);
+    }
+
+    expect((await call(app, "usergroups.users.update", { usergroup: group.id, users: "U999" })).error).toBe(
+      "invalid_users",
+    );
+    expect((await call(app, "usergroups.users.update", { usergroup: group.id, users: "U000000004" })).error).toBe(
+      "invalid_users",
+    );
+  });
+
+  it("adds group members to default channels", async () => {
+    const group = await createGroup({ channels: "C000000001" });
+    await call(app, "usergroups.users.update", { usergroup: group.id, users: "U000000002,U000000003" });
+
+    const general = await call(app, "conversations.members", { channel: "C000000001" });
+    expect(general.members).toEqual(expect.arrayContaining(["U000000002", "U000000003"]));
+
+    const platform = await createGroup({ name: "Platform", handle: "platform" });
+    await call(app, "usergroups.users.update", { usergroup: platform.id, users: "U000000003" });
+    await call(app, "usergroups.update", { usergroup: platform.id, channels: "C000000002" });
+
+    const random = await call(app, "conversations.members", { channel: "C000000002" });
+    expect(random.members).toContain("U000000003");
+
+    const channel = getSlackStore(store).channels.findOneBy("channel_id", "C000000001")!;
+    expect(channel.num_members).toBe(channel.members.length);
+  });
+
+  it("rejects malformed channels instead of clearing defaults", async () => {
+    const group = await createGroup({ channels: "C000000001" });
+
+    for (const channels of [false, 123, [123], {}]) {
+      expect((await call(app, "usergroups.update", { usergroup: group.id, channels })).error).toBe("invalid_arguments");
+    }
+    expect((await call(app, "usergroups.list", {})).usergroups[0].prefs.channels).toEqual(["C000000001"]);
+    expect((await call(app, "usergroups.create", { name: "Malformed", channels: false })).error).toBe(
+      "invalid_arguments",
+    );
+
+    const cleared = await call(app, "usergroups.update", { usergroup: group.id, channels: "" });
+    expect(cleared.usergroup.prefs.channels).toEqual([]);
+  });
+
+  it("does not revalidate an unchanged handle on metadata updates", async () => {
+    const group = await createGroup();
+    const ss = getSlackStore(store);
+    const now = Math.floor(Date.now() / 1000);
+    ss.channels.insert({
+      channel_id: "C000000099",
+      team_id: "T000000001",
+      name: "oncall",
+      is_channel: true,
+      is_private: false,
+      is_archived: false,
+      topic: { value: "", creator: "U000000001", last_set: now },
+      purpose: { value: "", creator: "U000000001", last_set: now },
+      members: ["U000000001"],
+      creator: "U000000001",
+      num_members: 1,
+    });
+
+    const body = await call(app, "usergroups.update", { usergroup: group.id, description: "Still fine" });
+    expect(body.ok).toBe(true);
+    expect(body.usergroup).toMatchObject({ handle: "oncall", description: "Still fine" });
+    expect((await call(app, "usergroups.update", { usergroup: group.id, handle: "oncall" })).ok).toBe(true);
+    expect((await call(app, "usergroups.update", { usergroup: group.id, handle: "oncall-primary" })).ok).toBe(true);
+  });
+
   it("updates metadata without touching members and keeps its own name and handle valid", async () => {
     const group = await createGroup();
     await call(app, "usergroups.users.update", { usergroup: group.id, users: "U000000002" });
@@ -256,6 +341,11 @@ describe("Slack plugin - seedFromConfig usergroups", () => {
     seedFromConfig(setup.store, base, {
       users: [{ name: "designer" }, { name: "reviewer" }],
       channels: [{ name: "design-team" }],
+    });
+    const ss = getSlackStore(setup.store);
+    const channel = ss.channels.findOneBy("name", "design-team")!;
+    ss.channels.update(channel.id, { members: ["U000000001"], num_members: 1 });
+    seedFromConfig(setup.store, base, {
       usergroups: [
         { name: "Design", handle: "design", users: ["U000000001", "designer"], channels: ["design-team"] },
         { name: "Retired", handle: "retired", disabled: true },
@@ -274,6 +364,7 @@ describe("Slack plugin - seedFromConfig usergroups", () => {
     expect(design.users).toEqual(["U000000001", designer.user_id]);
     expect(design.channels).toEqual([channel.channel_id]);
     expect(design.date_delete).toBe(0);
+    expect(channel.members).toEqual(expect.arrayContaining(["U000000001", designer.user_id]));
     expect(ss.usergroups.findOneBy("handle", "retired")!.date_delete).toBeGreaterThan(0);
 
     const listed = await call(seedApp, "usergroups.list", {});
@@ -299,6 +390,19 @@ describe("Slack plugin - seedFromConfig usergroups", () => {
     expect(() => seedFromConfig(third.store, base, { usergroups: [{ name: "Inactive", users: ["admin"] }] })).toThrow(
       /inactive user "admin"/,
     );
+
+    for (const overrides of [
+      { is_bot: true },
+      { is_restricted: true },
+      { is_ultra_restricted: true },
+      { is_stranger: true, team_id: "T_PARTNER" },
+    ]) {
+      const setup = createSlackTestApp();
+      addUser(setup.store, "U000000099", "outsider", overrides);
+      expect(() =>
+        seedFromConfig(setup.store, base, { usergroups: [{ name: "Outsiders", users: ["outsider"] }] }),
+      ).toThrow(/ineligible user "outsider"/);
+    }
   });
 
   it("fails loudly on duplicate names and handle collisions", () => {

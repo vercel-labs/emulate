@@ -32,7 +32,13 @@ import { filesRoutes } from "./routes/files.js";
 import { pinsRoutes } from "./routes/pins.js";
 import { bookmarksRoutes } from "./routes/bookmarks.js";
 import { viewsRoutes } from "./routes/views.js";
-import { usergroupsRoutes, validateUsergroupFields } from "./routes/usergroups.js";
+import {
+  isEligibleUsergroupMember,
+  isUsergroupDisabled,
+  syncUsergroupMembersToDefaultChannels,
+  usergroupsRoutes,
+  validateUsergroupFields,
+} from "./routes/usergroups.js";
 import { eventRetryRoutes } from "./routes/event-retries.js";
 import { eventSubscriptionRoutes } from "./routes/event-subscriptions.js";
 import { interactionRoutes } from "./routes/interactions.js";
@@ -330,11 +336,11 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
       const name = ug.name.trim();
       const handle = (ug.handle ?? "").trim();
       const channels = [...new Set((ug.channels ?? []).map((ref) => resolveSeedUsergroupChannel(ss, ug.name, ref)))];
-      const users = [...new Set((ug.users ?? []).map((ref) => resolveSeedUsergroupUser(ss, ug.name, ref)))];
+      const users = [...new Set((ug.users ?? []).map((ref) => resolveSeedUsergroupUser(ss, teamId, ug.name, ref)))];
       const validationError = validateUsergroupFields(ss, { name, handle, channels });
       if (validationError) throw new Error(`Slack seed usergroup "${ug.name}" is invalid: ${validationError}`);
 
-      ss.usergroups.insert({
+      const group = ss.usergroups.insert({
         usergroup_id: generateSlackId("S"),
         team_id: teamId,
         name,
@@ -349,6 +355,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
         updated_by: creator,
         deleted_by: ug.disabled ? creator : null,
       });
+      if (!isUsergroupDisabled(group)) syncUsergroupMembersToDefaultChannels(ss, group.users, group.channels);
     }
   }
 
@@ -727,11 +734,19 @@ function resolveSeedTokenUserId(ss: ReturnType<typeof getSlackStore>, userRef: s
   return ss.users.findOneBy("user_id", userRef)?.user_id ?? ss.users.findOneBy("name", userRef)?.user_id ?? userRef;
 }
 
-/** Resolves a seeded user group member by user ID or name, rejecting unknown and inactive users. */
-function resolveSeedUsergroupUser(ss: ReturnType<typeof getSlackStore>, groupName: string, ref: string): string {
+/** Resolves a seeded user group member by user ID or name, rejecting unknown, inactive, and ineligible users. */
+function resolveSeedUsergroupUser(
+  ss: ReturnType<typeof getSlackStore>,
+  teamId: string,
+  groupName: string,
+  ref: string,
+): string {
   const user = ss.users.findOneBy("user_id", ref) ?? ss.users.findOneBy("name", ref);
   if (!user) throw new Error(`Slack seed usergroup "${groupName}" references unknown user "${ref}"`);
   if (user.deleted) throw new Error(`Slack seed usergroup "${groupName}" references inactive user "${ref}"`);
+  if (!isEligibleUsergroupMember(user, teamId)) {
+    throw new Error(`Slack seed usergroup "${groupName}" references ineligible user "${ref}"`);
+  }
   return user.user_id;
 }
 

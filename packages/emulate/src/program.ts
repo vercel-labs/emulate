@@ -201,6 +201,11 @@ Slack message limits:
   Slack text fields are limited to 40,000 Unicode characters. Longer text is truncated safely,
   and successful Web API responses include message_truncated warning metadata.
 
+Slack user groups:
+  POST /api/usergroups.create, update, disable, enable, users.list, and users.update manage user groups.
+  Handles are unique among groups, active members, and channels; bots, guests, and external users cannot join.
+  Default channels gain group members automatically. Seed slack.usergroups[] with users and channels by name or ID.
+
 Slack channel privacy:
   POST /api/admin.conversations.convertToPrivate and convertToPublic accept channel_id.
   Use a user token for a seeded admin; bot/test tokens and non-admin users are rejected.

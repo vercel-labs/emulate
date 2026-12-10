@@ -668,7 +668,7 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     status: "partial",
     testedBy: ["slack-usergroups.test.ts"],
     notes:
-      "Updates name, handle, description, and default channels without touching members. A disabled group reads as no_such_subteam.",
+      "Updates name, handle, description, and default channels without touching members. A disabled group reads as no_such_subteam. Adding default channels adds the current members to those channels.",
   },
   {
     family: "usergroups",
@@ -702,7 +702,7 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     status: "partial",
     testedBy: ["slack-usergroups.test.ts"],
     notes:
-      "Replaces the member list; empty users return no_users_provided, unknown or deactivated users return invalid_users, and a disabled group returns no_such_subteam. subteam_members_changed is not emitted.",
+      "Replaces the member list; empty users return no_users_provided, unknown or deactivated users return invalid_users, bots, guests, and external users return invalid_user, and a disabled group returns no_such_subteam. Members join the group's default channels. subteam_members_changed is not emitted.",
   },
   {
     family: "reminders",
