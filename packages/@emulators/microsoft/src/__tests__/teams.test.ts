@@ -1288,7 +1288,7 @@ describe("Microsoft Teams emulation", () => {
   it("honors explicit private channel members and the creator fallback", async () => {
     const { app, store } = createMicrosoftTestApp({
       users: [ALICE, BOB],
-      teams: [teamSeed("owner-team", ["testuser@outlook.com", "alice@contoso.com"])],
+      teams: [teamSeed("owner-team", ["testuser@outlook.com", "alice@contoso.com", "bob@contoso.com"])],
     });
     const ms = getMicrosoftStore(store);
     const alice = userOid(ms, "alice@contoso.com");
@@ -2029,14 +2029,14 @@ describe("Microsoft Teams emulation", () => {
       });
       expect(memberStandard.status, team).toBe(403);
       expect(memberStandard.data.error.code).toBe("ErrorAccessDenied");
-      expect(memberStandard.data.error.message).toBe("Team owner permissions are required for this operation.");
+      expect(memberStandard.data.error.message).toBe("Only owners can delete a channel.");
 
       const memberPrivate = await apiJson<{ error: { code: string; message: string } }>(app, "DELETE", privateChannel, {
         token: memberToken,
       });
       expect(memberPrivate.status, team).toBe(403);
       expect(memberPrivate.data.error.code).toBe("ErrorAccessDenied");
-      expect(memberPrivate.data.error.message).toBe("Only channel owners can delete a private channel.");
+      expect(memberPrivate.data.error.message).toBe("Only owners can delete a channel.");
 
       expect((await api(app, "DELETE", standard, { token: ownerToken })).status, team).toBe(204);
       expect((await api(app, "DELETE", privateChannel, { token: ownerToken })).status, team).toBe(204);
@@ -2101,8 +2101,190 @@ describe("Microsoft Teams emulation", () => {
       body: { userId: userOid(ms, "bob@contoso.com"), roles: ["owner"] },
     });
     expect(added.status).toBe(201);
+    const bob = userOid(ms, "bob@contoso.com");
+    const blockedRemoval = await apiJson<{ error: { code: string; message: string } }>(
+      app,
+      "DELETE",
+      `/v1.0/teams/guard-team/members/${teamOwner.member_id}`,
+      { token },
+    );
+    expect(blockedRemoval.status).toBe(400);
+    expect(blockedRemoval.data.error.message).toBe(
+      "Cannot remove a team member who is the last owner of a private channel.",
+    );
+    expect(teamMembers().some((member) => member.member_id === teamOwner.member_id)).toBe(true);
+    expect(channelMembers().some((member) => member.roles.includes("owner"))).toBe(true);
+
+    expect(
+      (
+        await api(app, "POST", "/v1.0/teams/guard-team/channels/19:guard-private@thread.tacv2/members", {
+          token,
+          body: { userId: bob, roles: ["owner"] },
+        })
+      ).status,
+    ).toBe(201);
     expect((await api(app, "DELETE", `/v1.0/teams/guard-team/members/${teamOwner.member_id}`, { token })).status).toBe(
       204,
     );
+  });
+
+  it("requires private channel members to belong to the parent team", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      teams: [
+        teamSeed("scoped-channel-team", [{ email: "testuser@outlook.com", roles: ["owner"] }, "alice@contoso.com"]),
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = userOid(ms, "alice@contoso.com");
+    const bob = userOid(ms, "bob@contoso.com");
+    const token = await issueUserToken(app, "alice@contoso.com", "Channel.Create ChannelMember.ReadWrite.All");
+    const channelsBefore = ms.channels.findBy("team_id", "scoped-channel-team").length;
+
+    const rejected = await apiJson<{ error: { code: string; message: string } }>(
+      app,
+      "POST",
+      "/v1.0/teams/scoped-channel-team/channels",
+      {
+        token,
+        body: { displayName: "Outsider", membershipType: "private", members: [memberBody(bob, ["owner"])] },
+      },
+    );
+    expect(rejected.status).toBe(400);
+    expect(rejected.data.error.code).toBe("BadRequest");
+    expect(rejected.data.error.message).toBe("Private channel members must be members of the parent team.");
+    expect(ms.channels.findBy("team_id", "scoped-channel-team")).toHaveLength(channelsBefore);
+    expect(ms.channelMembers.findBy("user_oid", bob)).toHaveLength(0);
+
+    const created = await apiJson<{ id: string }>(app, "POST", "/v1.0/teams/scoped-channel-team/channels", {
+      token,
+      body: { displayName: "Insiders", membershipType: "private", members: [memberBody(alice, ["owner"])] },
+    });
+    expect(created.status).toBe(201);
+    const membersPath = `${channelPath("scoped-channel-team", created.data.id)}/members`;
+    const deniedAdd = await apiJson<{ error: { code: string; message: string } }>(app, "POST", membersPath, {
+      token,
+      body: { userId: bob },
+    });
+    expect(deniedAdd.status).toBe(400);
+    expect(deniedAdd.data.error.message).toBe("Private channel members must be members of the parent team.");
+    expect(ms.channelMembers.findBy("channel_id", created.data.id).some((member) => member.user_oid === bob)).toBe(
+      false,
+    );
+    expect(
+      (
+        await api(app, "POST", membersPath, {
+          token,
+          body: { userId: userOid(ms, "testuser@outlook.com") },
+        })
+      ).status,
+    ).toBe(201);
+
+    const shared = await apiJson<{ id: string }>(app, "POST", "/v1.0/teams/scoped-channel-team/channels", {
+      token,
+      body: { displayName: "Shared", membershipType: "shared", members: [memberBody(bob, ["owner"])] },
+    });
+    expect(shared.status).toBe(201);
+    expect(ms.channelMembers.findBy("channel_id", shared.data.id).some((member) => member.user_oid === bob)).toBe(true);
+  });
+
+  it("lets team owners delete private channels they do not belong to but blocks non-owners", async () => {
+    const privateId = "19:owner-delete-private@thread.tacv2";
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      teams: [
+        teamSeed(
+          "owner-delete-team",
+          [
+            { email: "testuser@outlook.com", roles: ["owner"] },
+            { email: "alice@contoso.com", roles: ["owner"] },
+            "bob@contoso.com",
+          ],
+          [
+            channelSeed(privateId, "Private", {
+              membership_type: "private",
+              members: [{ user: "testuser@outlook.com", roles: ["owner"] }],
+            }),
+          ],
+        ),
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const ownerToken = await issueUserToken(app, "alice@contoso.com", "Channel.Delete.All");
+    const memberToken = await issueUserToken(app, "bob@contoso.com", "Channel.Delete.All");
+    const privateChannel = channelPath("owner-delete-team", privateId);
+    expect(ms.channelMembers.findBy("channel_id", privateId).map((member) => member.user_oid)).toEqual([
+      userOid(ms, "testuser@outlook.com"),
+    ]);
+
+    const denied = await apiJson<{ error: { code: string; message: string } }>(app, "DELETE", privateChannel, {
+      token: memberToken,
+    });
+    expect(denied.status).toBe(403);
+    expect(denied.data.error.code).toBe("ErrorAccessDenied");
+    expect(denied.data.error.message).toBe("Only owners can delete a channel.");
+    expect(ms.channels.findBy("team_id", "owner-delete-team")).toHaveLength(1);
+
+    expect((await api(app, "DELETE", privateChannel, { token: ownerToken })).status).toBe(204);
+    expect(ms.channels.findBy("team_id", "owner-delete-team")).toHaveLength(0);
+  });
+
+  it("guards chat member removal by owner role and last-owner protection", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      oauth_clients: [seedClient("chat-guard-app")],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = userOid(ms, "alice@contoso.com");
+    const bob = userOid(ms, "bob@contoso.com");
+    const testuser = userOid(ms, "testuser@outlook.com");
+    const token = await delegatedToken(app, "alice@contoso.com", "Chat.ReadWrite", "chat-guard-app");
+    const created = await apiJson<{ id: string }>(app, "POST", "/v1.0/chats", {
+      token,
+      body: {
+        chatType: "group",
+        members: [memberBody(testuser, ["owner"]), memberBody(alice, ["owner"]), memberBody(bob, [])],
+      },
+    });
+    expect(created.status).toBe(201);
+    const membersPath = `${chatPath(created.data.id)}/members`;
+    const chatMembers = () => ms.chatMembers.findBy("chat_id", created.data.id);
+    const membershipId = (oid: string) => chatMembers().find((member) => member.user_oid === oid)!.member_id;
+
+    const bobToken = await delegatedToken(app, "bob@contoso.com", "Chat.ReadWrite", "chat-guard-app");
+    for (const target of [alice, testuser]) {
+      const denied = await apiJson<{ error: { code: string; message: string } }>(
+        app,
+        "DELETE",
+        `${membersPath}/${membershipId(target)}`,
+        { token: bobToken },
+      );
+      expect(denied.status).toBe(403);
+      expect(denied.data.error.code).toBe("ErrorAccessDenied");
+      expect(denied.data.error.message).toBe("Only chat owners can remove other chat members.");
+    }
+    expect(chatMembers()).toHaveLength(3);
+
+    expect((await api(app, "DELETE", `${membersPath}/${membershipId(testuser)}`, { token })).status).toBe(204);
+    expect(
+      chatMembers()
+        .map((member) => member.user_oid)
+        .sort(),
+    ).toEqual([alice, bob].sort());
+
+    const lastOwner = await apiJson<{ error: { code: string; message: string } }>(
+      app,
+      "DELETE",
+      `${membersPath}/${membershipId(alice)}`,
+      { token },
+    );
+    expect(lastOwner.status).toBe(400);
+    expect(lastOwner.data.error.code).toBe("BadRequest");
+    expect(lastOwner.data.error.message).toBe("Cannot remove the last owner.");
+    expect(chatMembers().some((member) => member.user_oid === alice)).toBe(true);
+
+    const appToken = await clientToken(app, "chat-guard-app");
+    expect((await api(app, "DELETE", `${membersPath}/${membershipId(alice)}`, { token: appToken })).status).toBe(400);
+    expect(chatMembers().some((member) => member.user_oid === alice)).toBe(true);
   });
 });
