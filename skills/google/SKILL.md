@@ -547,6 +547,26 @@ curl -X PUT http://localhost:4002/calendar/v3/calendars/primary/events/evt_kicko
   -d '{"summary": "Team Meeting", "start": {"dateTime": "2025-01-11T14:00:00Z"}, "end": {"dateTime": "2025-01-11T15:00:00Z"}}'
 ```
 
+### Incremental sync
+
+Every event list returns `updated` and a final-page `nextSyncToken`. Send that token as `syncToken`
+to receive only the events that changed since then; a deleted event comes back as
+`{ "id": ..., "status": "cancelled" }`. Tokens belong to one user and calendar, and `iCalUID`,
+`orderBy`, `privateExtendedProperty`, `q`, `sharedExtendedProperty`, `timeMin`, `timeMax`,
+`updatedMin`, and `showDeleted=false` cannot be combined with `syncToken` and return 400. An unknown,
+foreign, or expired token returns 410 with reason `fullSyncRequired`, so clear local state and run a
+full sync. The change log keeps at most 1,000 entries and 32 MiB per calendar.
+
+```bash
+# Full sync, then keep nextSyncToken from the last page
+curl "http://localhost:4002/calendar/v3/calendars/primary/events?maxResults=250" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Later: fetch only what changed
+curl "http://localhost:4002/calendar/v3/calendars/primary/events?syncToken=$SYNC_TOKEN" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
 ### FreeBusy
 
 ```bash

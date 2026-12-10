@@ -104,6 +104,11 @@ Google Calendar events:
   Writes advance updated and etag; gzip bodies and POST with X-HTTP-Method-Override: PATCH are accepted.
   Recurring event writes return 400 because recurrence expansion and the instances API are not supported.
 
+Google Calendar synchronization:
+  Event lists return updated and a final-page nextSyncToken; syncToken returns only changed events.
+  Tokens belong to one user and calendar, reject filter parameters with 400, and expire with 410.
+  The change log keeps 1,000 entries and 32 MiB per calendar, and a store reset expires every token.
+
 Google Calendar discovery:
   GET /discovery/v1/apis/calendar/v3/rest returns the public discovery document for the emulated Calendar v3 surface.
 
