@@ -189,7 +189,11 @@ export function usergroupsRoutes(ctx: RouteContext): void {
     if (hasChannels) updates.channels = channels;
 
     const updated = touch(group, authUser, updates);
-    if (hasChannels) syncUsergroupMembersToDefaultChannels(ss(), updated.users, updated.channels);
+    if (hasChannels) {
+      const previousChannels = new Set(group.channels);
+      const addedChannels = updated.channels.filter((channelId) => !previousChannels.has(channelId));
+      syncUsergroupMembersToDefaultChannels(ss(), updated.users, addedChannels);
+    }
     return usergroupResponse(c, updated, body);
   });
 
@@ -255,8 +259,11 @@ export function usergroupsRoutes(ctx: RouteContext): void {
     const teamId = ss().teams.all()[0]?.team_id ?? "T000000001";
     if (resolved.some((user) => !isEligibleUsergroupMember(user, teamId))) return slackError(c, "invalid_user");
 
-    const updated = touch(group, authUser, { users: [...new Set(resolved.map((user) => user.user_id))] });
-    syncUsergroupMembersToDefaultChannels(ss(), updated.users, updated.channels);
+    const previousUsers = new Set(group.users);
+    const nextUsers = [...new Set(resolved.map((user) => user.user_id))];
+    const updated = touch(group, authUser, { users: nextUsers });
+    const addedUsers = nextUsers.filter((userId) => !previousUsers.has(userId));
+    syncUsergroupMembersToDefaultChannels(ss(), addedUsers, updated.channels);
     return usergroupResponse(c, updated, body);
   });
 

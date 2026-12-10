@@ -486,4 +486,45 @@ describe("Slack plugin - seedFromConfig usergroups", () => {
     expect(ss.channels.findOneBy("channel_id", privateChannel.channel_id)!.members).toEqual(["U000000002"]);
     expect(ss.channels.findOneBy("channel_id", dmChannel.channel_id)!.members).toEqual(["U000000002", "U000000003"]);
   });
+
+  it("does not re-add existing group members who previously left a default channel", async () => {
+    const { app, store } = createSlackTestApp();
+    addUser(store, "U000000002", "alice");
+    addUser(store, "U000000003", "bob");
+    const ss = getSlackStore(store);
+    const general = ss.channels.findOneBy("name", "general")!;
+
+    const created = await call(app, "usergroups.create", {
+      name: "Oncall",
+      handle: "oncall-leave",
+      channels: general.channel_id,
+    });
+    expect(created.ok).toBe(true);
+
+    expect(
+      (await call(app, "usergroups.users.update", { usergroup: created.usergroup.id, users: "U000000002" })).ok,
+    ).toBe(true);
+    expect(ss.channels.findOneBy("channel_id", general.channel_id)!.members).toContain("U000000002");
+
+    const withoutAlice = ss.channels
+      .findOneBy("channel_id", general.channel_id)!
+      .members.filter((id) => id !== "U000000002");
+    ss.channels.update(general.id, { members: withoutAlice, num_members: withoutAlice.length });
+
+    expect(
+      (
+        await call(app, "usergroups.users.update", {
+          usergroup: created.usergroup.id,
+          users: "U000000002,U000000003",
+        })
+      ).ok,
+    ).toBe(true);
+    expect(
+      (await call(app, "usergroups.update", { usergroup: created.usergroup.id, channels: general.channel_id })).ok,
+    ).toBe(true);
+
+    const members = ss.channels.findOneBy("channel_id", general.channel_id)!.members;
+    expect(members).toContain("U000000003");
+    expect(members).not.toContain("U000000002");
+  });
 });
