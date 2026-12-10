@@ -1603,4 +1603,110 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     });
     expect(simulatedReply.status).toBe(404);
   });
+
+  it("rejects a missing reply parent without creating a bot DM chat", async () => {
+    const receiver = await startReceiver();
+    const { app, store } = makeApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+      bots: [botRecord("dm-guard-bot", `${receiver.url}/api/messages`)],
+    });
+    const ms = getMicrosoftStore(store);
+    const token = await botToken(app, "dm-guard-bot");
+    const rejected = await post<{ error: { code: string; message: string } }>(
+      app,
+      token,
+      "/_microsoft/simulate/message",
+      { user: "alice@contoso.com", reply_to_id: "missing-parent", text: "Orphan reply" },
+    );
+    expect(rejected.status).toBe(404);
+    expect(rejected.data.error.message).toBe("Message 'missing-parent' not found.");
+    expect(ms.chats.count()).toBe(0);
+    expect(ms.teamsMessages.count()).toBe(0);
+    expect(receiver.received).toHaveLength(0);
+  });
+
+  it("rejects reactions on soft-deleted messages without notifying bots or subscriptions", async () => {
+    const botReceiver = await startReceiver();
+    const notificationReceiver = await startReceiver();
+    const { app, store } = makeApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+      bots: [botRecord("reaction-bot", `${botReceiver.url}/api/messages`)],
+    });
+    const ms = getMicrosoftStore(store);
+    const userToken = await issueUserToken(app, "alice@contoso.com", "Chat.ReadWrite");
+    const created = await post<{ message_id: string; conversation_id: string }>(
+      app,
+      userToken,
+      "/_microsoft/simulate/message",
+      { bot: "reaction-bot", user: "alice@contoso.com", text: "React to me" },
+    );
+    expect(created.status).toBe(200);
+    const chatId = created.data.conversation_id;
+    const messageId = created.data.message_id;
+    const deleted = await api(app, "POST", `/v1.0/chats/${chatId}/messages/${messageId}/softDelete`, {
+      token: userToken,
+    });
+    expect(deleted.status).toBe(204);
+    ms.subscriptions.insert({
+      subscription_id: "sub-chat-reaction",
+      resource: `chats/${chatId}/messages`,
+      change_type: "created,updated,deleted",
+      notification_url: `${notificationReceiver.url}/notify`,
+      expiration_date_time: new Date(Date.now() + 3_600_000).toISOString(),
+      tenant_id: ms.chats.findOneBy("chat_id", chatId)!.tenant_id,
+    });
+    const deliveredBefore = botReceiver.received.length;
+    const recordedBefore = ms.deliveries.all().length;
+
+    const rejected = await post<{ error: { code: string; message: string } }>(
+      app,
+      userToken,
+      "/_microsoft/simulate/reaction",
+      { message_id: messageId, reaction_type: "like", action: "add" },
+    );
+    expect(rejected.status).toBe(400);
+    expect(rejected.data.error.code).toBe("BadRequest");
+    expect(rejected.data.error.message).toBe("Cannot react to a deleted message.");
+    expect(ms.teamsMessages.findOneBy("message_id", messageId)?.reactions).toEqual([]);
+    expect(botReceiver.received).toHaveLength(deliveredBefore);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(notificationReceiver.received).toHaveLength(0);
+    expect(ms.deliveries.all()).toHaveLength(recordedBefore);
+  });
+
+  it("rejects invokes on soft-deleted messages without dispatching bot activities", async () => {
+    const receiver = await startReceiver();
+    const { app, store } = makeApp({
+      allowed_callback_hosts: ["127.0.0.1"],
+      bots: [botRecord("invoke-deleted-bot", `${receiver.url}/api/messages`)],
+    });
+    const ms = getMicrosoftStore(store);
+    const userToken = await issueUserToken(app, "alice@contoso.com", "Chat.ReadWrite");
+    const created = await post<{ message_id: string; conversation_id: string }>(
+      app,
+      userToken,
+      "/_microsoft/simulate/message",
+      { bot: "invoke-deleted-bot", user: "alice@contoso.com", text: "Invoke me" },
+    );
+    expect(created.status).toBe(200);
+    const chatId = created.data.conversation_id;
+    const messageId = created.data.message_id;
+    const deleted = await api(app, "POST", `/v1.0/chats/${chatId}/messages/${messageId}/softDelete`, {
+      token: userToken,
+    });
+    expect(deleted.status).toBe(204);
+    const deliveredBefore = receiver.received.length;
+
+    const rejected = await post<{ error: { code: string; message: string } }>(
+      app,
+      userToken,
+      "/_microsoft/simulate/invoke",
+      { bot: "invoke-deleted-bot", message_id: messageId, name: "adaptiveCard/action", value: { verb: "approve" } },
+    );
+    expect(rejected.status).toBe(400);
+    expect(rejected.data.error.code).toBe("BadRequest");
+    expect(rejected.data.error.message).toBe("Cannot invoke an action on a deleted message.");
+    expect(receiver.received).toHaveLength(deliveredBefore);
+    expect(ms.teamsMessages.findOneBy("message_id", messageId)?.deleted).toBe(true);
+  });
 });
