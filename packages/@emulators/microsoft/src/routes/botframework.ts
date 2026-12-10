@@ -43,6 +43,11 @@ type SimulatorContext = {
   conversation: Conversation;
   tokenBot?: MicrosoftBot;
 };
+type SimulatorContextOptions = {
+  createDm?: boolean;
+  missingDmMessage?: string;
+  requireBot?: boolean;
+};
 type ActivityBody = { content: string; contentType: "text" | "html"; attachments: Array<Record<string, unknown>> };
 
 const denied = (c: Context, message: string) => graphError(c, 403, "Authorization_RequestDenied", message);
@@ -181,13 +186,14 @@ function findOrCreateBotDmChat(ms: MicrosoftStore, user: MicrosoftUser, botKey: 
   return chat;
 }
 
-/** Resolves the persisted conversation a simulator activity targets, creating the bot DM chat when none is given. */
+/** Resolves the persisted conversation a simulator activity targets, creating the bot DM chat when allowed. */
 function resolveSimulatorConversation(
   ms: MicrosoftStore,
   body: Record<string, unknown>,
   user: MicrosoftUser,
   bot: MicrosoftBot | undefined,
   message?: MicrosoftTeamsMessage,
+  options: SimulatorContextOptions = {},
 ): { conversation: Conversation } | { error: string } {
   if (message?.scope_type === "chat") {
     if (typeof body.team === "string" || typeof body.channel === "string") {
@@ -228,7 +234,13 @@ function resolveSimulatorConversation(
     const chat = ms.chats.findOneBy("chat_id", body.chat_id);
     return chat ? { conversation: { chat } } : { error: `Chat '${body.chat_id}' not found.` };
   }
-  return { conversation: { chat: findOrCreateBotDmChat(ms, user, bot?.app_id ?? "__default_bot__") } };
+  const botKey = bot?.app_id ?? "__default_bot__";
+  const dmChat = findBotDmChat(ms, botKey, user.oid);
+  if (dmChat) return { conversation: { chat: dmChat } };
+  if (options.createDm === false) {
+    return { error: options.missingDmMessage ?? "Bot conversation not found." };
+  }
+  return { conversation: { chat: findOrCreateBotDmChat(ms, user, botKey) } };
 }
 
 /** Resolves the thread root a parent activity belongs to, or null when the parent is outside the conversation. */
@@ -286,6 +298,7 @@ function resolveSimulatorContext(
   ms: MicrosoftStore,
   body: Record<string, unknown>,
   message?: MicrosoftTeamsMessage,
+  options: SimulatorContextOptions = {},
 ): SimulatorContext | Response {
   const token = bearerToken(c);
   const issued = token ? findAccessToken(store, token) : undefined;
@@ -350,8 +363,9 @@ function resolveSimulatorContext(
   if (bot && callerTenantId && bot.tenant_id !== callerTenantId) {
     return denied(c, "Cannot simulate activities for a bot in another tenant.");
   }
+  if (options.requireBot && !bot) return notFound(c, "No bot configured.");
 
-  const resolved = resolveSimulatorConversation(ms, body, user, bot, message);
+  const resolved = resolveSimulatorConversation(ms, body, user, bot, message, options);
   if ("error" in resolved) return graphError(c, 404, "NotFound", resolved.error);
   const { conversation } = resolved;
   if (delegated) {
@@ -719,10 +733,13 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     if (!parsed.content && parsed.attachments.length === 0) {
       return graphError(c, 400, "BadRequest", "text or attachments is required.");
     }
-    const context = resolveSimulatorContext(c, store, ms(), body);
+    const parentId = text(body.reply_to_id) ?? null;
+    const context = resolveSimulatorContext(c, store, ms(), body, undefined, {
+      createDm: parentId === null,
+      missingDmMessage: parentId ? `Message '${parentId}' not found.` : undefined,
+    });
     if (context instanceof Response) return context;
     const { user, bot, conversation } = context;
-    const parentId = text(body.reply_to_id) ?? null;
     const replyToId = parentId ? resolveReplyParent(ms(), conversation, parentId) : null;
     if (parentId && !replyToId) {
       return notFound(c, `Message '${parentId}' not found.`);
@@ -774,10 +791,13 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     const messageId = text(body.message_id);
     const message = messageId ? ms().teamsMessages.findOneBy("message_id", messageId) : undefined;
     if (messageId && !message) return notFound(c, `Message '${messageId}' not found.`);
-    const context = resolveSimulatorContext(c, store, ms(), body, message);
+    const context = resolveSimulatorContext(c, store, ms(), body, message, { requireBot: true });
     if (context instanceof Response) return context;
     const { user, bot, conversation } = context;
     if (!bot) return notFound(c, "No bot configured.");
+    if (message?.deleted) {
+      return graphError(c, 400, "BadRequest", "Cannot invoke an action on a deleted message.");
+    }
     const rootMessageId = message ? (message.reply_to_id ?? message.message_id) : null;
     const activity = simulatorActivity({
       baseUrl,
@@ -811,6 +831,9 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
     const context = resolveSimulatorContext(c, store, ms(), body, message);
     if (context instanceof Response) return context;
     const { user, bot, conversation } = context;
+    if (message.deleted) {
+      return graphError(c, 400, "BadRequest", "Cannot react to a deleted message.");
+    }
     const action = body.action === "remove" ? "remove" : "add";
     const matches = (reaction: { reaction_type: string; user_oid: string }) =>
       reaction.reaction_type === reactionType && reaction.user_oid === user.oid;
