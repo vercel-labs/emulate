@@ -632,7 +632,8 @@ describe("responsesCodec response shape", () => {
     const events = streamOf([{ type: "text", text: "Hello there" }]).frames.map(
       (frame) => frame.data as Record<string, unknown>,
     );
-    const responseOf = (type: string) => events.find((event) => event.type === type)?.response as Record<string, unknown>;
+    const responseOf = (type: string) =>
+      events.find((event) => event.type === type)?.response as Record<string, unknown>;
     const created = responseOf("response.created");
     const inProgress = responseOf("response.in_progress");
     const completed = responseOf("response.completed");
@@ -718,7 +719,10 @@ describe("responsesCodec response shape", () => {
     expect(toolDeltas.every((event) => typeof event.obfuscation === "string" && event.obfuscation !== "")).toBe(true);
 
     const ctx = makeContext();
-    const optedOut = responsesCodec.decode({ ...baseBody, stream: true, stream_options: { include_obfuscation: false } }, ctx);
+    const optedOut = responsesCodec.decode(
+      { ...baseBody, stream: true, stream_options: { include_obfuscation: false } },
+      ctx,
+    );
     const plain = responsesCodec
       .streamFrames(reply([{ type: "text", text: "Hello there" }]), optedOut, ctx)
       .map((frame) => frame.data as Record<string, unknown>)
