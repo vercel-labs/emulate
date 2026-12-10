@@ -22,7 +22,6 @@ const calendarRead = googleScopes(
   "calendar.readonly",
   "calendar.events",
   "calendar.events.readonly",
-  "calendar.events.freebusy",
   "calendar.events.owned",
   "calendar.events.owned.readonly",
   "calendar.events.public.readonly",

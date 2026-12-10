@@ -424,7 +424,17 @@ describe("Calendar strict scopes", () => {
     ).toBe(403);
     expect((await request(app, `${eventsPath}/seededevt1`, { method: "DELETE", token: "read" })).status).toBe(403);
 
-    expect((await request(app, `${eventsPath}/seededevt1`, { token: "freebusy" })).status).toBe(200);
+    expect((await request(app, eventsPath, { token: "freebusy" })).status).toBe(403);
+    expect((await request(app, `${eventsPath}/seededevt1`, { token: "freebusy" })).status).toBe(403);
+    expect(
+      (
+        await request(app, "/calendar/v3/freeBusy", {
+          method: "POST",
+          token: "freebusy",
+          body: { timeMin: start.dateTime, timeMax: end.dateTime, items: [{ id: "room" }] },
+        })
+      ).status,
+    ).toBe(200);
 
     expect(
       (await request(app, eventsPath, { method: "POST", token: "write", body: { id: "scopedevt1", start, end } }))
