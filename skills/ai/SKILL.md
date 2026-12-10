@@ -212,6 +212,7 @@ Use a JSON object for `tool_call.arguments`, not a JSON string.
 
 - `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` serve `@google/genai` and `@ai-sdk/google`.
 - Text, streaming, function calls, structured output, and thoughts use the same rules as the OpenAI routes. Match `format: gemini` to target them.
+- Streams follow Gemini's shape: `usageMetadata` on every event, a turn's function calls in one event, and `finishReason` on a final event with an empty text part.
 - `responseModalities: ["TEXT", "IMAGE"]` answers with PNG `inlineData` (image rules may include `text` events). `["AUDIO"]` answers with 24 kHz L16 speech.
 
 ```typescript

@@ -319,6 +319,8 @@ function usageMetadata(reply: Reply) {
     candidatesTokenCount: candidates,
     ...(reply.usage.reasoning > 0 ? { thoughtsTokenCount: reply.usage.reasoning } : {}),
     totalTokenCount: reply.usage.input + reply.usage.output,
+    promptTokensDetails: [{ modality: "TEXT", tokenCount: reply.usage.input }],
+    serviceTier: "standard",
   };
 }
 
@@ -367,40 +369,76 @@ export function geminiResponse(
   };
 }
 
-function encodeJson(reply: Reply, decoded: Decoded): unknown {
-  const extras = decoded.extras as unknown as GeminiExtras;
-  return geminiResponse(decoded.request.model, extras.responseId, eventParts(reply, extras), {
-    finishReason: geminiFinish(reply.finish),
-    usageMetadata: usageMetadata(reply),
-  });
+/**
+ * Gemini 3 signs a reply's first part: a function call carries its own signature, and a reply without one signs its
+ * first answer part instead.
+ */
+function signFirstTextPart(parts: Json[], responseId: string): Json[] {
+  if (parts.some((part) => isRecord(part) && "functionCall" in part)) return parts;
+  const index = parts.findIndex((part) => isRecord(part) && typeof part.text === "string" && part.thought !== true);
+  if (index === -1) return parts;
+  const signed = {
+    ...(parts[index] as Record<string, Json>),
+    thoughtSignature: Buffer.from(`emulate:${responseId}`).toString("base64"),
+  };
+  return parts.map((part, at) => (at === index ? signed : part));
 }
 
+function encodeJson(reply: Reply, decoded: Decoded): unknown {
+  const extras = decoded.extras as unknown as GeminiExtras;
+  return geminiResponse(
+    decoded.request.model,
+    extras.responseId,
+    signFirstTextPart(eventParts(reply, extras), extras.responseId),
+    {
+      finishReason: geminiFinish(reply.finish),
+      usageMetadata: usageMetadata(reply),
+    },
+  );
+}
+
+/**
+ * Gemini's stream: every frame carries the usage, the function calls of one turn arrive together in one frame, and the
+ * finish reason comes on a frame of its own with an empty text part.
+ */
 function streamFrames(reply: Reply, decoded: Decoded): SseFrame[] {
   const extras = decoded.extras as unknown as GeminiExtras;
   const model = decoded.request.model;
+  const usage = usageMetadata(reply);
   const frames: SseFrame[] = [];
-  const push = (part: Json, content?: string) =>
+  const push = (parts: Json[], content?: string) =>
     frames.push({
-      data: geminiResponse(model, extras.responseId, [part]),
+      data: geminiResponse(model, extras.responseId, parts, { usageMetadata: usage }),
       ...(content === undefined ? {} : { content }),
     });
+  let calls: Json[] = [];
+  let callArguments = "";
+  const flushCalls = () => {
+    if (calls.length > 0) push(calls, callArguments);
+    calls = [];
+    callArguments = "";
+  };
   for (const event of reply.events) {
+    if (event.type === "tool_call") {
+      calls.push(functionCallPart(event.id, event.name, event.arguments));
+      callArguments += event.arguments;
+      continue;
+    }
+    flushCalls();
     if (event.type === "text" || event.type === "refusal")
-      textChunks(event.text).forEach((piece) => push({ text: piece }, piece));
+      textChunks(event.text).forEach((piece) => push([{ text: piece }], piece));
     else if (event.type === "object")
-      jsonChunks(JSON.stringify(event.value)).forEach((piece) => push({ text: piece }, piece));
+      jsonChunks(JSON.stringify(event.value)).forEach((piece) => push([{ text: piece }], piece));
     else if (event.type === "reasoning" && extras.includeThoughts)
-      textChunks(event.text).forEach((piece) => push({ text: piece, thought: true }, piece));
-    else if (event.type === "tool_call") push(functionCallPart(event.id, event.name, event.arguments), event.arguments);
+      textChunks(event.text).forEach((piece) => push([{ text: piece, thought: true }], piece));
   }
-  const tail = { finishReason: geminiFinish(reply.finish), usageMetadata: usageMetadata(reply) };
-  const last = frames.at(-1);
-  if (last) {
-    const parts = (last.data as { candidates: Array<{ content: { parts: Json[] } }> }).candidates[0].content.parts;
-    last.data = geminiResponse(model, extras.responseId, parts, tail);
-  } else {
-    frames.push({ data: geminiResponse(model, extras.responseId, [{ text: "" }], tail) });
-  }
+  flushCalls();
+  frames.push({
+    data: geminiResponse(model, extras.responseId, [{ text: "" }], {
+      finishReason: geminiFinish(reply.finish),
+      usageMetadata: usage,
+    }),
+  });
   return frames;
 }
 

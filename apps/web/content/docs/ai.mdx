@@ -141,8 +141,8 @@ Unsupported paths under `/v1/messages`, and any request with an `anthropic-versi
 - `contents` parts: `text`, `inlineData`, `fileData`, `functionCall`, and `functionResponse`.
 - `systemInstruction`, `tools` with `functionDeclarations`, and `toolConfig` (`AUTO`, `ANY`, `NONE`).
 - `generationConfig`: `maxOutputTokens`, `stopSequences`, `responseMimeType` with `responseSchema` or `responseJsonSchema`, and `thinkingConfig.includeThoughts`. These map onto the same rules and defaults as the other text routes.
-- Function calls carry a `thoughtSignature`, as Gemini 3 models return.
-- A stream sends one `GenerateContentResponse` per `data:` event and puts `finishReason` and `usageMetadata` on the last one.
+- Function calls carry a `thoughtSignature`, as Gemini 3 models return; a reply without one signs its first text part.
+- A stream sends one `GenerateContentResponse` per `data:` event, as Gemini does: every event carries `usageMetadata` (with `promptTokensDetails` and `serviceTier`), the function calls of a turn arrive together in one event, and `finishReason` comes on a last event of its own with an empty text part.
 - Field names may be camelCase or snake_case.
 - Errors use Google's envelope: `{"error":{"code":400,"message":"...","status":"INVALID_ARGUMENT"}}`.
 - `generationConfig.responseModalities` picks the task. `IMAGE` (alone or with `TEXT`) is an image request answered with `inlineData` PNG parts. Size comes from `imageConfig.aspectRatio` and `imageSize` (`512`, `1K` by default, `2K`, or `4K`). Image rules may add `text` events, which come back as text parts.

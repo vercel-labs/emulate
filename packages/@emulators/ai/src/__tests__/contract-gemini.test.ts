@@ -55,7 +55,7 @@ async function partsOf(response: Response): Promise<GeminiPart[]> {
 describe("gemini contract", () => {
   it("answers and streams text with the shared rules and defaults", async () => {
     expect(await partsOf(await generate("gemini-3-flash", { contents: [{ parts: [{ text: "hello" }] }] }))).toEqual([
-      { text: "hello" },
+      { text: "hello", thoughtSignature: expect.any(String) },
     ]);
     const stream = await (
       await generate("gemini-3-flash", { contents: [{ parts: [{ text: "two words" }] }] }, true)
@@ -93,6 +93,70 @@ describe("gemini contract", () => {
     );
     expect(parts[0].functionCall?.name).toBe("get_weather");
     expect(parts[0].thoughtSignature).toEqual(expect.any(String));
+  });
+
+  it("streams like Gemini: usage on every frame, parallel calls in one frame, the finish on a frame of its own", async () => {
+    expect(
+      (
+        await fetch(`${origin}/_ai/rules`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            rules: [
+              {
+                id: "calls",
+                match: {},
+                reply: [
+                  { type: "tool_call", id: "call_a", name: "find_order", arguments: { orderNumber: "A-1" } },
+                  { type: "tool_call", id: "call_b", name: "track_parcel", arguments: { parcelId: "P-1" } },
+                ],
+              },
+            ],
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    const stream = await (
+      await generate("gemini-3-flash", { contents: [{ parts: [{ text: "where" }] }] }, true)
+    ).text();
+    const chunks = stream
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map(
+        (line) =>
+          JSON.parse(line.slice(6)) as {
+            candidates: Array<{ finishReason?: string; content: { parts: GeminiPart[] } }>;
+            usageMetadata?: Record<string, unknown>;
+          },
+      );
+
+    expect(chunks.map((chunk) => chunk.candidates[0])).toEqual([
+      {
+        content: {
+          role: "model",
+          parts: [
+            expect.objectContaining({ functionCall: expect.objectContaining({ name: "find_order" }) }),
+            expect.objectContaining({ functionCall: expect.objectContaining({ name: "track_parcel" }) }),
+          ],
+        },
+        index: 0,
+      },
+      { content: { role: "model", parts: [{ text: "" }] }, finishReason: "STOP", index: 0 },
+    ]);
+    const usage = {
+      promptTokenCount: expect.any(Number),
+      candidatesTokenCount: expect.any(Number),
+      totalTokenCount: expect.any(Number),
+      promptTokensDetails: [{ modality: "TEXT", tokenCount: expect.any(Number) }],
+      serviceTier: "standard",
+    };
+    expect(chunks.map((chunk) => chunk.usageMetadata)).toEqual([usage, usage]);
+  });
+
+  it("signs the first text part of a reply that makes no function call", async () => {
+    const parts = await partsOf(await generate("gemini-3-flash", { contents: [{ parts: [{ text: "hello" }] }] }));
+
+    expect(parts).toEqual([{ text: "hello", thoughtSignature: expect.any(String) }]);
   });
 
   it("reads snake_case field names and keeps schema property names", async () => {
