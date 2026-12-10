@@ -118,6 +118,7 @@ const eventListParameters = {
     type: "integer",
     format: "int32",
     minimum: "1",
+    maximum: "2500",
     location: "query",
     description: "Maximum number of events returned on one result page.",
   },
@@ -136,6 +137,16 @@ const eventListParameters = {
     type: "string",
     location: "query",
     description: "Free text search terms to find events.",
+  },
+  showDeleted: {
+    type: "boolean",
+    location: "query",
+    description: "Whether to include events with status cancelled in the result.",
+  },
+  syncToken: {
+    type: "string",
+    location: "query",
+    description: "Token from the last page of a previous list response that returns only changed events.",
   },
   timeMax: {
     type: "string",
@@ -408,7 +419,9 @@ export function buildCalendarDiscoveryDocument(baseUrl: string) {
         type: "object",
         properties: {
           kind: { type: "string" },
+          updated: { type: "string", format: "date-time" },
           nextPageToken: { type: "string" },
+          nextSyncToken: { type: "string" },
           items: { type: "array", items: { $ref: "Event" } },
         },
       },

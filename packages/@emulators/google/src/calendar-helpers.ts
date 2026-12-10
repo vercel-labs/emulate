@@ -1,4 +1,4 @@
-import { generateUid, normalizeLimit, parseOffset } from "./helpers.js";
+import { generateUid } from "./helpers.js";
 import type {
   GoogleCalendar,
   GoogleCalendarConferenceEntryPoint,
@@ -39,10 +39,9 @@ export interface GoogleCalendarEventInput {
 }
 
 export interface ListCalendarEventsOptions {
+  showDeleted?: string | null;
   timeMin?: string | null;
   timeMax?: string | null;
-  maxResults?: string | null;
-  pageToken?: string | null;
   q?: string | null;
   orderBy?: string | null;
 }
@@ -197,22 +196,20 @@ export function deleteCalendarEventRecord(gs: GoogleStore, event: GoogleCalendar
   return gs.calendarEvents.delete(event.id);
 }
 
-export function listCalendarEvents(
+/** Returns every event of one calendar that matches the full sync filters. */
+export function getMatchingCalendarEvents(
   gs: GoogleStore,
   userEmail: string,
   calendarId: string,
   options: ListCalendarEventsOptions,
-): {
-  items: GoogleCalendarEvent[];
-  nextPageToken?: string;
-} {
+): GoogleCalendarEvent[] {
   const calendar = getCalendarById(gs, userEmail, calendarId);
-  if (!calendar) return { items: [] };
+  if (!calendar) return [];
 
   let events = gs.calendarEvents
     .findBy("user_email", userEmail)
     .filter((event) => event.calendar_google_id === calendar.google_id)
-    .filter((event) => event.status !== "cancelled");
+    .filter((event) => options.showDeleted === "true" || event.status !== "cancelled");
 
   if (options.timeMin || options.timeMax) {
     const min = options.timeMin ? Date.parse(options.timeMin) : null;
@@ -230,13 +227,7 @@ export function listCalendarEvents(
     events.sort((a, b) => a.summary.localeCompare(b.summary));
   }
 
-  const offset = parseOffset(options.pageToken);
-  const limit = normalizeLimit(options.maxResults, 10, 250);
-
-  return {
-    items: events.slice(offset, offset + limit),
-    nextPageToken: offset + limit < events.length ? String(offset + limit) : undefined,
-  };
+  return events;
 }
 
 export function formatCalendarEventResource(gs: GoogleStore, event: GoogleCalendarEvent) {

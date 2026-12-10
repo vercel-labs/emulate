@@ -9,9 +9,9 @@ import {
   formatCalendarResource,
   getCalendarById,
   getCalendarEventById,
-  listCalendarEvents,
   listCalendarsForUser,
 } from "../calendar-helpers.js";
+import { registerCalendarSync, syncCalendarEvents } from "../calendar-sync.js";
 import type { GoogleCalendarEvent } from "../entities.js";
 import { googleApiError } from "../helpers.js";
 import {
@@ -29,6 +29,7 @@ const clientEventIdPattern = /^[a-v0-9]{5,1024}$/;
 
 export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
   const gs = getGoogleStore(store);
+  registerCalendarSync(store);
 
   const readBody = async (c: Context) => {
     try {
@@ -147,19 +148,39 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
     }
 
     const url = new URL(c.req.url);
-    const response = listCalendarEvents(gs, authEmail, calendar.google_id, {
+    const result = syncCalendarEvents(store, gs, authEmail, calendar.google_id, {
+      syncToken: url.searchParams.get("syncToken"),
+      pageToken: url.searchParams.get("pageToken"),
+      showDeleted: url.searchParams.get("showDeleted"),
+      maxResults: url.searchParams.get("maxResults"),
       timeMin: url.searchParams.get("timeMin"),
       timeMax: url.searchParams.get("timeMax"),
-      maxResults: url.searchParams.get("maxResults"),
-      pageToken: url.searchParams.get("pageToken"),
       q: url.searchParams.get("q"),
       orderBy: url.searchParams.get("orderBy"),
+      iCalUID: url.searchParams.get("iCalUID"),
+      updatedMin: url.searchParams.get("updatedMin"),
+      privateExtendedProperty: url.searchParams.get("privateExtendedProperty"),
+      sharedExtendedProperty: url.searchParams.get("sharedExtendedProperty"),
     });
+
+    if (!result.ok) {
+      if (result.status === 410) {
+        return googleApiError(c, 410, result.message, result.reason, undefined, {
+          domain: "calendar",
+          locationType: "parameter",
+          location: "syncToken",
+        });
+      }
+
+      return googleApiError(c, 400, result.message, result.reason, "INVALID_ARGUMENT");
+    }
 
     return c.json({
       kind: "calendar#events",
-      items: response.items.map((event) => formatCalendarEventResource(gs, event)),
-      nextPageToken: response.nextPageToken,
+      updated: result.updated,
+      items: result.items,
+      nextPageToken: result.nextPageToken,
+      nextSyncToken: result.nextSyncToken,
     });
   });
 
