@@ -1039,7 +1039,13 @@ function buildOutput(
   let text: string[] = [];
   let kind: "text" | "object" | undefined;
 
-  const flushText = () => {
+  /** The phase for buffered text: `commentary` when a tool call still follows it, otherwise `final_answer`. */
+  const textPhase = (from: number): "commentary" | "final_answer" =>
+    reply.events.some((event, position) => position >= from && event.type === "tool_call")
+      ? "commentary"
+      : "final_answer";
+
+  const flushText = (phase: "commentary" | "final_answer") => {
     if (text.length === 0) return;
     const part: ResponseOutputText = {
       type: "output_text",
@@ -1054,16 +1060,17 @@ function buildOutput(
       role: "assistant",
       status: itemStatus(reply.finish),
       content: [part],
-      phase: "final_answer",
+      phase,
     });
     text = [];
     kind = undefined;
   };
 
-  for (const event of reply.events) {
+  for (let index = 0; index < reply.events.length; index += 1) {
+    const event = reply.events[index];
     switch (event.type) {
       case "reasoning": {
-        flushText();
+        flushText(textPhase(index));
         const id = ctx.makeId("rs");
         output.push({
           id,
@@ -1076,17 +1083,17 @@ function buildOutput(
         break;
       }
       case "text":
-        if (kind === "object") flushText();
+        if (kind === "object") flushText(textPhase(index));
         kind = "text";
         text.push(event.text);
         break;
       case "object":
-        if (kind === "text") flushText();
+        if (kind === "text") flushText(textPhase(index));
         kind = "object";
         text.push(JSON.stringify(event.value));
         break;
       case "tool_call": {
-        flushText();
+        flushText(textPhase(index));
         const target = toolTargets.get(event.name);
         output.push({
           id: ctx.makeId("fc"),
@@ -1100,7 +1107,7 @@ function buildOutput(
         break;
       }
       case "refusal":
-        flushText();
+        flushText(textPhase(index));
         output.push({
           id: ctx.makeId("msg"),
           type: "message",
@@ -1112,7 +1119,7 @@ function buildOutput(
         break;
     }
   }
-  flushText();
+  flushText(textPhase(reply.events.length));
   return { output, structured };
 }
 
@@ -1241,7 +1248,7 @@ function emptyResponse(prepared: PreparedReply): WireResponse {
   };
 }
 
-/** A 16-character alphanumeric pad derived from the seed and delta, so the same stream repeats byte for byte. */
+/** A deterministic alphanumeric pad, sized so the delta and pad together fill a 16-code-unit boundary. */
 function obfuscationFor(seed: string, delta: string): string {
   const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
   const source = `${seed}:${delta}`;
@@ -1249,7 +1256,7 @@ function obfuscationFor(seed: string, delta: string): string {
   for (let index = 0; index < source.length; index += 1) {
     hash = Math.imul(hash ^ source.charCodeAt(index), 16777619) >>> 0;
   }
-  const length = Math.max(1, 16 - delta.length);
+  const length = 16 - (delta.length % 16);
   let pad = "";
   for (let index = 0; index < length; index += 1) {
     hash ^= hash << 13;

@@ -586,11 +586,11 @@ A reply carries the fields the Responses API documents, at their defaults: `back
 
 `reasoning.context` reports the effective mode: `all_turns` for `gpt-5.6` and later, `current_turn` before that, and an explicit or `auto` request value resolves the same way. `reasoning.mode` defaults to `standard` and keeps the value the request sent. `reasoning.effort` and `reasoning.summary` echo the request or stay `null`.
 
-Assistant message items carry `phase: "final_answer"`, and reasoning items carry `content: []` plus an opaque `encrypted_content`.
+Assistant text that a tool call follows carries `phase: "commentary"`, and the final answer carries `phase: "final_answer"`. Reasoning items carry `content: []` plus an opaque `encrypted_content`.
 
 `response.created` and `response.in_progress` report `status: "in_progress"`, `usage: null`, `completed_at: null` and `service_tier: "auto"`. The completed response reports `service_tier: "default"`, a full `usage` object including `input_tokens_details.cache_write_tokens_details`, and a `completed_at` timestamp. `GET /v1/responses/{id}` returns the same object the reply returned.
 
-Streamed text and function-argument deltas carry an `obfuscation` pad built from the response id, sequence number and delta, so replaying a request produces the same stream byte for byte. `stream_options.include_obfuscation: false` removes it.
+Streamed text and function-argument deltas carry an `obfuscation` pad built from the response id, sequence number and delta, sized so each delta plus its pad fills a 16-code-unit boundary. Identical request sequences from the same initial state, including after `POST /_ai/reset`, produce the same stream byte for byte. `stream_options.include_obfuscation: false` removes the pad.
 
 ### Stored responses
 

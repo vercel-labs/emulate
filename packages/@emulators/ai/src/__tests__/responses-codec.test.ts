@@ -700,6 +700,51 @@ describe("responsesCodec response shape", () => {
     expect(again.frames).toEqual(frames);
   });
 
+  it("labels text before a tool call as commentary and trailing text as the final answer", () => {
+    const events = [
+      { type: "text" as const, text: "Checking." },
+      { type: "tool_call" as const, id: "call_1", name: "find", arguments: "{}" },
+      { type: "text" as const, text: "Done." },
+    ];
+    const { ctx, decoded } = decodedOf(baseBody);
+    const body = encode(decoded, ctx, events);
+    expect(body.output.filter((item) => item.type === "message").map((item) => item.phase)).toEqual([
+      "commentary",
+      "final_answer",
+    ]);
+
+    const streamed = streamOf(events)
+      .frames.map((frame) => frame.data as Record<string, unknown>)
+      .filter((event) => event.type === "response.output_item.done")
+      .map((event) => event.item as Record<string, unknown>)
+      .filter((item) => item.type === "message");
+    expect(streamed.map((item) => item.phase)).toEqual(["commentary", "final_answer"]);
+  });
+
+  it("sizes the pad so a delta and its pad fill a 16-code-unit boundary", () => {
+    const cases = [
+      { text: "Hi", codePoints: 2 },
+      { text: "b".repeat(16), codePoints: 16 },
+      { text: "a".repeat(24), codePoints: 24 },
+      { text: "🙂".repeat(9), codePoints: 9 },
+    ];
+
+    for (const entry of cases) {
+      const deltas = streamOf([{ type: "text", text: entry.text }])
+        .frames.map((frame) => frame.data as { type: string; delta?: string; obfuscation?: string })
+        .filter((event) => event.type === "response.output_text.delta");
+
+      expect(deltas).toHaveLength(1);
+      const [delta] = deltas;
+      expect(delta.delta).toBe(entry.text);
+      expect(delta.delta?.length).toBe(entry.text.length);
+      expect([...entry.text]).toHaveLength(entry.codePoints);
+      expect(delta.obfuscation).toMatch(/^[A-Za-z0-9]+$/);
+      expect(delta.obfuscation).toHaveLength(16 - (entry.text.length % 16));
+      expect((entry.text.length + (delta.obfuscation?.length ?? 0)) % 16).toBe(0);
+    }
+  });
+
   it("pads deltas deterministically and omits the pad on request", () => {
     const first = streamOf([{ type: "text", text: "Hello there" }]);
     const second = streamOf([{ type: "text", text: "Hello there" }]);
