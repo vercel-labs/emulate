@@ -1,8 +1,21 @@
+import { gunzipSync } from "node:zlib";
 import type { Context } from "@emulators/core";
 import type { GoogleCalendarEventInput } from "./calendar-helpers.js";
 import type { GoogleDriveItemInput } from "./drive-helpers.js";
 import type { GoogleMessageInput } from "./helpers.js";
 import { getAuthenticatedEmail, googleApiError, matchesRequestedUser } from "./helpers.js";
+
+const maxDecodedBodyBytes = 2 * 1024 * 1024;
+
+/** Thrown when a request body cannot be decoded, so callers can answer 400 without inspecting the payload. */
+export class GoogleBodyError extends Error {
+  readonly status = 400;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "GoogleBodyError";
+  }
+}
 
 export function requireGoogleAuth(c: Context): string | Response {
   const authEmail = getAuthenticatedEmail(c);
@@ -26,9 +39,21 @@ export function requireGmailUser(c: Context): string | Response {
   return authEmail;
 }
 
+/** Reads the request body as text, decoding gzip bodies within the decoded size limit. */
+async function readBodyText(c: Context): Promise<string> {
+  if (c.req.header("Content-Encoding")?.toLowerCase() !== "gzip") return c.req.text();
+
+  try {
+    const compressed = Buffer.from(await c.req.arrayBuffer());
+    return gunzipSync(compressed, { maxOutputLength: maxDecodedBodyBytes }).toString("utf8");
+  } catch {
+    throw new GoogleBodyError("Request body is not valid gzip or exceeds the decoded size limit.");
+  }
+}
+
 export async function parseGoogleBody(c: Context): Promise<Record<string, unknown>> {
   const contentType = c.req.header("Content-Type") ?? "";
-  const rawText = await c.req.text();
+  const rawText = await readBodyText(c);
 
   if (!rawText) return {};
 
@@ -130,6 +155,11 @@ export function parseMessageInputFromBody(
 export function parseCalendarEventInputFromBody(
   body: Record<string, unknown>,
 ): Omit<GoogleCalendarEventInput, "user_email" | "calendar_google_id"> {
+  const recurrence = body.recurrence;
+  if (recurrence != null && (!Array.isArray(recurrence) || recurrence.length > 0)) {
+    throw new GoogleBodyError("Recurring events are not supported.");
+  }
+
   const start = getRecord(body, "start");
   const end = getRecord(body, "end");
   const conferenceData = getRecord(body, "conferenceData");
@@ -142,6 +172,7 @@ export function parseCalendarEventInputFromBody(
     .filter((entry) => entry.uri.length > 0);
 
   return {
+    google_id: getString(body, "id"),
     status: getString(body, "status") ?? "confirmed",
     summary: getString(body, "summary"),
     description: getString(body, "description") ?? null,

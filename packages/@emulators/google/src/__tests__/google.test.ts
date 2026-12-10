@@ -1116,12 +1116,16 @@ describe("Google plugin integration", () => {
         events: {
           methods: {
             list: { path: string; httpMethod: string; scopes: string[] };
+            get: { path: string; httpMethod: string; scopes: string[] };
             insert: { path: string; httpMethod: string };
+            patch: { path: string; httpMethod: string };
+            update: { path: string; httpMethod: string };
             delete: { path: string; httpMethod: string };
           };
         };
         freebusy: { methods: { query: { path: string; httpMethod: string } } };
       };
+      schemas: { Event: { properties: Record<string, unknown> } };
     };
 
     expect(body).toMatchObject({
@@ -1160,6 +1164,18 @@ describe("Google plugin integration", () => {
         path: body.resources.events.methods.insert.path,
         httpMethod: body.resources.events.methods.insert.httpMethod,
       },
+      eventsGet: {
+        path: body.resources.events.methods.get.path,
+        httpMethod: body.resources.events.methods.get.httpMethod,
+      },
+      eventsPatch: {
+        path: body.resources.events.methods.patch.path,
+        httpMethod: body.resources.events.methods.patch.httpMethod,
+      },
+      eventsUpdate: {
+        path: body.resources.events.methods.update.path,
+        httpMethod: body.resources.events.methods.update.httpMethod,
+      },
       eventsDelete: {
         path: body.resources.events.methods.delete.path,
         httpMethod: body.resources.events.methods.delete.httpMethod,
@@ -1172,9 +1188,66 @@ describe("Google plugin integration", () => {
       calendarListList: { path: "users/{userId}/calendarList", httpMethod: "GET" },
       eventsList: { path: "calendars/{calendarId}/events", httpMethod: "GET" },
       eventsInsert: { path: "calendars/{calendarId}/events", httpMethod: "POST" },
+      eventsGet: { path: "calendars/{calendarId}/events/{eventId}", httpMethod: "GET" },
+      eventsPatch: { path: "calendars/{calendarId}/events/{eventId}", httpMethod: "PATCH" },
+      eventsUpdate: { path: "calendars/{calendarId}/events/{eventId}", httpMethod: "PUT" },
       eventsDelete: { path: "calendars/{calendarId}/events/{eventId}", httpMethod: "DELETE" },
       freebusyQuery: { path: "freeBusy", httpMethod: "POST" },
     });
+    expect(body.resources.events.methods.get.scopes).toContain(
+      "https://www.googleapis.com/auth/calendar.events.freebusy",
+    );
+    expect(body.schemas.Event.properties).toHaveProperty("organizer");
+    expect(body.schemas.Event.properties).toHaveProperty("transparency");
+  });
+
+  it("reads a single calendar event and scopes the lookup to the calendar", async () => {
+    const response = await app.request(`${base}/calendar/v3/calendars/primary/events/evt_kickoff`, {
+      headers: authHeaders(),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      kind: "calendar#event",
+      id: "evt_kickoff",
+      summary: "Project Kickoff",
+      organizer: { email: "testuser@example.com", displayName: "testuser@example.com", self: true },
+      start: { dateTime: "2025-01-10T09:00:00.000Z" },
+      attendees: [{ email: "testuser@example.com" }, { email: "teammate@example.com" }],
+    });
+
+    for (const path of [
+      "/calendar/v3/calendars/cal_team/events/evt_kickoff",
+      "/calendar/v3/calendars/primary/events/missing",
+    ]) {
+      const missing = await app.request(`${base}${path}`, { headers: authHeaders() });
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toMatchObject({ error: { code: 404 } });
+    }
+  });
+
+  it("patches a single calendar event without clearing omitted fields", async () => {
+    const eventPath = "/calendar/v3/calendars/primary/events/evt_kickoff";
+    const before = (await (await app.request(`${base}${eventPath}`, { headers: authHeaders() })).json()) as {
+      updated: string;
+      etag: string;
+    };
+
+    const patched = await jsonRequest(app, eventPath, {
+      method: "PATCH",
+      body: { end: { dateTime: "2025-01-10T09:15:00.000Z" } },
+    });
+    expect(patched.status).toBe(200);
+
+    const body = (await patched.json()) as { updated: string; etag: string };
+    expect(body).toMatchObject({
+      summary: "Project Kickoff",
+      description: "Align on the Q1 plan.",
+      start: { dateTime: "2025-01-10T09:00:00.000Z" },
+      end: { dateTime: "2025-01-10T09:15:00.000Z" },
+      attendees: [{ email: "testuser@example.com" }, { email: "teammate@example.com" }],
+    });
+    expect(Date.parse(body.updated)).toBeGreaterThan(Date.parse(before.updated));
+    expect(body.etag).not.toBe(before.etag);
   });
 
   it("lists calendar resources, creates events, queries freebusy, and deletes events", async () => {

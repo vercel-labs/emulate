@@ -374,7 +374,7 @@ describe("Google method scope requirements", () => {
       ).status,
     ).toBe(200);
     const eventAvailability = await grant(scope("calendar.events.freebusy"));
-    expect((await request(resourcePaths[2], eventAvailability.access_token)).status).toBe(403);
+    expect((await request(resourcePaths[2], eventAvailability.access_token)).status).toBe(200);
   });
 });
 

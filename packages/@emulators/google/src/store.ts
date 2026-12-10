@@ -15,6 +15,38 @@ import type {
   GoogleDriveItem,
 } from "./entities.js";
 
+export type CalendarEventChangeType = "created" | "updated" | "deleted";
+
+/** One committed Calendar event write, delivered to every registered listener. */
+export interface CalendarEventChange {
+  type: CalendarEventChangeType;
+  userEmail: string;
+  calendarId: string;
+  event: GoogleCalendarEvent;
+}
+
+export type CalendarEventChangeListener = (change: CalendarEventChange) => void | Promise<void>;
+
+const calendarEventListeners = new WeakMap<Store, Set<CalendarEventChangeListener>>();
+
+/** Registers a listener for committed Calendar event writes and returns a function that removes it. */
+export function observeCalendarEventChanges(store: Store, listener: CalendarEventChangeListener): () => void {
+  const existing = calendarEventListeners.get(store);
+  const listeners = existing ?? new Set<CalendarEventChangeListener>();
+  if (!existing) calendarEventListeners.set(store, listeners);
+  listeners.add(listener);
+
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/** Notifies every registered listener of one committed write; a failing listener never affects the write. */
+export async function emitCalendarEventChange(store: Store, change: CalendarEventChange): Promise<void> {
+  const listeners = [...(calendarEventListeners.get(store) ?? [])];
+  await Promise.allSettled(listeners.map(async (listener) => listener(change)));
+}
+
 export interface GoogleStore {
   users: Collection<GoogleUser>;
   oauthClients: Collection<GoogleOAuthClient>;

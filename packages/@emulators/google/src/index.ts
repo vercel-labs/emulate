@@ -23,7 +23,14 @@ import { threadRoutes } from "./routes/threads.js";
 import { getGoogleStore } from "./store.js";
 import { googleAuthMiddleware } from "./auth.js";
 
-export { getGoogleStore, type GoogleStore } from "./store.js";
+export {
+  getGoogleStore,
+  observeCalendarEventChanges,
+  type CalendarEventChange,
+  type CalendarEventChangeListener,
+  type CalendarEventChangeType,
+  type GoogleStore,
+} from "./store.js";
 export * from "./entities.js";
 
 export interface GoogleSeedUser {

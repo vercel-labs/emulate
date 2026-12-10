@@ -61,12 +61,22 @@ npm install @emulators/google
 - `GET /gmail/v1/users/:userId/settings/sendAs` — list send-as aliases
 
 ### Calendar
-- `GET /discovery/v1/apis/calendar/v3/rest` — public Calendar v3 REST discovery document
-- `GET /calendar/v3/users/:userId/calendarList` — list calendars
-- `GET /calendar/v3/calendars/:calendarId/events` — list events
-- `POST /calendar/v3/calendars/:calendarId/events` — create event
-- `DELETE /calendar/v3/calendars/:calendarId/events/:eventId` — delete event
-- `POST /calendar/v3/freeBusy` — free/busy query
+
+Calendar events support single-event reads, partial `PATCH` updates, and full `PUT` replacements.
+Omitted `PATCH` fields keep their current values, while `PUT` replaces the whole event and requires
+`start` and `end`. Creation accepts a client event ID of 5 to 1024 base32hex characters, an ID
+already used in the same calendar returns 409, and event writes advance `updated` and `etag`.
+Recurring event writes return 400.
+
+- `GET /discovery/v1/apis/calendar/v3/rest` - public Calendar v3 REST discovery document
+- `GET /calendar/v3/users/:userId/calendarList` - list calendars
+- `GET /calendar/v3/calendars/:calendarId/events` - list events
+- `POST /calendar/v3/calendars/:calendarId/events` - create event
+- `GET /calendar/v3/calendars/:calendarId/events/:eventId` - read an event
+- `PATCH /calendar/v3/calendars/:calendarId/events/:eventId` - update supplied event fields
+- `PUT /calendar/v3/calendars/:calendarId/events/:eventId` - replace an event
+- `DELETE /calendar/v3/calendars/:calendarId/events/:eventId` - delete event
+- `POST /calendar/v3/freeBusy` - free/busy query
 
 ### Drive
 - `GET /drive/v3/files` — list files
