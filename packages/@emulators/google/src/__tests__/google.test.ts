@@ -1121,11 +1121,23 @@ describe("Google plugin integration", () => {
             patch: { path: string; httpMethod: string };
             update: { path: string; httpMethod: string };
             delete: { path: string; httpMethod: string };
+            watch: {
+              path: string;
+              httpMethod: string;
+              scopes: string[];
+              request: { $ref: string };
+              response: { $ref: string };
+            };
           };
         };
+        channels: { methods: { stop: { path: string; httpMethod: string; scopes: string[] } } };
         freebusy: { methods: { query: { path: string; httpMethod: string } } };
       };
-      schemas: { Event: { properties: Record<string, unknown> }; Events: { properties: Record<string, unknown> } };
+      schemas: {
+        Event: { properties: Record<string, unknown> };
+        Events: { properties: Record<string, unknown> };
+        Channel: { properties: Record<string, unknown> };
+      };
     };
 
     expect(body).toMatchObject({
@@ -1208,6 +1220,32 @@ describe("Google plugin integration", () => {
     );
     expect(body.schemas.Event.properties).toHaveProperty("organizer");
     expect(body.schemas.Event.properties).toHaveProperty("transparency");
+    expect(body.resources.events.methods.watch).toMatchObject({
+      path: "calendars/{calendarId}/events/watch",
+      httpMethod: "POST",
+      request: { $ref: "Channel" },
+      response: { $ref: "Channel" },
+    });
+    expect(body.resources.events.methods.watch.scopes).toEqual(body.resources.events.methods.list.scopes);
+    expect(body.resources.channels.methods.stop).toMatchObject({
+      path: "channels/stop",
+      httpMethod: "POST",
+      request: { $ref: "Channel" },
+    });
+    expect(body.resources.channels.methods.stop.scopes).toContain(
+      "https://www.googleapis.com/auth/calendar.events.readonly",
+    );
+    expect(body.schemas.Channel.properties).toMatchObject({
+      kind: { type: "string" },
+      id: { type: "string" },
+      resourceId: { type: "string" },
+      resourceUri: { type: "string" },
+      address: { type: "string" },
+      token: { type: "string" },
+      type: { type: "string" },
+      payload: { type: "boolean" },
+      expiration: { type: "string", format: "int64" },
+    });
   });
 
   it("reads a single calendar event and scopes the lookup to the calendar", async () => {

@@ -12,6 +12,7 @@ import type {
   GoogleSendAs,
   GoogleCalendar,
   GoogleCalendarEvent,
+  GoogleCalendarChannel,
   GoogleDriveItem,
 } from "./entities.js";
 
@@ -60,6 +61,7 @@ export interface GoogleStore {
   sendAs: Collection<GoogleSendAs>;
   calendars: Collection<GoogleCalendar>;
   calendarEvents: Collection<GoogleCalendarEvent>;
+  calendarChannels: Collection<GoogleCalendarChannel>;
   driveItems: Collection<GoogleDriveItem>;
 }
 
@@ -85,6 +87,12 @@ export function getGoogleStore(store: Store): GoogleStore {
     calendars: store.collection<GoogleCalendar>("google.calendars", ["google_id", "user_email"]),
     calendarEvents: store.collection<GoogleCalendarEvent>("google.calendar_events", [
       "google_id",
+      "calendar_google_id",
+      "user_email",
+    ]),
+    calendarChannels: store.collection<GoogleCalendarChannel>("google.calendar_channels", [
+      "channel_id",
+      "resource_id",
       "calendar_google_id",
       "user_email",
     ]),

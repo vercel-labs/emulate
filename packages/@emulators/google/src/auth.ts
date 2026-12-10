@@ -50,6 +50,8 @@ const routeScopes: Record<string, string[]> = {
   "PATCH /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
   "PUT /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
   "DELETE /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
+  "POST /calendar/v3/calendars/:calendarId/events/watch": calendarRead,
+  "POST /calendar/v3/channels/stop": calendarRead,
   "POST /calendar/v3/freeBusy": googleScopes(
     "calendar",
     "calendar.readonly",

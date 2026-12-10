@@ -9,6 +9,7 @@ import {
   generateUid,
 } from "./helpers.js";
 import { createCalendarEventRecord, createCalendarRecord } from "./calendar-helpers.js";
+import { calendarNotificationRoutes } from "./calendar-notifications.js";
 import { createDriveItemRecord } from "./drive-helpers.js";
 import { calendarRoutes } from "./routes/calendar.js";
 import { draftRoutes } from "./routes/drafts.js";
@@ -508,6 +509,7 @@ export const googlePlugin: ServicePlugin = {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
     app.use("*", googleAuthMiddleware(app, store));
     oauthRoutes(ctx);
+    calendarNotificationRoutes(ctx);
     calendarRoutes(ctx);
     driveRoutes(ctx);
     messageRoutes(ctx);
