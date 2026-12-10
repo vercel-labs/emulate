@@ -1076,6 +1076,8 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 
 `chat.postMessage`, `chat.postEphemeral`, `chat.update`, and `chat.scheduleMessage` accept `markdown_text` in place of `text`. The emulator stores the Markdown source as the message `text` and adds no blocks, since Slack doesn't document how it reads such a message back. Sending `markdown_text` with a non-empty `text` or with `blocks` returns `markdown_text_conflict`, and an empty `markdown_text` counts as no text. Slack's 12,000-character limit for `markdown_text` is not enforced.
 
+`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and always returns the parent message.
+
 ### Auth & Chat
 - `POST /api/auth.test` - test authentication
 - `POST /api/auth.revoke` - revoke the calling token (`test=1` checks without revoking); later Web API calls with it return `invalid_auth`. Revoking a bot token keeps the app installed but deactivates the bot user and removes it from its channels, so it gets no more `app_mention` events until the app is installed again
@@ -1096,8 +1098,8 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 - `POST /api/conversations.archive` / `conversations.unarchive` - archive/restore channel
 - `POST /api/conversations.rename` - rename channel
 - `POST /api/conversations.setTopic` / `conversations.setPurpose` - update topic/purpose
-- `POST /api/conversations.history` - channel history with rich message fields
-- `POST /api/conversations.replies` - thread replies with rich message fields
+- `POST /api/conversations.history` - channel history with rich message fields, bounded by `oldest` and `latest` (exclusive unless `inclusive` is set)
+- `POST /api/conversations.replies` - thread replies with rich message fields, bounded by `oldest` and `latest` on the replies (the parent message is always returned)
 - `POST /api/conversations.join` / `conversations.leave` - join/leave
 - `POST /api/conversations.invite` / `conversations.kick` - manage membership
 - `POST /api/conversations.open` / `conversations.close` - open/close DMs and MPIMs
