@@ -1,4 +1,3 @@
-import { gunzipSync } from "node:zlib";
 import type { Context } from "@emulators/core";
 import type { GoogleCalendarEventInput } from "./calendar-helpers.js";
 import type { GoogleDriveItemInput } from "./drive-helpers.js";
@@ -44,9 +43,34 @@ async function readBodyText(c: Context): Promise<string> {
   if (c.req.header("Content-Encoding")?.toLowerCase() !== "gzip") return c.req.text();
 
   try {
-    const compressed = Buffer.from(await c.req.arrayBuffer());
-    return gunzipSync(compressed, { maxOutputLength: maxDecodedBodyBytes }).toString("utf8");
-  } catch {
+    const compressed = await c.req.arrayBuffer();
+    const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxDecodedBodyBytes) {
+          await reader.cancel();
+          throw new GoogleBodyError("Request body exceeds the decoded size limit.");
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const output = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      output.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(output);
+  } catch (error) {
+    if (error instanceof GoogleBodyError) throw error;
     throw new GoogleBodyError("Request body is not valid gzip or exceeds the decoded size limit.");
   }
 }
