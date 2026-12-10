@@ -14,7 +14,7 @@ export function appsRoutes({ app, store, webhooks, tokenMap }: RouteContext): vo
 
     const ss = getSlackStore(store);
     const tokenRecord = ss.tokens.findOneBy("token", token);
-    const authUser = requestToken ? c.get("authUser") : tokenMap?.get(token);
+    const authUser = tokenMap?.get(token);
     if (!tokenRecord && !authUser) return slackError(c, "invalid_auth");
 
     const clientId = typeof body.client_id === "string" ? body.client_id : "";

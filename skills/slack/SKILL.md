@@ -33,7 +33,7 @@ const slack = await createEmulator({ service: 'slack', port: 4003 })
 
 ## Auth
 
-Pass tokens as `Authorization: Bearer <token>`. Slack also accepts a `token` parameter in an `application/x-www-form-urlencoded` POST body, but not in the query string, and a JSON request must send the header.
+Pass tokens as `Authorization: Bearer <token>`. Slack also accepts a `token` parameter in an `application/x-www-form-urlencoded` POST body, but not in the query string, and a JSON request must send the header. For compatibility, the emulator also accepts a `token` argument for `auth.revoke` and `apps.uninstall` in a JSON body or the query string.
 
 ```bash
 curl -X POST http://localhost:4003/api/auth.test \

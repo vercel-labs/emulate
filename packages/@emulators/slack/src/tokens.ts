@@ -11,8 +11,9 @@ export async function slackRequestToken(c: Context): Promise<string | undefined>
   const authHeader = c.req.header("Authorization");
   if (authHeader) return authHeader.replace(/^(Bearer|token)\s+/i, "").trim() || undefined;
   if (!c.req.path.startsWith("/api/")) return undefined;
+  if (c.req.method.toUpperCase() !== "POST") return undefined;
   const contentType = c.req.header("Content-Type") ?? "";
-  if (!contentType.toLowerCase().includes("application/x-www-form-urlencoded")) return undefined;
+  if (contentType.split(";", 1)[0].trim().toLowerCase() !== "application/x-www-form-urlencoded") return undefined;
   return new URLSearchParams(await c.req.raw.clone().text()).get("token")?.trim() || undefined;
 }
 
