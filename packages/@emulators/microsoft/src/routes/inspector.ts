@@ -46,15 +46,15 @@ function code(value: string): string {
 
 function stripUrlSecrets(value: string): string {
   const withoutQuery = value.trim().split(/[?#]/, 1)[0] ?? "";
-  const schemeEnd = withoutQuery.indexOf("://");
-  const schemePrefix = schemeEnd === -1 ? "" : withoutQuery.slice(0, schemeEnd + 3);
-  const rest = schemeEnd === -1 ? withoutQuery : withoutQuery.slice(schemeEnd + 3);
+  const prefixMatch = withoutQuery.match(/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?[/\\]+/);
+  const prefix = prefixMatch ? prefixMatch[0] : "";
+  const rest = withoutQuery.slice(prefix.length);
   const authorityEnd = rest.search(/[/\\]/);
   const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
   const pathPart = authorityEnd === -1 ? "" : rest.slice(authorityEnd);
   const at = authority.lastIndexOf("@");
   const host = at === -1 ? authority : authority.slice(at + 1);
-  return `${schemePrefix}${host}${pathPart}`;
+  return `${prefix}${host}${pathPart}`;
 }
 
 function sanitizeUrlForDisplay(value: string): string {
