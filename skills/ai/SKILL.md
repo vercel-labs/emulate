@@ -542,7 +542,7 @@ Add this rule under `ai.rules` before starting (or install it with `PUT /_ai/rul
     - { type: text, text: Here is the explanation. }
 ```
 
-`reasoningField` names the field an OpenAI-compatible provider uses: `reasoning_content` for DeepSeek, vLLM, Fireworks, and xAI, `reasoning` for OpenRouter, Groq, and Ollama.
+`reasoningField` names the field an OpenAI-compatible provider uses: `reasoning` for OpenRouter, Groq, Ollama, and current vLLM, or `reasoning_content` for DeepSeek, Fireworks, xAI, and older vLLM.
 
 ```bash
 curl -s http://localhost:4014/v1/responses \

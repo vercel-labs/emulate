@@ -122,8 +122,9 @@ export function ResponseCard({ step }: { step: Step }) {
           )}
           {step.reasoningMissing && (
             <p className="text-sm text-muted-foreground">
-              The rule scripts reasoning, but this API sent none. Chat Completions has no field for it and reports only
-              reasoning tokens.
+              The rule scripts reasoning, but this response carried none. On Chat Completions, a rule's{" "}
+              <code className="font-mono">reasoningField</code> decides where it goes; without one the reply reports
+              only reasoning tokens.
             </p>
           )}
         </div>
