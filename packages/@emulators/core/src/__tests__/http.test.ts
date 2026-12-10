@@ -466,11 +466,10 @@ describe("internal http layer", () => {
     app.get("/object", (c) => c.text("get", 200, { "Content-Length": "3" }));
 
     const head = await app.request("/object", { method: "HEAD" });
-    const cookies = (head.headers as Headers & { getSetCookie(): string[] }).getSetCookie().join("|");
+    const cookies = (head.headers as Headers & { getSetCookie(): string[] }).getSetCookie();
 
     expect(head.body).toBeNull();
-    expect(cookies.match(/first=1/g) ?? []).toHaveLength(1);
-    expect(cookies.match(/second=2/g) ?? []).toHaveLength(1);
+    expect(cookies).toEqual(["first=1; Path=/", "second=2; Path=/"]);
   });
 
   it("omits the body an explicit HEAD handler returns", async () => {

@@ -176,11 +176,18 @@ function prefixedLocation(location: string | null, servicePrefix: string): strin
 async function rewriteResponse(response: Response, servicePrefix: string, rewriteHtml: boolean): Promise<Response> {
   const contentType = response.headers.get("Content-Type") ?? "";
   const location = prefixedLocation(response.headers.get("Location"), servicePrefix);
-  if (!rewriteHtml || !contentType.includes("text/html") || !response.body) {
+  if (!rewriteHtml || !contentType.includes("text/html")) {
     if (!location) return response;
     const headers = new Headers(response.headers);
     headers.set("Location", location);
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  }
+  if (!response.body) {
+    if (!location && !response.headers.has("Content-Length")) return response;
+    const headers = new Headers(response.headers);
+    if (location) headers.set("Location", location);
+    headers.delete("Content-Length");
+    return new Response(null, { status: response.status, statusText: response.statusText, headers });
   }
   let html = await response.text();
   html = html.replace(/(action|href)="(\/[^\"]*?)"/g, (_match, attr, path) =>
