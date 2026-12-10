@@ -426,7 +426,7 @@ Every condition in `match` must hold.
 | `text`        | `text`                              | Assistant text                                                                                                                                |
 | `object`      | `value`                             | A JSON value for structured output                                                                                                            |
 | `tool_call`   | `name`, `arguments`, optional `id`  | A tool call; `arguments` must be a JSON object, and a string is rejected at startup and on `PUT`; the id is generated when omitted            |
-| `reasoning`   | `text`                              | A reasoning summary in Responses and a signed `thinking` block in Messages; Chat reports only reasoning tokens                                |
+| `reasoning`   | `text`                              | A reasoning summary in Responses and a signed `thinking` block in Messages; Chat reports only reasoning tokens unless `x-emulate-reasoning-field` names a field |
 | `refusal`     | `text`                              | A refusal in the format's native shape                                                                                                        |
 | `image`       | optional `data`, `revisedPrompt`    | An image for `task: image` rules; `data` is base64 file bytes returned verbatim, and without it the emulator renders the image                |
 | `audio`       | optional `data`                     | Speech for `task: speech` rules; `data` is base64 file bytes returned verbatim, and without it the emulator renders silence                   |
@@ -628,7 +628,7 @@ Open `http://localhost:4014/` for read-only Calls and Rules tabs.
 ## Limits
 
 - `@ai-sdk/openai` 3.x and 4.x cannot parse native refusal parts, in non-streaming calls and in streams. Script refusal-like content as `text`, or use the `openai` SDK.
-- Chat Completions carries no reasoning text, only reasoning tokens in usage, and omits OpenRouter's `reasoning` extensions.
+- Chat Completions carries no reasoning text, only reasoning tokens in usage, unless the request sets `x-emulate-reasoning-field` to `reasoning_content` (DeepSeek, vLLM, Qwen) or `reasoning` (OpenRouter, Cerebras, Groq): the reasoning text then streams in that delta field before the reply text and sits on the message of a JSON reply. Any other value is a `400` naming the header.
 - The AI SDK sends only PDFs and images unless `passThroughUnsupportedFiles` is set. Chat Completions accepts only PDF files and no file URLs.
 - On the OpenAI routes, result-changing features outside this version return a native 400 naming the feature: hosted tools, custom tools, allowed tool choice, background mode, the Conversations API, multiple candidates, audio input and output on Responses, and legacy functions.
 - Paths with no route return the native 404 naming the supported paths: the Gemini Interactions API, embeddings, image variations, file uploads, input item listing, OpenAI token counting, and response cancellation.

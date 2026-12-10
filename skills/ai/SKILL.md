@@ -528,7 +528,7 @@ To return a specific object, add this rule under `ai.rules` before starting (or 
 
 ### Reasoning
 
-Responses returns a reasoning summary; Messages returns signed `thinking` before text or tool calls. Chat reports only `reasoning_tokens` in usage.
+Responses returns a reasoning summary; Messages returns signed `thinking` before text or tool calls. Chat reports only `reasoning_tokens` in usage, unless the request names an OpenAI-compatible provider's reasoning field in `x-emulate-reasoning-field`: `reasoning_content` (DeepSeek, vLLM, Qwen) or `reasoning` (OpenRouter, Cerebras, Groq) carries the reasoning text, streamed before the reply text and on the message of a JSON reply.
 
 Add this rule under `ai.rules` before starting (or install it with `PUT /_ai/rules`), then send a prompt containing `explain`:
 

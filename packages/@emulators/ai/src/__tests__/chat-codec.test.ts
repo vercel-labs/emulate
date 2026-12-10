@@ -1,7 +1,7 @@
 import { Store } from "@emulators/core";
 import { describe, expect, it } from "vitest";
 import { CREATED_AT, type CodecContext, type Decoded } from "../codec.js";
-import { chatCodec } from "../codecs/openai-chat.js";
+import { chatCodec, REASONING_FIELD_HEADER } from "../codecs/openai-chat.js";
 import { decide } from "../engine.js";
 import { AiRequestError } from "../errors.js";
 import { parseConfig } from "../rules.js";
@@ -535,5 +535,71 @@ describe("chatCodec limits", () => {
 
     expect(body.choices[0].message.content).toBe("one ");
     expect(streamed).toBe("one ");
+  });
+});
+
+describe("chat codec reasoning field", () => {
+  const events: ReplyEvent[] = [
+    { type: "reasoning", text: "Check the order first." },
+    { type: "text", text: "It shipped." },
+  ];
+
+  function decodedWith(field: string | undefined, body: Record<string, unknown> = baseBody) {
+    const ctx = { ...makeContext(), ...(field ? { headers: new Headers({ [REASONING_FIELD_HEADER]: field }) } : {}) };
+    return { ctx, decoded: chatCodec.decode(body, ctx) };
+  }
+
+  it.each(["reasoning_content", "reasoning"])("streams reasoning deltas in %s before the text", (field) => {
+    const { ctx, decoded } = decodedWith(field, { ...baseBody, stream: true });
+    const deltas = chatCodec
+      .streamFrames(reply(events), decoded, ctx)
+      .filter((frame) => frame.data !== "[DONE]")
+      .map((frame) => chunkOf(frame).choices[0]?.delta as Record<string, unknown> | undefined);
+    const reasoning = deltas.flatMap((delta) => (typeof delta?.[field] === "string" ? [delta[field]] : [])).join("");
+    const firstReasoning = deltas.findIndex((delta) => delta?.[field] !== undefined);
+    const firstText = deltas.findIndex((delta) => typeof delta?.content === "string" && delta.content.length > 0);
+
+    expect({ reasoning, reasoningBeforeText: firstReasoning > 0 && firstReasoning < firstText }).toEqual({
+      reasoning: "Check the order first.",
+      reasoningBeforeText: true,
+    });
+  });
+
+  it("puts the reasoning on the message of a JSON reply", () => {
+    const { ctx, decoded } = decodedWith("reasoning_content");
+    const body = chatCodec.encodeJson(reply(events), decoded, ctx) as {
+      choices: { message: Record<string, unknown> }[];
+    };
+
+    expect(body.choices[0]?.message).toMatchObject({
+      reasoning_content: "Check the order first.",
+      content: "It shipped.",
+    });
+  });
+
+  it("leaves reasoning out without the header, as OpenAI does", () => {
+    const { ctx, decoded } = decodedWith(undefined, { ...baseBody, stream: true });
+    const frames = chatCodec.streamFrames(reply(events), decoded, ctx);
+    const body = chatCodec.encodeJson(reply(events), decodedWith(undefined).decoded, ctx) as {
+      choices: { message: Record<string, unknown> }[];
+    };
+
+    expect({
+      streamed: frames.some((frame) => JSON.stringify(frame.data).includes("Check the order")),
+      message: Object.keys(body.choices[0]?.message ?? {}).filter((key) => key.startsWith("reasoning")),
+    }).toEqual({ streamed: false, message: [] });
+  });
+
+  it("rejects an unknown reasoning field with the header as its param", () => {
+    const ctx = { ...makeContext(), headers: new Headers({ [REASONING_FIELD_HEADER]: "thoughts" }) };
+    let error: unknown;
+    try {
+      chatCodec.decode(baseBody, ctx);
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(AiRequestError);
+    expect((error as AiRequestError).param).toBe(REASONING_FIELD_HEADER);
   });
 });

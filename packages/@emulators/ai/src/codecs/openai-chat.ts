@@ -40,6 +40,25 @@ interface ChatExtras {
   includeUsage: boolean;
   /** The spoken format when the request asked for audio output. */
   audio?: AudioFormat;
+  /** Where an OpenAI-compatible provider puts reasoning; OpenAI's own Chat Completions sends none. */
+  reasoningField?: ReasoningField;
+}
+
+/**
+ * OpenAI-compatible providers stream reasoning in a message field OpenAI's own API lacks: DeepSeek, vLLM and Qwen send
+ * `reasoning_content`, OpenRouter, Cerebras and Groq send `reasoning`. They share the `/chat/completions` suffix, so the
+ * client names its provider's field in this header; without it reasoning is left out, as OpenAI does.
+ */
+export const REASONING_FIELD_HEADER = "x-emulate-reasoning-field";
+const REASONING_FIELDS = ["reasoning_content", "reasoning"] as const;
+type ReasoningField = (typeof REASONING_FIELDS)[number];
+
+function decodeReasoningField(headers: Headers | undefined): ReasoningField | undefined {
+  const value = headers?.get(REASONING_FIELD_HEADER);
+  if (value === null || value === undefined) return undefined;
+  const field = REASONING_FIELDS.find((candidate) => candidate === value);
+  if (!field) fail(`Expected one of ${REASONING_FIELDS.join(", ")}.`, REASONING_FIELD_HEADER);
+  return field;
 }
 
 const AUDIO_OUTPUT_FORMATS: Record<string, AudioFormat> = {
@@ -384,8 +403,9 @@ function spokenAudio(format: AudioFormat, text: string, ctx: CodecContext) {
   };
 }
 
-function decodeChat(body: unknown): Decoded {
+function decodeChat(body: unknown, ctx: CodecContext): Decoded {
   if (!isRecord(body)) fail("Expected a JSON object request body.", "body");
+  const reasoningField = decodeReasoningField(ctx.headers);
   const audio = decodeAudioOutput(body);
   if (body.web_search_options !== undefined && body.web_search_options !== null) {
     unsupported("web_search_options", "hosted tools");
@@ -451,7 +471,11 @@ function decodeChat(body: unknown): Decoded {
     warnings: [],
   };
 
-  const extras: ChatExtras = { includeUsage, ...(audio ? { audio } : {}) };
+  const extras: ChatExtras = {
+    includeUsage,
+    ...(audio ? { audio } : {}),
+    ...(reasoningField ? { reasoningField } : {}),
+  };
   return { request, extras: extras as unknown as Record<string, unknown> };
 }
 
@@ -506,10 +530,12 @@ function textOf(events: ReplyEvent[]): { text: string; refusal: string } {
 function encodeJson(reply: Reply, decoded: Decoded, ctx: CodecContext): ChatCompletion {
   const { text, refusal } = textOf(reply.events);
   const toolCalls = toolCallsOf(reply.events);
-  const { audio } = decoded.extras as unknown as ChatExtras;
+  const { audio, reasoningField } = decoded.extras as unknown as ChatExtras;
   const spoken = audio && text.length > 0 ? spokenAudio(audio, text, ctx) : undefined;
+  const reasoning = reply.events.flatMap((event) => (event.type === "reasoning" ? [event.text] : [])).join("");
   const message: ChatCompletionMessage = {
     role: "assistant",
+    ...(reasoningField && reasoning.length > 0 ? { [reasoningField]: reasoning } : {}),
     content: text.length > 0 && !spoken ? text : null,
     refusal: refusal.length > 0 ? refusal : null,
     annotations: [],
@@ -555,7 +581,7 @@ function chunk(
 }
 
 function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFrame[] {
-  const { includeUsage, audio } = decoded.extras as unknown as ChatExtras;
+  const { includeUsage, audio, reasoningField } = decoded.extras as unknown as ChatExtras;
   const id = ctx.makeId("chatcmpl").replace("_", "-");
   const model = decoded.request.model;
   const frames: SseFrame[] = [{ data: chunk(id, model, { role: "assistant", content: "" }, null, includeUsage) }];
@@ -565,8 +591,14 @@ function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFra
   let toolIndex = 0;
   for (const event of reply.events) {
     switch (event.type) {
-      case "reasoning":
+      case "reasoning": {
+        if (!reasoningField) break;
+        for (const piece of textChunks(event.text)) {
+          const delta = { [reasoningField]: piece } as ChatCompletionChunk.Choice.Delta;
+          frames.push({ data: chunk(id, model, delta, null, includeUsage), content: piece });
+        }
         break;
+      }
       case "text":
       case "object": {
         const text = event.type === "text" ? event.text : JSON.stringify(event.value);
@@ -663,7 +695,7 @@ function errorBody(failure: HttpFailure): { error: ErrorObject } {
 /** The OpenAI Chat Completions wire format codec. */
 export const chatCodec: Codec = {
   format: FORMAT,
-  decode: (body) => decodeChat(body),
+  decode: (body, ctx) => decodeChat(body, ctx),
   encodeJson,
   streamFrames,
   errorBody,
