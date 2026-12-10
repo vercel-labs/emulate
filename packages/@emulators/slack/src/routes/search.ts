@@ -251,8 +251,8 @@ export function searchRoutes(ctx: RouteContext): void {
       const shared = isSlackConnectChannel(store, channel);
       const isIm = Boolean(channel.is_im);
       const directUserId =
-        channel.user ??
         channel.members.find((member) => member !== authUserId && member !== authSlackUser?.name) ??
+        channel.user ??
         channel.name;
       const author = users.find((user) => user.user_id === message.user);
 

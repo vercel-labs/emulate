@@ -315,6 +315,12 @@ describe("Slack plugin - search.messages and search.all", () => {
 
     const direct = await call(app, "search.messages", { query: "direct" });
     expect(direct.messages.matches[0]).toMatchObject({ type: "im", channel: { name: CAROL, is_im: true } });
+
+    const directAsCarol = await call(app, "search.messages", { query: "direct" }, CAROL_TOKEN);
+    expect(directAsCarol.messages.matches[0]).toMatchObject({
+      type: "im",
+      channel: { name: "U000000001", is_im: true },
+    });
   });
 
   it("sorts by timestamp in both directions", async () => {
