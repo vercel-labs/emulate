@@ -41,6 +41,7 @@ interface SyncBucket {
   epoch: string;
   nextSeq: number;
   evictedThrough: number;
+  updatedAt?: string;
   retainedBytes: number;
   pageBytes: number;
   entries: SyncLogEntry[];
@@ -137,7 +138,7 @@ function serveFullSync(
     q: options.q,
     orderBy: options.orderBy,
   });
-  const updated = new Date().toISOString();
+  const updated = calendarUpdatedAt(gs, bucket);
 
   if (events.length <= limit) {
     writeState(store, state);
@@ -229,7 +230,7 @@ function resumeFullSync(
   return {
     ok: true,
     items,
-    updated: new Date().toISOString(),
+    updated: calendarUpdatedAt(gs, bucket),
     nextPageToken: hasMore ? fullPageToken(bucket, page.id, cursor.offset + limit) : undefined,
     nextSyncToken: hasMore ? undefined : syncTokenFor(bucket, page.seq),
   };
@@ -272,11 +273,12 @@ function buildDeltaPage(
   const hasMore = pending.length > page.length;
   const cursor = page.length > 0 ? page[page.length - 1].seq : afterSeq;
 
+  const updated = calendarUpdatedAt(gs, bucket);
   if (hasMore) {
     return {
       ok: true,
       items,
-      updated: new Date().toISOString(),
+      updated,
       nextPageToken: deltaPageToken(bucket, baseSeq, cursor),
     };
   }
@@ -284,7 +286,7 @@ function buildDeltaPage(
   return {
     ok: true,
     items,
-    updated: new Date().toISOString(),
+    updated,
     nextSyncToken: syncTokenFor(bucket, bucket.nextSeq),
   };
 }
@@ -293,6 +295,7 @@ function recordCalendarEventChange(store: Store, change: CalendarEventChange): v
   const state = readState(store);
   const bucket = findOrCreateBucket(state, change.userEmail, change.calendarId);
   bucket.nextSeq += 1;
+  bucket.updatedAt = change.type === "deleted" ? new Date().toISOString() : change.event.updated_at;
   appendEntry(bucket, buildEntry(store, change, bucket.nextSeq));
   writeState(store, state);
 }
@@ -369,15 +372,27 @@ function formatEntry(gs: GoogleStore, bucket: SyncBucket, entry: SyncLogEntry): 
   return event ? formatCalendarEventResource(gs, event) : entry.payload;
 }
 
+function calendarUpdatedAt(gs: GoogleStore, bucket: SyncBucket): string {
+  if (bucket.updatedAt) return bucket.updatedAt;
+  let latest = gs.calendars
+    .findBy("google_id", bucket.calendarId)
+    .find((calendar) => calendar.user_email === bucket.userEmail)?.updated_at;
+  for (const event of gs.calendarEvents.findBy("calendar_google_id", bucket.calendarId)) {
+    if (event.user_email !== bucket.userEmail) continue;
+    if (!latest || event.updated_at > latest) latest = event.updated_at;
+  }
+  return latest ?? new Date(0).toISOString();
+}
+
 function resolveLiveEvent(
   gs: GoogleStore,
   userEmail: string,
   calendarId: string,
   eventId: string,
 ): GoogleCalendarEvent | undefined {
-  const event = gs.calendarEvents.findOneBy("google_id", eventId);
-  if (!event || event.user_email !== userEmail || event.calendar_google_id !== calendarId) return undefined;
-  return event;
+  return gs.calendarEvents
+    .findBy("google_id", eventId)
+    .find((event) => event.user_email === userEmail && event.calendar_google_id === calendarId);
 }
 
 function isServableToken(bucket: SyncBucket, seq: number, epoch: string): boolean {
@@ -440,6 +455,7 @@ function parseBucket(raw: unknown): SyncBucket | null {
     epoch: raw.epoch,
     nextSeq: raw.nextSeq,
     evictedThrough: raw.evictedThrough,
+    ...(typeof raw.updatedAt === "string" && raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
     retainedBytes: 0,
     pageBytes: 0,
     entries: [],
