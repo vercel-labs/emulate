@@ -66,7 +66,9 @@ describe("Slack auth.revoke", () => {
     const res = await app.request(`${slackTestBaseUrl}/api/auth.revoke`, form({ token: slackTestToken }));
     expect(await res.json()).toEqual({ ok: true, revoked: true });
     expect(await (await authTest(app, slackTestToken)).json()).toEqual({ ok: false, error: "invalid_auth" });
-    expect(await (await app.request(`${slackTestBaseUrl}/api/auth.test`, form({ token: slackTestToken }))).json()).toEqual({
+    expect(
+      await (await app.request(`${slackTestBaseUrl}/api/auth.test`, form({ token: slackTestToken }))).json(),
+    ).toEqual({
       ok: false,
       error: "invalid_auth",
     });

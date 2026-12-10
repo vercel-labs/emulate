@@ -62,10 +62,16 @@ describe("authMiddleware", () => {
       authMiddleware(tokenMap, undefined, fallbackUser, (c) => c.req.header("X-Test-Token")),
     );
     app.get("/test", (c) =>
-      c.json({ user: c.get("authUser") ?? null, token: c.get("authToken") ?? null, scopes: c.get("authScopes") ?? null }),
+      c.json({
+        user: c.get("authUser") ?? null,
+        token: c.get("authToken") ?? null,
+        scopes: c.get("authScopes") ?? null,
+      }),
     );
 
-    const known = (await (await app.request("/test", { headers: { "X-Test-Token": "  reader-token  " } })).json()) as any;
+    const known = (await (
+      await app.request("/test", { headers: { "X-Test-Token": "  reader-token  " } })
+    ).json()) as any;
     expect(known).toEqual({
       user: { login: "reader", id: 2, scopes: ["repo"] },
       token: "reader-token",
