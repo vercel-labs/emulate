@@ -33,8 +33,8 @@ npm install @emulators/slack
 - `POST /api/conversations.archive` / `conversations.unarchive` — archive/restore channel
 - `POST /api/conversations.rename` — rename channel
 - `POST /api/conversations.setTopic` / `conversations.setPurpose` — update topic/purpose
-- `POST /api/conversations.history` — channel history with rich message fields, bounded by `oldest` and `latest` (exclusive unless `inclusive` is set)
-- `POST /api/conversations.replies` — thread replies with rich message fields, bounded by `oldest` and `latest` on the replies (the parent message is always returned)
+- `POST /api/conversations.history` - channel history with rich message fields, bounded by `oldest` and `latest` (exclusive unless `inclusive` is set)
+- `POST /api/conversations.replies` - thread replies with rich message fields, bounded by `oldest` and `latest` on the replies (the parent message is always returned)
 - `POST /api/conversations.join` / `conversations.leave` — join/leave
 - `POST /api/conversations.invite` / `conversations.kick` — manage membership
 - `POST /api/conversations.open` / `conversations.close` — open/close DMs and MPIMs

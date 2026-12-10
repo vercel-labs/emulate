@@ -992,6 +992,7 @@ function slackTsMicros(ts: string): bigint | undefined {
 
 function slackTsBound(value: unknown): { ok: true; micros: bigint | undefined } | { ok: false } {
   if (value === undefined || value === null || value === "") return { ok: true, micros: undefined };
+  if (typeof value !== "string" && typeof value !== "number") return { ok: false };
   const micros = slackTsMicros(String(value));
   if (micros === undefined) return { ok: false };
   return { ok: true, micros: micros === 0n ? undefined : micros };
