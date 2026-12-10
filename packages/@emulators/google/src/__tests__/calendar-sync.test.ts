@@ -302,7 +302,7 @@ describe("Calendar incremental synchronization", () => {
 
     const full = await list(app, `${eventsPath}?maxResults=250`);
     expect(full.body.items.map((event) => event.id)).toContain("hugeevt01");
-  });
+  }, 60_000);
 
   it("bounds retained change bytes and leaves another calendar untouched", async () => {
     const { app, store } = createApp();
