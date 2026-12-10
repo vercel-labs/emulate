@@ -6,15 +6,15 @@ import { isSlackTokenRevoked, revokeSlackTokens, slackRequestToken } from "../to
 
 export function appsRoutes({ app, store, webhooks, tokenMap }: RouteContext): void {
   app.post("/api/apps.uninstall", async (c) => {
+    const requestToken = await slackRequestToken(c);
     const body = await parseSlackBody(c);
-    const headerToken = slackRequestToken(c);
-    const token = headerToken ?? (typeof body.token === "string" ? body.token.trim() : "");
+    const token = requestToken ?? (typeof body.token === "string" ? body.token.trim() : "");
     if (!token) return slackError(c, "not_authed");
     if (isSlackTokenRevoked(store, token)) return slackError(c, "token_revoked");
 
     const ss = getSlackStore(store);
     const tokenRecord = ss.tokens.findOneBy("token", token);
-    const authUser = headerToken ? c.get("authUser") : tokenMap?.get(token);
+    const authUser = requestToken ? c.get("authUser") : tokenMap?.get(token);
     if (!tokenRecord && !authUser) return slackError(c, "invalid_auth");
 
     const clientId = typeof body.client_id === "string" ? body.client_id : "";
