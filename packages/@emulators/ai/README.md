@@ -162,7 +162,7 @@ Rules are evaluated in order, and the first match wins. Every supplied matcher m
 | `refusal`   | `{ type: refusal, text }`, native refusal shape                                                                                                                |
 | `image`     | `{ type: image, data?, revisedPrompt? }` for `task: image` rules; `data` is base64 file bytes returned verbatim, and without it the emulator renders the image |
 
-`arguments` must be a JSON object. A string is rejected at startup and on `PUT /_ai/rules`. `reasoning` becomes a reasoning summary on Responses and a signed `thinking` block on Messages. Chat Completions has no field for reasoning and reports only reasoning tokens.
+`arguments` must be a JSON object. A string is rejected at startup and on `PUT /_ai/rules`. `reasoning` becomes a reasoning summary on Responses and a signed `thinking` block on Messages. Chat Completions sends that text in the rule's `reasoningField`, `reasoning_content` or `reasoning`, and reports only reasoning tokens without one.
 
 ### Variants, finish, and faults
 

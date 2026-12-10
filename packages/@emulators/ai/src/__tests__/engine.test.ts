@@ -96,6 +96,27 @@ describe("decide", () => {
     expect(outcome.matched).toMatchObject({ id: "hello", remaining: 1 });
   });
 
+  it("carries a rule reasoning field onto the reply and leaves it off defaults", () => {
+    const { store } = setup({
+      rules: [
+        {
+          id: "thinking",
+          match: { textContains: "hello" },
+          reasoningField: "reasoning",
+          reply: [
+            { type: "reasoning", text: "Checking." },
+            { type: "text", text: "Answer." },
+          ],
+        },
+      ],
+    });
+
+    const unmatched = request({ messages: [{ role: "user", parts: [{ type: "text", text: "unrelated" }] }] });
+
+    expect(replyOf(decide(store, request())).reply.reasoningField).toBe("reasoning");
+    expect(replyOf(decide(store, unmatched)).reply.reasoningField).toBeUndefined();
+  });
+
   it("picks the first of several matching rules", () => {
     const { store, state } = setup({
       rules: [
@@ -299,6 +320,41 @@ describe("reply variants", () => {
     );
 
     expect(new Set(finishes)).toEqual(new Set(["length", "stop"]));
+  });
+
+  it("keeps a rule reasoning field across variant picks", () => {
+    const { store } = setup({
+      random: { seed: 7 },
+      rules: [
+        {
+          id: "thinking",
+          match: { textContains: "think" },
+          reasoningField: "reasoning_content",
+          variants: [
+            {
+              reply: [
+                { type: "reasoning", text: "first" },
+                { type: "text", text: "one" },
+              ],
+            },
+            {
+              reply: [
+                { type: "reasoning", text: "second" },
+                { type: "text", text: "two" },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    const fields = [
+      decide(store, userText("think")),
+      decide(store, userText("think")),
+      decide(store, userText("think")),
+    ].map((outcome) => replyOf(outcome).reply.reasoningField);
+
+    expect(fields).toEqual(["reasoning_content", "reasoning_content", "reasoning_content"]);
   });
 
   it("restores budgets and variant positions on reset", () => {
