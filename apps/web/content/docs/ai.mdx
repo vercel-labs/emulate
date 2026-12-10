@@ -578,6 +578,10 @@ Default schema generation supports a bounded subset:
 - `pattern` generates only when paired with a known `format`; otherwise the request returns 400 asking for an explicit rule. Format samples, `enum`, or `const` values that fail `pattern` also return 400, and regex checks run under a time limit.
 - Unsupported keywords return a 400 naming the schema path.
 
+## Responses object
+
+A response carries every field the Responses API returns, at the API's defaults: `background: false`, `billing` (JSON replies), `service_tier` (`auto` while a stream is in progress, `default` once done), `store`, `tool_usage`, `reasoning.context` and `mode`, `text.verbosity: "medium"`, and `null` for the unset ones (`user`, `safety_identifier`, `prompt_cache_key`, `max_tool_calls`, `moderation`). Message items carry `phase: "final_answer"` and reasoning items an opaque `encrypted_content`. Streamed text and argument deltas carry an `obfuscation` pad unless `stream_options.include_obfuscation` is `false`.
+
 ## State
 
 ### Stored responses

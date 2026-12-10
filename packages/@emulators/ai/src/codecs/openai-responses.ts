@@ -61,7 +61,35 @@ import type {
 
 const FORMAT = "openai-responses";
 
-type WireResponse = Omit<OpenAIResponse, "output_text">;
+/** Fields the Responses API returns that the `openai` SDK's types do not declare yet. */
+interface ResponseFieldsBeyondSdk {
+  billing?: { payer: string };
+  frequency_penalty: number;
+  presence_penalty: number;
+  store: boolean;
+  image: { context_compression: string };
+  input_transformations: Json[];
+  tool_usage: {
+    image_gen: {
+      input_tokens: number;
+      input_tokens_details: { image_tokens: number; text_tokens: number };
+      output_tokens: number;
+      output_tokens_details: { image_tokens: number; text_tokens: number };
+      total_tokens: number;
+    };
+    web_search: { num_requests: number };
+  };
+}
+
+type WireUsage = ResponseUsage & {
+  input_tokens_details: ResponseUsage["input_tokens_details"] & {
+    cache_write_tokens_details: { ttl_30m_tokens: number; ttl_12h_tokens: number };
+  };
+};
+
+/** The response as the API sends it: `usage` and `completed_at` are `null` before completion and `user` is `null`, never absent. */
+type WireResponse = Omit<OpenAIResponse, "output_text" | "usage" | "completed_at" | "user"> &
+  ResponseFieldsBeyondSdk & { usage: WireUsage | null; completed_at: number | null; user: string | null };
 
 type WireToolChoice = ToolChoiceOptions | ToolChoiceFunction;
 
@@ -98,6 +126,8 @@ interface ResponsesExtras {
   reasoning?: WireReasoning;
   metadata: WireMetadata;
   truncation: "auto" | "disabled";
+  /** Streamed deltas carry an `obfuscation` pad unless `stream_options.include_obfuscation` is false. */
+  includeObfuscation: boolean;
   inputItems: Json[];
   gaps: number[];
 }
@@ -472,7 +502,7 @@ function decodeOutput(raw: unknown): OutputSpec | undefined {
 
 /** Builds the response's `text` field from validated values only, so unknown request keys are never echoed. */
 function textWire(raw: unknown): ResponsesExtras["text"] {
-  const wire: Record<string, unknown> = { format: { type: "text" } };
+  const wire: Record<string, unknown> = { format: { type: "text" }, verbosity: "medium" };
   if (!isRecord(raw)) return wire as ResponsesExtras["text"];
   const verbosity = optionalEnum(raw.verbosity, "text.verbosity", ["low", "medium", "high"] as const);
   if (verbosity !== undefined) wire.verbosity = verbosity;
@@ -950,6 +980,7 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
     ...(reasoning === undefined ? {} : { reasoning }),
     metadata,
     truncation: decodeTruncation(raw.truncation),
+    includeObfuscation: !(isRecord(raw.stream_options) && raw.stream_options.include_obfuscation === false),
     inputItems: ownItems.map(messageToJson),
     gaps: ownGaps,
   };
@@ -957,10 +988,14 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
   return { request, extras: extras as unknown as Record<string, unknown> };
 }
 
-function usageWire(usage: Usage): ResponseUsage {
+function usageWire(usage: Usage): WireUsage {
   return {
     input_tokens: usage.input,
-    input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+    input_tokens_details: {
+      cached_tokens: 0,
+      cache_write_tokens: 0,
+      cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 },
+    },
     output_tokens: usage.output,
     output_tokens_details: { reasoning_tokens: usage.reasoning },
     total_tokens: usage.input + usage.output,
@@ -996,6 +1031,7 @@ function buildOutput(
       role: "assistant",
       status: itemStatus(reply.finish),
       content: [part],
+      phase: "final_answer",
     });
     text = [];
     kind = undefined;
@@ -1003,15 +1039,20 @@ function buildOutput(
 
   for (const event of reply.events) {
     switch (event.type) {
-      case "reasoning":
+      case "reasoning": {
         flushText();
+        const id = ctx.makeId("rs");
         output.push({
-          id: ctx.makeId("rs"),
+          id,
           type: "reasoning",
           status: itemStatus(reply.finish),
           summary: [{ type: "summary_text", text: event.text }],
+          content: [],
+          // OpenAI returns the reasoning as an opaque encrypted blob; this one only has to round-trip.
+          encrypted_content: Buffer.from(`emulate:${id}`).toString("base64"),
         });
         break;
+      }
       case "text":
         if (kind === "object") flushText();
         kind = "text";
@@ -1044,6 +1085,7 @@ function buildOutput(
           role: "assistant",
           status: itemStatus(reply.finish),
           content: [{ type: "refusal", refusal: event.text }],
+          phase: "final_answer",
         });
         break;
     }
@@ -1081,23 +1123,48 @@ function buildResponse(
     access_programs: null,
     created_at: createdAt,
     status,
-    ...(status === "completed" ? { completed_at: createdAt } : {}),
+    completed_at: status === "completed" ? createdAt : null,
+    background: false,
+    billing: { payer: "developer" },
     error: null,
+    frequency_penalty: 0,
+    image: { context_compression: "disabled" },
     incomplete_details: incompleteDetails,
+    input_transformations: [],
     instructions: extras.instructions ?? null,
+    max_tool_calls: null,
     metadata: extras.metadata,
     model: request.model,
+    moderation: null,
     output,
     parallel_tool_calls: request.parallelToolCalls,
+    presence_penalty: 0,
     previous_response_id: request.previousResponseId ?? null,
-    reasoning: extras.reasoning ?? { effort: null, summary: null },
+    prompt_cache_key: null,
+    prompt_cache_retention: "24h",
+    reasoning: { context: "all_turns", effort: null, summary: null, ...extras.reasoning, mode: "standard" },
+    safety_identifier: null,
+    service_tier: "default",
+    store: request.store,
     temperature: extras.temperature,
     text: extras.text,
     tool_choice: extras.toolChoice,
+    tool_usage: {
+      image_gen: {
+        input_tokens: 0,
+        input_tokens_details: { image_tokens: 0, text_tokens: 0 },
+        output_tokens: 0,
+        output_tokens_details: { image_tokens: 0, text_tokens: 0 },
+        total_tokens: 0,
+      },
+      web_search: { num_requests: 0 },
+    },
     tools: extras.tools,
+    top_logprobs: 0,
     top_p: extras.topP,
     truncation: extras.truncation,
     usage: usageWire(reply.usage),
+    user: null,
     max_output_tokens: request.maxOutputTokens ?? null,
   };
 }
@@ -1115,20 +1182,33 @@ function preparedFor(reply: Reply, decoded: Decoded, ctx: CodecContext): Prepare
   return prepared;
 }
 
+/** The response a stream opens with: in progress, `auto` tier, no usage yet, and no billing (streams carry none). */
 function emptyResponse(prepared: PreparedReply): WireResponse {
+  const { billing: _billing, ...response } = prepared.response;
   return {
-    ...prepared.response,
+    ...response,
     status: "in_progress",
     output: [],
     incomplete_details: null,
-    usage: undefined,
-    completed_at: undefined,
+    usage: null,
+    completed_at: null,
+    service_tier: "auto",
     error: null,
   };
 }
 
+/** The pad OpenAI adds to a delta so every event has a similar size; random letters, as the API sends. */
+function obfuscationFor(delta: string): string {
+  const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  const length = Math.max(1, 16 - delta.length);
+  return Array.from({ length }, () => letters[Math.floor(Math.random() * letters.length)]).join("");
+}
+
 function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFrame[] {
   const prepared = preparedFor(reply, decoded, ctx);
+  const { includeObfuscation } = extrasOf(decoded);
+  const pad = (delta: string) => (includeObfuscation ? { obfuscation: obfuscationFor(delta) } : {});
+  const { billing: _billing, ...terminalResponse } = prepared.response;
   const frames: SseFrame[] = [];
   let sequence = 0;
   const add = (data: { type: string }, content?: string) => {
@@ -1174,6 +1254,7 @@ function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFra
               content_index: contentIndex,
               delta,
               logprobs: [],
+              ...pad(delta),
             };
             add(event, delta);
           }
@@ -1254,6 +1335,7 @@ function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFra
           item_id: item.id ?? `fc_${outputIndex}`,
           output_index: outputIndex,
           delta,
+          ...pad(delta),
         };
         add(event, delta);
       }
@@ -1324,7 +1406,7 @@ function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFra
     add(itemDone);
   });
 
-  const terminal = prepared.response;
+  const terminal = terminalResponse;
   if (terminal.status === "incomplete") {
     const event: Unsequenced<WireIncompleteEvent> = {
       type: "response.incomplete",

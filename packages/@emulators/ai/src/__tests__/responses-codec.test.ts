@@ -106,6 +106,88 @@ function storeTurn(ctx: CodecContext, text: string, previousResponseId?: string)
   return body.id;
 }
 
+describe("responsesCodec response shape", () => {
+  it("returns every field the Responses API returns, with its defaults", () => {
+    const { ctx, decoded } = decodedOf({ ...baseBody, store: false });
+    const body = encode(decoded, ctx, [{ type: "text", text: "hi" }]) as unknown as Record<string, unknown>;
+
+    expect(body).toMatchObject({
+      background: false,
+      billing: { payer: "developer" },
+      frequency_penalty: 0,
+      presence_penalty: 0,
+      image: { context_compression: "disabled" },
+      input_transformations: [],
+      max_tool_calls: null,
+      moderation: null,
+      prompt_cache_key: null,
+      prompt_cache_retention: "24h",
+      reasoning: { context: "all_turns", effort: null, summary: null, mode: "standard" },
+      safety_identifier: null,
+      service_tier: "default",
+      store: false,
+      text: { format: { type: "text" }, verbosity: "medium" },
+      tool_usage: {
+        image_gen: {
+          input_tokens: 0,
+          input_tokens_details: { image_tokens: 0, text_tokens: 0 },
+          output_tokens: 0,
+          output_tokens_details: { image_tokens: 0, text_tokens: 0 },
+          total_tokens: 0,
+        },
+        web_search: { num_requests: 0 },
+      },
+      top_logprobs: 0,
+      user: null,
+      usage: {
+        input_tokens_details: {
+          cached_tokens: 0,
+          cache_write_tokens: 0,
+          cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 },
+        },
+      },
+      output: [expect.objectContaining({ type: "message", phase: "final_answer" })],
+    });
+  });
+
+  it("serves a reasoning item with its encrypted content, and pads stream deltas unless the request opts out", () => {
+    const { frames } = streamOf([
+      { type: "reasoning", text: "Think." },
+      { type: "text", text: "Hello there" },
+      { type: "tool_call", id: "call_1", name: "find", arguments: "{}" },
+    ]);
+    const data = frames.map((frame) => frame.data as Record<string, unknown>);
+    const created = data[0]?.response as Record<string, unknown>;
+    const reasoningItem = data.find(
+      (event) => event.type === "response.output_item.done" && (event.item as { type: string }).type === "reasoning",
+    )?.item;
+    const deltas = data.filter(
+      (event) => event.type === "response.output_text.delta" || event.type === "response.function_call_arguments.delta",
+    );
+
+    expect({ usage: created.usage, completedAt: created.completed_at, serviceTier: created.service_tier }).toEqual({
+      usage: null,
+      completedAt: null,
+      serviceTier: "auto",
+    });
+    expect(reasoningItem).toMatchObject({ type: "reasoning", content: [], encrypted_content: expect.any(String) });
+    expect(deltas.length).toBeGreaterThan(1);
+    expect(deltas.every((event) => typeof event.obfuscation === "string" && event.obfuscation !== "")).toBe(true);
+
+    const ctx = makeContext();
+    const optedOut = responsesCodec.decode(
+      { ...baseBody, stream: true, stream_options: { include_obfuscation: false } },
+      ctx,
+    );
+    const plain = responsesCodec
+      .streamFrames(reply([{ type: "text", text: "Hello there" }]), optedOut, ctx)
+      .map((frame) => frame.data as Record<string, unknown>);
+    expect(
+      plain.filter((event) => event.type === "response.output_text.delta").some((event) => "obfuscation" in event),
+    ).toBe(false);
+  });
+});
+
 describe("responsesCodec.decode validation", () => {
   it("rejects temperature and top_p outside their range", () => {
     const high = decodeError({ ...baseBody, temperature: 99 });
@@ -139,7 +221,7 @@ describe("responsesCodec.decode validation", () => {
     const upperBody = encode(upper.decoded, upper.ctx, [{ type: "text", text: "hi" }]);
     expect(upperBody.temperature).toBe(2);
     expect(upperBody.top_p).toBe(1);
-    expect(upperBody.reasoning).toEqual({ effort: "max", summary: "auto" });
+    expect(upperBody.reasoning).toEqual({ context: "all_turns", effort: "max", summary: "auto", mode: "standard" });
 
     const lower = decodedOf({ ...baseBody, temperature: 0, top_p: 0 });
     const lowerBody = encode(lower.decoded, lower.ctx, [{ type: "text", text: "hi" }]);
@@ -193,6 +275,7 @@ describe("responsesCodec.decode validation", () => {
     const empty = decodedOf({ ...baseBody, text: {} });
     expect(encode(empty.decoded, empty.ctx, [{ type: "text", text: "ok" }]).text).toEqual({
       format: { type: "text" },
+      verbosity: "medium",
     });
   });
 
@@ -205,6 +288,7 @@ describe("responsesCodec.decode validation", () => {
 
     expect(encode(decoded, ctx, [{ type: "text", text: "{}" }]).text).toEqual({
       format: { type: "json_schema", name: "n", description: "d", schema, strict: true },
+      verbosity: "medium",
     });
   });
 
