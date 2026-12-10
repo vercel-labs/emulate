@@ -314,6 +314,8 @@ curl -X POST http://localhost:4003/api/chat.meMessage \
 
 ### Conversations
 
+`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and always returns the parent message.
+
 ```bash
 # List channels (cursor pagination)
 curl -X POST http://localhost:4003/api/conversations.list \
@@ -365,11 +367,11 @@ curl -X POST http://localhost:4003/api/conversations.setPurpose \
   -H "Content-Type: application/json" \
   -d '{"channel": "C000000001", "purpose": "Coordinate release work"}'
 
-# Channel history (top-level messages only)
+# Channel history (top-level messages only, bounded by oldest and latest)
 curl -X POST http://localhost:4003/api/conversations.history \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"channel": "C000000001"}'
+  -d '{"channel": "C000000001", "oldest": "1699999999.000000", "inclusive": true}'
 
 # Thread replies
 curl -X POST http://localhost:4003/api/conversations.replies \

@@ -228,7 +228,7 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     route: ["GET /api/conversations.history", "POST /api/conversations.history"],
     status: "partial",
     testedBy: ["event-payloads.test.ts", "slack.test.ts", "slack-sdk.test.ts"],
-    notes: "Returns top level messages for a channel, including rich message fields. Time filtering is future work.",
+    notes: "Returns top level messages for a channel, including rich message fields, bounded by oldest and latest.",
   },
   {
     family: "conversations",
@@ -236,7 +236,8 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     route: ["GET /api/conversations.replies", "POST /api/conversations.replies"],
     status: "partial",
     testedBy: ["event-payloads.test.ts", "slack.test.ts", "slack-sdk.test.ts"],
-    notes: "Returns parent and replies for a thread, including rich message fields.",
+    notes:
+      "Returns the parent and replies for a thread, including rich message fields, with oldest and latest filtering the replies.",
   },
   {
     family: "conversations",
