@@ -58,7 +58,7 @@ npm install @emulators/slack
 - `POST /api/search.messages` - search message text, block text, and attachment text in conversations the caller can read, with quoted phrases and the `in:`, `from:`, `before:`, `after:`, and `on:` modifiers
 - `POST /api/search.all` - the `search.messages` results with empty `files` and `posts` results, since files are not searched
 
-Search accepts `sort` (`score` or `timestamp`), `sort_dir`, `count` (default 20, maximum 100), and `page` (maximum 100). Other Slack modifiers, such as `has:` and `is:`, are matched as plain text instead of filters, and private conversations, DMs, and MPIMs are searched only when the caller is a member.
+Search requires a user token, and bot tokens return `not_allowed_token_type`. Terms match at word boundaries, and a trailing `*` matches any word with that prefix. Search accepts `sort` (`score` or `timestamp`), `sort_dir`, `count` (default 20, maximum 100), and `page` (maximum 100). `in:<@USER_ID>` limits results to the direct message with that user. Other Slack modifiers, such as `has:` and `is:`, are matched as plain text instead of filters, `highlight` is ignored, and private conversations, DMs, and MPIMs are searched only when the caller is a member.
 
 ### Files
 - `POST /api/files.getUploadURLExternal` — create a local external upload session

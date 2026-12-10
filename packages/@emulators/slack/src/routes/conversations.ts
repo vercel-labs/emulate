@@ -219,6 +219,7 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const cursor = typeof body.cursor === "string" ? body.cursor : "";
     const excludeArchived = isTruthySlackBoolean(body.exclude_archived);
     const types = parseConversationTypes(body.types);
+    if ([...types].some((type) => !SLACK_CONVERSATION_TYPES.has(type))) return slackError(c, "invalid_types");
     const scopeError = requireSlackScopes(c, store, readScopesForConversationTypes(types));
     if (scopeError) return scopeError;
     const authSlackUser = getAuthSlackUser(authUser);
@@ -955,7 +956,7 @@ function formatConversation(ch: SlackChannel, viewer?: string, viewerName?: stri
     name: ch.name,
     name_normalized: ch.name,
     is_channel: ch.is_channel,
-    is_group: ch.is_private && !ch.is_im && !ch.is_mpim,
+    is_group: Boolean(ch.is_mpim) || (ch.is_private && !ch.is_im),
     is_im: ch.is_im ?? false,
     is_mpim: ch.is_mpim ?? false,
     is_private: ch.is_private,
@@ -1052,6 +1053,8 @@ function conversationEventPrefix(ch: SlackChannel): "channel" | "group" {
 function conversationNoun(ch: SlackChannel): "channel" | "group" {
   return ch.is_private ? "group" : "channel";
 }
+
+const SLACK_CONVERSATION_TYPES = new Set(["public_channel", "private_channel", "mpim", "im"]);
 
 function parseConversationTypes(value: unknown): Set<string> {
   const raw = typeof value === "string" && value.length > 0 ? value : "public_channel";

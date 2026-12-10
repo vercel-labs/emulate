@@ -299,7 +299,6 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
               "bookmarks:write",
               "reactions:read",
               "reactions:write",
-              "search:read",
               "team:read",
             ],
             user_scopes: ["users:read", "users.profile:read", "search:read"],

@@ -384,7 +384,7 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     status: "partial",
     testedBy: ["slack-search.test.ts"],
     notes:
-      "Matches every term case-insensitively against message text, block text, and attachment text, with quoted phrases and the in:, from:, before:, after:, and on: modifiers. Other modifiers are matched as plain text, and results are limited to conversations the caller can read.",
+      "Requires a user token, since bot tokens return not_allowed_token_type. Matches terms at word boundaries against message text, block text, and attachment text, with quoted phrases, a trailing * prefix wildcard, and the in:, from:, before:, after:, and on: modifiers; in:<@USER_ID> targets a direct message. Other modifiers and highlight are ignored, and results are limited to conversations the caller can read.",
   },
   {
     family: "search",
@@ -392,7 +392,8 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     route: ["GET /api/search.all", "POST /api/search.all"],
     status: "partial",
     testedBy: ["slack-search.test.ts"],
-    notes: "Returns the search.messages results with empty files and posts results; files are not searched.",
+    notes:
+      "Returns the search.messages results with empty files and posts results, so files are never searched, and requires a user token.",
   },
   {
     family: "reactions",

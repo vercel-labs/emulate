@@ -10,9 +10,11 @@ import {
   parseSlackBody,
   requireSlackScopes,
   slackError,
+  slackMemberAliases,
   slackOk,
   slackTsMicros,
 } from "../helpers.js";
+import { isSlackBotToken, slackRequestToken } from "../tokens.js";
 
 const DEFAULT_SEARCH_COUNT = 20;
 const MAX_SEARCH_COUNT = 100;
@@ -47,11 +49,11 @@ export function parseSlackSearchQuery(query: string): SlackSearchQuery {
     const key = modifier[1].toLowerCase();
     const value = modifier[2];
     if (key === "in") {
-      parsed.channels.push(stripSlackSearchReference(value, "#"));
+      parsed.channels.push(stripSlackSearchReference(value));
       continue;
     }
     if (key === "from") {
-      parsed.users.push(stripSlackSearchReference(value, "@"));
+      parsed.users.push(stripSlackSearchReference(value));
       continue;
     }
 
@@ -79,11 +81,19 @@ function parseSlackSearchDay(value: string): bigint | undefined {
   return BigInt(millis) * 1000n;
 }
 
-/** Accepts #name, name, <#C123|name>, <#C123>, @name, and <@U123>, returning the id or name inside. */
-function stripSlackSearchReference(value: string, sigil: "#" | "@"): string {
+/** Accepts #name, @name, <#C123|name>, <#C123>, and <@U123>, returning the id or name inside. */
+function stripSlackSearchReference(value: string): string {
   const link = /^<[#@]([A-Z0-9]+)(?:\|[^>]*)?>$/i.exec(value);
   if (link) return link[1];
-  return value.startsWith(sigil) ? value.slice(1) : value;
+  return value.replace(/^[#@]/, "");
+}
+
+const SLACK_SEARCH_TERM_SPECIAL = /[.*+?^${}()|[\]\\]/g;
+
+/** Builds the pattern for one search term, which matches a word prefix after a word boundary and treats a trailing * as a prefix marker. */
+function slackSearchTermPattern(term: string): RegExp {
+  const value = term.endsWith("*") && term.length > 1 ? term.slice(0, -1) : term;
+  return new RegExp(`(^|[^\\p{L}\\p{N}_])${value.replace(SLACK_SEARCH_TERM_SPECIAL, "\\$&")}`, "gu");
 }
 
 function slackSearchText(message: ReturnType<typeof formatSlackMessageForAuth>): string {
@@ -145,6 +155,10 @@ export function searchRoutes(ctx: RouteContext): void {
     const authUser = c.get("authUser");
     if (!authUser) return { ok: false, response: slackError(c, "not_authed") };
 
+    if (isSlackBotToken(store, slackRequestToken(c))) {
+      return { ok: false, response: slackError(c, "not_allowed_token_type") };
+    }
+
     const scopeError = requireSlackScopes(c, store, ["search:read"]);
     if (scopeError) return { ok: false, response: scopeError };
 
@@ -160,6 +174,7 @@ export function searchRoutes(ctx: RouteContext): void {
     const authSlackUser = getSlackAuthUser(store, authUser);
     const authUserId = authSlackUser?.user_id ?? authUser.login;
     const parsed = parseSlackSearchQuery(query);
+    const termPatterns = parsed.terms.map(slackSearchTermPattern);
 
     const channels = new Map(
       ss()
@@ -167,14 +182,24 @@ export function searchRoutes(ctx: RouteContext): void {
         .map((ch) => [ch.channel_id, ch]),
     );
     const users = ss().users.all();
-    const channelFilters = parsed.channels.map(
-      (value) =>
-        new Set(
-          [...channels.values()]
-            .filter((ch) => ch.channel_id === value || ch.name.toLowerCase() === value.toLowerCase())
-            .map((ch) => ch.channel_id),
-        ),
-    );
+    const callerAliases = slackMemberAliases(authSlackUser, authUserId);
+    const channelFilters = parsed.channels.map((value) => {
+      const ids = new Set(
+        [...channels.values()]
+          .filter((ch) => ch.channel_id === value || ch.name.toLowerCase() === value.toLowerCase())
+          .map((ch) => ch.channel_id),
+      );
+      const target = users.find((user) => user.user_id === value || user.name.toLowerCase() === value.toLowerCase());
+      if (target) {
+        for (const channel of channels.values()) {
+          const members = new Set(channel.members);
+          if (!channel.is_im || !members.has(target.user_id)) continue;
+          if (![...callerAliases].some((alias) => members.has(alias))) continue;
+          ids.add(channel.channel_id);
+        }
+      }
+      return ids;
+    });
     const userFilters = parsed.users.map(
       (value) =>
         new Set(
@@ -200,9 +225,10 @@ export function searchRoutes(ctx: RouteContext): void {
 
       const formatted = formatSlackMessageForAuth(store, message, authUser);
       const text = slackSearchText(formatted);
-      if (!parsed.terms.every((term) => text.includes(term))) continue;
+      const counts = termPatterns.map((pattern) => text.match(pattern)?.length ?? 0);
+      if (counts.some((count) => count === 0)) continue;
 
-      const score = parsed.terms.reduce((total, term) => total + text.split(term).length - 1, 0);
+      const score = counts.reduce((total, count) => total + count, 0);
       hits.push({ message, channel, formatted, score, micros });
     }
 
@@ -243,7 +269,7 @@ export function searchRoutes(ctx: RouteContext): void {
           id: channel.channel_id,
           name: isIm ? directUserId : channel.name,
           is_channel: Boolean(channel.is_channel) && !channel.is_private,
-          is_group: Boolean(channel.is_private) && !channel.is_im && !channel.is_mpim,
+          is_group: Boolean(channel.is_mpim) || (Boolean(channel.is_private) && !channel.is_im),
           is_im: Boolean(channel.is_im),
           is_mpim: Boolean(channel.is_mpim),
           is_private: Boolean(channel.is_private),

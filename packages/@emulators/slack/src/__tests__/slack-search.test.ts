@@ -22,9 +22,11 @@ const ARCHIVED = "C000000904";
 const CAROL_PRIVATE = "G000000905";
 const DM = "D000000906";
 const OTHER_DM = "D000000903";
+const MPIM = "G000000907";
 
 const CAROL = "U000000002";
 const DAVE = "U000000003";
+const USER_TOKEN = "xoxp-admin-user-token";
 const CAROL_TOKEN = "xoxp-carol-token";
 
 function addUser(store: Store, userId: string, name: string) {
@@ -50,6 +52,7 @@ function addChannel(
     is_private?: boolean;
     is_channel?: boolean;
     is_im?: boolean;
+    is_mpim?: boolean;
     is_archived?: boolean;
     user?: string;
   },
@@ -107,8 +110,19 @@ function seedSearchWorkspace(store: Store) {
     is_im: true,
     user: DAVE,
   });
+  addChannel(store, {
+    channel_id: MPIM,
+    name: "mpdm-admin-carol-1",
+    members: ["U000000001", CAROL],
+    is_channel: false,
+    is_private: true,
+    is_mpim: true,
+  });
 
   addMessage(store, GENERAL, `${SEP1}.000010`, "U000000001", "Refunds over $500 fail with a 502");
+  addMessage(store, GENERAL, `${SEP1}.000080`, "U000000001", "report ready");
+  addMessage(store, GENERAL, `${SEP1}.000090`, "U000000001", "reply ready");
+  addMessage(store, GENERAL, `${SEP1}.000100`, "U000000001", "prepared plan");
   addMessage(store, PUBLIC, `${SEP1}.000020`, CAROL, "refund policy question");
   addMessage(store, PUBLIC, `${SEP1}.000030`, CAROL, "", {
     blocks: [{ type: "section", text: { type: "mrkdwn", text: "Deploy of shipping-v2 is done" } }],
@@ -124,24 +138,29 @@ function seedSearchWorkspace(store: Store) {
 function setupWorkspace(): SlackTestApp {
   const app = createSlackTestApp();
   seedSearchWorkspace(app.store);
+  app.tokenMap.set(USER_TOKEN, {
+    login: "U000000001",
+    id: 1,
+    scopes: ["channels:read", "groups:read", "search:read"],
+  });
   app.tokenMap.set(CAROL_TOKEN, { login: CAROL, id: 2, scopes: ["channels:read", "groups:read"] });
   return app;
 }
 
-async function call(app: SlackTestApp["app"], method: string, body: Record<string, unknown> = {}) {
+async function call(app: SlackTestApp["app"], method: string, body: Record<string, unknown> = {}, token = USER_TOKEN) {
   const response = await app.request(`${base}/api/${method}`, {
     method: "POST",
-    headers: authHeaders(),
+    headers: { ...authHeaders(), Authorization: `Bearer ${token}` },
     body: JSON.stringify(body),
   });
   expect(response.status).toBe(200);
   return (await response.json()) as any;
 }
 
-async function getCall(app: SlackTestApp["app"], method: string, query: Record<string, string>) {
+async function getCall(app: SlackTestApp["app"], method: string, query: Record<string, string>, token = USER_TOKEN) {
   const response = await app.request(`${base}/api/${method}?${new URLSearchParams(query).toString()}`, {
     method: "GET",
-    headers: { Authorization: `Bearer ${slackTestToken}` },
+    headers: { Authorization: `Bearer ${token}` },
   });
   expect(response.status).toBe(200);
   return (await response.json()) as any;
@@ -180,6 +199,20 @@ describe("Slack plugin - users.conversations", () => {
       types: "public_channel,private_channel",
     });
     expect(channelIds(otherUser)).toEqual([PUBLIC, PRIVATE].sort());
+  });
+
+  it("reports MPIMs as groups", async () => {
+    const { app } = setupWorkspace();
+    const body = await call(app, "users.conversations", { types: "mpim" });
+
+    expect(channelIds(body)).toEqual([MPIM]);
+    expect(body.channels[0]).toMatchObject({ id: MPIM, is_mpim: true, is_group: true, is_private: true });
+  });
+
+  it("rejects unknown conversation types", async () => {
+    const { app } = setupWorkspace();
+    const body = await call(app, "users.conversations", { types: "public_channel,mpdm" });
+    expect(body).toMatchObject({ ok: false, error: "invalid_types" });
   });
 
   it("returns user_not_found for an unknown user", async () => {
@@ -317,6 +350,48 @@ describe("Slack plugin - search.messages and search.all", () => {
     expect(capped.messages.matches).toHaveLength(0);
   });
 
+  it("resolves in: references to a direct message with that user", async () => {
+    const { app } = setupWorkspace();
+
+    const byId = await call(app, "search.messages", { query: "in:<@U000000002>" });
+    expect(byId.messages.total).toBe(1);
+    expect(byId.messages.matches[0].channel).toMatchObject({ id: DM, name: CAROL, is_im: true });
+
+    const byName = await call(app, "search.messages", { query: "direct in:@carol" });
+    expect(byName.messages.total).toBe(1);
+  });
+
+  it("supports prefix wildcards and word boundaries", async () => {
+    const { app } = setupWorkspace();
+
+    const wildcard = await call(app, "search.messages", { query: "rep*" });
+    expect(wildcard.messages.total).toBe(2);
+
+    const stemmed = await call(app, "search.messages", { query: "rep" });
+    expect(stemmed.messages.total).toBe(2);
+
+    const midWord = await call(app, "search.messages", { query: "port" });
+    expect(midWord.messages.total).toBe(0);
+  });
+
+  it("rejects bot tokens even when they carry search:read", async () => {
+    const setup = createSlackTestApp();
+    seedSearchWorkspace(setup.store);
+    getSlackStore(setup.store).tokens.insert({
+      token: slackTestToken,
+      token_type: "bot",
+      team_id: "T000000001",
+      user_id: "U000000001",
+      scopes: ["search:read"],
+    });
+
+    const messages = await call(setup.app, "search.messages", { query: "refund" }, slackTestToken);
+    expect(messages).toEqual({ ok: false, error: "not_allowed_token_type" });
+
+    const all = await call(setup.app, "search.all", { query: "refund" }, slackTestToken);
+    expect(all).toEqual({ ok: false, error: "not_allowed_token_type" });
+  });
+
   it("rejects a missing query", async () => {
     const { app } = setupWorkspace();
     const body = await call(app, "search.messages", { query: "   " });
@@ -347,17 +422,17 @@ describe("Slack plugin - search.messages and search.all", () => {
     seedSearchWorkspace(setup.store);
     setup.store.setData("slack.strict_scopes", true);
     getSlackStore(setup.store).tokens.insert({
-      token: slackTestToken,
-      token_type: "test",
+      token: USER_TOKEN,
+      token_type: "user",
       team_id: "T000000001",
       user_id: "U000000001",
       scopes: ["channels:read"],
     });
 
-    const denied = await call(setup.app, "search.messages", { query: "refund" });
+    const denied = await call(setup.app, "search.messages", { query: "refund" }, USER_TOKEN);
     expect(denied).toMatchObject({ ok: false, error: "missing_scope", needed: "search:read" });
 
-    const conversations = await call(setup.app, "users.conversations", { types: "public_channel" });
+    const conversations = await call(setup.app, "users.conversations", { types: "public_channel" }, USER_TOKEN);
     expect(conversations.ok).toBe(true);
   });
 });

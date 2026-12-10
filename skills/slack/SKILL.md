@@ -488,7 +488,7 @@ curl -X POST http://localhost:4003/api/users.setPresence \
 
 ### Search
 
-Search covers message text, block text, and attachment text in the conversations the caller can read. Queries support quoted phrases and the `in:`, `from:`, `before:`, `after:`, and `on:` modifiers, and other modifiers are matched as plain text. Private conversations, DMs, and MPIMs are searched only when the caller is a member. `search.messages` and `search.all` cap `count` at 100 (default 20) and `page` at 100, and `search.all` returns empty `files` and `posts` results because files are not searched.
+Search requires a user token, and bot tokens return `not_allowed_token_type`. It covers message text, block text, and attachment text in the conversations the caller can read. Queries support quoted phrases, a trailing `*` prefix wildcard, and the `in:`, `from:`, `before:`, `after:`, and `on:` modifiers; `in:<@USER_ID>` targets a direct message with that user, and other modifiers are matched as plain text. Private conversations, DMs, and MPIMs are searched only when the caller is a member. `search.messages` and `search.all` cap `count` at 100 (default 20) and `page` at 100, `highlight` is ignored, and `search.all` returns empty `files` and `posts` buckets because files are not searched.
 
 ```bash
 # Search one channel from one user, newest first
@@ -497,7 +497,7 @@ curl -X POST http://localhost:4003/api/search.messages \
   -H "Content-Type: application/json" \
   -d '{"query": "\"deploy failed\" in:#general from:@developer", "sort": "timestamp", "count": 20}'
 
-# Search messages and files
+# Search messages; files and posts come back empty
 curl -X POST http://localhost:4003/api/search.all \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
