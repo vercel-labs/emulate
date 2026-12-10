@@ -369,6 +369,32 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     notes: "Sets the authed user's manual away or automatic active presence and dispatches presence_change.",
   },
   {
+    family: "users",
+    method: "users.conversations",
+    route: ["GET /api/users.conversations", "POST /api/users.conversations"],
+    status: "partial",
+    testedBy: ["slack-search.test.ts"],
+    notes:
+      "Lists the conversations the calling or requested user belongs to, with types, exclude_archived, and cursor pagination. Private conversations appear only when the caller is also a member, and limit caps at 999.",
+  },
+  {
+    family: "search",
+    method: "search.messages",
+    route: ["GET /api/search.messages", "POST /api/search.messages"],
+    status: "partial",
+    testedBy: ["slack-search.test.ts"],
+    notes:
+      "Matches every term case-insensitively against message text, block text, and attachment text, with quoted phrases and the in:, from:, before:, after:, and on: modifiers. Other modifiers are matched as plain text, and results are limited to conversations the caller can read.",
+  },
+  {
+    family: "search",
+    method: "search.all",
+    route: ["GET /api/search.all", "POST /api/search.all"],
+    status: "partial",
+    testedBy: ["slack-search.test.ts"],
+    notes: "Returns the search.messages results with empty files and posts results; files are not searched.",
+  },
+  {
     family: "reactions",
     method: "reactions.add",
     route: ["GET /api/reactions.add", "POST /api/reactions.add"],
