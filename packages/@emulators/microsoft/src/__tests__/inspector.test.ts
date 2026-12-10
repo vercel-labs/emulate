@@ -259,6 +259,10 @@ describe("Microsoft Teams inspector", () => {
             "http://a@b:topsecret@host:bad/cb",
             "user:pass@host:bad/cb",
             "http://user:pass@host:bad\\cb",
+            "//alice:hunter2@host/cb?token=rel-secret",
+            "\\\\bob:secret99@host\\cb",
+            "/\\carol:pw123@host/cb",
+            "http:/dave:pw456@host/cb",
           ],
         },
       ],
@@ -288,6 +292,12 @@ describe("Microsoft Teams inspector", () => {
         "botpass",
         "bot-secret",
         "malformed-secret",
+        "alice:hunter2",
+        "hunter2",
+        "rel-secret",
+        "secret99",
+        "pw123",
+        "pw456",
       ]) {
         expect(html, `${tab} leaked ${secret}`).not.toContain(secret);
       }
@@ -296,6 +306,10 @@ describe("Microsoft Teams inspector", () => {
     expect(pages.users).toContain("http://host:bad/cb");
     expect(pages.users).toContain("http://host:bad\\cb");
     expect(pages.users).toContain("host:bad/cb");
+    expect(pages.users).toContain("//host/cb");
+    expect(pages.users).toContain("\\\\host\\cb");
+    expect(pages.users).toContain("/\\host/cb");
+    expect(pages.users).toContain("http://host/cb");
     expect(pages.bots).toContain("http://host:bad/api/messages");
   });
 });
