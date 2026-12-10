@@ -435,6 +435,7 @@ describe("Slack plugin - seedFromConfig usergroups", () => {
   });
 
   it("rejects private channels and direct messages as default channels", async () => {
+    const { app, store } = createSlackTestApp();
     const ss = getSlackStore(store);
     const now = Math.floor(Date.now() / 1000);
     const privateChannel = ss.channels.insert({
