@@ -61,7 +61,7 @@ describe("Twilio message creation", () => {
       MessagingServiceSid: DEFAULT_MESSAGING_SERVICE_SID,
       Body: "later",
       ScheduleType: "fixed",
-      SendAt: new Date(Date.now() + 10 * 60 * 1000).toUTCString(),
+      SendAt: new Date(Date.now() + 20 * 60 * 1000).toISOString(),
     });
     expect(status).toBe(201);
     expect(message.status).toBe("scheduled");
