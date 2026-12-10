@@ -11,7 +11,7 @@ import type {
 import {
   bodyString,
   dispatchTwilioWebhook,
-  dispatchTwilioWebhookQueued,
+  dispatchTwilioWebhookAsync,
   messageSegments,
   normalizePhoneNumber,
   parseTwilioBody,
@@ -128,8 +128,10 @@ export function simulatorRoutes({ app, store }: RouteContext): void {
       date_sent: ["sent", "delivered"].includes(status) ? new Date().toISOString() : message.date_sent,
     })!;
     // Simulated status changes line up behind earlier callbacks for the same message, so a simulated
-    // `sent` can never overtake a still-pending `queued` callback.
-    await dispatchTwilioWebhookQueued(ts, account, updated.sid, `message.${status}`, updated.status_callback, "POST", {
+    // `sent` can never overtake a still-pending `queued` callback. The response does not wait for the
+    // delivery: a receiver may call this route from inside the message's own status callback, and
+    // waiting there would block the very delivery that receiver is still answering.
+    dispatchTwilioWebhookAsync(ts, account, updated.sid, `message.${status}`, updated.status_callback, "POST", {
       AccountSid: account.sid,
       MessageSid: updated.sid,
       SmsSid: updated.sid,

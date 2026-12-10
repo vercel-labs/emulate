@@ -8,7 +8,6 @@ import {
   bodyString,
   bodyStrings,
   dispatchTwilioWebhookAsync,
-  dispatchTwilioWebhookQueued,
   messageSegments,
   normalizePhoneNumber,
   parseTwilioBody,
@@ -106,7 +105,7 @@ export function messageRoutes({ app, store }: RouteContext): void {
         requestedStatus === "sent" || requestedStatus === "delivered" ? new Date().toISOString() : message.date_sent,
     })!;
     const account = ts.accounts.findOneBy("sid", updated.account_sid)!;
-    if (requestedStatus) await dispatchMessageCallback(account, requestedStatus, updated);
+    if (requestedStatus) queueMessageCallback(account, requestedStatus, updated);
     return c.json(formatMessage(updated));
   });
 
@@ -156,22 +155,10 @@ export function messageRoutes({ app, store }: RouteContext): void {
     };
   }
 
-  function dispatchMessageCallback(account: TwilioAccount, status: TwilioMessageStatus, message: TwilioMessage) {
-    // Updates answer after their callback is delivered, but still line up behind this message's
-    // create callback when it is blocked, so a later `sent` status can never overtake a still-pending
-    // `queued` one. Callbacks for other messages are not in the way.
-    return dispatchTwilioWebhookQueued(
-      ts,
-      account,
-      message.sid,
-      `message.${status}`,
-      message.status_callback,
-      "POST",
-      messageCallbackParams(account, status, message),
-    );
-  }
-
   function queueMessageCallback(account: TwilioAccount, status: TwilioMessageStatus, message: TwilioMessage) {
+    // Twilio answers create and update requests before the callback settles, and the queue keeps one
+    // message's callbacks in order, so a later `sent` can never overtake a still-pending `queued`
+    // one while a slow or unreachable receiver never holds up a response or another message.
     dispatchTwilioWebhookAsync(
       ts,
       account,

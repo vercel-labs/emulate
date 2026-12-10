@@ -724,32 +724,25 @@ describe("Twilio emulator", () => {
       await queuedStarted;
       expect(received).toEqual(["queued"]);
 
-      let updateSettled = false;
-      const update = setup.app
-        .request(`http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`, {
+      const update = setup.app.request(
+        `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`,
+        {
           method: "POST",
           headers: formHeaders(),
           body: formBody({ Status: "sent" }),
-        })
-        .then((response) => {
-          updateSettled = true;
-          return response;
-        });
-      // Wait until the update route has stored the new status, which means it has reached the
-      // callback delivery and is now waiting behind the blocked queued callback.
-      for (let attempt = 0; attempt < 200; attempt += 1) {
-        const current = await setup.app.request(
-          `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`,
-          { headers: formHeaders() },
-        );
-        if (((await current.json()) as { status: string }).status === "sent") break;
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+        },
+      );
+      // The update answers without waiting for the blocked callback, but its own callback stays
+      // queued behind the one the receiver is still holding.
+      expect((await update).status).toBe(200);
+      const current = await setup.app.request(
+        `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`,
+        { headers: formHeaders() },
+      );
+      expect(((await current.json()) as { status: string }).status).toBe("sent");
       expect(received).toEqual(["queued"]);
-      expect(updateSettled).toBe(false);
 
       releaseQueued?.();
-      expect((await update).status).toBe(200);
 
       await waitForTwilioWebhooks(getTwilioStore(setup.store));
       // The later sent callback arrived only after the blocked queued callback finished.
@@ -801,15 +794,15 @@ describe("Twilio emulator", () => {
 
     // Message A's receiver hangs on its queued callback, and A's sent callback waits behind it.
     const sidA = await send("Message A", "https://example.test/hung");
-    let updateASettled = false;
-    const updateA = updateStatus(sidA, "sent").then((res) => {
-      updateASettled = true;
-      return res;
-    });
+    const updateStarted = performance.now();
+    const updateA = updateStatus(sidA, "sent");
     for (let attempt = 0; attempt < 200 && signals.length === 0; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     expect(signals).toHaveLength(1);
+    // A's update answers although its callback is still blocked behind the hung queued one.
+    expect((await updateA).status).toBe(200);
+    expect(performance.now() - updateStarted).toBeLessThan(1_000);
 
     // Message B delivers its queued and sent callbacks while A is still hung, well before the 10s timeout.
     const started = performance.now();
@@ -823,17 +816,88 @@ describe("Twilio emulator", () => {
     expect(deliveredFor(sidB)).toEqual(["message.queued", "message.sent"]);
 
     // A's own callbacks stay in order: its sent callback has not overtaken the hung queued one.
-    expect(updateASettled).toBe(false);
     expect(deliveredFor(sidA)).toEqual([]);
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === "https://example.test/hung")).toHaveLength(1);
 
     // Closing aborts A's hung chain and drains every message's chain.
     await closeTwilioWebhooks(ts);
     expect(signals[0]?.aborted).toBe(true);
-    expect((await updateA).status).toBe(200);
     expect(deliveredFor(sidA)).toEqual(["message.queued"]);
     // A's sent callback was still waiting when the store closed, so it never started a request.
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === "https://example.test/hung")).toHaveLength(1);
+  });
+
+  it("answers a status change requested from inside the message's own status callback", async () => {
+    const received: string[] = [];
+    const nestedStatuses: number[] = [];
+    const nestedDurations: number[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        void (async () => {
+          const params = Object.fromEntries(new URLSearchParams(body));
+          received.push(params.MessageStatus);
+          // Advance the same message once more from inside its own callback: first through the
+          // simulator route, then through the Messages API. Both are how a receiver auto-advances
+          // delivery, and waiting for the queued delivery there would block the callback it is
+          // still answering until the fetch timeout.
+          const nested =
+            params.MessageStatus === "queued"
+              ? {
+                  url: "http://localhost/_twilio/simulate/message-status",
+                  body: formBody({ MessageSid: params.MessageSid, Status: "sent" }),
+                }
+              : params.MessageStatus === "sent"
+                ? {
+                    url: `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${params.MessageSid}.json`,
+                    body: formBody({ Status: "delivered" }),
+                  }
+                : undefined;
+          if (nested) {
+            const started = performance.now();
+            const response = await setup.app.request(nested.url, {
+              method: "POST",
+              headers: formHeaders(),
+              body: nested.body,
+            });
+            nestedDurations.push(performance.now() - started);
+            nestedStatuses.push(response.status);
+          }
+          res.statusCode = 200;
+          res.end("ok");
+        })();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const create = await setup.app.request(
+        `http://localhost/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages.json`,
+        {
+          method: "POST",
+          headers: formHeaders(),
+          body: formBody({
+            To: "+15550001111",
+            From: DEFAULT_PHONE_NUMBER,
+            Body: "Nested",
+            StatusCallback: `http://127.0.0.1:${port}/status`,
+          }),
+        },
+      );
+      expect(create.status).toBe(201);
+
+      await waitForTwilioWebhooks(getTwilioStore(setup.store));
+      // The nested calls answered, and the callbacks they queued still arrived in order.
+      expect(nestedStatuses).toEqual([200, 200]);
+      expect(received).toEqual(["queued", "sent", "delivered"]);
+      expect(Math.max(...nestedDurations)).toBeLessThan(1_000);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    }
   });
 
   it("simulates inbound SMS webhooks", async () => {

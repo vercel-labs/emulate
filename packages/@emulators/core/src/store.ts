@@ -257,6 +257,7 @@ export class Store {
   private trackedContainers = new WeakSet<object>();
   private _generation = 0;
   private resetListeners = new Set<() => void>();
+  private backgroundWriteListeners = new Set<() => void>();
 
   /** Counts every write: collection writes, `setData`, resets, restores, and changes to tracked Maps and Sets. */
   get writes(): number {
@@ -281,6 +282,29 @@ export class Store {
     return () => {
       this.resetListeners.delete(listener);
     };
+  }
+
+  /**
+   * Runs `listener` each time a plugin reports, through `backgroundWriteSettled()`, that work it
+   * started outside request handling has finished writing. Hosts use it to persist writes that
+   * land after the request that scheduled them was answered. Returns a function that removes it.
+   */
+  onBackgroundWrite(listener: () => void): () => void {
+    this.backgroundWriteListeners.add(listener);
+    return () => {
+      this.backgroundWriteListeners.delete(listener);
+    };
+  }
+
+  /** Reports that background work settled, so hosts can save any writes it made. Listener errors are ignored. */
+  backgroundWriteSettled(): void {
+    for (const listener of [...this.backgroundWriteListeners]) {
+      try {
+        listener();
+      } catch {
+        // A host listener failure must not break the plugin's background work.
+      }
+    }
   }
 
   /** Runs every reset listener in isolation and returns the errors they threw. */

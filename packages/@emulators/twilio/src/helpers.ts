@@ -377,16 +377,17 @@ export function watchTwilioStoreResets(store: Store): () => void {
 }
 
 /**
- * Delivers a webhook through the FIFO chain for `chainKey` and resolves when that delivery settles.
+ * Delivers a webhook in the background, in the order callbacks for `chainKey` were scheduled.
  *
  * Every status callback for one message uses the message SID as its key, so a later callback can
  * never overtake an earlier one that is still blocked on a slow receiver. Callbacks for other
- * messages use their own chains and are not delayed. Callers that must answer after their callback
- * is delivered await the returned promise; fire-and-forget callers ignore it.
+ * messages use their own chains and are not delayed. Callers answer their HTTP request first: a
+ * slow or unreachable receiver only delays later callbacks for the same key, never the response,
+ * so a receiver that calls back into the emulator from inside a callback cannot stall its own call.
  *
- * Failures are already captured on the delivery record, so the promise never rejects.
+ * Failures are already captured on the delivery record, so nothing here rejects.
  */
-export function dispatchTwilioWebhookQueued(
+export function dispatchTwilioWebhookAsync(
   ts: TwilioStore,
   account: TwilioAccount,
   chainKey: string,
@@ -394,10 +395,10 @@ export function dispatchTwilioWebhookQueued(
   url: string | null,
   method: string,
   params: Record<string, string>,
-): Promise<void> {
-  if (!url) return Promise.resolve();
+): void {
+  if (!url) return;
   const queue = webhookQueue(ts);
-  if (queue.disposed) return Promise.resolve();
+  if (queue.disposed) return;
   // Capture the epoch, signal, and chain map now: a reset before this job runs must cancel it,
   // not the work scheduled after the reset.
   const { epoch, chains } = queue;
@@ -416,28 +417,12 @@ export function dispatchTwilioWebhookQueued(
     .finally(() => {
       // Drop the entry once this message's chain is idle, so the map only holds active messages.
       if (chains.get(chainKey) === job) chains.delete(chainKey);
+      // The delivery record was written after the scheduling request answered, so let the host
+      // persist it without waiting for another request.
+      twilioStoreOwner(ts)?.backgroundWriteSettled();
     });
   chains.set(chainKey, job);
   queue.version += 1;
-  return job;
-}
-
-/**
- * Delivers a webhook in the background, in the order callbacks for `chainKey` were scheduled.
- *
- * Callers answer their HTTP request first: a slow or unreachable receiver only delays later
- * callbacks for the same key.
- */
-export function dispatchTwilioWebhookAsync(
-  ts: TwilioStore,
-  account: TwilioAccount,
-  chainKey: string,
-  event: string,
-  url: string | null,
-  method: string,
-  params: Record<string, string>,
-): void {
-  void dispatchTwilioWebhookQueued(ts, account, chainKey, event, url, method, params);
 }
 
 /** Waits for every background callback scheduled on this store, across all messages, to settle. */
