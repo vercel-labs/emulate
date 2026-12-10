@@ -176,7 +176,7 @@ function prefixedLocation(location: string | null, servicePrefix: string): strin
 async function rewriteResponse(response: Response, servicePrefix: string, rewriteHtml: boolean): Promise<Response> {
   const contentType = response.headers.get("Content-Type") ?? "";
   const location = prefixedLocation(response.headers.get("Location"), servicePrefix);
-  if (!rewriteHtml || !contentType.includes("text/html")) {
+  if (!rewriteHtml || !contentType.includes("text/html") || !response.body) {
     if (!location) return response;
     const headers = new Headers(response.headers);
     headers.set("Location", location);
