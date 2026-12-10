@@ -300,6 +300,8 @@ export const SERVICE_REGISTRY: Record<ServiceName, ServiceEntry> = {
               "reactions:read",
               "reactions:write",
               "team:read",
+              "usergroups:read",
+              "usergroups:write",
             ],
             user_scopes: ["users:read", "users.profile:read"],
             bot_name: "my-bot",
