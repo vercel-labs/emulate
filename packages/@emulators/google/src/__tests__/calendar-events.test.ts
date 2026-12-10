@@ -55,6 +55,7 @@ function createTestApp(options: TestAppOptions = {}) {
     calendars: [
       { id: "room", summary: "Room", primary: true },
       { id: "other", summary: "Other" },
+      { id: "team@group.calendar.google.com", summary: "Team" },
     ],
     calendar_events: [
       {
@@ -119,6 +120,14 @@ describe("Calendar event identifiers", () => {
     expect((await request(app, eventsPath, { method: "POST", body: { id: "nondates01" } })).status).toBe(400);
     expect((await request(app, eventsPath, { method: "POST", body: { id: "nondates01" } })).status).toBe(400);
   });
+
+  it("rejects an empty client id", async () => {
+    const { app } = createTestApp();
+
+    const response = await request(app, eventsPath, { method: "POST", body: { id: "", start, end } });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 400 } });
+  });
 });
 
 describe("Calendar single-event reads", () => {
@@ -142,6 +151,24 @@ describe("Calendar single-event reads", () => {
     expect((await request(app, `${eventsPath}/missingevt`)).status).toBe(404);
     expect((await request(app, "/calendar/v3/calendars/other/events/seededevt1")).status).toBe(404);
     expect((await app.request(`http://localhost${eventsPath}/seededevt1`)).status).toBe(401);
+  });
+
+  it("keeps organizer email valid for secondary calendars", async () => {
+    const { app } = createTestApp();
+
+    const team = await request(app, "/calendar/v3/calendars/team@group.calendar.google.com/events", {
+      method: "POST",
+      body: { id: "orgtest001", summary: "Team sync", start, end },
+    });
+    expect(team.status).toBe(200);
+    expect(await team.json()).toMatchObject({ organizer: { email: "team@group.calendar.google.com", self: false } });
+
+    const other = await request(app, "/calendar/v3/calendars/other/events", {
+      method: "POST",
+      body: { id: "orgother01", summary: "Other", start, end },
+    });
+    expect(other.status).toBe(200);
+    expect(await other.json()).toMatchObject({ organizer: { email: owner, self: false } });
   });
 });
 
@@ -249,6 +276,84 @@ describe("Calendar full replacement", () => {
       summary: "Seeded",
     });
   });
+
+  it("stores an empty summary when a replacement omits the title", async () => {
+    const { app } = createTestApp();
+    const replaced = await request(app, `${eventsPath}/seededevt1`, { method: "PUT", body: { start, end } });
+    expect(replaced.status).toBe(200);
+    expect(await replaced.json()).toMatchObject({ id: "seededevt1", summary: "" });
+
+    const listed = await request(app, `${eventsPath}?orderBy=updated`);
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toMatchObject({ items: [{ id: "seededevt1", summary: "" }] });
+  });
+});
+
+describe("Calendar write preconditions", () => {
+  it("keeps concurrent patches to disjoint fields and returns distinct etags", async () => {
+    const { app } = createTestApp();
+    const eventPath = `${eventsPath}/seededevt1`;
+
+    const [summaryPatch, locationPatch] = await Promise.all([
+      request(app, eventPath, { method: "PATCH", body: { summary: "Concurrent" } }),
+      request(app, eventPath, { method: "PATCH", body: { location: "Room 9" } }),
+    ]);
+    expect(summaryPatch.status).toBe(200);
+    expect(locationPatch.status).toBe(200);
+
+    const bodies = (await Promise.all([summaryPatch.json(), locationPatch.json()])) as EventBody[];
+    expect(bodies[0].etag).not.toBe(bodies[1].etag);
+    expect(await (await request(app, eventPath)).json()).toMatchObject({
+      summary: "Concurrent",
+      location: "Room 9",
+    });
+  });
+
+  it("rejects a stale If-Match and accepts the current etag", async () => {
+    const { app } = createTestApp();
+    const eventPath = `${eventsPath}/seededevt1`;
+    const current = (await (await request(app, eventPath)).json()) as EventBody;
+
+    const guarded = await request(app, eventPath, {
+      method: "PATCH",
+      body: { summary: "Guarded" },
+      headers: { "If-Match": current.etag },
+    });
+    expect(guarded.status).toBe(200);
+
+    const stalePatch = await request(app, eventPath, {
+      method: "PATCH",
+      body: { summary: "Stale" },
+      headers: { "If-Match": current.etag },
+    });
+    expect(stalePatch.status).toBe(412);
+    expect(await stalePatch.json()).toMatchObject({ error: { code: 412, errors: [{ reason: "conditionNotMet" }] } });
+
+    const latest = (await (await request(app, eventPath)).json()) as EventBody;
+    expect(latest.summary).toBe("Guarded");
+    expect(
+      (await request(app, eventPath, { method: "PUT", body: { start, end }, headers: { "If-Match": latest.etag } }))
+        .status,
+    ).toBe(200);
+    expect(
+      (await request(app, eventPath, { method: "PUT", body: { start, end }, headers: { "If-Match": latest.etag } }))
+        .status,
+    ).toBe(412);
+  });
+
+  it("enforces If-Match on delete and accepts a wildcard", async () => {
+    const { app } = createTestApp();
+    const eventPath = `${eventsPath}/seededevt1`;
+    const current = (await (await request(app, eventPath)).json()) as EventBody;
+    await request(app, eventPath, { method: "PATCH", body: { summary: "Changed" } });
+
+    expect((await request(app, eventPath, { method: "DELETE", headers: { "If-Match": current.etag } })).status).toBe(
+      412,
+    );
+    expect((await request(app, eventPath)).status).toBe(200);
+    expect((await request(app, eventPath, { method: "DELETE", headers: { "If-Match": "*" } })).status).toBe(204);
+    expect((await request(app, eventPath)).status).toBe(404);
+  });
 });
 
 describe("Calendar request transport", () => {
@@ -279,6 +384,22 @@ describe("Calendar request transport", () => {
       headers: { "Content-Type": "application/json", "Content-Encoding": "gzip" },
     });
     expect(malformed.status).toBe(400);
+  });
+
+  it("rejects malformed JSON with 400 and emits no mutation", async () => {
+    const { app, store } = createTestApp();
+    const changes: CalendarEventChange[] = [];
+    const stop = observeCalendarEventChanges(store, (change) => {
+      changes.push(change);
+    });
+
+    const malformed = await request(app, `${eventsPath}/seededevt1`, { method: "PATCH", body: '{"summary":' });
+    stop();
+
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toMatchObject({ error: { code: 400 } });
+    expect(changes).toEqual([]);
+    expect(await (await request(app, `${eventsPath}/seededevt1`)).json()).toMatchObject({ summary: "Seeded" });
   });
 });
 

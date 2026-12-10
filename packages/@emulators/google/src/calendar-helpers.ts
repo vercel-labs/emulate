@@ -248,7 +248,7 @@ export function formatCalendarEventResource(gs: GoogleStore, event: GoogleCalend
     id: event.google_id,
     status: event.status,
     organizer: {
-      email: calendar?.primary ? event.user_email : event.calendar_google_id,
+      email: calendar && !calendar.primary && calendar.google_id.includes("@") ? calendar.google_id : event.user_email,
       displayName: calendar?.summary,
       self: Boolean(calendar?.primary) || calendar?.google_id === event.user_email,
     },

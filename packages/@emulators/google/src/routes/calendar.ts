@@ -58,22 +58,47 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
     return event;
   };
 
+  const preconditionFailure = (c: Context, event: GoogleCalendarEvent): Response | undefined => {
+    const ifMatch = c.req.header("If-Match")?.trim();
+    if (!ifMatch || ifMatch === "*") return undefined;
+
+    if (ifMatch !== formatCalendarEventResource(gs, event).etag) {
+      return googleApiError(c, 412, "Precondition failed.", "conditionNotMet", "FAILED_PRECONDITION");
+    }
+
+    return undefined;
+  };
+
   const writeEvent = async (c: Context, authEmail: string, event: GoogleCalendarEvent, replace: boolean) => {
     const body = await readBody(c);
     if (body instanceof Response) return body;
 
     const requestBody = getRecord(body, "requestBody") ?? body;
-    const source = replace ? requestBody : { ...formatCalendarEventResource(gs, event), ...requestBody };
+    let latest = event;
+    for (;;) {
+      await awaitCalendarEventWriteTick(latest);
+      const current = getCalendarEventById(gs, authEmail, latest.calendar_google_id, latest.google_id);
+      if (!current) {
+        return googleApiError(c, 404, "Requested entity was not found.", "notFound", "NOT_FOUND");
+      }
+
+      latest = current;
+      if (Date.now() > Date.parse(latest.updated_at)) break;
+    }
+
+    const source = replace ? requestBody : { ...formatCalendarEventResource(gs, latest), ...requestBody };
     const parsed = parseEventInput(c, source);
     if (parsed instanceof Response) return parsed;
 
-    const input = { ...parsed, google_id: event.google_id };
+    const input = { ...parsed, google_id: latest.google_id, summary: parsed.summary ?? "" };
     if ((!input.start_date_time && !input.start_date) || (!input.end_date_time && !input.end_date)) {
       return googleApiError(c, 400, "Event start and end are required.", "invalidArgument", "INVALID_ARGUMENT");
     }
 
-    await awaitCalendarEventWriteTick(event);
-    const updated = gs.calendarEvents.update(event.id, input);
+    const precondition = preconditionFailure(c, latest);
+    if (precondition) return precondition;
+
+    const updated = gs.calendarEvents.update(latest.id, input);
     if (!updated) {
       return googleApiError(c, 404, "Requested entity was not found.", "notFound", "NOT_FOUND");
     }
@@ -81,7 +106,7 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
     await emitCalendarEventChange(store, {
       type: "updated",
       userEmail: authEmail,
-      calendarId: event.calendar_google_id,
+      calendarId: latest.calendar_google_id,
       event: updated,
     });
 
@@ -153,7 +178,7 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
     const eventInput = parseEventInput(c, getRecord(body, "requestBody") ?? body);
     if (eventInput instanceof Response) return eventInput;
 
-    if (eventInput.google_id && !clientEventIdPattern.test(eventInput.google_id)) {
+    if (eventInput.google_id !== undefined && !clientEventIdPattern.test(eventInput.google_id)) {
       return googleApiError(c, 400, "Event ID must be 5 to 1024 base32hex characters.", "invalid", "INVALID_ARGUMENT");
     }
 
@@ -212,6 +237,9 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
 
     const event = resolveEvent(c, authEmail);
     if (event instanceof Response) return event;
+
+    const precondition = preconditionFailure(c, event);
+    if (precondition) return precondition;
 
     deleteCalendarEventRecord(gs, event);
     await emitCalendarEventChange(store, {

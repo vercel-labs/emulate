@@ -60,12 +60,18 @@ export async function parseGoogleBody(c: Context): Promise<Record<string, unknow
   let parsed: Record<string, unknown>;
 
   if (contentType.includes("application/json")) {
+    let json: unknown;
     try {
-      const json = JSON.parse(rawText);
-      parsed = json && typeof json === "object" && !Array.isArray(json) ? (json as Record<string, unknown>) : {};
+      json = JSON.parse(rawText);
     } catch {
-      return {};
+      throw new GoogleBodyError("Request body is not valid JSON.");
     }
+
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      throw new GoogleBodyError("Request body must be a JSON object.");
+    }
+
+    parsed = json as Record<string, unknown>;
   } else if (contentType.includes("application/x-www-form-urlencoded")) {
     parsed = Object.fromEntries(new URLSearchParams(rawText));
   } else {
