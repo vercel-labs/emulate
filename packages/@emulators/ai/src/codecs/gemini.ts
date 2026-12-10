@@ -30,6 +30,7 @@ export interface GeminiExtras {
   modalities: string[];
   includeThoughts: boolean;
   responseId: string;
+  serviceTier: "standard" | "flex" | "priority";
   speech?: { mimeType: string; sampleRate: number };
   image?: { aspectRatio: string; imageSize: string };
 }
@@ -237,6 +238,11 @@ export function requestedModalities(raw: unknown): string[] {
   return requested.map((modality) => (typeof modality === "string" ? modality.toUpperCase() : ""));
 }
 
+/** Reads the request's top-level service tier, defaulting to standard for an absent or unknown value. */
+function decodeServiceTier(raw: unknown): GeminiExtras["serviceTier"] {
+  return raw === "flex" || raw === "priority" ? raw : "standard";
+}
+
 /** Validates a generateContent body. `responseModalities` picks the task: IMAGE asks for an image, AUDIO for speech. */
 export function decodeGemini(raw: unknown, ctx: CodecContext): Decoded {
   const body = protoJson(raw);
@@ -292,6 +298,7 @@ export function decodeGemini(raw: unknown, ctx: CodecContext): Decoded {
     modalities,
     includeThoughts: thinking.includeThoughts === true,
     responseId: ctx.makeId("resp").replace("_", ""),
+    serviceTier: decodeServiceTier(body.serviceTier),
     ...(task === "speech" ? { speech: decodeSpeech(config) } : {}),
     ...(task === "image"
       ? {
@@ -312,22 +319,89 @@ export function geminiFinish(finish: FinishReason): string {
   return "STOP";
 }
 
-function usageMetadata(reply: Reply) {
+type PromptModality = "TEXT" | "IMAGE" | "AUDIO" | "DOCUMENT";
+
+/** The prompt modality a normalized input part counts toward. */
+function promptModality(part: InputPart): PromptModality {
+  if (part.type !== "file") return "TEXT";
+  if (part.mediaType.startsWith("image/")) return "IMAGE";
+  if (part.mediaType.startsWith("audio/")) return "AUDIO";
+  return "DOCUMENT";
+}
+
+/** Approximate weight of one input part, used to split the prompt estimate across modalities in proportion. */
+function promptWeight(part: InputPart): number {
+  if (part.type === "text") return part.text.length;
+  if (part.type === "file") return part.bytes ?? 1;
+  if (part.type === "tool_call") return part.arguments.length + part.name.length;
+  return part.output.length + (part.name?.length ?? 0);
+}
+
+/** Splits the prompt token estimate across the modalities present in the request, summing to the total. */
+function promptTokensDetails(decoded: Decoded, input: number) {
+  const order: PromptModality[] = ["TEXT", "IMAGE", "AUDIO", "DOCUMENT"];
+  const weights = new Map<PromptModality, number>();
+  for (const message of decoded.request.messages) {
+    for (const part of message.parts) {
+      const modality = promptModality(part);
+      weights.set(modality, (weights.get(modality) ?? 0) + promptWeight(part));
+    }
+  }
+  if (weights.size === 0) return [{ modality: "TEXT" as const, tokenCount: input }];
+  const present = order.filter((modality) => weights.has(modality));
+  const total = present.reduce((sum, modality) => sum + (weights.get(modality) ?? 0), 0);
+  let assigned = 0;
+  return present.map((modality, index) => {
+    if (index === present.length - 1) return { modality, tokenCount: input - assigned };
+    const share = total === 0 ? 0 : Math.floor((input * (weights.get(modality) ?? 0)) / total);
+    assigned += share;
+    return { modality, tokenCount: share };
+  });
+}
+
+function usageMetadata(reply: Reply, decoded: Decoded) {
+  const extras = decoded.extras as unknown as GeminiExtras;
   const candidates = reply.usage.output - reply.usage.reasoning;
   return {
     promptTokenCount: reply.usage.input,
     candidatesTokenCount: candidates,
     ...(reply.usage.reasoning > 0 ? { thoughtsTokenCount: reply.usage.reasoning } : {}),
     totalTokenCount: reply.usage.input + reply.usage.output,
+    promptTokensDetails: promptTokensDetails(decoded, reply.usage.input),
+    serviceTier: extras.serviceTier,
   };
 }
 
-/** A function call part with the thought signature Gemini 3 models attach, derived from the call id. */
+/** The deterministic opaque signature Gemini 3 attaches to a signed part. */
+function signatureOf(seed: string): string {
+  return Buffer.from(`emulate:${seed}`).toString("base64");
+}
+
+/** Signs a turn the way Gemini 3 does: the first function call, or the last answer part when no call is present. */
+function signTurn(parts: Json[], responseId: string): Json[] {
+  const call = parts.findIndex((part) => isRecord(part) && "functionCall" in part);
+  if (call !== -1) {
+    const part = parts[call] as Record<string, Json>;
+    const id =
+      isRecord(part.functionCall) && typeof part.functionCall.id === "string"
+        ? part.functionCall.id
+        : responseId;
+    return parts.map((value, at) => (at === call ? { ...part, thoughtSignature: signatureOf(id) } : value));
+  }
+  for (let at = parts.length - 1; at >= 0; at -= 1) {
+    const part = parts[at];
+    if (isRecord(part) && typeof part.text === "string" && part.thought !== true) {
+      return parts.map((value, index) =>
+        index === at ? { ...part, thoughtSignature: signatureOf(responseId) } : value,
+      );
+    }
+  }
+  return parts;
+}
+
+/** A function call part; the first call of a turn carries the signature Gemini 3 adds. */
 function functionCallPart(id: string, name: string, args: string): Json {
-  return {
-    functionCall: { id, name, args: JSON.parse(args) as Json },
-    thoughtSignature: Buffer.from(`emulate:${id}`).toString("base64"),
-  };
+  return { functionCall: { id, name, args: JSON.parse(args) as Json } };
 }
 
 function eventParts(reply: Reply, extras: GeminiExtras): Json[] {
@@ -369,38 +443,60 @@ export function geminiResponse(
 
 function encodeJson(reply: Reply, decoded: Decoded): unknown {
   const extras = decoded.extras as unknown as GeminiExtras;
-  return geminiResponse(decoded.request.model, extras.responseId, eventParts(reply, extras), {
-    finishReason: geminiFinish(reply.finish),
-    usageMetadata: usageMetadata(reply),
-  });
+  return geminiResponse(
+    decoded.request.model,
+    extras.responseId,
+    signTurn(eventParts(reply, extras), extras.responseId),
+    {
+      finishReason: geminiFinish(reply.finish),
+      usageMetadata: usageMetadata(reply, decoded),
+    },
+  );
 }
 
+/**
+ * Gemini's stream: every frame carries usage, a turn's calls arrive together in one frame, and a terminal frame with
+ * an empty text part carries the finish reason and the turn's signature when no call was made.
+ */
 function streamFrames(reply: Reply, decoded: Decoded): SseFrame[] {
   const extras = decoded.extras as unknown as GeminiExtras;
   const model = decoded.request.model;
+  const usage = usageMetadata(reply, decoded);
   const frames: SseFrame[] = [];
-  const push = (part: Json, content?: string) =>
+  const push = (parts: Json[], content?: string) =>
     frames.push({
-      data: geminiResponse(model, extras.responseId, [part]),
+      data: geminiResponse(model, extras.responseId, parts, { usageMetadata: usage }),
       ...(content === undefined ? {} : { content }),
     });
+  let calls: Json[] = [];
+  const flushCalls = () => {
+    if (calls.length > 0) push(signTurn(calls, extras.responseId), "functionCall");
+    calls = [];
+  };
   for (const event of reply.events) {
+    if (event.type === "tool_call") {
+      calls.push(functionCallPart(event.id, event.name, event.arguments));
+      continue;
+    }
+    flushCalls();
     if (event.type === "text" || event.type === "refusal")
-      textChunks(event.text).forEach((piece) => push({ text: piece }, piece));
+      textChunks(event.text).forEach((piece) => push([{ text: piece }], piece));
     else if (event.type === "object")
-      jsonChunks(JSON.stringify(event.value)).forEach((piece) => push({ text: piece }, piece));
+      jsonChunks(JSON.stringify(event.value)).forEach((piece) => push([{ text: piece }], piece));
     else if (event.type === "reasoning" && extras.includeThoughts)
-      textChunks(event.text).forEach((piece) => push({ text: piece, thought: true }, piece));
-    else if (event.type === "tool_call") push(functionCallPart(event.id, event.name, event.arguments), event.arguments);
+      textChunks(event.text).forEach((piece) => push([{ text: piece, thought: true }], piece));
   }
-  const tail = { finishReason: geminiFinish(reply.finish), usageMetadata: usageMetadata(reply) };
-  const last = frames.at(-1);
-  if (last) {
-    const parts = (last.data as { candidates: Array<{ content: { parts: Json[] } }> }).candidates[0].content.parts;
-    last.data = geminiResponse(model, extras.responseId, parts, tail);
-  } else {
-    frames.push({ data: geminiResponse(model, extras.responseId, [{ text: "" }], tail) });
-  }
+  flushCalls();
+  const hasCalls = reply.events.some((event) => event.type === "tool_call");
+  const terminal: Record<string, Json> = hasCalls
+    ? { text: "" }
+    : { text: "", thoughtSignature: signatureOf(extras.responseId) };
+  frames.push({
+    data: geminiResponse(model, extras.responseId, [terminal], {
+      finishReason: geminiFinish(reply.finish),
+      usageMetadata: usage,
+    }),
+  });
   return frames;
 }
 
