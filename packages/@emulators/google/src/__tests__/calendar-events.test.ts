@@ -201,7 +201,10 @@ describe("Calendar recurrence handling", () => {
     const { app } = createTestApp();
     const recurrence = ["RRULE:FREQ=DAILY"];
 
-    const created = await request(app, eventsPath, { method: "POST", body: { id: "recurring1", start, end, recurrence } });
+    const created = await request(app, eventsPath, {
+      method: "POST",
+      body: { id: "recurring1", start, end, recurrence },
+    });
     expect(created.status).toBe(400);
     expect((await request(app, `${eventsPath}/recurring1`)).status).toBe(404);
 
@@ -287,11 +290,13 @@ describe("Calendar strict scopes", () => {
     });
 
     expect((await request(app, `${eventsPath}/seededevt1`, { token: "read" })).status).toBe(200);
-    expect((await request(app, eventsPath, { method: "POST", token: "read", body: { id: "scopedevt1", start, end } })).status).toBe(
-      403,
-    );
     expect(
-      (await request(app, `${eventsPath}/seededevt1`, { method: "PATCH", token: "read", body: { summary: "x" } })).status,
+      (await request(app, eventsPath, { method: "POST", token: "read", body: { id: "scopedevt1", start, end } }))
+        .status,
+    ).toBe(403);
+    expect(
+      (await request(app, `${eventsPath}/seededevt1`, { method: "PATCH", token: "read", body: { summary: "x" } }))
+        .status,
     ).toBe(403);
     expect(
       (await request(app, `${eventsPath}/seededevt1`, { method: "PUT", token: "read", body: { start, end } })).status,
@@ -301,10 +306,12 @@ describe("Calendar strict scopes", () => {
     expect((await request(app, `${eventsPath}/seededevt1`, { token: "freebusy" })).status).toBe(200);
 
     expect(
-      (await request(app, eventsPath, { method: "POST", token: "write", body: { id: "scopedevt1", start, end } })).status,
+      (await request(app, eventsPath, { method: "POST", token: "write", body: { id: "scopedevt1", start, end } }))
+        .status,
     ).toBe(200);
     expect(
-      (await request(app, `${eventsPath}/scopedevt1`, { method: "PATCH", token: "write", body: { summary: "x" } })).status,
+      (await request(app, `${eventsPath}/scopedevt1`, { method: "PATCH", token: "write", body: { summary: "x" } }))
+        .status,
     ).toBe(200);
     expect(
       (await request(app, `${eventsPath}/scopedevt1`, { method: "PUT", token: "write", body: { start, end } })).status,
@@ -332,7 +339,8 @@ describe("Calendar event mutation hook", () => {
     expect(changes.map((change) => change.type)).toEqual(["created", "updated", "updated", "deleted"]);
     expect(
       changes.every(
-        (change) => change.calendarId === "room" && change.userEmail === owner && change.event.google_id === "hookevt01",
+        (change) =>
+          change.calendarId === "room" && change.userEmail === owner && change.event.google_id === "hookevt01",
       ),
     ).toBe(true);
 
@@ -353,7 +361,10 @@ describe("Calendar event mutation hook", () => {
       throw new Error("listener failed");
     });
 
-    const created = await request(app, eventsPath, { method: "POST", body: { id: "failured1", summary: "Writes", start, end } });
+    const created = await request(app, eventsPath, {
+      method: "POST",
+      body: { id: "failured1", summary: "Writes", start, end },
+    });
     stop();
 
     expect(created.status).toBe(200);

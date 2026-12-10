@@ -154,13 +154,7 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
     if (eventInput instanceof Response) return eventInput;
 
     if (eventInput.google_id && !clientEventIdPattern.test(eventInput.google_id)) {
-      return googleApiError(
-        c,
-        400,
-        "Event ID must be 5 to 1024 base32hex characters.",
-        "invalid",
-        "INVALID_ARGUMENT",
-      );
+      return googleApiError(c, 400, "Event ID must be 5 to 1024 base32hex characters.", "invalid", "INVALID_ARGUMENT");
     }
 
     if (
