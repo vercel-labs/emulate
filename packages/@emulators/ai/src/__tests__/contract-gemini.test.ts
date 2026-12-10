@@ -97,9 +97,9 @@ describe("gemini contract", () => {
   });
 
   it("reports prompt modalities and the requested service tier", async () => {
-    const text = (await (
-      await generate("gemini-3-flash", { contents: [{ parts: [{ text: "hello" }] }] })
-    ).json()) as { usageMetadata: GeminiUsage };
+    const text = (await (await generate("gemini-3-flash", { contents: [{ parts: [{ text: "hello" }] }] })).json()) as {
+      usageMetadata: GeminiUsage;
+    };
     expect(text.usageMetadata).toEqual({
       promptTokenCount: expect.any(Number),
       candidatesTokenCount: expect.any(Number),
@@ -109,9 +109,7 @@ describe("gemini contract", () => {
     });
     const image = (await (
       await generate("gemini-3-flash", {
-        contents: [
-          { parts: [{ text: "describe" }, { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }] },
-        ],
+        contents: [{ parts: [{ text: "describe" }, { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }] }],
         serviceTier: "priority",
       })
     ).json()) as { usageMetadata: GeminiUsage };

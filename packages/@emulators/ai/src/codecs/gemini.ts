@@ -383,9 +383,7 @@ function signTurn(parts: Json[], responseId: string): Json[] {
   if (call !== -1) {
     const part = parts[call] as Record<string, Json>;
     const id =
-      isRecord(part.functionCall) && typeof part.functionCall.id === "string"
-        ? part.functionCall.id
-        : responseId;
+      isRecord(part.functionCall) && typeof part.functionCall.id === "string" ? part.functionCall.id : responseId;
     return parts.map((value, at) => (at === call ? { ...part, thoughtSignature: signatureOf(id) } : value));
   }
   for (let at = parts.length - 1; at >= 0; at -= 1) {
