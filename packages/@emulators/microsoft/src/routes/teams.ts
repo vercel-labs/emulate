@@ -421,6 +421,10 @@ function isChannelMember(ms: MicrosoftStore, channel: MicrosoftChannel, oid: str
   return channelMembersFor(ms, channel).some((member) => member.user_oid === oid);
 }
 
+function isTeamMember(ms: MicrosoftStore, teamId: string, userOid: string): boolean {
+  return ms.teamMembers.findBy("team_id", teamId).some((member) => member.user_oid === userOid);
+}
+
 function teamTenantId(ms: MicrosoftStore, teamId: string): string {
   return ms.teams.findOneBy("team_id", teamId)?.tenant_id ?? DEFAULT_TENANT_ID;
 }
@@ -557,6 +561,12 @@ function addConversationMember(
   if (!user) return graphError(c, 404, "NotFound", `User '${userRef}' not found.`);
   const tenantDenied = requireSameTenant(c, caller, user.tenant_id);
   if (tenantDenied) return tenantDenied;
+  if (target.kind === "channel") {
+    const channel = findChannel(ms, target.teamId, target.channelId);
+    if (channel?.membership_type === "private" && !isTeamMember(ms, channel.team_id, user.oid)) {
+      return graphError(c, 400, "BadRequest", "Private channel members must be members of the parent team.");
+    }
+  }
   const roles = Array.isArray(body.roles) ? body.roles.filter((role): role is string => typeof role === "string") : [];
   const rows: AnyMember[] =
     target.kind === "team"
@@ -943,6 +953,19 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!member) return graphError(c, 404, "NotFound", "Team member not found.");
     const denied = ensureNotLastOwner(c, members, member);
     if (denied) return denied;
+    for (const channel of ms().channels.findBy("team_id", team.team_id)) {
+      if (channel.membership_type !== "private") continue;
+      const channelMembers = ms().channelMembers.findBy("channel_id", channel.channel_id);
+      const targetChannelMember = channelMembers.find((entry) => entry.user_oid === member.user_oid);
+      if (targetChannelMember && ensureNotLastOwner(c, channelMembers, targetChannelMember)) {
+        return graphError(
+          c,
+          400,
+          "BadRequest",
+          "Cannot remove a team member who is the last owner of a private channel.",
+        );
+      }
+    }
     ms().teamMembers.delete(member.id);
     for (const channelMember of ms().channelMembers.findBy("user_oid", member.user_oid)) {
       if (channelMember.team_id === member.team_id) ms().channelMembers.delete(channelMember.id);
@@ -974,6 +997,12 @@ export function teamsRoutes(ctx: RouteContext): void {
         ? initial.response
         : graphError(c, 404, "NotFound", `User '${initial.unknownUserRef}' not found.`);
     }
+    if (membershipType === "private") {
+      const outsider = initial?.members.some((member) => !isTeamMember(ms(), team.team_id, member.user.oid));
+      if (outsider) {
+        return graphError(c, 400, "BadRequest", "Private channel members must be members of the parent team.");
+      }
+    }
     const channel = ms().channels.insert({
       channel_id: generateTeamsChannelId(),
       team_id: team.team_id,
@@ -1004,16 +1033,20 @@ export function teamsRoutes(ctx: RouteContext): void {
     return c.body(null, 204);
   });
 
-  asChannel("delete", "/v1.0/teams/:teamId/channels/:channelId", (c, channel, caller) => {
+  asCaller("delete", "/v1.0/teams/:teamId/channels/:channelId", (c, caller) => {
+    const team = findTeam(c, ms(), caller);
+    if (team instanceof Response) return team;
+    const channel = findChannel(ms(), team.team_id, c.req.param("channelId"));
+    if (!channel) return graphError(c, 404, "NotFound", "Channel not found.");
     if (channel.is_general) return graphError(c, 400, "BadRequest", "General channel cannot be deleted.");
     if (caller.tokenType !== "application") {
-      if (channel.membership_type === "private" && caller.clientId !== "__permissive__") {
-        if (!channelMemberIsOwner(ms(), channel, caller.user.oid)) {
-          return graphError(c, 403, "ErrorAccessDenied", "Only channel owners can delete a private channel.");
-        }
-      } else {
-        const ownerCheck = requireTeamRole(c, store, ms(), channel.team_id, "owner");
-        if (ownerCheck instanceof Response) return ownerCheck;
+      const isTeamOwner = ms()
+        .teamMembers.findBy("team_id", team.team_id)
+        .some((member) => member.user_oid === caller.user.oid && member.roles.includes("owner"));
+      const isPrivateChannelOwner =
+        channel.membership_type === "private" && channelMemberIsOwner(ms(), channel, caller.user.oid);
+      if (!isTeamOwner && !isPrivateChannelOwner) {
+        return graphError(c, 403, "ErrorAccessDenied", "Only owners can delete a channel.");
       }
     }
     for (const message of ms().teamsMessages.findBy("channel_id", channel.channel_id)) {
@@ -1305,15 +1338,21 @@ export function teamsRoutes(ctx: RouteContext): void {
     );
   });
 
-  asChat("delete", "/v1.0/chats/:chatId/members/:membershipId", (c, chat) => {
+  asChat("delete", "/v1.0/chats/:chatId/members/:membershipId", (c, chat, caller) => {
     if (chat.chat_type === "oneOnOne") return oneOnOneMembersError(c);
-    return removeMember(
-      c,
-      ms().chatMembers.findBy("chat_id", chat.chat_id),
-      c.req.param("membershipId"),
-      (id) => ms().chatMembers.delete(id),
-      "Chat member not found.",
-    );
+    const members = ms().chatMembers.findBy("chat_id", chat.chat_id);
+    const target = members.find((entry) => entry.member_id === c.req.param("membershipId"));
+    if (!target) return graphError(c, 404, "NotFound", "Chat member not found.");
+    if (caller.tokenType !== "application") {
+      const callerMember = members.find((entry) => entry.user_oid === caller.user.oid);
+      if (target.user_oid !== caller.user.oid && !callerMember?.roles.includes("owner")) {
+        return graphError(c, 403, "ErrorAccessDenied", "Only chat owners can remove other chat members.");
+      }
+    }
+    const denied = ensureNotLastOwner(c, members, target);
+    if (denied) return denied;
+    ms().chatMembers.delete(target.id);
+    return c.body(null, 204);
   });
 
   asChat("get", "/v1.0/chats/:chatId/messages", (c, chat) =>
