@@ -43,7 +43,9 @@ export function validateUsergroupFields(ss: SlackStore, fields: UsergroupFields)
   }
 
   if (
-    !fields.channels.every((channelId) => isPublicUsergroupDefaultChannel(ss.channels.findOneBy("channel_id", channelId)))
+    !fields.channels.every((channelId) =>
+      isPublicUsergroupDefaultChannel(ss.channels.findOneBy("channel_id", channelId)),
+    )
   ) {
     return "invalid_channel_provided";
   }

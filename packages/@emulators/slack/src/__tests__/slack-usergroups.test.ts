@@ -468,9 +468,10 @@ describe("Slack plugin - seedFromConfig usergroups", () => {
     expect(
       await call(app, "usergroups.create", { name: "Private Default", channels: privateChannel.channel_id }),
     ).toMatchObject({ ok: false, error: "invalid_channel_provided" });
-    expect(
-      await call(app, "usergroups.create", { name: "DM Default", channels: dmChannel.channel_id }),
-    ).toMatchObject({ ok: false, error: "invalid_channel_provided" });
+    expect(await call(app, "usergroups.create", { name: "DM Default", channels: dmChannel.channel_id })).toMatchObject({
+      ok: false,
+      error: "invalid_channel_provided",
+    });
 
     const created = await call(app, "usergroups.create", { name: "Public Only", handle: "public-only" });
     expect(created.ok).toBe(true);
