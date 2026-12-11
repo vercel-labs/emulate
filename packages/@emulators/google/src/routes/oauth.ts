@@ -6,6 +6,7 @@ import {
   escapeAttr,
   renderCardPage,
   renderErrorPage,
+  renderFormPostPage,
   renderUserButton,
   callbackRegistrationError,
   matchesRedirectUri,
@@ -17,6 +18,7 @@ import {
 import { getGoogleStore } from "../store.js";
 import type { GoogleUser } from "../entities.js";
 import { getRefreshTokens, issueAccessToken, revokeToken } from "../oauth-tokens.js";
+import { createAuthnRequest, getWebSessionUser, ssoProfileForUser } from "../saml.js";
 
 // RSA key pair generated at module load for signing ID tokens.
 const keyPairPromise = generateKeyPair("RS256");
@@ -167,7 +169,9 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       ? `Sign in to <strong>${escapeHtml(clientName)}</strong> with your Google account.`
       : "Choose a seeded user to continue.";
 
-    const users = gs.users.all();
+    // A browser signed in with SAML single sign-on authorizes as its signed-in user.
+    const signedIn = getWebSessionUser(store, c);
+    const users = signedIn ? [signedIn] : gs.users.all();
     const userButtons = users
       .map((user) => {
         return renderUserButton({
@@ -210,6 +214,24 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
 
     const rejection = callbackRegistrationError(client_id, redirect_uri, gs.oauthClients.all());
     if (rejection) return c.html(renderErrorPage(rejection.title, rejection.message, SERVICE_LABEL), 400);
+
+    // A user assigned to an SSO profile signs in at the profile's identity provider first: Google
+    // sends it an unsigned AuthnRequest with the HTTP POST binding, then returns to this page.
+    const profile = ssoProfileForUser(store, gs.users.findOneBy("email", email as GoogleUser["email"]));
+    if (profile && getWebSessionUser(store, c)?.email !== email) {
+      const params = new URLSearchParams();
+      const fields = { client_id, redirect_uri, scope, state, nonce, code_challenge, code_challenge_method };
+      for (const [name, value] of Object.entries(fields)) if (value) params.set(name, value);
+      const request = createAuthnRequest(store, baseUrl, profile, `/o/oauth2/v2/auth?${params.toString()}`, c);
+      if (request.setCookie) c.header("Set-Cookie", request.setCookie);
+      return c.html(
+        renderFormPostPage(
+          profile.sign_in_page_url,
+          { SAMLRequest: Buffer.from(request.xml, "utf8").toString("base64"), RelayState: request.relayState },
+          SERVICE_LABEL,
+        ),
+      );
+    }
 
     const code = randomBytes(20).toString("hex");
 

@@ -26,6 +26,8 @@ import { settingsRoutes } from "./routes/settings.js";
 import { threadRoutes } from "./routes/threads.js";
 import { getGoogleStore } from "./store.js";
 import { googleAuthMiddleware } from "./auth.js";
+import { samlRoutes } from "./routes/saml.js";
+import { seedSsoProfiles, type GoogleSsoProfileSeed } from "./saml.js";
 
 export {
   getGoogleStore,
@@ -36,6 +38,7 @@ export {
   type GoogleStore,
 } from "./store.js";
 export * from "./entities.js";
+export type { GoogleSsoProfileSeed } from "./saml.js";
 
 export interface GoogleSeedUser {
   email: string;
@@ -46,6 +49,8 @@ export interface GoogleSeedUser {
   locale?: string;
   email_verified?: boolean;
   hd?: string;
+  /** A super administrator, as the Directory API's `isAdmin`. */
+  is_admin?: boolean;
 }
 
 export interface GoogleSeedLabel {
@@ -141,6 +146,7 @@ export interface GoogleSeedConfig {
   calendars?: GoogleSeedCalendar[];
   calendar_events?: GoogleSeedCalendarEvent[];
   drive_items?: GoogleSeedDriveItem[];
+  sso_profiles?: GoogleSsoProfileSeed[];
 }
 
 function seedDefaults(store: Store, _baseUrl: string): void {
@@ -337,6 +343,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: GoogleSee
           email_verified: user.email_verified ?? true,
           locale: user.locale ?? "en",
           hd: resolveHd(user),
+          ...(user.is_admin ? { is_admin: true } : {}),
         });
       }
 
@@ -356,6 +363,10 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: GoogleSee
         redirect_uris: client.redirect_uris,
       });
     }
+  }
+
+  if (config.sso_profiles) {
+    seedSsoProfiles(store, config.sso_profiles);
   }
 
   const fallbackEmail = config.users?.[0]?.email ?? gs.users.all()[0]?.email ?? "testuser@gmail.com";
@@ -533,6 +544,7 @@ export const googlePlugin: ServicePlugin = {
     });
     app.use("*", googleAuthMiddleware(app, store));
     oauthRoutes(ctx);
+    samlRoutes(ctx);
     calendarNotificationRoutes(ctx);
     calendarRoutes(ctx);
     driveRoutes(ctx);

@@ -1051,6 +1051,26 @@ Google ID tokens are RS256-signed JWTs. The discovery document advertises RS256,
 
 Google authentication is permissive by default for local bearer-token workflows. Set `google.strict_scopes: true` in seed config to require emulator-issued, unexpired access tokens on Gmail, Calendar, Drive, and userinfo routes. Invalid credentials return `401 UNAUTHENTICATED`; missing method scopes return `403` with `insufficientPermissions`. Strict mode distinguishes read, write, send, settings, and metadata scopes, and userinfo includes only granted identity claims. Revoking an access or refresh token invalidates the linked access and refresh credentials. Discovery, signing keys, and the sign-in page remain public. This mode checks method scopes; resource-specific grants such as `drive.file` and Gmail add-on scopes are not modeled.
 
+Set `google.sso_profiles` to sign users in with a third-party SAML identity provider. Each profile has an `id`, the identity provider's `sign_in_page_url`, one or two RSA verification `certificates` (PEM), optional `idp_entity_id` and `sign_out_page_url`, and the primary emails of the `users` it is assigned to (Google assigns profiles to organizational units or groups, which the emulator does not model). The profile's entity ID is `<base URL>/samlrp/<id>` and its ACS URL is `<base URL>/samlrp/<id>/acs`. Picking an assigned user on `/o/oauth2/v2/auth` posts an unsigned AuthnRequest to the sign-in page URL with the HTTP POST binding. The ACS accepts an assertion signed with RSA-SHA256 by a profile certificate, whose `emailAddress` NameID is the user's primary email (case-sensitive), with the ACS URL as Recipient and a `NotOnOrAfter` on its bearer subject confirmation, the entity ID as Audience, the ACS URL as Destination when one is set, the `idp_entity_id` as Issuer when the profile sets one, and that answers a request the emulator sent to the same browser, posted with that request's exact `RelayState`: identity-provider-initiated responses are refused with `403`, as Google does not support them. Starting a sign-in sets a `_emu_google_sso_browser` cookie (`SameSite=Lax`) that the ACS requires; a cross-site post without it is posted again from the emulator's origin once. A valid response opens a 14-day web session, and the authorization page then authorizes only the signed-in user. Users without a profile and super administrators (`is_admin: true` on a seeded user) keep the user picker.
+
+```yaml
+google:
+  users:
+    - email: alice@acme.com
+    - email: admin@acme.com
+      is_admin: true
+  sso_profiles:
+    - id: okta
+      idp_entity_id: http://www.okta.com/exk1
+      sign_in_page_url: https://acme.okta.com/app/google/exk1/sso/saml
+      certificates:
+        - |
+          -----BEGIN CERTIFICATE-----
+          ...
+          -----END CERTIFICATE-----
+      users: [alice@acme.com, admin@acme.com]
+```
+
 Calendar events support single-event reads, partial `PATCH` updates, and full `PUT` replacements. A field omitted from `PATCH` keeps its value, while `PUT` replaces the whole event and requires `start` and `end`. Creation accepts a client event ID of 5 to 1024 base32hex characters, a duplicate ID in the same calendar returns 409, and event writes advance `updated` and `etag`. Gzip request bodies up to 2 MiB are decoded, and `POST` with `X-HTTP-Method-Override: PATCH` updates an event. Recurring event writes return 400.
 
 Event lists return `updated` and a final-page `nextSyncToken`. Send `syncToken` to receive only the events that changed since then, including a minimal `{ id, status: "cancelled" }` record for each deleted event. A sync token belongs to one user and calendar, so replaying it anywhere else returns 410 `fullSyncRequired`. Tokens cannot be combined with `iCalUID`, `orderBy`, `privateExtendedProperty`, `q`, `sharedExtendedProperty`, `timeMin`, `timeMax`, `updatedMin`, or `showDeleted=false`, which return 400. The change log keeps at most 1,000 entries and 32 MiB per calendar; a change that no longer fits expires older tokens with 410 so clients fall back to a full sync. Reset expires every token.
@@ -1062,6 +1082,7 @@ Calendar watch channels push changes to a local callback. `POST /calendar/v3/cal
 - `GET /oauth2/v2/userinfo` - get user info
 - `GET /.well-known/openid-configuration` - OIDC discovery document
 - `GET /oauth2/v3/certs` - JSON Web Key Set (JWKS) with the RSA public key for ID token verification
+- `POST /samlrp/:id/acs` - an SSO profile's SAML assertion consumer service (HTTP POST binding)
 - `GET /gmail/v1/users/:userId/messages` - list messages with `q`, `labelIds`, `maxResults`, and `pageToken`
 - `GET /gmail/v1/users/:userId/messages/:id` - fetch a Gmail-style message payload in `full`, `metadata`, `minimal`, or `raw` formats
 - `GET /gmail/v1/users/:userId/messages/:messageId/attachments/:id` - fetch attachment bodies
