@@ -98,6 +98,13 @@ const calendarIdParameter = {
   required: true,
 };
 
+const eventIdParameter = {
+  type: "string",
+  description: "Event identifier.",
+  location: "path",
+  required: true,
+};
+
 const userIdParameter = {
   type: "string",
   description: 'User identifier. Use the "me" keyword to refer to the authenticated user.',
@@ -204,7 +211,6 @@ export function buildCalendarDiscoveryDocument(baseUrl: string) {
               "https://www.googleapis.com/auth/calendar",
               "https://www.googleapis.com/auth/calendar.app.created",
               "https://www.googleapis.com/auth/calendar.events",
-              "https://www.googleapis.com/auth/calendar.events.freebusy",
               "https://www.googleapis.com/auth/calendar.events.owned",
               "https://www.googleapis.com/auth/calendar.events.owned.readonly",
               "https://www.googleapis.com/auth/calendar.events.public.readonly",
@@ -228,6 +234,66 @@ export function buildCalendarDiscoveryDocument(baseUrl: string) {
               "https://www.googleapis.com/auth/calendar.events.owned",
             ],
           },
+          get: {
+            id: "calendar.events.get",
+            path: "calendars/{calendarId}/events/{eventId}",
+            httpMethod: "GET",
+            description: "Returns an event.",
+            parameterOrder: ["calendarId", "eventId"],
+            parameters: {
+              calendarId: calendarIdParameter,
+              eventId: eventIdParameter,
+            },
+            response: { $ref: "Event" },
+            scopes: [
+              "https://www.googleapis.com/auth/calendar",
+              "https://www.googleapis.com/auth/calendar.app.created",
+              "https://www.googleapis.com/auth/calendar.events",
+              "https://www.googleapis.com/auth/calendar.events.owned",
+              "https://www.googleapis.com/auth/calendar.events.owned.readonly",
+              "https://www.googleapis.com/auth/calendar.events.public.readonly",
+              "https://www.googleapis.com/auth/calendar.events.readonly",
+              "https://www.googleapis.com/auth/calendar.readonly",
+            ],
+          },
+          patch: {
+            id: "calendar.events.patch",
+            path: "calendars/{calendarId}/events/{eventId}",
+            httpMethod: "PATCH",
+            description: "Updates an event. This method supports patch semantics.",
+            parameterOrder: ["calendarId", "eventId"],
+            parameters: {
+              calendarId: calendarIdParameter,
+              eventId: eventIdParameter,
+            },
+            request: { $ref: "Event" },
+            response: { $ref: "Event" },
+            scopes: [
+              "https://www.googleapis.com/auth/calendar",
+              "https://www.googleapis.com/auth/calendar.app.created",
+              "https://www.googleapis.com/auth/calendar.events",
+              "https://www.googleapis.com/auth/calendar.events.owned",
+            ],
+          },
+          update: {
+            id: "calendar.events.update",
+            path: "calendars/{calendarId}/events/{eventId}",
+            httpMethod: "PUT",
+            description: "Updates an event.",
+            parameterOrder: ["calendarId", "eventId"],
+            parameters: {
+              calendarId: calendarIdParameter,
+              eventId: eventIdParameter,
+            },
+            request: { $ref: "Event" },
+            response: { $ref: "Event" },
+            scopes: [
+              "https://www.googleapis.com/auth/calendar",
+              "https://www.googleapis.com/auth/calendar.app.created",
+              "https://www.googleapis.com/auth/calendar.events",
+              "https://www.googleapis.com/auth/calendar.events.owned",
+            ],
+          },
           delete: {
             id: "calendar.events.delete",
             path: "calendars/{calendarId}/events/{eventId}",
@@ -236,12 +302,7 @@ export function buildCalendarDiscoveryDocument(baseUrl: string) {
             parameterOrder: ["calendarId", "eventId"],
             parameters: {
               calendarId: calendarIdParameter,
-              eventId: {
-                type: "string",
-                description: "Event identifier.",
-                location: "path",
-                required: true,
-              },
+              eventId: eventIdParameter,
             },
             scopes: [
               "https://www.googleapis.com/auth/calendar",
@@ -302,9 +363,18 @@ export function buildCalendarDiscoveryDocument(baseUrl: string) {
           kind: { type: "string" },
           id: { type: "string" },
           status: { type: "string" },
+          organizer: {
+            type: "object",
+            properties: {
+              email: { type: "string" },
+              displayName: { type: "string" },
+              self: { type: "boolean" },
+            },
+          },
           summary: { type: "string" },
           description: { type: "string" },
           location: { type: "string" },
+          transparency: { type: "string" },
           start: { $ref: "EventDateTime" },
           end: { $ref: "EventDateTime" },
           attendees: { type: "array", items: { $ref: "EventAttendee" } },

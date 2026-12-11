@@ -143,7 +143,7 @@ export function createCalendarEventRecord(gs: GoogleStore, input: GoogleCalendar
   const eventId = input.google_id ?? generateUid("evt");
   const existing = gs.calendarEvents
     .findBy("user_email", input.user_email)
-    .find((event) => event.google_id === eventId);
+    .find((event) => event.google_id === eventId && event.calendar_google_id === calendar.google_id);
   if (existing) return existing;
 
   const hangoutLink =
@@ -183,6 +183,14 @@ export function getCalendarEventById(
   return gs.calendarEvents
     .findBy("user_email", userEmail)
     .find((event) => event.calendar_google_id === calendar.google_id && event.google_id === eventId);
+}
+
+/** Waits for the clock to pass the event's last write so a new updated_at, and its etag, strictly advance. */
+export async function awaitCalendarEventWriteTick(event: GoogleCalendarEvent): Promise<void> {
+  const previous = Date.parse(event.updated_at);
+  while (Date.now() <= previous) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
 }
 
 export function deleteCalendarEventRecord(gs: GoogleStore, event: GoogleCalendarEvent): boolean {
@@ -236,14 +244,20 @@ export function formatCalendarEventResource(gs: GoogleStore, event: GoogleCalend
 
   return {
     kind: "calendar#event",
-    etag: `"${event.google_id}"`,
+    etag: `"${event.google_id}-${Date.parse(event.updated_at)}"`,
     id: event.google_id,
     status: event.status,
+    organizer: {
+      email: calendar && !calendar.primary && calendar.google_id.includes("@") ? calendar.google_id : event.user_email,
+      displayName: calendar?.summary,
+      self: Boolean(calendar?.primary) || calendar?.google_id === event.user_email,
+    },
     htmlLink: event.html_link ?? undefined,
     hangoutLink: event.hangout_link ?? undefined,
     summary: event.summary,
     description: event.description ?? undefined,
     location: event.location ?? undefined,
+    transparency: event.transparency ?? undefined,
     created: event.created_at,
     updated: event.updated_at,
     start: formatCalendarDateRange(event, "start", calendar?.time_zone ?? "UTC"),

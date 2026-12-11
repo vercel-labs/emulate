@@ -44,7 +44,11 @@ const routeScopes: Record<string, string[]> = {
     "calendar.calendarlist.readonly",
   ),
   "GET /calendar/v3/calendars/:calendarId/events": calendarRead,
+  "GET /calendar/v3/calendars/:calendarId/events/:eventId": calendarRead,
   "POST /calendar/v3/calendars/:calendarId/events": calendarWrite,
+  "POST /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
+  "PATCH /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
+  "PUT /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
   "DELETE /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
   "POST /calendar/v3/freeBusy": googleScopes(
     "calendar",
