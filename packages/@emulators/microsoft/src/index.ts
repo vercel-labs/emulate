@@ -1,10 +1,26 @@
+import { randomUUID } from "crypto";
 import type { Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
-import { getMicrosoftStore } from "./store.js";
-import { generateOid, DEFAULT_TENANT_ID } from "./helpers.js";
+import { getMicrosoftStore, type MicrosoftStore } from "./store.js";
+import type { MicrosoftChannel, MicrosoftChat, MicrosoftUser } from "./entities.js";
+import {
+  DEFAULT_TENANT_ID,
+  generateChatId,
+  generateMessageId,
+  generateOid,
+  generateTeamsChannelId,
+  insertChannelMember,
+  insertChatMember,
+  insertTeamMember,
+  insertTeamsMessage,
+  resolveChannelRef,
+  resolveTeamRef,
+  resolveUserRef,
+} from "./helpers.js";
 import { microsoftAuthMiddleware } from "./auth.js";
 import { bindTokenMap } from "./tokens.js";
 import { oauthRoutes } from "./routes/oauth.js";
+import { teamsRoutes } from "./routes/teams.js";
 import { mailRoutes } from "./routes/mail.js";
 
 export { getMicrosoftStore, type MicrosoftStore } from "./store.js";
@@ -99,10 +115,77 @@ export interface MicrosoftSeedConfig {
   incoming_webhooks?: MicrosoftSeedIncomingWebhook[];
 }
 
+const DEFAULT_TEAM_ID = "00000000-0000-4000-8000-000000000001";
+const DEFAULT_GENERAL_CHANNEL_ID = "19:general@thread.tacv2";
+const DEFAULT_RANDOM_CHANNEL_ID = "19:random@thread.tacv2";
+
+type SeedChannel = NonNullable<MicrosoftSeedTeam["channels"]>[number];
+
+function seedChannelMembers(
+  ms: MicrosoftStore,
+  teamId: string,
+  channel: MicrosoftChannel,
+  specs: SeedChannel["members"],
+): void {
+  if (channel.membership_type === "standard") return;
+  const explicit = (specs ?? []).flatMap((spec) => {
+    const user = resolveUserRef(ms, typeof spec === "string" ? spec : spec.user);
+    if (!user) return [];
+    return [{ user, roles: typeof spec === "string" ? [] : (spec.roles ?? []) }];
+  });
+  const teamMembers = ms.teamMembers.findBy("team_id", teamId);
+  const owners = teamMembers.filter((member) => member.roles.includes("owner"));
+  const fallback = owners.length > 0 ? owners : teamMembers.slice(0, 1);
+  const seeds =
+    explicit.length > 0
+      ? explicit
+      : fallback.length > 0
+        ? fallback.flatMap((member) => {
+            const user = ms.users.findOneBy("oid", member.user_oid);
+            return user ? [{ user, roles: ["owner"] }] : [];
+          })
+        : ms.users
+            .all()
+            .slice(0, 1)
+            .map((user) => ({ user, roles: ["owner"] }));
+  const first = seeds[0];
+  if (first && !seeds.some((seed) => seed.roles.includes("owner"))) {
+    seeds[0] = { user: first.user, roles: ["owner", ...first.roles] };
+  }
+  const seen = new Set(ms.channelMembers.findBy("channel_id", channel.channel_id).map((member) => member.user_oid));
+  for (const { user, roles } of seeds) {
+    if (seen.has(user.oid)) continue;
+    seen.add(user.oid);
+    insertChannelMember(ms, { teamId, channelId: channel.channel_id }, user, roles);
+  }
+}
+
+function insertSeedMessage(
+  ms: MicrosoftStore,
+  target: { channel?: MicrosoftChannel; chat?: MicrosoftChat },
+  message: MicrosoftSeedMessage,
+  fallbackSender: MicrosoftUser | undefined,
+): void {
+  const sender = (message.from ? resolveUserRef(ms, message.from) : undefined) ?? fallbackSender;
+  insertTeamsMessage(ms, {
+    message_id: generateMessageId(),
+    scope_type: target.channel ? "channel" : "chat",
+    ...(target.channel ? { team_id: target.channel.team_id, channel_id: target.channel.channel_id } : {}),
+    ...(target.chat ? { chat_id: target.chat.chat_id } : {}),
+    reply_to_id: message.reply_to_id ?? null,
+    subject: message.subject ?? null,
+    body: { contentType: message.content_type ?? "text", content: message.content },
+    ...(sender ? { from_user_oid: sender.oid } : {}),
+    from_display_name: sender?.name ?? "System",
+    attachments: [],
+    mentions: [],
+  });
+}
+
 function seedDefaults(store: Store, _baseUrl: string): void {
   const ms = getMicrosoftStore(store);
 
-  ms.users.insert({
+  const defaultUser = ms.users.insert({
     oid: generateOid(),
     email: "testuser@outlook.com",
     name: "Test User",
@@ -112,11 +195,42 @@ function seedDefaults(store: Store, _baseUrl: string): void {
     tenant_id: DEFAULT_TENANT_ID,
     preferred_username: "testuser@outlook.com",
   });
+
+  ms.teams.insert({
+    team_id: DEFAULT_TEAM_ID,
+    display_name: "Engineering",
+    description: "Default engineering team",
+    visibility: "public",
+    tenant_id: DEFAULT_TENANT_ID,
+    is_archived: false,
+  });
+
+  insertTeamMember(ms, DEFAULT_TEAM_ID, defaultUser, ["owner"]);
+
+  ms.channels.insert({
+    channel_id: DEFAULT_GENERAL_CHANNEL_ID,
+    team_id: DEFAULT_TEAM_ID,
+    display_name: "General",
+    description: "General team channel",
+    membership_type: "standard",
+    is_archived: false,
+    is_general: true,
+  });
+
+  ms.channels.insert({
+    channel_id: DEFAULT_RANDOM_CHANNEL_ID,
+    team_id: DEFAULT_TEAM_ID,
+    display_name: "Random",
+    description: "Random discussions",
+    membership_type: "standard",
+    is_archived: false,
+  });
 }
 
-/** Seeds Microsoft users and OAuth clients from config. */
+/** Seeds Microsoft users, OAuth clients, Teams, channels, chats, messages, and channel webhooks from config. */
 export function seedFromConfig(store: Store, _baseUrl: string, config: MicrosoftSeedConfig): void {
   const ms = getMicrosoftStore(store);
+  const now = new Date().toISOString();
 
   if (config.strict_scopes !== undefined) {
     store.setData("microsoft.strict_scopes", config.strict_scopes);
@@ -167,6 +281,111 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
       });
     }
   }
+
+  if (config.teams) {
+    const allUsers = ms.users.all();
+    for (const t of config.teams) {
+      let team = t.id ? ms.teams.findOneBy("team_id", t.id) : resolveTeamRef(ms, t.display_name);
+      if (!team) {
+        const teamId = t.id ?? randomUUID();
+        team = ms.teams.insert({
+          team_id: teamId,
+          display_name: t.display_name,
+          description: t.description ?? "",
+          visibility: t.visibility ?? "public",
+          tenant_id: t.tenant_id ?? DEFAULT_TENANT_ID,
+          is_archived: false,
+        });
+      }
+
+      const memberSpecs =
+        t.members && t.members.length > 0
+          ? t.members
+          : allUsers.map((u, i) => ({ email: u.email, roles: i === 0 ? ["owner"] : [] }));
+      const memberOids = new Set(ms.teamMembers.findBy("team_id", team.team_id).map((member) => member.user_oid));
+      for (const spec of memberSpecs) {
+        const ref = typeof spec === "string" ? spec : spec.email;
+        const user = resolveUserRef(ms, ref);
+        if (!user || memberOids.has(user.oid)) continue;
+        memberOids.add(user.oid);
+        insertTeamMember(ms, team.team_id, user, typeof spec === "string" ? [] : (spec.roles ?? []));
+      }
+
+      const configuredChannels = t.channels && t.channels.length > 0 ? t.channels : null;
+      const channelSpecs = configuredChannels ?? [{ display_name: "General", description: "General channel" }];
+      for (const ch of channelSpecs) {
+        let channel = ch.id
+          ? ms.channels.findOneBy("channel_id", ch.id)
+          : resolveChannelRef(ms, ch.display_name, team.team_id);
+        if (!channel) {
+          channel = ms.channels.insert({
+            channel_id: ch.id ?? generateTeamsChannelId(),
+            team_id: team.team_id,
+            display_name: ch.display_name,
+            description: ch.description ?? "",
+            membership_type: ch.membership_type ?? "standard",
+            is_archived: false,
+            is_general: configuredChannels === null || ch.id === DEFAULT_GENERAL_CHANNEL_ID,
+          });
+        }
+        seedChannelMembers(ms, team.team_id, channel, ch.members);
+        if (ch.incoming_webhooks) {
+          for (const wh of ch.incoming_webhooks) {
+            const webhookId = wh.id ?? `wh_${randomUUID().slice(0, 8)}`;
+            if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) continue;
+            ms.incomingWebhooks.insert({
+              webhook_id: webhookId,
+              team_id: team.team_id,
+              channel_id: channel.channel_id,
+              name: wh.name ?? `${channel.display_name} Webhook`,
+              url: `/webhooks/teams/${webhookId}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (config.chats) {
+    for (const ch of config.chats) {
+      const resolved = ch.members
+        .map((ref) => resolveUserRef(ms, ref))
+        .filter((u): u is NonNullable<typeof u> => Boolean(u));
+      if (resolved.length === 0) continue;
+      const chatType = ch.chat_type ?? (resolved.length === 2 ? "oneOnOne" : "group");
+      const chatId =
+        ch.id ??
+        generateChatId(
+          chatType,
+          resolved.map((u) => u.oid),
+        );
+      if (ms.chats.findOneBy("chat_id", chatId)) continue;
+      const chat = ms.chats.insert({
+        chat_id: chatId,
+        chat_type: chatType,
+        topic: chatType === "oneOnOne" ? null : (ch.topic ?? null),
+        tenant_id: resolved[0]!.tenant_id,
+        ...(ch.bot_app_id ? { bot_app_id: ch.bot_app_id } : {}),
+        last_updated_at: now,
+      });
+      for (const user of resolved) {
+        insertChatMember(ms, chatId, user, ["owner"]);
+      }
+      for (const msg of ch.messages ?? []) insertSeedMessage(ms, { chat }, msg, resolved[0]);
+    }
+  }
+
+  if (config.messages) {
+    const defaultTeam = ms.teams.all()[0];
+    const defaultUser = ms.users.all()[0];
+    for (const msg of config.messages) {
+      const team = msg.team ? resolveTeamRef(ms, msg.team) : defaultTeam;
+      const channel = msg.channel ? resolveChannelRef(ms, msg.channel, team?.team_id) : undefined;
+      const chat = msg.chat ? ms.chats.findOneBy("chat_id", msg.chat) : undefined;
+      if (!channel && !chat) continue;
+      insertSeedMessage(ms, { channel, chat }, msg, defaultUser);
+    }
+  }
 }
 
 export const microsoftPlugin: ServicePlugin = {
@@ -177,6 +396,7 @@ export const microsoftPlugin: ServicePlugin = {
     app.use("*", microsoftAuthMiddleware(app, store));
     oauthRoutes(ctx);
     mailRoutes(ctx);
+    teamsRoutes(ctx);
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);
