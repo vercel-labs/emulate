@@ -689,6 +689,38 @@ function listPagedMessages(c: Context, baseUrl: string, resource: string, rows: 
   return c.json(odataCollectionResponse(c, baseUrl, resource, sortMessagesNewestFirst(rows), formatGraphMessage));
 }
 
+interface MessageSortKey {
+  time: number;
+  sequence: number;
+}
+
+function messageSortKey(message: MicrosoftTeamsMessage): MessageSortKey {
+  const time = Date.parse(message.last_modified_at ?? message.created_at);
+  const etagSequence = Number(message.etag.replace(/^"|"$/g, ""));
+  return {
+    time: Number.isFinite(time) ? time : 0,
+    sequence: Number.isFinite(etagSequence) ? etagSequence : Number(message.message_id),
+  };
+}
+
+function compareSortKeysNewestFirst(a: MessageSortKey, b: MessageSortKey): number {
+  return b.time - a.time || b.sequence - a.sequence;
+}
+
+/** Sorts root channel messages newest-first by the last modification of their whole reply chain. */
+function sortChannelMessagesByReplyChain(channelMessages: MicrosoftTeamsMessage[]): MicrosoftTeamsMessage[] {
+  const latestByRoot = new Map<string, MessageSortKey>();
+  for (const message of channelMessages) {
+    const rootId = message.reply_to_id ?? message.message_id;
+    const key = messageSortKey(message);
+    const current = latestByRoot.get(rootId);
+    if (!current || compareSortKeysNewestFirst(key, current) < 0) latestByRoot.set(rootId, key);
+  }
+  return channelMessages
+    .filter((message) => message.reply_to_id === null)
+    .sort((a, b) => compareSortKeysNewestFirst(latestByRoot.get(a.message_id)!, latestByRoot.get(b.message_id)!));
+}
+
 function listMembers(c: Context, baseUrl: string, suffix: string, members: AnyMember[], tenantId: string) {
   return c.json(odataCollectionResponse(c, baseUrl, suffix, members, (member) => formatGraphMember(member, tenantId)));
 }
@@ -1111,13 +1143,14 @@ export function teamsRoutes(ctx: RouteContext): void {
   });
 
   asChannel("get", "/v1.0/teams/:teamId/channels/:channelId/messages", (c, channel) =>
-    listPagedMessages(
-      c,
-      baseUrl,
-      `teams('${channel.team_id}')/channels('${channel.channel_id}')/messages`,
-      ms()
-        .teamsMessages.findBy("channel_id", channel.channel_id)
-        .filter((message) => message.reply_to_id === null),
+    c.json(
+      odataCollectionResponse(
+        c,
+        baseUrl,
+        `teams('${channel.team_id}')/channels('${channel.channel_id}')/messages`,
+        sortChannelMessagesByReplyChain(ms().teamsMessages.findBy("channel_id", channel.channel_id)),
+        formatGraphMessage,
+      ),
     ),
   );
 

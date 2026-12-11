@@ -973,6 +973,45 @@ describe("Microsoft Teams emulation", () => {
       { method: "GET", path: `${messages}/${root.data.id}/replies/${reply.data.id}`, status: 200 },
     ]);
   });
+  it("orders channel messages by the last modification of their reply chain", async () => {
+    const { app } = createMicrosoftTestApp();
+    const token = await issueUserToken(app, "testuser@outlook.com", "ChannelMessage.Send ChannelMessage.ReadWrite");
+    const messages = `${channelPath(DEFAULT_TEAM_ID, GENERAL_CHANNEL_ID)}/messages`;
+    const rootContents = async () =>
+      (await getJson<GraphCollection<GraphMessage>>(app, token, messages)).value.map((message) => message.body.content);
+    const snapshot = (id: string) =>
+      apiJson<{ lastModifiedDateTime: string; etag: string }>(app, "GET", `${messages}/${id}`, { token });
+
+    const root1 = await createMessage(app, messages, token, "Root one");
+    expect(root1.status).toBe(201);
+    const root2 = await createMessage(app, messages, token, "Root two");
+    expect(root2.status).toBe(201);
+    expect(await rootContents()).toEqual(["Root two", "Root one"]);
+
+    const root1Before = (await snapshot(root1.data.id)).data;
+    const root1Reply = await createMessage(app, `${messages}/${root1.data.id}/replies`, token, "Reply to one");
+    expect(root1Reply.status).toBe(201);
+    expect(await rootContents()).toEqual(["Root one", "Root two"]);
+    const root1After = (await snapshot(root1.data.id)).data;
+    expect(root1After.lastModifiedDateTime).toBe(root1Before.lastModifiedDateTime);
+    expect(root1After.etag).toBe(root1Before.etag);
+
+    const root2Reply = await createMessage(app, `${messages}/${root2.data.id}/replies`, token, "Reply to two");
+    expect(root2Reply.status).toBe(201);
+    expect(await rootContents()).toEqual(["Root two", "Root one"]);
+
+    const edited = await editMessage(
+      app,
+      `${messages}/${root1.data.id}/replies/${root1Reply.data.id}`,
+      token,
+      "Reply to one, edited",
+    );
+    expect(edited).toBe(204);
+    expect(await rootContents()).toEqual(["Root one", "Root two"]);
+
+    expect(await deleteMessage(app, `${messages}/${root2.data.id}/replies/${root2Reply.data.id}`, token)).toBe(204);
+    expect(await rootContents()).toEqual(["Root two", "Root one"]);
+  });
   it("keeps the default General channel immutable but allows deleting a custom General channel", async () => {
     const { app } = createMicrosoftTestApp();
     const token = await issueUserToken(
