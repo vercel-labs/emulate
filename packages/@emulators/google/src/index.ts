@@ -1,5 +1,6 @@
 import type { AppEnv, RouteContext, ServicePlugin, Store, TokenMap, WebhookDispatcher } from "@emulators/core";
 import type { Hono } from "@emulators/core";
+import { parseCallbackOriginUrl } from "@emulators/core";
 import {
   createLabelRecord,
   createStoredMessage,
@@ -7,8 +8,11 @@ import {
   findLabelById,
   findLabelByName,
   generateUid,
+  googleApiError,
 } from "./helpers.js";
+import { GoogleBodyError } from "./route-helpers.js";
 import { createCalendarEventRecord, createCalendarRecord } from "./calendar-helpers.js";
+import { calendarNotificationRoutes } from "./calendar-notifications.js";
 import { createDriveItemRecord } from "./drive-helpers.js";
 import { calendarRoutes } from "./routes/calendar.js";
 import { draftRoutes } from "./routes/drafts.js";
@@ -25,7 +29,14 @@ import { threadRoutes } from "./routes/threads.js";
 import { getGoogleStore } from "./store.js";
 import { googleAuthMiddleware } from "./auth.js";
 
-export { getGoogleStore, type GoogleStore } from "./store.js";
+export {
+  getGoogleStore,
+  observeCalendarEventChanges,
+  type CalendarEventChange,
+  type CalendarEventChangeListener,
+  type CalendarEventChangeType,
+  type GoogleStore,
+} from "./store.js";
 export * from "./entities.js";
 
 export interface GoogleSeedUser {
@@ -126,6 +137,7 @@ export interface GoogleSeedConfig {
   strict_scopes?: boolean;
   /** The Directory API's `customerId` of the account; generated when not set. */
   customer_id?: string;
+  calendar_watch_allowed_origins?: string[];
   users?: GoogleSeedUser[];
   oauth_clients?: Array<{
     client_id: string;
@@ -310,6 +322,16 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: GoogleSee
   }
   if (config.customer_id) {
     setCustomerId(store, config.customer_id);
+  }
+
+  if (config.calendar_watch_allowed_origins !== undefined) {
+    const origins: string[] = [];
+    for (const candidate of config.calendar_watch_allowed_origins) {
+      const origin = parseCallbackOriginUrl(candidate);
+      if (!origin) throw new Error("Google calendar_watch_allowed_origins must be absolute http(s) origins");
+      origins.push(origin);
+    }
+    store.setData("google.calendar_watch_allowed_origins", origins);
   }
 
   if (config.users) {
@@ -514,9 +536,20 @@ export const googlePlugin: ServicePlugin = {
   name: "google",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
+    app.use("*", async (c, next) => {
+      try {
+        await next();
+      } catch (error) {
+        if (error instanceof GoogleBodyError) {
+          return googleApiError(c, 400, error.message, "invalidArgument", "INVALID_ARGUMENT");
+        }
+        throw error;
+      }
+    });
     app.use("*", googleAuthMiddleware(app, store));
     oauthRoutes(ctx);
     adminDirectoryRoutes(ctx);
+    calendarNotificationRoutes(ctx);
     calendarRoutes(ctx);
     driveRoutes(ctx);
     messageRoutes(ctx);

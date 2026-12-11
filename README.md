@@ -395,6 +395,12 @@ slack:
       topic: Random stuff
   bots:
     - name: my-bot
+  usergroups:
+    - name: Design
+      handle: design
+      description: Product designers
+      users: [developer]
+      channels: [general]
   oauth_apps:
     - client_id: "12345.67890"
       client_secret: example_client_secret
@@ -432,6 +438,8 @@ slack:
         - reactions:read
         - reactions:write
         - team:read
+        - usergroups:read
+        - usergroups:write
       user_scopes: [users:read, users.profile:read]
       bot_name: my-bot
   tokens:
@@ -467,6 +475,8 @@ slack:
         - reactions:read
         - reactions:write
         - team:read
+        - usergroups:read
+        - usergroups:write
   strict_scopes: false
 
 linear:
@@ -1041,6 +1051,12 @@ Google ID tokens are RS256-signed JWTs. The discovery document advertises RS256,
 
 Google authentication is permissive by default for local bearer-token workflows. Set `google.strict_scopes: true` in seed config to require emulator-issued, unexpired access tokens on Gmail, Calendar, Drive, Directory, and userinfo routes. Invalid credentials return `401 UNAUTHENTICATED`; missing method scopes return `403` with `insufficientPermissions`. Strict mode distinguishes read, write, send, settings, and metadata scopes, and userinfo includes only granted identity claims. Revoking an access or refresh token invalidates the linked access and refresh credentials. Discovery, signing keys, and the sign-in page remain public. This mode checks method scopes; resource-specific grants such as `drive.file` and Gmail add-on scopes are not modeled.
 
+Calendar events support single-event reads, partial `PATCH` updates, and full `PUT` replacements. A field omitted from `PATCH` keeps its value, while `PUT` replaces the whole event and requires `start` and `end`. Creation accepts a client event ID of 5 to 1024 base32hex characters, a duplicate ID in the same calendar returns 409, and event writes advance `updated` and `etag`. Gzip request bodies up to 2 MiB are decoded, and `POST` with `X-HTTP-Method-Override: PATCH` updates an event. Recurring event writes return 400.
+
+Event lists return `updated` and a final-page `nextSyncToken`. Send `syncToken` to receive only the events that changed since then, including a minimal `{ id, status: "cancelled" }` record for each deleted event. A sync token belongs to one user and calendar, so replaying it anywhere else returns 410 `fullSyncRequired`. Tokens cannot be combined with `iCalUID`, `orderBy`, `privateExtendedProperty`, `q`, `sharedExtendedProperty`, `timeMin`, `timeMax`, `updatedMin`, or `showDeleted=false`, which return 400. The change log keeps at most 1,000 entries and 32 MiB per calendar; a change that no longer fits expires older tokens with 410 so clients fall back to a full sync. Reset expires every token.
+
+Calendar watch channels push changes to a local callback. `POST /calendar/v3/calendars/:calendarId/events/watch` accepts a channel `id` of up to 64 characters, `type` `web_hook` or `webhook`, an `address`, an optional `token` of up to 256 characters, and an optional `expiration` in milliseconds or `params.ttl` in seconds, capped at seven days. Registration returns an `api#channel` and sends one `sync` notification; every committed create, update, or delete then sends an `exists` notification with `X-Goog-Channel-ID`, `X-Goog-Message-Number`, `X-Goog-Resource-ID`, `X-Goog-Resource-State`, `X-Goog-Resource-URI`, and the expiration or token headers when set. Callback addresses must be absolute URLs without embedded credentials. Remote callbacks require HTTPS, and loopback, private, carrier-grade NAT, link-local, unique-local, and metadata addresses are refused by default. To reach a local or private receiver, list its exact `scheme://host:port` origin in `google.calendar_watch_allowed_origins`; the emulator re-checks that allowlist on every delivery, so removing an origin stops later notifications. Delivery waits for the receiver with a five second timeout and no retries, and a failure is recorded without undoing the write. `POST /calendar/v3/channels/stop` requires the matching `id` and `resourceId` and ends delivery.
+
 - `GET /o/oauth2/v2/auth` - authorization endpoint
 - `POST /oauth2/token` - token exchange
 - `GET /oauth2/v2/userinfo` - get user info
@@ -1063,7 +1079,7 @@ Google authentication is permissive by default for local bearer-token workflows.
 - `GET /gmail/v1/users/:userId/settings/filters`, `POST /gmail/v1/users/:userId/settings/filters`, `DELETE /gmail/v1/users/:userId/settings/filters/:id`
 - `GET /gmail/v1/users/:userId/settings/forwardingAddresses`, `GET /gmail/v1/users/:userId/settings/sendAs`
 - `GET /discovery/v1/apis/calendar/v3/rest` — public Calendar v3 REST discovery document
-- `GET /calendar/v3/users/:userId/calendarList`, `GET /calendar/v3/calendars/:calendarId/events`, `POST /calendar/v3/calendars/:calendarId/events`, `DELETE /calendar/v3/calendars/:calendarId/events/:eventId`, `POST /calendar/v3/freeBusy`
+- `GET /calendar/v3/users/:userId/calendarList`, `GET /calendar/v3/calendars/:calendarId/events`, `GET /calendar/v3/calendars/:calendarId/events/:eventId`, `POST /calendar/v3/calendars/:calendarId/events`, `PATCH /calendar/v3/calendars/:calendarId/events/:eventId`, `PUT /calendar/v3/calendars/:calendarId/events/:eventId`, `DELETE /calendar/v3/calendars/:calendarId/events/:eventId`, `POST /calendar/v3/calendars/:calendarId/events/watch`, `POST /calendar/v3/channels/stop`, `POST /calendar/v3/freeBusy`
 - `GET /drive/v3/files`, `GET /drive/v3/files/:fileId`, `POST /drive/v3/files`, `PATCH /drive/v3/files/:fileId`, `PUT /drive/v3/files/:fileId`, `POST /upload/drive/v3/files`
 - `GET /discovery/v1/apis/admin/directory_v1/rest` and `GET /$discovery/rest?version=directory_v1` - Directory API discovery document
 - `GET /admin/directory/v1/users`, `POST /admin/directory/v1/users`, `GET /admin/directory/v1/users/:userKey`, `PUT /admin/directory/v1/users/:userKey`, `PATCH /admin/directory/v1/users/:userKey`, `DELETE /admin/directory/v1/users/:userKey`, `POST /admin/directory/v1/users/:userKey/makeAdmin`
@@ -1082,7 +1098,11 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 
 `chat.postMessage`, `chat.postEphemeral`, `chat.update`, and `chat.scheduleMessage` accept `markdown_text` in place of `text`. The emulator stores the Markdown source as the message `text` and adds no blocks, since Slack doesn't document how it reads such a message back. Sending `markdown_text` with a non-empty `text` or with `blocks` returns `markdown_text_conflict`, and an empty `markdown_text` counts as no text. Slack's 12,000-character limit for `markdown_text` is not enforced.
 
+`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and always returns the parent message.
+
 ### Auth & Chat
+Slack accepts the token as an `Authorization: Bearer <token>` header, or as a `token` parameter in an `application/x-www-form-urlencoded` request body. Slack does not accept a token in the query string, and a JSON request must send it in the header. For compatibility, the emulator also accepts a `token` argument for `auth.revoke` and `apps.uninstall` in a JSON body or the query string.
+
 - `POST /api/auth.test` - test authentication
 - `POST /api/auth.revoke` - revoke the calling token (`test=1` checks without revoking); later Web API calls with it return `invalid_auth`. Revoking a bot token keeps the app installed but deactivates the bot user and removes it from its channels, so it gets no more `app_mention` events until the app is installed again
 - `POST /api/chat.postMessage` - post message with text or rich payload fields (supports threads via `thread_ts` and DM user IDs)
@@ -1102,8 +1122,8 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 - `POST /api/conversations.archive` / `conversations.unarchive` - archive/restore channel
 - `POST /api/conversations.rename` - rename channel
 - `POST /api/conversations.setTopic` / `conversations.setPurpose` - update topic/purpose
-- `POST /api/conversations.history` - channel history with rich message fields
-- `POST /api/conversations.replies` - thread replies with rich message fields
+- `POST /api/conversations.history` - channel history with rich message fields, bounded by `oldest` and `latest` (exclusive unless `inclusive` is set)
+- `POST /api/conversations.replies` - thread replies with rich message fields, bounded by `oldest` and `latest` on the replies (the parent message is always returned)
 - `POST /api/conversations.join` / `conversations.leave` - join/leave
 - `POST /api/conversations.invite` / `conversations.kick` - manage membership
 - `POST /api/conversations.open` / `conversations.close` - open/close DMs and MPIMs
@@ -1114,11 +1134,25 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 - `POST /api/users.list` - list users (cursor pagination)
 - `POST /api/users.info` - get user info
 - `POST /api/users.lookupByEmail` - lookup by email
+- `POST /api/users.conversations` - list the conversations a user belongs to (cursor pagination, `types`, `exclude_archived`, optional `user`)
 - `GET /api/users.profile.get` / `POST /api/users.profile.get` - get user profile fields
 - `POST /api/users.profile.set` - update profile fields, status, and custom fields
 - `GET /api/users.getPresence` / `POST /api/users.getPresence` - get active or away presence
 - `POST /api/users.setPresence` - set the authed user to away or automatic presence
 - `POST /api/reactions.add` / `reactions.remove` / `reactions.get` - manage reactions
+
+### Search
+- `POST /api/search.messages` - search message text, block text, and attachment text in conversations the caller can read, with quoted phrases and the `in:`, `from:`, `before:`, `after:`, and `on:` modifiers
+- `POST /api/search.all` - the `search.messages` results with empty `files` and `posts` results, since files are not searched
+
+Search requires a user token, and bot tokens return `not_allowed_token_type`. Terms match at word boundaries, and a trailing `*` matches any word with that prefix. Search accepts `sort` (`score` or `timestamp`), `sort_dir`, `count` (default 20, maximum 100), and `page` (maximum 100). `in:<@USER_ID>` limits results to the direct message with that user. Other Slack modifiers, such as `has:` and `is:`, are matched as plain text instead of filters, `highlight` is ignored, and private conversations, DMs, and MPIMs are searched only when the caller is a member.
+
+### User groups
+- `GET /api/usergroups.list` / `POST /api/usergroups.list` - list user groups (`include_users`, `include_count`, `include_disabled`)
+- `POST /api/usergroups.create` / `usergroups.update` - create a group or change its name, `handle`, description, and default `channels`
+- `POST /api/usergroups.disable` / `usergroups.enable` - disable or re-enable a group
+- `GET /api/usergroups.users.list` / `POST /api/usergroups.users.list` - read a group's members
+- `POST /api/usergroups.users.update` - replace a group's members
 
 ### Files
 - `POST /api/files.getUploadURLExternal` - create a local external upload session
@@ -1246,9 +1280,9 @@ App event receivers are reached only at validated addresses. A `request_url` hos
 
 To test bot handlers, invite an installed app's `bot_user_id` with `conversations.invite`, subscribe to `app_mention`, then post text containing `<@BOT_USER_ID>` with `chat.postMessage`. Channel mentions produce one callback per mentioned app, with outer `api_app_id`, inner `event_ts`, and the original message and thread identity. DMs and MPIMs use `message` events.
 
-Slack scope checks are relaxed by default so local tests can use simple bearer tokens. Set `slack.strict_scopes: true` in seed config to make supported Web API methods return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `team:read`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
+Slack scope checks are relaxed by default so local tests can use simple bearer tokens. Set `slack.strict_scopes: true` in seed config to make supported Web API methods return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `search:read`, `team:read`, `usergroups:read`, `usergroups:write`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
 
-Current Slack limits: Slack Connect invitation and approval flows, per-workspace channel settings, other Enterprise Grid admin APIs, Audit Logs API, SCIM, Legal Holds, Socket Mode, slash commands, shortcuts, and interaction types other than button actions and modal submissions, user groups, reminders, stars, calls, canvases, lists, functions, workflows, chat streaming, legacy `files.upload`, exact rate limiting, and paid-plan behavior are not implemented.
+Current Slack limits: Slack Connect invitation and approval flows, per-workspace channel settings, other Enterprise Grid admin APIs, Audit Logs API, SCIM, Legal Holds, Socket Mode, slash commands, shortcuts, and interaction types other than button actions and modal submissions, reminders, stars, calls, canvases, lists, functions, workflows, chat streaming, legacy `files.upload`, exact rate limiting, and paid-plan behavior are not implemented.
 
 ## Resend API
 
@@ -1403,6 +1437,10 @@ globalThis.AI_SDK_DEFAULT_PROVIDER = createGateway({ baseURL: "http://localhost:
 const result = await generateText({ model: "anthropic/claude-sonnet-5", prompt: "Hi" });
 ```
 
+### Gemini
+
+Text streams follow Gemini's shape with `usageMetadata` on every event, a turn's function calls in one event, and `finishReason` on a final empty-text event that carries `thoughtSignature` only when the reply made no function call.
+
 ### Routes
 
 | Method | Path                                | Purpose                                                                |
@@ -1425,6 +1463,7 @@ const result = await generateText({ model: "anthropic/claude-sonnet-5", prompt: 
 | GET    | `/`                                 | Read-only inspector with Calls and Rules tabs                          |
 
 - Any path prefix works, such as `/api/v1`. Unsupported data paths default to a native OpenAI 404 naming the supported paths.
+- `/v1/responses` replies carry the documented Responses object fields, including `store`, `image.context_compression`, `input_transformations`, `tool_usage`, `service_tier`, `text.verbosity`, a model-dependent `reasoning.context`, and `phase` on assistant messages.
 - Messages client tools accept an optional `input_schema`. Hosted tool types return a 400.
 - Errors on `/v1/messages` use Anthropic's envelope. Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, return `not_found_error` in that envelope.
 
@@ -1460,6 +1499,7 @@ ai:
 - Rules run in order, and the first match wins. Matchers are `task` (`text` by default, or `image`, `speech`, `transcription`, `video`, or `decision`), `model`, `format`, `stream`, `textContains`, `tool`, `hasToolResult`, and `file`.
 - Each rule sets one of `reply` (`text`, `object`, `tool_call`, `reasoning`, `refusal`, or `image`, `audio`, `video`, `decision` on their tasks), `variants` (shuffled by `ai.random.seed`, with retries taking the next entry), or `error`. `times` caps how often a rule fires, including errors and retries.
 - `timing.ttftMs` and `timing.chunkDelayMs` default to `0`. `fault` disconnects or stalls a stream after a counted number of chunks and requires `match: { stream: true }`.
+- `reasoningField` (`reasoning` for OpenRouter, Groq, Ollama, and current vLLM, or `reasoning_content` for DeepSeek, Fireworks, xAI, and older vLLM) carries a text rule's `reasoning` text in Chat Completions; without it Chat replies report only reasoning tokens.
 - With no matching rule, defaults echo the latest user text, generate schema-valid objects, or build a forced tool call. Image requests get deterministic images, speech requests get silence, audio gets `This is a deterministic transcript of <file name>.`, video jobs complete on the second status read with a gray MP4, and decisions get deterministic probabilities. Set `strict: true` to return a native 400 with the missing rule as YAML and JSON.
 - Control routes and the inspector are same-origin only (requests without `Origin` are allowed). Data routes allow requests without `Origin`, same-origin requests, and loopback browser origins; other websites get 403.
 - Keys, auth headers, URL credentials, and file bytes are never recorded. Responses are stored by default; `store: false` skips storage.
@@ -2004,7 +2044,7 @@ Tokens are configured in the seed config and map to users. Pass them as `Authori
 
 **Google**: Standard OAuth 2.0 authorization code flow with RS256-signed OIDC ID tokens. The discovery document advertises RS256 and `/oauth2/v3/certs` returns the RSA public key used to verify issued tokens. Configure clients in the seed config.
 
-**Slack**: All Web API endpoints require `Authorization: Bearer <token>`. Seeded OAuth apps create local installation records, and OAuth v2 flow with user picker UI creates scoped bot tokens. Optional strict scope mode returns `missing_scope` when a token lacks a required method scope.
+**Slack**: Slack accepts the token as an `Authorization: Bearer <token>` header, or as a `token` parameter in an `application/x-www-form-urlencoded` request body. Slack does not accept a token in the query string, and a JSON request must send it in the header. For compatibility, the emulator also accepts a `token` argument for `auth.revoke` and `apps.uninstall` in a JSON body or the query string. Seeded OAuth apps create local installation records, and OAuth v2 flow with user picker UI creates scoped bot tokens. Optional strict scope mode returns `missing_scope` when a token lacks a required method scope.
 
 **Linear**: GraphQL accepts `Authorization: Bearer <token>` or a bare personal API key value. Seeded Linear tokens map to users or app actors, OAuth apps support local authorization code and client credentials flows, and optional strict scope mode checks supported GraphQL operations.
 

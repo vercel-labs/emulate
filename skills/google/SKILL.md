@@ -510,6 +510,12 @@ curl http://localhost:4002/calendar/v3/users/me/calendarList \
 
 ### Events
 
+`PATCH` updates only the fields you send and keeps the rest, while `PUT` replaces the whole event and
+therefore requires `start` and `end`. A client-supplied event ID must be 5 to 1024 base32hex
+characters, and reusing an ID in the same calendar returns 409. Strict scope mode accepts
+`calendar.events` for writes, `calendar.events.readonly` for event reads, and `calendar.freebusy`
+or `calendar.events.freebusy` for `freeBusy`.
+
 ```bash
 # List events (filter by time range, search, order)
 curl "http://localhost:4002/calendar/v3/calendars/primary/events?\
@@ -525,6 +531,74 @@ curl -X POST http://localhost:4002/calendar/v3/calendars/primary/events \
 # Delete event
 curl -X DELETE http://localhost:4002/calendar/v3/calendars/primary/events/evt_kickoff \
   -H "Authorization: Bearer $TOKEN"
+
+# Read one event
+curl http://localhost:4002/calendar/v3/calendars/primary/events/evt_kickoff \
+  -H "Authorization: Bearer $TOKEN"
+
+# Update the fields you send and keep the rest
+curl -X PATCH http://localhost:4002/calendar/v3/calendars/primary/events/evt_kickoff \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"summary": "Team Meeting (moved)"}'
+
+# Replace the whole event
+curl -X PUT http://localhost:4002/calendar/v3/calendars/primary/events/evt_kickoff \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"summary": "Team Meeting", "start": {"dateTime": "2025-01-11T14:00:00Z"}, "end": {"dateTime": "2025-01-11T15:00:00Z"}}'
+```
+
+### Incremental sync
+
+Every event list returns `updated` and a final-page `nextSyncToken`. Send that token as `syncToken`
+to receive only the events that changed since then; a deleted event comes back as
+`{ "id": ..., "status": "cancelled" }`. Tokens belong to one user and calendar, and `iCalUID`,
+`orderBy`, `privateExtendedProperty`, `q`, `sharedExtendedProperty`, `timeMin`, `timeMax`,
+`updatedMin`, and `showDeleted=false` cannot be combined with `syncToken` and return 400. An unknown,
+foreign, or expired token returns 410 with reason `fullSyncRequired`, so clear local state and run a
+full sync. The change log keeps at most 1,000 entries and 32 MiB per calendar.
+
+```bash
+# Full sync, then keep nextSyncToken from the last page
+curl "http://localhost:4002/calendar/v3/calendars/primary/events?maxResults=250" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Later: fetch only what changed
+curl "http://localhost:4002/calendar/v3/calendars/primary/events?syncToken=$SYNC_TOKEN" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### Calendar watch channels
+
+Register a channel to receive a callback for committed event writes. The emulator answers with an
+`api#channel`, sends one `sync` notification right away, and then sends `exists` for each create,
+update, or delete. A channel `id` is limited to 64 characters, a `token` to 256 characters, and the
+lifetime to seven days. Callback addresses must be absolute URLs without embedded credentials. Remote
+callbacks require HTTPS, and loopback, private, carrier-grade NAT, link-local, unique-local, and
+metadata addresses are refused by default. To reach a local or private receiver, list its exact
+`scheme://host:port` origin in `calendar_watch_allowed_origins`; the emulator re-checks that allowlist on
+every delivery, so removing an origin stops later notifications. Delivery waits up to five seconds,
+never retries, and never undoes the write.
+
+```yaml
+google:
+  calendar_watch_allowed_origins:
+    - http://127.0.0.1:3000
+```
+
+```bash
+# Start watching one calendar
+curl -X POST http://localhost:4002/calendar/v3/calendars/primary/events/watch \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"id": "watch-1", "type": "web_hook", "address": "http://127.0.0.1:3000/calendar", "token": "local"}'
+
+# Stop the channel with the returned id and resourceId
+curl -X POST http://localhost:4002/calendar/v3/channels/stop \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"id": "watch-1", "resourceId": "RESOURCE_ID"}'
 ```
 
 ### FreeBusy

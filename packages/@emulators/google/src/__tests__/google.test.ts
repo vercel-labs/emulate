@@ -1115,12 +1115,28 @@ describe("Google plugin integration", () => {
         };
         events: {
           methods: {
-            list: { path: string; httpMethod: string; scopes: string[] };
+            list: { path: string; httpMethod: string; scopes: string[]; parameters: Record<string, unknown> };
+            get: { path: string; httpMethod: string; scopes: string[] };
             insert: { path: string; httpMethod: string };
+            patch: { path: string; httpMethod: string };
+            update: { path: string; httpMethod: string };
             delete: { path: string; httpMethod: string };
+            watch: {
+              path: string;
+              httpMethod: string;
+              scopes: string[];
+              request: { $ref: string };
+              response: { $ref: string };
+            };
           };
         };
-        freebusy: { methods: { query: { path: string; httpMethod: string } } };
+        channels: { methods: { stop: { path: string; httpMethod: string; scopes: string[] } } };
+        freebusy: { methods: { query: { path: string; httpMethod: string; scopes: string[] } } };
+      };
+      schemas: {
+        Event: { properties: Record<string, unknown> };
+        Events: { properties: Record<string, unknown> };
+        Channel: { properties: Record<string, unknown> };
       };
     };
 
@@ -1144,8 +1160,20 @@ describe("Google plugin integration", () => {
     expect(body.resources.calendarList.methods.list.parameters).not.toHaveProperty("maxResults");
     expect(body.resources.calendarList.methods.list.parameters).not.toHaveProperty("pageToken");
     expect(body.resources.events.methods.list.scopes).toContain(
+      "https://www.googleapis.com/auth/calendar.events.readonly",
+    );
+    expect(body.resources.events.methods.list.scopes).not.toContain(
       "https://www.googleapis.com/auth/calendar.events.freebusy",
     );
+    expect(body.resources.events.methods.list.parameters).toMatchObject({
+      syncToken: { type: "string", location: "query" },
+      showDeleted: { type: "boolean", location: "query" },
+      maxResults: { minimum: "1", maximum: "2500" },
+    });
+    expect(body.schemas.Events.properties).toMatchObject({
+      updated: { format: "date-time" },
+      nextSyncToken: { type: "string" },
+    });
 
     expect({
       calendarListList: {
@@ -1160,6 +1188,18 @@ describe("Google plugin integration", () => {
         path: body.resources.events.methods.insert.path,
         httpMethod: body.resources.events.methods.insert.httpMethod,
       },
+      eventsGet: {
+        path: body.resources.events.methods.get.path,
+        httpMethod: body.resources.events.methods.get.httpMethod,
+      },
+      eventsPatch: {
+        path: body.resources.events.methods.patch.path,
+        httpMethod: body.resources.events.methods.patch.httpMethod,
+      },
+      eventsUpdate: {
+        path: body.resources.events.methods.update.path,
+        httpMethod: body.resources.events.methods.update.httpMethod,
+      },
       eventsDelete: {
         path: body.resources.events.methods.delete.path,
         httpMethod: body.resources.events.methods.delete.httpMethod,
@@ -1172,9 +1212,98 @@ describe("Google plugin integration", () => {
       calendarListList: { path: "users/{userId}/calendarList", httpMethod: "GET" },
       eventsList: { path: "calendars/{calendarId}/events", httpMethod: "GET" },
       eventsInsert: { path: "calendars/{calendarId}/events", httpMethod: "POST" },
+      eventsGet: { path: "calendars/{calendarId}/events/{eventId}", httpMethod: "GET" },
+      eventsPatch: { path: "calendars/{calendarId}/events/{eventId}", httpMethod: "PATCH" },
+      eventsUpdate: { path: "calendars/{calendarId}/events/{eventId}", httpMethod: "PUT" },
       eventsDelete: { path: "calendars/{calendarId}/events/{eventId}", httpMethod: "DELETE" },
       freebusyQuery: { path: "freeBusy", httpMethod: "POST" },
     });
+    expect(body.resources.events.methods.get.scopes).toContain(
+      "https://www.googleapis.com/auth/calendar.events.readonly",
+    );
+    expect(body.resources.events.methods.get.scopes).not.toContain(
+      "https://www.googleapis.com/auth/calendar.events.freebusy",
+    );
+    expect(body.resources.freebusy.methods.query.scopes).toContain(
+      "https://www.googleapis.com/auth/calendar.events.freebusy",
+    );
+    expect(body.schemas.Event.properties).toHaveProperty("organizer");
+    expect(body.schemas.Event.properties).toHaveProperty("transparency");
+    expect(body.resources.events.methods.watch).toMatchObject({
+      path: "calendars/{calendarId}/events/watch",
+      httpMethod: "POST",
+      request: { $ref: "Channel" },
+      response: { $ref: "Channel" },
+    });
+    expect(body.resources.events.methods.watch.scopes).toEqual(
+      [...body.resources.events.methods.list.scopes, "https://www.googleapis.com/auth/calendar.events.freebusy"].sort(),
+    );
+    expect(body.resources.channels.methods.stop).toMatchObject({
+      path: "channels/stop",
+      httpMethod: "POST",
+      request: { $ref: "Channel" },
+    });
+    expect(body.resources.channels.methods.stop.scopes).toEqual(body.resources.events.methods.watch.scopes);
+    expect(body.schemas.Channel.properties).toMatchObject({
+      kind: { type: "string" },
+      id: { type: "string" },
+      resourceId: { type: "string" },
+      resourceUri: { type: "string" },
+      address: { type: "string" },
+      token: { type: "string" },
+      type: { type: "string" },
+      payload: { type: "boolean" },
+      expiration: { type: "string", format: "int64" },
+    });
+  });
+
+  it("reads a single calendar event and scopes the lookup to the calendar", async () => {
+    const response = await app.request(`${base}/calendar/v3/calendars/primary/events/evt_kickoff`, {
+      headers: authHeaders(),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      kind: "calendar#event",
+      id: "evt_kickoff",
+      summary: "Project Kickoff",
+      organizer: { email: "testuser@example.com", displayName: "testuser@example.com", self: true },
+      start: { dateTime: "2025-01-10T09:00:00.000Z" },
+      attendees: [{ email: "testuser@example.com" }, { email: "teammate@example.com" }],
+    });
+
+    for (const path of [
+      "/calendar/v3/calendars/cal_team/events/evt_kickoff",
+      "/calendar/v3/calendars/primary/events/missing",
+    ]) {
+      const missing = await app.request(`${base}${path}`, { headers: authHeaders() });
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toMatchObject({ error: { code: 404 } });
+    }
+  });
+
+  it("patches a single calendar event without clearing omitted fields", async () => {
+    const eventPath = "/calendar/v3/calendars/primary/events/evt_kickoff";
+    const before = (await (await app.request(`${base}${eventPath}`, { headers: authHeaders() })).json()) as {
+      updated: string;
+      etag: string;
+    };
+
+    const patched = await jsonRequest(app, eventPath, {
+      method: "PATCH",
+      body: { end: { dateTime: "2025-01-10T09:15:00.000Z" } },
+    });
+    expect(patched.status).toBe(200);
+
+    const body = (await patched.json()) as { updated: string; etag: string };
+    expect(body).toMatchObject({
+      summary: "Project Kickoff",
+      description: "Align on the Q1 plan.",
+      start: { dateTime: "2025-01-10T09:00:00.000Z" },
+      end: { dateTime: "2025-01-10T09:15:00.000Z" },
+      attendees: [{ email: "testuser@example.com" }, { email: "teammate@example.com" }],
+    });
+    expect(Date.parse(body.updated)).toBeGreaterThan(Date.parse(before.updated));
+    expect(body.etag).not.toBe(before.etag);
   });
 
   it("lists calendar resources, creates events, queries freebusy, and deletes events", async () => {

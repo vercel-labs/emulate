@@ -227,7 +227,21 @@ export function matchesRequestedUser(userId: string, authEmail: string): boolean
   return userId === "me" || userId === authEmail;
 }
 
-export function googleApiError(c: Context, code: number, message: string, reason: string, status: string) {
+export interface GoogleApiErrorDetails {
+  domain?: string;
+  locationType?: string;
+  location?: string;
+}
+
+/** Returns a Google style API error body, keeping `status` and the error location optional. */
+export function googleApiError(
+  c: Context,
+  code: number,
+  message: string,
+  reason: string,
+  status?: string,
+  details: GoogleApiErrorDetails = {},
+) {
   return c.json(
     {
       error: {
@@ -236,14 +250,16 @@ export function googleApiError(c: Context, code: number, message: string, reason
         errors: [
           {
             message,
-            domain: "global",
+            domain: details.domain ?? "global",
             reason,
+            locationType: details.locationType,
+            location: details.location,
           },
         ],
         status,
       },
     },
-    code as 400 | 401 | 403 | 404 | 409,
+    code as 400 | 401 | 403 | 404 | 409 | 410,
   );
 }
 

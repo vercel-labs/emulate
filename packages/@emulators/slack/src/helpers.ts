@@ -9,9 +9,11 @@ import type {
   SlackChannel,
   SlackEventSubscription,
   SlackFile,
+  SlackFileShare,
   SlackJsonObject,
   SlackMessage,
   SlackScheduledMessage,
+  SlackUser,
   SlackView,
 } from "./entities.js";
 
@@ -163,6 +165,47 @@ export function slackConversationWriteScope(ch: SlackChannel): SlackScopeRequire
 export function slackConversationJoinScope(ch: SlackChannel): SlackScopeRequirement {
   if (ch.is_private) return "groups:write";
   return ["channels:join", "channels:write"];
+}
+
+const MAX_SLACK_TS_LENGTH = 32;
+
+/** Parses a Slack timestamp into integer microseconds, so time bounds compare exactly instead of through floating point. */
+export function slackTsMicros(ts: string): bigint | undefined {
+  if (ts.length > MAX_SLACK_TS_LENGTH) return undefined;
+  const match = /^(\d{1,15})(?:\.(\d{1,6}))?$/.exec(ts.trim());
+  if (!match) return undefined;
+  return BigInt(match[1]) * 1_000_000n + BigInt((match[2] ?? "").padEnd(6, "0"));
+}
+
+/** Finds the Slack user behind an authenticated token, matching the user id first and the display name second. */
+export function getSlackAuthUser(store: Store, authUser: { login: string }): SlackUser | undefined {
+  const ss = getSlackStore(store);
+  return ss.users.findOneBy("user_id", authUser.login) ?? ss.users.findOneBy("name", authUser.login);
+}
+
+/** Returns the identifiers a channel member list may use for a user: the user id and the display name. */
+export function slackMemberAliases(user: SlackUser | undefined, userId: string): Set<string> {
+  return new Set([userId, user?.name].filter((value): value is string => Boolean(value)));
+}
+
+/** Returns the stored member entry for a user, accepting either the user id or the display name. */
+export function findSlackChannelMember(
+  channel: SlackChannel,
+  user: SlackUser | undefined,
+  userId: string,
+): string | undefined {
+  const aliases = slackMemberAliases(user, userId);
+  return channel.members.find((member) => aliases.has(member));
+}
+
+/** Reports whether a user belongs to a channel, accepting either the user id or the display name. */
+export function isSlackChannelMember(channel: SlackChannel, user: SlackUser | undefined, userId: string): boolean {
+  return findSlackChannelMember(channel, user, userId) !== undefined;
+}
+
+/** A conversation is readable when it is public or the caller is a member, which covers private channels, DMs, and MPIMs. */
+export function canReadSlackConversation(channel: SlackChannel, user: SlackUser | undefined, userId: string): boolean {
+  return !channel.is_private || isSlackChannelMember(channel, user, userId);
 }
 
 export async function parseSlackBody(c: Context): Promise<Record<string, unknown>> {
@@ -323,6 +366,56 @@ export function formatSlackPermalink(baseUrl: string, channel: string, msg: Slac
 
   const params = new URLSearchParams({ thread_ts: msg.thread_ts, cid: channel });
   return `${permalink}?${params.toString()}`;
+}
+
+function slackFileChannelIds(file: SlackFile): string[] {
+  return [...file.channels, ...file.groups, ...file.ims];
+}
+
+function filterSlackVisibleShares(shares: Record<string, SlackFileShare[]> | undefined, visibleIds: Set<string>) {
+  const entries = Object.entries(shares ?? {}).filter(([channelId]) => visibleIds.has(channelId));
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** Formats a message for the caller, keeping only the file shares that live in conversations they can read. */
+export function formatSlackMessageForAuth(store: Store, msg: SlackMessage, authUser: { login: string }) {
+  const ss = getSlackStore(store);
+  const authSlackUser = getSlackAuthUser(store, authUser);
+  const authUserId = authSlackUser?.user_id ?? authUser.login;
+
+  const visibleFileForAuth = (file: SlackFile): SlackFile => {
+    const visibleIds = new Set(
+      slackFileChannelIds(file).filter((channelId) => {
+        const channel = ss.channels.findOneBy("channel_id", channelId);
+        return channel ? canReadSlackConversation(channel, authSlackUser, authUserId) : false;
+      }),
+    );
+    const publicShares = filterSlackVisibleShares(file.shares.public, visibleIds);
+    const privateShares = filterSlackVisibleShares(file.shares.private, visibleIds);
+    const shares: SlackFile["shares"] = {};
+    if (publicShares) shares.public = publicShares;
+    if (privateShares) shares.private = privateShares;
+
+    return {
+      ...file,
+      channels: file.channels.filter((channelId) => visibleIds.has(channelId)),
+      groups: file.groups.filter((channelId) => visibleIds.has(channelId)),
+      ims: file.ims.filter((channelId) => visibleIds.has(channelId)),
+      shares,
+    };
+  };
+
+  return formatSlackMessage({
+    ...msg,
+    ...(msg.files
+      ? {
+          files: msg.files
+            .map((file) => ss.files.findOneBy("file_id", file.file_id) ?? file)
+            .filter((file) => !file.deleted)
+            .map(visibleFileForAuth),
+        }
+      : {}),
+  });
 }
 
 export const SLACK_APP_SUBSCRIPTION_REPO_PREFIX = "slack-app:";

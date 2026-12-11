@@ -98,6 +98,23 @@ AWS API coverage:
   aws.backend.url forwards S3, SQS, IAM, STS, and KMS to an AWS-compatible endpoint; Cognito stays local.
   The URL cannot include credentials.
 
+Google Calendar events:
+  Single events support GET, partial PATCH updates, and full PUT replacements; PUT requires start and end.
+  Creation accepts client IDs of 5 to 1024 base32hex characters, and a duplicate ID in one calendar returns 409.
+  Writes advance updated and etag; gzip bodies and POST with X-HTTP-Method-Override: PATCH are accepted.
+  Recurring event writes return 400 because recurrence expansion and the instances API are not supported.
+
+Google Calendar synchronization:
+  Event lists return updated and a final-page nextSyncToken; syncToken returns only changed events.
+  Tokens belong to one user and calendar, reject filter parameters with 400, and expire with 410.
+  The change log keeps 1,000 entries and 32 MiB per calendar, and a store reset expires every token.
+
+Google Calendar notifications:
+  Watch channels send a sync callback on registration and an exists callback after every committed write.
+  Callback addresses are validated and pinned. Remote callbacks need HTTPS, and loopback, private, link-local,
+  and metadata receivers are refused unless their exact origin is listed in google.calendar_watch_allowed_origins.
+  channels/stop needs the matching id and resourceId, and callback failures never undo an event write.
+
 Google Calendar discovery:
   GET /discovery/v1/apis/calendar/v3/rest returns the public discovery document for the emulated Calendar v3 surface.
 
@@ -127,6 +144,7 @@ Expo Push API coverage:
 AI API coverage:
   Serves OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent, unary and streamed.
   Rules script text, structured output, tool calls, reasoning, refusals, errors, and stream faults.
+  A text rule's reasoningField names where Chat Completions carries its reasoning text: reasoning_content or reasoning.
   Serves OpenAI and xAI image generations and edits with real, deterministic image files; match.task: image scopes rules.
   Serves OpenAI speech, transcription, translation, and Chat Completions audio, plus ElevenLabs speech and transcription.
   Serves OpenAI, xAI, and Veo video jobs; each status read advances a job from queued to in_progress to completed or failed.
@@ -205,6 +223,11 @@ Slack app lifecycle:
 Slack message limits:
   Slack text fields are limited to 40,000 Unicode characters. Longer text is truncated safely,
   and successful Web API responses include message_truncated warning metadata.
+
+Slack user groups:
+  POST /api/usergroups.create, update, disable, enable, users.list, and users.update manage user groups.
+  Handles are unique among groups, active members, and channels; bots, guests, and external users cannot join.
+  Default channels gain group members automatically. Seed slack.usergroups[] with users and channels by name or ID.
 
 Slack channel privacy:
   POST /api/admin.conversations.convertToPrivate and convertToPublic accept channel_id.

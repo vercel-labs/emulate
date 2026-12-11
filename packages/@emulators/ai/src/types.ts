@@ -113,6 +113,9 @@ export interface Usage {
   reasoning: number;
 }
 
+/** The field an OpenAI-compatible provider uses for reasoning text in Chat Completions replies. */
+export type ReasoningField = "reasoning_content" | "reasoning";
+
 /** A complete reply computed before any byte is sent. */
 export interface Reply {
   events: ReplyEvent[];
@@ -120,6 +123,8 @@ export interface Reply {
   usage: Usage;
   /** The stop sequence that ended the reply, when one did. */
   stopSequence?: string;
+  /** Where Chat Completions carries this reply's reasoning text, when the answering rule set one. */
+  reasoningField?: ReasoningField;
 }
 
 /** An HTTP error a rule injects or the emulator returns, rendered in the codec's native error body. */
@@ -202,6 +207,8 @@ export interface Rule {
   error?: HttpFailure;
   fault?: StreamFault;
   timing?: Partial<Timing>;
+  /** Where Chat Completions puts this rule's reasoning text; omitted reports only reasoning tokens. */
+  reasoningField?: ReasoningField;
 }
 
 /** The validated service configuration shared by seed config and the runtime rules endpoint. */

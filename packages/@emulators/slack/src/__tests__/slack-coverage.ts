@@ -228,7 +228,7 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     route: ["GET /api/conversations.history", "POST /api/conversations.history"],
     status: "partial",
     testedBy: ["event-payloads.test.ts", "slack.test.ts", "slack-sdk.test.ts"],
-    notes: "Returns top level messages for a channel, including rich message fields. Time filtering is future work.",
+    notes: "Returns top level messages for a channel, including rich message fields, bounded by oldest and latest.",
   },
   {
     family: "conversations",
@@ -236,7 +236,8 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     route: ["GET /api/conversations.replies", "POST /api/conversations.replies"],
     status: "partial",
     testedBy: ["event-payloads.test.ts", "slack.test.ts", "slack-sdk.test.ts"],
-    notes: "Returns parent and replies for a thread, including rich message fields.",
+    notes:
+      "Returns the parent and replies for a thread, including rich message fields, with oldest and latest filtering the replies.",
   },
   {
     family: "conversations",
@@ -366,6 +367,33 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     status: "partial",
     testedBy: ["slack.test.ts", "slack-sdk.test.ts", "slack-events.test.ts"],
     notes: "Sets the authed user's manual away or automatic active presence and dispatches presence_change.",
+  },
+  {
+    family: "users",
+    method: "users.conversations",
+    route: ["GET /api/users.conversations", "POST /api/users.conversations"],
+    status: "partial",
+    testedBy: ["slack-search.test.ts"],
+    notes:
+      "Lists the conversations the calling or requested user belongs to, with types, exclude_archived, and cursor pagination. Private conversations appear only when the caller is also a member, and limit caps at 999.",
+  },
+  {
+    family: "search",
+    method: "search.messages",
+    route: ["GET /api/search.messages", "POST /api/search.messages"],
+    status: "partial",
+    testedBy: ["slack-search.test.ts"],
+    notes:
+      "Requires a user token, since bot tokens return not_allowed_token_type. Matches terms at word boundaries against message text, block text, and attachment text, with quoted phrases, a trailing * prefix wildcard, and the in:, from:, before:, after:, and on: modifiers; in:<@USER_ID> targets a direct message. Other modifiers and highlight are ignored, and results are limited to conversations the caller can read.",
+  },
+  {
+    family: "search",
+    method: "search.all",
+    route: ["GET /api/search.all", "POST /api/search.all"],
+    status: "partial",
+    testedBy: ["slack-search.test.ts"],
+    notes:
+      "Returns the search.messages results with empty files and posts results, so files are never searched, and requires a user token.",
   },
   {
     family: "reactions",
@@ -645,11 +673,64 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
   },
   {
     family: "usergroups",
-    method: "usergroups.*",
-    route: "N/A",
-    status: "not_started",
-    testedBy: [],
-    notes: "Future work if user group reads or writes become required by local Slack app tests.",
+    method: "usergroups.list",
+    route: ["GET /api/usergroups.list", "POST /api/usergroups.list"],
+    status: "partial",
+    testedBy: ["slack-usergroups.test.ts"],
+    notes:
+      "Lists active groups; include_users, include_count, and include_disabled are honored. user_count is an integer per the Usergroup object. auto_type admin and owner groups are not modeled, and subteam_* Events API callbacks are not emitted.",
+  },
+  {
+    family: "usergroups",
+    method: "usergroups.create",
+    route: ["GET /api/usergroups.create", "POST /api/usergroups.create"],
+    status: "partial",
+    testedBy: ["slack-usergroups.test.ts"],
+    notes:
+      "Validates a case-insensitive unique name, handle format and uniqueness against groups, active users, and channel names, and default channel IDs. additional_channels and enable_section are accepted and ignored.",
+  },
+  {
+    family: "usergroups",
+    method: "usergroups.update",
+    route: ["GET /api/usergroups.update", "POST /api/usergroups.update"],
+    status: "partial",
+    testedBy: ["slack-usergroups.test.ts"],
+    notes:
+      "Updates name, handle, description, and default channels without touching members. A disabled group reads as no_such_subteam. Adding default channels adds the current members to those channels.",
+  },
+  {
+    family: "usergroups",
+    method: "usergroups.disable",
+    route: ["GET /api/usergroups.disable", "POST /api/usergroups.disable"],
+    status: "partial",
+    testedBy: ["slack-usergroups.test.ts"],
+    notes:
+      "Sets date_delete and deleted_by; repeat calls succeed. Disabled groups are hidden from list and users.list unless include_disabled is set.",
+  },
+  {
+    family: "usergroups",
+    method: "usergroups.enable",
+    route: ["GET /api/usergroups.enable", "POST /api/usergroups.enable"],
+    status: "partial",
+    testedBy: ["slack-usergroups.test.ts"],
+    notes: "Clears date_delete and deleted_by; enabling an active group succeeds without changes.",
+  },
+  {
+    family: "usergroups",
+    method: "usergroups.users.list",
+    route: ["GET /api/usergroups.users.list", "POST /api/usergroups.users.list"],
+    status: "partial",
+    testedBy: ["slack-usergroups.test.ts"],
+    notes: "Returns member IDs; a disabled group reads as no_such_subteam unless include_disabled is set.",
+  },
+  {
+    family: "usergroups",
+    method: "usergroups.users.update",
+    route: ["GET /api/usergroups.users.update", "POST /api/usergroups.users.update"],
+    status: "partial",
+    testedBy: ["slack-usergroups.test.ts"],
+    notes:
+      "Replaces the member list; empty users return no_users_provided, unknown or deactivated users return invalid_users, bots, guests, and external users return invalid_user, and a disabled group returns no_such_subteam. Members join the group's default channels. subteam_members_changed is not emitted.",
   },
   {
     family: "reminders",

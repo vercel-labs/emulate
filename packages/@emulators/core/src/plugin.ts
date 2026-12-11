@@ -1,7 +1,7 @@
 import type { Context, CorsOptions, Hono } from "./http.js";
 import type { Store } from "./store.js";
 import type { WebhookDispatcher } from "./webhooks.js";
-import type { TokenMap, AppEnv } from "./middleware/auth.js";
+import type { TokenMap, AppEnv, RequestTokenReader } from "./middleware/auth.js";
 
 export interface RouteContext {
   app: Hono<AppEnv>;
@@ -28,6 +28,8 @@ export interface ServicePlugin {
     options?: RegisterOptions,
   ): void;
   seed?(store: Store, baseUrl: string): void;
+  /** Where this API accepts a token besides the Authorization header, such as a form body argument. */
+  requestToken?: RequestTokenReader;
   /** Renders every error core produces for the service (thrown errors, unmatched routes, rate limit and auth rejections) in the service's native format instead of the default GitHub-shaped body. */
   formatError?(error: unknown, c: Context<AppEnv>, status: number): Response | Promise<Response>;
   /** Set to false to skip the shared GitHub-style rate limiter and its X-RateLimit headers. */
