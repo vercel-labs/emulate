@@ -1087,7 +1087,7 @@ describe("Microsoft Graph mail", () => {
   it("grants client credentials tokens only the mail app roles registered on the client", async () => {
     const ms = getMicrosoftStore(store);
     const user = ms.users.findOneBy("email", "testuser@example.com")!;
-    const requested = "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send";
+    const requested = "https://graph.microsoft.com/.default";
 
     const sendAsToken = (token: string) =>
       app.request(`${base}/v1.0/users/${user.oid}/sendMail`, {

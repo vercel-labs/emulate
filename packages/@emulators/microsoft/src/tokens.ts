@@ -1,14 +1,29 @@
-import type { Store } from "@emulators/core";
+import type { Store, TokenMap } from "@emulators/core";
 import type { MicrosoftOAuthClient } from "./entities.js";
 
 const ACCESS_TOKENS_KEY = "microsoft.oauth.accessTokens";
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
 const GRAPH_SCOPE_PREFIX = "https://graph.microsoft.com/";
+const boundTokenMaps = new WeakMap<Store, TokenMap>();
+
+/** Binds the core TokenMap to a Microsoft store so token expiration and revocation stay synchronized. */
+export function bindTokenMap(store: Store, tokenMap?: TokenMap): void {
+  if (tokenMap) boundTokenMaps.set(store, tokenMap);
+}
 
 /** Mail app roles that a registered application can be granted. */
 export const MAIL_APP_ROLES = ["Mail.Read", "Mail.ReadWrite", "Mail.Send"] as const;
 
+/** Graph resource default scope for client-credentials tokens. */
+export const GRAPH_DEFAULT_SCOPE = "https://graph.microsoft.com/.default";
+
+/** Bot Framework resource default scope for client-credentials tokens. */
+export const BOT_DEFAULT_SCOPE = "https://api.botframework.com/.default";
+
 export type MicrosoftTokenType = "delegated" | "application";
+
+/** Resource a token was requested for. */
+export type MicrosoftTokenAudience = "graph" | "botframework";
 
 /**
  * Metadata for one Graph access token the emulator issued. Mail routes only accept
@@ -17,11 +32,14 @@ export type MicrosoftTokenType = "delegated" | "application";
 export interface MicrosoftAccessToken {
   token: string;
   tokenType: MicrosoftTokenType;
+  audience: MicrosoftTokenAudience;
   clientId: string;
   tenantId: string;
   /** Delegated tokens only: the immutable user object id and its sign-in address */
   userOid?: string;
   userEmail?: string;
+  /** Bot application ID when authenticated via the bots registry */
+  botAppId?: string;
   /** Scopes granted at sign-in (delegated tokens) */
   scopes: string[];
   /** App roles granted to the calling application (application tokens) */
@@ -35,6 +53,16 @@ export function canonicalScope(value: string): string {
   const prefix = GRAPH_SCOPE_PREFIX.toLowerCase();
   const withoutPrefix = trimmed.toLowerCase().startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
   return withoutPrefix.toLowerCase();
+}
+
+/** Returns true when a scope names the Bot Framework resource. */
+export function isBotFrameworkScope(value: string): boolean {
+  return canonicalScope(value).startsWith("https://api.botframework.com/");
+}
+
+/** Returns the resource a client-credentials scope set targets; bare permission names and empty sets target Graph. */
+export function audienceForScopes(scopes: string[]): MicrosoftTokenAudience {
+  return scopes.some(isBotFrameworkScope) ? "botframework" : "graph";
 }
 
 /** Returns the mail role a scope or role names, or null when it names none. */
@@ -55,11 +83,24 @@ function accessTokens(store: Store): Map<string, MicrosoftAccessToken> {
   return tokens;
 }
 
-function pruneExpired(tokens: Map<string, MicrosoftAccessToken>): void {
+function pruneExpired(store: Store, tokens: Map<string, MicrosoftAccessToken>): boolean {
   const now = Date.now();
+  const tokenMap = boundTokenMaps.get(store);
+  let removed = false;
   for (const [token, record] of tokens) {
-    if (record.expiresAt <= now) tokens.delete(token);
+    if (record.expiresAt <= now) {
+      tokens.delete(token);
+      tokenMap?.delete(token);
+      removed = true;
+    }
   }
+  return removed;
+}
+
+/** Evicts expired Microsoft access tokens from both the Microsoft store and the bound core TokenMap. */
+export function pruneExpiredAccessTokens(store: Store): void {
+  const tokens = accessTokens(store);
+  if (pruneExpired(store, tokens)) store.setData(ACCESS_TOKENS_KEY, tokens);
 }
 
 export function registerAccessToken(
@@ -67,7 +108,7 @@ export function registerAccessToken(
   record: Omit<MicrosoftAccessToken, "expiresAt"> & { expiresAt?: number },
 ): MicrosoftAccessToken {
   const tokens = accessTokens(store);
-  pruneExpired(tokens);
+  pruneExpired(store, tokens);
   const stored: MicrosoftAccessToken = {
     ...record,
     expiresAt: record.expiresAt ?? Date.now() + ACCESS_TOKEN_TTL_MS,
@@ -84,6 +125,7 @@ export function findAccessToken(store: Store, token: string): MicrosoftAccessTok
   if (!record) return undefined;
   if (record.expiresAt <= Date.now()) {
     tokens.delete(token);
+    boundTokenMaps.get(store)?.delete(token);
     store.setData(ACCESS_TOKENS_KEY, tokens);
     return undefined;
   }
@@ -92,7 +134,13 @@ export function findAccessToken(store: Store, token: string): MicrosoftAccessTok
 
 export function revokeAccessToken(store: Store, token: string): void {
   const tokens = accessTokens(store);
+  boundTokenMaps.get(store)?.delete(token);
   if (tokens.delete(token)) store.setData(ACCESS_TOKENS_KEY, tokens);
+}
+
+/** Returns the non-empty app roles configured on a client, keeping their registered names. */
+export function appRolesForClient(client: MicrosoftOAuthClient | undefined): string[] {
+  return (client?.app_roles ?? []).map((role) => role.trim()).filter(Boolean);
 }
 
 /**
