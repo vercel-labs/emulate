@@ -1235,15 +1235,15 @@ describe("Google plugin integration", () => {
       request: { $ref: "Channel" },
       response: { $ref: "Channel" },
     });
-    expect(body.resources.events.methods.watch.scopes).toEqual(body.resources.events.methods.list.scopes);
+    expect(body.resources.events.methods.watch.scopes).toEqual(
+      [...body.resources.events.methods.list.scopes, "https://www.googleapis.com/auth/calendar.events.freebusy"].sort(),
+    );
     expect(body.resources.channels.methods.stop).toMatchObject({
       path: "channels/stop",
       httpMethod: "POST",
       request: { $ref: "Channel" },
     });
-    expect(body.resources.channels.methods.stop.scopes).toContain(
-      "https://www.googleapis.com/auth/calendar.events.readonly",
-    );
+    expect(body.resources.channels.methods.stop.scopes).toEqual(body.resources.events.methods.watch.scopes);
     expect(body.schemas.Channel.properties).toMatchObject({
       kind: { type: "string" },
       id: { type: "string" },
