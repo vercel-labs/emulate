@@ -1405,6 +1405,13 @@ describe("Slack plugin - conversations", () => {
     expect((await history({ oldest: "yesterday" })).error).toBe("invalid_ts_oldest");
     expect((await history({ latest: "1.2.3" })).error).toBe("invalid_ts_latest");
 
+    for (const oldest of ["9".repeat(100_000), "1".repeat(16)]) {
+      expect((await history({ oldest })).error).toBe("invalid_ts_oldest");
+    }
+    for (const latest of ["9".repeat(100_000), " ".repeat(40) + "1700000000"]) {
+      expect((await history({ latest })).error).toBe("invalid_ts_latest");
+    }
+
     const firstPage = await history({ oldest: "1700000000.000001", limit: 2 });
     expect(firstPage.messages.map((message: any) => message.text)).toEqual(["fourth", "third"]);
     expect(firstPage.has_more).toBe(true);
@@ -1509,6 +1516,13 @@ describe("Slack plugin - conversations", () => {
     ]);
     expect((await replies({ oldest: "yesterday" })).error).toBe("invalid_ts_oldest");
     expect((await replies({ latest: "1.2.3" })).error).toBe("invalid_ts_latest");
+
+    for (const oldest of ["9".repeat(100_000), "1".repeat(16)]) {
+      expect((await replies({ oldest })).error).toBe("invalid_ts_oldest");
+    }
+    for (const latest of ["9".repeat(100_000), " ".repeat(40) + "1700000000"]) {
+      expect((await replies({ latest })).error).toBe("invalid_ts_latest");
+    }
   });
 
   it("joins and leaves a channel", async () => {
