@@ -455,7 +455,7 @@ export const slackPlugin: ServicePlugin = {
     );
 
     app.use("*", async (c, next) => {
-      const token = slackRequestToken(c);
+      const token = await slackRequestToken(c);
       if (c.req.path.startsWith("/api/") && token && isSlackTokenRevoked(store, token)) {
         return slackError(c, "token_revoked");
       }
@@ -475,7 +475,7 @@ export const slackPlugin: ServicePlugin = {
       ) {
         return slackError(c, "invalid_auth");
       }
-      applySlackTokenAuth(c, store);
+      applySlackTokenAuth(c, store, token);
       await next();
     });
 
@@ -523,6 +523,7 @@ export const slackPlugin: ServicePlugin = {
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);
   },
+  requestToken: slackRequestToken,
 };
 
 export default slackPlugin;
@@ -564,8 +565,7 @@ export function normalizeScopes(value: string[] | string | undefined, fallback: 
   return [...fallback];
 }
 
-function applySlackTokenAuth(c: Context, store: Store): void {
-  const token = slackRequestToken(c);
+function applySlackTokenAuth(c: Context, store: Store, token: string | undefined): void {
   if (!token) return;
 
   const record = getSlackStore(store).tokens.findOneBy("token", token);

@@ -10,6 +10,7 @@ import type {
   FinishReason,
   HttpFailure,
   Json,
+  ReasoningField,
   ReplyEvent,
   Rule,
   RuleMatch,
@@ -48,7 +49,18 @@ const RANDOM_KEYS = new Set(["seed"]);
 const VARIANT_KEYS = new Set(["reply", "error", "finish", "timing", "fault"]);
 const TIMING_KEYS = new Set(["ttftMs", "chunkDelayMs"]);
 const MATCH_KEYS = new Set(["task", "model", "format", "stream", "textContains", "tool", "hasToolResult", "file"]);
-const RULE_KEYS = new Set(["id", "match", "times", "reply", "variants", "finish", "error", "fault", "timing"]);
+const RULE_KEYS = new Set([
+  "id",
+  "match",
+  "times",
+  "reply",
+  "variants",
+  "finish",
+  "error",
+  "fault",
+  "timing",
+  "reasoningField",
+]);
 const ERROR_KEYS = new Set(["status", "message", "type", "code", "param", "headers"]);
 const FAULT_KEYS = new Set(["afterChunks", "kind", "stallMs"]);
 const TEXT_EVENT_KEYS = new Set(["type", "text"]);
@@ -92,6 +104,7 @@ const TASK_EVENTS: Record<AiTask, ReadonlySet<string>> = {
   decision: new Set(["decision"]),
 };
 const FINISH_REASONS: ReadonlySet<string> = new Set(["stop", "tool_calls", "length", "refusal", "content_filter"]);
+const REASONING_FIELDS: ReadonlySet<string> = new Set(["reasoning_content", "reasoning"]);
 const FAULT_KINDS: ReadonlySet<string> = new Set(["disconnect", "stall"]);
 
 /** Validate a seed `ai` block or a `PUT /_ai/rules` body into the canonical config, applying defaults. */
@@ -456,6 +469,14 @@ function parseRule(raw: unknown, path: string): Rule {
     rule.fault = parseFault(obj.fault, `${path}.fault`);
   }
 
+  if (obj.reasoningField !== undefined) {
+    if (!scripted) throw new AiConfigError("reasoningField does not apply to an error rule", `${path}.reasoningField`);
+    if ((match.task ?? "text") !== "text") {
+      throw new AiConfigError("reasoningField requires a text rule", `${path}.reasoningField`);
+    }
+    rule.reasoningField = parseReasoningField(obj.reasoningField, `${path}.reasoningField`);
+  }
+
   return rule;
 }
 
@@ -523,6 +544,14 @@ function parseFinish(value: unknown, path: string): FinishReason {
     throw new AiConfigError(`expected one of ${[...FINISH_REASONS].join(", ")}`, path);
   }
   return finish as FinishReason;
+}
+
+function parseReasoningField(value: unknown, path: string): ReasoningField {
+  const field = expectString(value, path, true);
+  if (!REASONING_FIELDS.has(field)) {
+    throw new AiConfigError(`expected one of ${[...REASONING_FIELDS].join(", ")}`, path);
+  }
+  return field as ReasoningField;
 }
 
 function parseReply(raw: unknown, path: string, emptyMessage = "a reply needs at least one event"): RuleReplyEvent[] {

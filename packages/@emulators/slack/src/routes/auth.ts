@@ -53,8 +53,9 @@ export function authRoutes(ctx: RouteContext): void {
 
   // auth.revoke - revoke the calling token
   app.post("/api/auth.revoke", async (c) => {
+    const requestToken = await slackRequestToken(c);
     const body = await parseSlackBody(c);
-    const token = slackRequestToken(c) ?? (typeof body.token === "string" ? body.token.trim() : "");
+    const token = requestToken ?? (typeof body.token === "string" ? body.token.trim() : "");
     if (!token) return slackError(c, "not_authed");
     if (isSlackTokenRevoked(store, token)) return slackError(c, "token_revoked");
     if (isSlackTokenInvalidated(store, token)) return slackError(c, "invalid_auth");

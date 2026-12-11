@@ -131,6 +131,7 @@ ai:
 If the project config uses a `services:` map, put this seed under `services.<name>.seed` without the `ai:` wrapper. A top-level `ai:` block starts a separate service.
 
 - Set exactly one of `reply`, `variants`, or `error` per rule.
+- `reasoningField` (`reasoning_content` or `reasoning`) sends a text rule's `reasoning` text in that Chat Completions field; omit it to report only reasoning tokens.
 - `times` counts matches, including errors, faults, and retries. Exhausted rules are skipped; omit `times` for no limit.
 
 ### Matchers
@@ -212,6 +213,7 @@ Use a JSON object for `tool_call.arguments`, not a JSON string.
 
 - `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` serve `@google/genai` and `@ai-sdk/google`.
 - Text, streaming, function calls, structured output, and thoughts use the same rules as the OpenAI routes. Match `format: gemini` to target them.
+- Text streams follow Gemini's shape: `usageMetadata` (with `promptTokensDetails` and the requested `serviceTier`) on every event, a turn's function calls in one event, and `finishReason` on a final empty-text event that is signed when the reply made no function call.
 - `responseModalities: ["TEXT", "IMAGE"]` answers with PNG `inlineData` (image rules may include `text` events). `["AUDIO"]` answers with 24 kHz L16 speech.
 
 ```typescript
@@ -430,6 +432,7 @@ curl -X PUT http://localhost:4014/_ai/rules \
 - `POST /_ai/reset` or `reset()` restores seeded rules and budgets, clears calls and stored responses, and cancels active streams. The HTTP route returns `{ "reset": true }`.
 - Responses stores the most recent 1000 replies and resolves `previous_response_id` and `item_reference` before matching. `store: false` skips storage but still records the call.
 - Unknown references continue with empty context and appear as unresolved in the call record. A tool call without a matching `function_call_output` returns 400 unless its referenced history is missing.
+- Every reply carries the documented response object, including `store`, `image.context_compression`, `input_transformations`, `tool_usage`, `service_tier` and a model-dependent `reasoning.context` (`all_turns` from `gpt-5.6`, `current_turn` before). Streamed deltas carry a deterministic `obfuscation` pad unless the request sets `stream_options.include_obfuscation: false`.
 
 ## Recipes
 
@@ -528,17 +531,20 @@ To return a specific object, add this rule under `ai.rules` before starting (or 
 
 ### Reasoning
 
-Responses returns a reasoning summary; Messages returns signed `thinking` before text or tool calls. Chat reports only `reasoning_tokens` in usage.
+Responses returns a reasoning summary; Messages returns signed `thinking` before text or tool calls. Chat Completions sends the same text in the rule's `reasoningField`, `reasoning_content` or `reasoning`, and reports only `reasoning_tokens` in usage without one.
 
 Add this rule under `ai.rules` before starting (or install it with `PUT /_ai/rules`), then send a prompt containing `explain`:
 
 ```yaml
 - id: think-first
   match: { textContains: explain }
+  reasoningField: reasoning_content
   reply:
     - { type: reasoning, text: The user wants a short explanation. }
     - { type: text, text: Here is the explanation. }
 ```
+
+`reasoningField` names the field an OpenAI-compatible provider uses: `reasoning` for OpenRouter, Groq, Ollama, and current vLLM, or `reasoning_content` for DeepSeek, Fireworks, xAI, and older vLLM.
 
 ```bash
 curl -s http://localhost:4014/v1/responses \

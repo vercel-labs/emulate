@@ -182,6 +182,13 @@ async function rewriteResponse(response: Response, servicePrefix: string, rewrit
     headers.set("Location", location);
     return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
   }
+  if (!response.body) {
+    if (!location && !response.headers.has("Content-Length")) return response;
+    const headers = new Headers(response.headers);
+    if (location) headers.set("Location", location);
+    headers.delete("Content-Length");
+    return new Response(null, { status: response.status, statusText: response.statusText, headers });
+  }
   let html = await response.text();
   html = html.replace(/(action|href)="(\/[^\"]*?)"/g, (_match, attr, path) =>
     path.startsWith(servicePrefix) ? `${attr}="${path}"` : `${attr}="${servicePrefix}${path}"`,

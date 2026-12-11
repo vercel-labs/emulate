@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { Agent, request as httpRequest } from "node:http";
+import { Agent, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { connect, createServer, type AddressInfo, type Server } from "node:net";
 import { Hono, assertPortFree, cors, serve } from "../http.js";
 
@@ -321,6 +321,38 @@ describe("HTTP listener", () => {
       }
     },
   );
+
+  it("cancels an unread stream when a HEAD response ends before the body is read", async () => {
+    let cancelled = false;
+    const server = serve({
+      fetch: () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { headers: { "Content-Length": "42" } },
+        ),
+      port: 0,
+    });
+    try {
+      await once(server, "listening");
+      const { port } = server.address() as AddressInfo;
+
+      const response = await requestOnce(port, "HEAD", "/stream");
+
+      expect(response.status).toBe(200);
+      expect(response.headers["content-length"]).toBe("42");
+      expect(response.body).toBe("");
+      expect(cancelled).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
+  });
 });
 
 describe("internal http layer", () => {
@@ -407,14 +439,76 @@ describe("internal http layer", () => {
     expect(res.headers.get("X-Handler")).toBe("head");
   });
 
-  it("falls back to GET routes for HEAD requests", async () => {
+  it("falls back to a GET route for HEAD with status and headers intact and no body", async () => {
     const app = new Hono();
-    app.get("/object", (c) => c.text("get", 200, { "X-Handler": "get" }));
+    app.get("/object", (c) => c.text("get", 200, { "Content-Length": "3", "X-Handler": "get" }));
+
+    const head = await app.request("/object", { method: "HEAD" });
+
+    expect(head.status).toBe(200);
+    expect(head.headers.get("X-Handler")).toBe("get");
+    expect(head.headers.get("Content-Length")).toBe("3");
+    expect(head.body).toBeNull();
+
+    const get = await app.request("/object");
+
+    expect(get.headers.get("Content-Length")).toBe("3");
+    expect(await get.text()).toBe("get");
+  });
+
+  it("keeps appended headers once on a HEAD fallback response", async () => {
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.header("Set-Cookie", "first=1; Path=/", { append: true });
+      c.header("Set-Cookie", "second=2; Path=/", { append: true });
+      await next();
+    });
+    app.get("/object", (c) => c.text("get", 200, { "Content-Length": "3" }));
+
+    const head = await app.request("/object", { method: "HEAD" });
+    const cookies = (head.headers as Headers & { getSetCookie(): string[] }).getSetCookie();
+
+    expect(head.body).toBeNull();
+    expect(cookies).toEqual(["first=1; Path=/", "second=2; Path=/"]);
+  });
+
+  it("omits the body an explicit HEAD handler returns", async () => {
+    const app = new Hono();
+    app.on("HEAD", "/object", (c) => c.text("", 200, { "Content-Length": "123" }));
 
     const res = await app.request("/object", { method: "HEAD" });
 
     expect(res.status).toBe(200);
-    expect(res.headers.get("X-Handler")).toBe("get");
+    expect(res.headers.get("Content-Length")).toBe("123");
+    expect(res.body).toBeNull();
+  });
+
+  it("cancels a discarded HEAD stream and keeps middleware headers", async () => {
+    let cancelled = false;
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.header("X-Middleware", "present");
+      await next();
+    });
+    app.get(
+      "/stream",
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { headers: { "Content-Length": "42" } },
+        ),
+    );
+
+    const res = await app.request("/stream", { method: "HEAD" });
+
+    expect(res.body).toBeNull();
+    expect(res.headers.get("Content-Length")).toBe("42");
+    expect(res.headers.get("X-Middleware")).toBe("present");
+    expect(cancelled).toBe(true);
   });
 
   it.each([
@@ -603,6 +697,30 @@ function readSlowly(port: number): Promise<{ bytes: number; digest: string }> {
         setTimeout(() => response.resume(), 2);
       });
       response.on("end", () => resolve({ bytes, digest: hash.digest("hex") }));
+      response.on("error", reject);
+    });
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+/** Requests the path with the given method and resolves with the status, headers, and decoded body. */
+function requestOnce(
+  port: number,
+  method: string,
+  path: string,
+): Promise<{ status: number; headers: IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({ host: "127.0.0.1", port, path, method, agent: false }, (response) => {
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer) => chunks.push(chunk));
+      response.on("end", () =>
+        resolve({
+          status: response.statusCode ?? 0,
+          headers: response.headers,
+          body: Buffer.concat(chunks).toString(),
+        }),
+      );
       response.on("error", reject);
     });
     request.on("error", reject);

@@ -371,3 +371,78 @@ describe("openai Chat Completions codec with @ai-sdk/openai-compatible", () => {
     expect(await result.finishReason).toBe("tool-calls");
   });
 });
+
+describe("openai Chat Completions reasoning field", () => {
+  const reasoning = "Check the order first.";
+  const answer = "It shipped.";
+
+  function reasoningRules(): Record<string, unknown>[] {
+    return [
+      {
+        id: "reasoning-content",
+        match: { model: "deepseek-*" },
+        reasoningField: "reasoning_content",
+        reply: [
+          { type: "reasoning", text: reasoning },
+          { type: "text", text: answer },
+        ],
+      },
+      {
+        id: "reasoning-field",
+        match: { model: "openrouter/*" },
+        reasoningField: "reasoning",
+        reply: [
+          { type: "reasoning", text: reasoning },
+          { type: "text", text: answer },
+        ],
+      },
+    ];
+  }
+
+  const provider = () => createOpenAICompatible({ name: "compatible", apiKey: "test", baseURL });
+
+  it.each([
+    ["deepseek-chat", "reasoning_content"],
+    ["openrouter/model-a", "reasoning"],
+  ])("reads reasoning text for %s", async (model, field) => {
+    await configureRules({ rules: reasoningRules() });
+
+    const unary = await generateText({ model: provider().chatModel(model), prompt: "order", maxRetries: 0 });
+    expect(unary.reasoningText).toBe(reasoning);
+    expect(unary.text).toBe(answer);
+
+    const streamed = streamText({ model: provider().chatModel(model), prompt: "order", maxRetries: 0 });
+    expect(await streamed.reasoningText).toBe(reasoning);
+    expect(await streamed.text).toBe(answer);
+
+    const wire = await fetch(`${origin}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: "order" }] }),
+    });
+    const body = (await wire.json()) as { choices: { message: Record<string, unknown> }[] };
+    const message = body.choices[0]?.message ?? {};
+
+    expect(message[field]).toBe(reasoning);
+    expect(Object.hasOwn(message, field === "reasoning" ? "reasoning_content" : "reasoning")).toBe(false);
+  });
+
+  it("shows the field on the runtime rules and drops it on reset", async () => {
+    await configureRules({ rules: reasoningRules() });
+
+    const view = await fetch(`${origin}/_ai/rules`);
+    const config = (await view.json()) as { rules: { reasoningField?: string }[] };
+    expect(config.rules.map((rule) => rule.reasoningField)).toEqual(["reasoning_content", "reasoning"]);
+
+    await fetch(`${origin}/_ai/reset`, { method: "POST" });
+
+    const afterReset = await fetch(`${origin}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "deepseek-chat", messages: [{ role: "user", content: "order" }] }),
+    });
+    const body = (await afterReset.json()) as { choices: { message: Record<string, unknown> }[] };
+
+    expect(Object.keys(body.choices[0]?.message ?? {}).filter((key) => key.startsWith("reasoning"))).toEqual([]);
+  });
+});

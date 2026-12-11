@@ -54,7 +54,7 @@ export function messageRoutes({ app, store }: RouteContext): void {
       from: sender.from,
       body: bodyText,
       direction: "outbound-api",
-      status: bodyString(body, "ScheduleType") ? "scheduled" : "queued",
+      status: bodyString(body, "ScheduleType") ? "scheduled" : serviceSid && !explicitFrom ? "accepted" : "queued",
       messaging_service_sid: serviceSid,
       num_segments: messageSegments(bodyText),
       num_media: String(mediaUrls.length),
