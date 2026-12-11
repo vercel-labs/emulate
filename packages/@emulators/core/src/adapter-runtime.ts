@@ -301,6 +301,27 @@ export function createAdapterRuntime(
   function markWritesQueued(targetApps: Map<string, ServiceApp>): void {
     for (const [name, service] of targetApps) if (!service.custom) queuedWrites.set(name, service.store.writes);
   }
+  /** True when a built-in service wrote to its store after the last queued save covered it. */
+  function hasUnsavedWrites(targetApps: Map<string, ServiceApp>): boolean {
+    for (const [name, service] of targetApps) {
+      if (!service.custom && service.store.writes !== (queuedWrites.get(name) ?? 0)) return true;
+    }
+    return false;
+  }
+  /**
+   * Queues a save behind any save already in flight when a built-in service has writes no queued
+   * save covers yet. Background work that settles after its request was answered lands here, so its
+   * writes reach the snapshot without waiting for another request or close().
+   */
+  function flushUnsavedWrites(): Promise<void> {
+    if (!persistence || !apps || !hasUnsavedWrites(apps)) return pendingSave;
+    const targetApps = apps;
+    return getPreparation().then(
+      ({ generatedSecrets }) =>
+        hasUnsavedWrites(targetApps) ? enqueueSave(targetApps, generatedSecrets) : pendingSave,
+      () => {},
+    );
+  }
   function enqueueSave(
     targetApps: Map<string, ServiceApp> | null = apps,
     generatedSecrets: readonly GeneratedSecret[] = [],
@@ -378,6 +399,7 @@ export function createAdapterRuntime(
           fallbackUser: entry.fallbackUser,
         });
         if (entry.emulator.createAppKeyResolver) appKeyResolver = entry.emulator.createAppKeyResolver(server.store);
+        if (persistence) server.store.onBackgroundWrite(() => void flushUnsavedWrites().catch(() => {}));
         serviceApps.set(name, { ...server, plugin });
       }
       let restored = prepared.snapshot !== null && prepared.snapshot.seeded !== false;
@@ -465,14 +487,41 @@ export function createAdapterRuntime(
           await Promise.race([
             (async () => {
               await initPromise?.catch(() => {});
-              const results = await Promise.allSettled(
-                [...(apps?.values() ?? [])].map((service) => service.custom?.close()),
-              );
+              const services = [...(apps?.values() ?? [])];
+              const settle = <T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> =>
+                promise.then(
+                  (value) => ({ status: "fulfilled", value }),
+                  (reason) => ({ status: "rejected", reason }),
+                );
+              // Each hook starts through an async wrapper so a synchronous throw becomes a rejected
+              // promise; calling them directly in map() would skip the remaining services.
+              // Early flushes attach as each built-in hook settles and are observed immediately so a
+              // rejected shared custom save cannot cause an unhandled rejection while requests drain.
+              const hookSettled = services.flatMap((service) => {
+                if (service.custom) {
+                  return [settle((async () => service.custom!.close())())];
+                }
+                const pluginClose = settle((async () => service.plugin.close?.(service.store))());
+                const earlyFlush = settle(pluginClose.then(() => flushUnsavedWrites()));
+                return [pluginClose, earlyFlush];
+              });
               await Promise.allSettled([...active]);
-              if (apps && hasCustom) await enqueueSave(apps, (await getPreparation()).generatedSecrets, true);
-              else await pendingSave;
+              const settled = await Promise.all(hookSettled);
+              // A plugin can write after the request that triggered it answered, and that answer's
+              // save may already have run. Save again so a drained background write is not lost.
+              const finalFlush = await settle(
+                apps && (hasCustom || hasUnsavedWrites(apps))
+                  ? getPreparation().then(({ generatedSecrets }) => enqueueSave(apps, generatedSecrets, hasCustom))
+                  : pendingSave,
+              );
               for (const service of apps?.values() ?? []) service.webhooks.clear();
-              const errors = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+              const errors = settled.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+              if (finalFlush.status === "rejected") {
+                // A lone failed final save keeps its own error so callers see the underlying cause;
+                // combined with hook failures it is reported through the aggregate below.
+                if (errors.length === 0) throw finalFlush.reason;
+                errors.push(finalFlush);
+              }
               if (errors.length)
                 throw new AggregateError(
                   errors.map((result) => result.reason),

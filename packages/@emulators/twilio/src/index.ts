@@ -2,6 +2,7 @@ import type { Hono } from "@emulators/core";
 import type { AppEnv, RouteContext, ServicePlugin, Store, TokenMap, WebhookDispatcher } from "@emulators/core";
 import { fixedSid, twilioSid } from "./ids.js";
 import { getTwilioStore } from "./store.js";
+import { closeTwilioWebhooks, watchTwilioStoreResets } from "./helpers.js";
 import { accountRoutes } from "./routes/accounts.js";
 import { phoneNumberRoutes } from "./routes/phone-numbers.js";
 import { availablePhoneNumberRoutes } from "./routes/available-phone-numbers.js";
@@ -331,6 +332,8 @@ export const twilioPlugin: ServicePlugin = {
   name: "twilio",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
+    // Resetting the store drops status callbacks from before the reset so they can't leak into the next run.
+    watchTwilioStoreResets(store);
     accountRoutes(ctx);
     phoneNumberRoutes(ctx);
     availablePhoneNumberRoutes(ctx);
@@ -344,6 +347,10 @@ export const twilioPlugin: ServicePlugin = {
   },
   seed(store: Store): void {
     seedDefaults(store);
+  },
+  close(store: Store): Promise<void> {
+    // Abort and drain in-flight status callbacks so closing the emulator leaves no live requests behind.
+    return closeTwilioWebhooks(store);
   },
 };
 

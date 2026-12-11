@@ -41,4 +41,9 @@ export interface ServicePlugin {
   cors?: false | CorsOptions;
   /** Set to true so serve() aborts the request signal and stops writing when a client closes a response early. */
   abortOnClose?: boolean;
+  /**
+   * Stops background work the plugin started outside request handling, such as queued webhook
+   * deliveries, and settles once that work has drained. Awaited by the emulator's close().
+   */
+  close?(store: Store): void | Promise<void>;
 }
