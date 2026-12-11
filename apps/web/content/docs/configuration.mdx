@@ -223,6 +223,11 @@ slack:
       is_private: true
   bots:
     - name: my-bot
+  usergroups:
+    - name: Design
+      handle: design
+      users: [developer]
+      channels: [general]
   oauth_apps:
     - client_id: "12345.67890"
       client_secret: example_client_secret
@@ -241,6 +246,8 @@ slack:
         - pins:write
         - bookmarks:read
         - bookmarks:write
+        - usergroups:read
+        - usergroups:write
       user_scopes:
         - users:read
         - users.profile:read
@@ -260,6 +267,8 @@ slack:
         - pins:write
         - bookmarks:read
         - bookmarks:write
+        - usergroups:read
+        - usergroups:write
     - token: xoxp-local-user
       type: user
       user: developer

@@ -42,7 +42,7 @@ curl -X POST http://localhost:4003/api/auth.test \
 
 Requests without a token return `not_authed`. In relaxed scope mode, any non-empty unknown token maps to the first seeded user.
 
-Scope checks are relaxed by default for local development. Set `slack.strict_scopes: true` in seed config when you need supported Web API methods to return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `search:read`, `team:read`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
+Scope checks are relaxed by default for local development. Set `slack.strict_scopes: true` in seed config when you need supported Web API methods to return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `search:read`, `team:read`, `usergroups:read`, `usergroups:write`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
 
 ## Pointing Your App at the Emulator
 
@@ -119,6 +119,12 @@ slack:
       is_private: true
   bots:
     - name: my-bot
+  usergroups:
+    - name: Design
+      handle: design
+      description: Product designers
+      users: [designer]
+      channels: [general]
   oauth_apps:
     - client_id: "12345.67890"
       client_secret: example_client_secret
@@ -156,6 +162,8 @@ slack:
         - reactions:read
         - reactions:write
         - team:read
+        - usergroups:read
+        - usergroups:write
       user_scopes:
         - users:read
         - users.profile:read
@@ -199,6 +207,8 @@ slack:
         - reactions:read
         - reactions:write
         - team:read
+        - usergroups:read
+        - usergroups:write
   incoming_webhooks:
     - channel: general
       label: CI Notifications
@@ -502,6 +512,27 @@ curl -X POST http://localhost:4003/api/search.all \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"query": "refund after:2026-01-01"}'
+```
+
+### User groups
+
+Group names are unique case-insensitively, and a handle must be unique among groups, members, and channels. Disabled groups are hidden from `usergroups.list` and `usergroups.users.list` unless `include_disabled` is set, and `usergroups.update` and `usergroups.users.update` return `no_such_subteam` for them. Seeded groups name members and default channels by name or ID, and an unknown or inactive reference fails the seed.
+
+```bash
+# Create a group, then replace its members
+curl -X POST http://localhost:4003/api/usergroups.create \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "On-call", "handle": "oncall", "channels": "C000000001"}'
+
+curl -X POST http://localhost:4003/api/usergroups.users.update \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"usergroup": "S...", "users": "U000000001,U000000002"}'
+
+# List groups with their members and counts
+curl -X GET 'http://localhost:4003/api/usergroups.list?include_users=true&include_count=true' \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 ### Files
@@ -871,7 +902,7 @@ Retries are explicit, with no automatic scheduling or three-attempt limit. Only 
 
 ## Current Limits
 
-Slack Connect invitation and approval flows, per-workspace channel settings, other Enterprise Grid admin APIs, Audit Logs API, SCIM, Legal Holds, Socket Mode, slash commands, shortcuts, and interaction types other than button actions and modal submissions, user groups, reminders, stars, calls, canvases, lists, functions, workflows, chat streaming, legacy `files.upload`, exact rate limiting, and paid-plan behavior are not implemented.
+Slack Connect invitation and approval flows, per-workspace channel settings, other Enterprise Grid admin APIs, Audit Logs API, SCIM, Legal Holds, Socket Mode, slash commands, shortcuts, and interaction types other than button actions and modal submissions, reminders, stars, calls, canvases, lists, functions, workflows, chat streaming, legacy `files.upload`, exact rate limiting, and paid-plan behavior are not implemented.
 
 ## Common Patterns
 
