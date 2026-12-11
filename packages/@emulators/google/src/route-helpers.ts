@@ -43,8 +43,8 @@ async function readBodyText(c: Context): Promise<string> {
   if (c.req.header("Content-Encoding")?.toLowerCase() !== "gzip") return c.req.text();
 
   try {
-    const compressed = await c.req.arrayBuffer();
-    const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const sourceStream = c.req.raw.body ?? new Blob([await c.req.arrayBuffer()]).stream();
+    const stream = sourceStream.pipeThrough(new DecompressionStream("gzip"));
     const reader = stream.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
@@ -192,6 +192,8 @@ export function parseCalendarEventInputFromBody(
 
   const start = getRecord(body, "start");
   const end = getRecord(body, "end");
+  const hasConferenceData =
+    Object.prototype.hasOwnProperty.call(body, "conferenceData") && body.conferenceData !== undefined;
   const conferenceData = getRecord(body, "conferenceData");
   const conferenceEntryPoints = getRecordArray(conferenceData ?? {}, "entryPoints")
     .map((entry) => ({
@@ -200,6 +202,7 @@ export function parseCalendarEventInputFromBody(
       label: getString(entry, "label") ?? null,
     }))
     .filter((entry) => entry.uri.length > 0);
+  const videoUri = conferenceEntryPoints.find((entry) => entry.entry_point_type === "video")?.uri;
 
   return {
     google_id: getString(body, "id"),
@@ -221,10 +224,7 @@ export function parseCalendarEventInputFromBody(
       }))
       .filter((attendee) => attendee.email.length > 0),
     conference_entry_points: conferenceEntryPoints,
-    hangout_link:
-      getString(body, "hangoutLink") ??
-      conferenceEntryPoints.find((entry) => entry.entry_point_type === "video")?.uri ??
-      null,
+    hangout_link: hasConferenceData ? (videoUri ?? null) : (getString(body, "hangoutLink") ?? null),
     transparency: getString(body, "transparency") ?? null,
   };
 }

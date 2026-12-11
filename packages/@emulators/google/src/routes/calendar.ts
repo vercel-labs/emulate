@@ -15,7 +15,6 @@ import {
 import type { GoogleCalendarEvent } from "../entities.js";
 import { googleApiError } from "../helpers.js";
 import {
-  GoogleBodyError,
   getRecord,
   getRecordArray,
   parseCalendarEventInputFromBody,
@@ -29,25 +28,6 @@ const clientEventIdPattern = /^[a-v0-9]{5,1024}$/;
 
 export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
   const gs = getGoogleStore(store);
-
-  const readBody = async (c: Context) => {
-    try {
-      return await parseGoogleBody(c);
-    } catch {
-      return googleApiError(c, 400, "Malformed request body.", "invalidArgument", "INVALID_ARGUMENT");
-    }
-  };
-
-  const parseEventInput = (c: Context, body: Record<string, unknown>) => {
-    try {
-      return parseCalendarEventInputFromBody(body);
-    } catch (error) {
-      if (error instanceof GoogleBodyError) {
-        return googleApiError(c, 400, error.message, "invalidArgument", "INVALID_ARGUMENT");
-      }
-      throw error;
-    }
-  };
 
   const resolveEvent = (c: Context, authEmail: string): GoogleCalendarEvent | Response => {
     const event = getCalendarEventById(gs, authEmail, c.req.param("calendarId"), c.req.param("eventId"));
@@ -70,9 +50,7 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
   };
 
   const writeEvent = async (c: Context, authEmail: string, event: GoogleCalendarEvent, replace: boolean) => {
-    const body = await readBody(c);
-    if (body instanceof Response) return body;
-
+    const body = await parseGoogleBody(c);
     const requestBody = getRecord(body, "requestBody") ?? body;
     let latest = event;
     for (;;) {
@@ -86,13 +64,8 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
       if (Date.now() > Date.parse(latest.updated_at)) break;
     }
 
-    const existing = replace ? undefined : formatCalendarEventResource(gs, latest);
-    if (existing && "conferenceData" in requestBody && !("hangoutLink" in requestBody)) {
-      delete existing.hangoutLink;
-    }
-    const source = existing ? { ...existing, ...requestBody } : requestBody;
-    const parsed = parseEventInput(c, source);
-    if (parsed instanceof Response) return parsed;
+    const source = replace ? requestBody : { ...formatCalendarEventResource(gs, latest), ...requestBody };
+    const parsed = parseCalendarEventInputFromBody(source);
 
     const input = { ...parsed, google_id: latest.google_id, summary: parsed.summary ?? "" };
     if ((!input.start_date_time && !input.start_date) || (!input.end_date_time && !input.end_date)) {
@@ -176,11 +149,8 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
       return googleApiError(c, 404, "Requested entity was not found.", "notFound", "NOT_FOUND");
     }
 
-    const body = await readBody(c);
-    if (body instanceof Response) return body;
-
-    const eventInput = parseEventInput(c, getRecord(body, "requestBody") ?? body);
-    if (eventInput instanceof Response) return eventInput;
+    const body = await parseGoogleBody(c);
+    const eventInput = parseCalendarEventInputFromBody(getRecord(body, "requestBody") ?? body);
 
     if (eventInput.google_id !== undefined && !clientEventIdPattern.test(eventInput.google_id)) {
       return googleApiError(c, 400, "Event ID must be 5 to 1024 base32hex characters.", "invalid", "INVALID_ARGUMENT");
@@ -260,9 +230,7 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
     const authEmail = requireGoogleAuth(c);
     if (authEmail instanceof Response) return authEmail;
 
-    const body = await readBody(c);
-    if (body instanceof Response) return body;
-
+    const body = await parseGoogleBody(c);
     const requestBody = getRecord(body, "requestBody") ?? body;
     const timeMin = typeof requestBody.timeMin === "string" ? requestBody.timeMin : undefined;
     const timeMax = typeof requestBody.timeMax === "string" ? requestBody.timeMax : undefined;

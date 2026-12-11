@@ -262,6 +262,24 @@ describe("Calendar partial updates", () => {
       },
     });
 
+    const fetched = (await (await request(app, `${eventsPath}/confevt001`)).json()) as Record<string, unknown>;
+    const roundTripped = await request(app, `${eventsPath}/confevt001`, {
+      method: "PATCH",
+      body: {
+        ...fetched,
+        conferenceData: {
+          entryPoints: [{ entryPointType: "video", uri: "https://meet.google.com/third-room" }],
+        },
+      },
+    });
+    expect(roundTripped.status).toBe(200);
+    expect(await roundTripped.json()).toMatchObject({
+      hangoutLink: "https://meet.google.com/third-room",
+      conferenceData: {
+        entryPoints: [{ entryPointType: "video", uri: "https://meet.google.com/third-room" }],
+      },
+    });
+
     const cleared = await request(app, `${eventsPath}/confevt001`, {
       method: "PATCH",
       body: { conferenceData: null },
@@ -270,6 +288,27 @@ describe("Calendar partial updates", () => {
     const clearedBody = (await cleared.json()) as Record<string, unknown>;
     expect(clearedBody.hangoutLink).toBeUndefined();
     expect(clearedBody.conferenceData).toBeUndefined();
+  });
+
+  it("returns Google API 400 errors for malformed and non-object JSON across Gmail, Drive, and Calendar", async () => {
+    const { app } = createTestApp();
+    for (const path of ["/gmail/v1/users/me/messages/send", "/drive/v3/files", eventsPath]) {
+      for (const payload of ["{", "[]"]) {
+        const response = await app.request(`http://localhost${path}`, {
+          method: "POST",
+          headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+          body: payload,
+        });
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({
+          error: {
+            code: 400,
+            status: "INVALID_ARGUMENT",
+            errors: [{ reason: "invalidArgument" }],
+          },
+        });
+      }
+    }
   });
 });
 
