@@ -4,7 +4,7 @@ import type { S3Object } from "../entities.js";
 import { getAwsStore } from "../store.js";
 import {
   awsXmlResponse,
-  awsErrorXml,
+  s3ErrorXml,
   decodeS3ObjectBody,
   md5,
   escapeXml,
@@ -65,16 +65,16 @@ function failedWritePrecondition(c: Context<AppEnv>, existing: S3Object | undefi
   const ifMatch = c.req.header("If-Match");
   if (ifMatch !== undefined) {
     if (!existing) {
-      return awsErrorXml(c, "NoSuchKey", "The specified key does not exist.", 404);
+      return s3ErrorXml(c, "NoSuchKey", "The specified key does not exist.", 404);
     }
     if (!etagMatches(ifMatch, existing.etag, "strong")) {
-      return awsErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
+      return s3ErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
     }
   }
 
   const ifNoneMatch = c.req.header("If-None-Match");
   if (ifNoneMatch !== undefined && existing && etagMatches(ifNoneMatch, existing.etag, "weak")) {
-    return awsErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
+    return s3ErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
   }
   return undefined;
 }
@@ -403,7 +403,7 @@ ${bucketXml}
     const bucketName = c.req.param("bucket");
     const existing = aws().s3Buckets.findOneBy("bucket_name", bucketName);
     if (existing) {
-      return awsErrorXml(
+      return s3ErrorXml(
         c,
         "BucketAlreadyOwnedByYou",
         "Your previous request to create the named bucket succeeded and you already own it.",
@@ -426,12 +426,12 @@ ${bucketXml}
     const bucketName = c.req.param("bucket");
     const bucket = aws().s3Buckets.findOneBy("bucket_name", bucketName);
     if (!bucket) {
-      return awsErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
+      return s3ErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
     }
 
     const objects = aws().s3Objects.findBy("bucket_name", bucketName);
     if (objects.length > 0) {
-      return awsErrorXml(c, "BucketNotEmpty", "The bucket you tried to delete is not empty.", 409);
+      return s3ErrorXml(c, "BucketNotEmpty", "The bucket you tried to delete is not empty.", 409);
     }
 
     aws().s3Buckets.delete(bucket.id);
@@ -451,7 +451,7 @@ ${bucketXml}
     const bucketName = c.req.param("bucket");
     const bucket = aws().s3Buckets.findOneBy("bucket_name", bucketName);
     if (!bucket) {
-      return awsErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
+      return s3ErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
     }
 
     const prefix = c.req.query("prefix") ?? "";
@@ -533,7 +533,7 @@ ${prefixesXml}
     const bucketName = c.req.param("bucket");
     const bucket = aws().s3Buckets.findOneBy("bucket_name", bucketName);
     if (!bucket) {
-      return awsErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
+      return s3ErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
     }
 
     let request: DeleteObjectsRequest;
@@ -541,17 +541,17 @@ ${prefixesXml}
       request = parseDeleteObjectsRequest(await readBoundedBody(c, MAX_DELETE_OBJECTS_BYTES));
     } catch (error) {
       if (error instanceof XmlBodyTooLargeError) {
-        return awsErrorXml(c, "MaxMessageLengthExceeded", "Your request was too big.", 400);
+        return s3ErrorXml(c, "MaxMessageLengthExceeded", "Your request was too big.", 400);
       }
       if (error instanceof MalformedXmlError) {
-        return awsErrorXml(c, "MalformedXML", MALFORMED_XML, 400);
+        return s3ErrorXml(c, "MalformedXML", MALFORMED_XML, 400);
       }
       throw error;
     }
 
     const { entries, quiet } = request;
     if (entries.length === 0) {
-      return awsErrorXml(c, "MalformedXML", MALFORMED_XML, 400);
+      return s3ErrorXml(c, "MalformedXML", MALFORMED_XML, 400);
     }
 
     const objects = aws().s3Objects.findBy("bucket_name", bucketName);
@@ -594,19 +594,19 @@ ${results.join("\n")}
     const bucketName = c.req.param("bucket");
     const bucket = aws().s3Buckets.findOneBy("bucket_name", bucketName);
     if (!bucket) {
-      return awsErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
+      return s3ErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
     }
 
     const body = await c.req.parseBody();
 
     const key = body["key"] as string;
     if (!key) {
-      return awsErrorXml(c, "InvalidArgument", "Bucket POST must contain a field named 'key'.", 400);
+      return s3ErrorXml(c, "InvalidArgument", "Bucket POST must contain a field named 'key'.", 400);
     }
 
     const file = body["file"];
     if (!file || !(file instanceof File)) {
-      return awsErrorXml(c, "InvalidArgument", "Bucket POST must contain a file field.", 400);
+      return s3ErrorXml(c, "InvalidArgument", "Bucket POST must contain a file field.", 400);
     }
 
     // Policy validation
@@ -616,14 +616,14 @@ ${results.join("\n")}
       try {
         policy = JSON.parse(Buffer.from(policyB64, "base64").toString());
       } catch {
-        return awsErrorXml(c, "InvalidPolicyDocument", "Invalid Policy: Invalid JSON.", 400);
+        return s3ErrorXml(c, "InvalidPolicyDocument", "Invalid Policy: Invalid JSON.", 400);
       }
 
       // Check expiration
       if (policy.expiration) {
         const expDate = new Date(policy.expiration);
         if (expDate.getTime() < Date.now()) {
-          return awsErrorXml(c, "AccessDenied", "Invalid according to Policy: Policy expired.", 403);
+          return s3ErrorXml(c, "AccessDenied", "Invalid according to Policy: Policy expired.", 403);
         }
       }
 
@@ -636,14 +636,14 @@ ${results.join("\n")}
             const min = condition[1] as number;
             const max = condition[2] as number;
             if (file.size < min || file.size > max) {
-              return awsErrorXml(c, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size.", 400);
+              return s3ErrorXml(c, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size.", 400);
             }
           } else if (condition[0] === "starts-with") {
             const field = (condition[1] as string).replace(/^\$/, "");
             const prefix = condition[2] as string;
             const value = (body[field] as string) ?? "";
             if (!value.startsWith(prefix)) {
-              return awsErrorXml(
+              return s3ErrorXml(
                 c,
                 "AccessDenied",
                 `Invalid according to Policy: Policy Condition failed: ["starts-with", "$${field}", "${prefix}"]`,
@@ -710,7 +710,7 @@ ${results.join("\n")}
 
     const bucket = aws().s3Buckets.findOneBy("bucket_name", bucketName);
     if (!bucket) {
-      return awsErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
+      return s3ErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
     }
 
     // Handle CopyObject via x-amz-copy-source header
@@ -722,11 +722,11 @@ ${results.join("\n")}
       try {
         normalized = decodeURIComponent(copySource.split("?")[0].replace(/^\//, ""));
       } catch {
-        return awsErrorXml(c, "InvalidArgument", "Invalid copy source.", 400);
+        return s3ErrorXml(c, "InvalidArgument", "Invalid copy source.", 400);
       }
       const slashIndex = normalized.indexOf("/");
       if (slashIndex < 0) {
-        return awsErrorXml(c, "InvalidArgument", "Invalid copy source.", 400);
+        return s3ErrorXml(c, "InvalidArgument", "Invalid copy source.", 400);
       }
       const srcBucket = normalized.slice(0, slashIndex);
       const srcKey = normalized.slice(slashIndex + 1);
@@ -735,10 +735,10 @@ ${results.join("\n")}
         .s3Objects.findBy("bucket_name", srcBucket)
         .find((o) => o.key === srcKey);
       if (!srcObj) {
-        return awsErrorXml(c, "NoSuchKey", "The specified source key does not exist.", 404);
+        return s3ErrorXml(c, "NoSuchKey", "The specified source key does not exist.", 404);
       }
       if (evaluateReadConditions(c, srcObj, "x-amz-copy-source-") !== "pass") {
-        return awsErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
+        return s3ErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
       }
 
       const etag = srcObj.etag;
@@ -840,14 +840,14 @@ ${results.join("\n")}
       return c.body(null, 304, validators);
     }
     if (condition === "failed") {
-      return head ? c.text("", 412) : awsErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
+      return head ? c.text("", 412) : s3ErrorXml(c, "PreconditionFailed", PRECONDITION_FAILED, 412);
     }
 
     const range = parseRange(c.req.header("Range"), obj.content_length);
     if (range === "unsatisfiable") {
       return head
         ? c.text("", 416, { "Content-Range": `bytes */${obj.content_length}` })
-        : awsErrorXml(c, "InvalidRange", "The requested range is not satisfiable", 416);
+        : s3ErrorXml(c, "InvalidRange", "The requested range is not satisfiable", 416);
     }
 
     const headers: Record<string, string> = {
@@ -885,7 +885,7 @@ ${results.join("\n")}
 
     const bucket = aws().s3Buckets.findOneBy("bucket_name", bucketName);
     if (!bucket) {
-      return awsErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
+      return s3ErrorXml(c, "NoSuchBucket", "The specified bucket does not exist.", 404);
     }
 
     const obj = aws()
@@ -893,7 +893,7 @@ ${results.join("\n")}
       .find((o) => o.key === key);
 
     if (!obj) {
-      return awsErrorXml(c, "NoSuchKey", "The specified key does not exist.", 404);
+      return s3ErrorXml(c, "NoSuchKey", "The specified key does not exist.", 404);
     }
 
     return respondWithObject(c, obj, false);
