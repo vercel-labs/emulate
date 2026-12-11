@@ -7,6 +7,7 @@ import type {
   FinishReason,
   HttpFailure,
   Outcome,
+  ReasoningField,
   Reply,
   ReplyEvent,
   Rule,
@@ -111,12 +112,18 @@ function finishOf(events: ReplyEvent[], ending: Ending, override?: FinishReason)
 }
 
 /** Builds the reply for a set of events after the request's limits; a rule may override the finish reason. */
-function replyOf(request: AIRequest, events: ReplyEvent[], finish?: FinishReason): Reply {
+function replyOf(
+  request: AIRequest,
+  events: ReplyEvent[],
+  finish?: FinishReason,
+  reasoningField?: ReasoningField,
+): Reply {
   const limited = applyLimits(request, events);
   const reply: Reply = {
     events: limited.events,
     finish: finishOf(limited.events, limited.ending, finish),
     usage: estimateUsage(request, limited.events),
+    ...(reasoningField === undefined ? {} : { reasoningField }),
   };
   return limited.ending.kind === "stop_sequence" ? { ...reply, stopSequence: limited.ending.sequence } : reply;
 }
@@ -146,6 +153,7 @@ function applyVariant(rule: Rule, state: AiState): Rule {
     ...(finish === undefined ? {} : { finish }),
     ...(timing === undefined ? {} : { timing }),
     ...(fault === undefined ? {} : { fault }),
+    ...(rule.reasoningField === undefined ? {} : { reasoningField: rule.reasoningField }),
   };
 }
 
@@ -176,6 +184,7 @@ export function decide(store: Store, request: AIRequest): Outcome {
         request,
         ruleEvents(rule, () => makeId(toolCallPrefix(request))),
         rule.finish,
+        rule.reasoningField,
       ),
     };
   }

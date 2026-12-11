@@ -79,6 +79,44 @@ describe("rule parsing errors", () => {
     const parsed = config([{ id: "a", match: {}, reply: reply() }]);
     expect(parsed.rules[0].reply).toEqual([{ type: "text", text: "ok" }]);
   });
+
+  it("parses a reasoning field on a text rule", () => {
+    const parsed = config([
+      { id: "a", match: {}, reasoningField: "reasoning_content", reply: reply() },
+      { id: "b", match: {}, reasoningField: "reasoning", reply: reply() },
+    ]);
+
+    expect(parsed.rules.map((rule) => rule.reasoningField)).toEqual(["reasoning_content", "reasoning"]);
+  });
+
+  it("rejects an unknown reasoning field", () => {
+    const error = configError(() => config([{ id: "a", match: {}, reasoningField: "thoughts", reply: reply() }]));
+
+    expect(error.message).toBe("rules[0].reasoningField: expected one of reasoning_content, reasoning");
+    expect(error.path).toBe("rules[0].reasoningField");
+  });
+
+  it("rejects a reasoning field on an error rule", () => {
+    const error = configError(() =>
+      config([{ id: "a", reasoningField: "reasoning", error: { status: 429, message: "Slow down." } }]),
+    );
+
+    expect(error.message).toBe("rules[0].reasoningField: reasoningField does not apply to an error rule");
+  });
+
+  it("rejects a reasoning field on a rule that is not text", () => {
+    const error = configError(() =>
+      config([{ id: "a", match: { task: "image" }, reasoningField: "reasoning", reply: [{ type: "image" }] }]),
+    );
+
+    expect(error.message).toBe("rules[0].reasoningField: reasoningField requires a text rule");
+  });
+
+  it("keeps a reasoning field when the config round-trips", () => {
+    const parsed = config([{ id: "a", match: {}, reasoningField: "reasoning", reply: reply() }]);
+
+    expect(parseConfig({ rules: parsed.rules }).rules[0]?.reasoningField).toBe("reasoning");
+  });
 });
 
 describe("rule matching", () => {

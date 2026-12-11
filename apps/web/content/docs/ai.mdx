@@ -387,19 +387,20 @@ services:
 
 ### Rule fields
 
-| Field      | Purpose                                                                                                                                  |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`       | Names the rule in the call record, inspector, and `/_ai/rules`                                                                           |
-| `match`    | Request conditions; omit to match every request                                                                                          |
-| `times`    | Maximum matches before skipping; omit for unlimited                                                                                      |
-| `reply`    | Ordered list of reply events                                                                                                             |
-| `variants` | Multiple reply or error bodies cycled per call; each may override `finish`, `timing`, and `fault`                                        |
-| `finish`   | Overrides the finish reason (default for variants)                                                                                       |
-| `error`    | Returns an HTTP error instead of a reply                                                                                                 |
-| `fault`    | Stalls or disconnects a stream (default for variants)                                                                                    |
-| `timing`   | Per-rule `ttftMs` and `chunkDelayMs` (default for variants)                                                                              |
+| Field            | Purpose                                                                                                                            |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `id`             | Names the rule in the call record, inspector, and `/_ai/rules`                                                                     |
+| `match`          | Request conditions; omit to match every request                                                                                    |
+| `times`          | Maximum matches before skipping; omit for unlimited                                                                                |
+| `reply`          | Ordered list of reply events                                                                                                       |
+| `variants`       | Multiple reply or error bodies cycled per call; each may override `finish`, `timing`, and `fault`                                  |
+| `finish`         | Overrides the finish reason (default for variants)                                                                                 |
+| `error`          | Returns an HTTP error instead of a reply                                                                                           |
+| `fault`          | Stalls or disconnects a stream (default for variants)                                                                              |
+| `timing`         | Per-rule `ttftMs` and `chunkDelayMs` (default for variants)                                                                        |
+| `reasoningField` | Where Chat Completions carries the rule's reasoning text: `reasoning_content` or `reasoning`; omit to report only reasoning tokens |
 
-- Every rule sets exactly one of `reply`, `variants`, or `error`. `finish`, `timing`, and `fault` apply only to `reply` and `variants`.
+- Every rule sets exactly one of `reply`, `variants`, or `error`. `finish`, `timing`, `fault`, and `reasoningField` apply only to `reply` and `variants`, and `reasoningField` applies only to text rules.
 - `times` is spent on every match, including errors, faults, and SDK retries. `POST /_ai/reset` and `PUT /_ai/rules` restore full budgets.
 
 ### Matching
@@ -421,18 +422,18 @@ Every condition in `match` must hold.
 
 `reply` is an ordered list of events. The emulator adds ids, usage estimates, and format-specific terminal events.
 
-| Event         | Fields                              | Sends                                                                                                                                         |
-| ------------- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `text`        | `text`                              | Assistant text                                                                                                                                |
-| `object`      | `value`                             | A JSON value for structured output                                                                                                            |
-| `tool_call`   | `name`, `arguments`, optional `id`  | A tool call; `arguments` must be a JSON object, and a string is rejected at startup and on `PUT`; the id is generated when omitted            |
-| `reasoning`   | `text`                              | A reasoning summary in Responses and a signed `thinking` block in Messages; Chat reports only reasoning tokens                                |
-| `refusal`     | `text`                              | A refusal in the format's native shape                                                                                                        |
-| `image`       | optional `data`, `revisedPrompt`    | An image for `task: image` rules; `data` is base64 file bytes returned verbatim, and without it the emulator renders the image                |
-| `audio`       | optional `data`                     | Speech for `task: speech` rules; `data` is base64 file bytes returned verbatim, and without it the emulator renders silence                   |
-| `video`       | optional `data`, `polls`            | Completes a `task: video` job after `polls` status reads (default 1); `data` is base64 MP4 bytes, and without it the emulator renders a clip  |
-| `video_error` | `code`, `message`, optional `polls` | Fails a `task: video` job with that error after `polls` status reads                                                                          |
-| `decision`    | `answers`                           | Answers for a `task: decision` rule, keyed by question id: a probability, an option, a score, explicit probabilities, or `null` for a refusal |
+| Event         | Fields                              | Sends                                                                                                                                                                  |
+| ------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `text`        | `text`                              | Assistant text                                                                                                                                                         |
+| `object`      | `value`                             | A JSON value for structured output                                                                                                                                     |
+| `tool_call`   | `name`, `arguments`, optional `id`  | A tool call; `arguments` must be a JSON object, and a string is rejected at startup and on `PUT`; the id is generated when omitted                                     |
+| `reasoning`   | `text`                              | A reasoning summary in Responses and a signed `thinking` block in Messages; Chat sends it in the rule's `reasoningField` and reports only reasoning tokens without one |
+| `refusal`     | `text`                              | A refusal in the format's native shape                                                                                                                                 |
+| `image`       | optional `data`, `revisedPrompt`    | An image for `task: image` rules; `data` is base64 file bytes returned verbatim, and without it the emulator renders the image                                         |
+| `audio`       | optional `data`                     | Speech for `task: speech` rules; `data` is base64 file bytes returned verbatim, and without it the emulator renders silence                                            |
+| `video`       | optional `data`, `polls`            | Completes a `task: video` job after `polls` status reads (default 1); `data` is base64 MP4 bytes, and without it the emulator renders a clip                           |
+| `video_error` | `code`, `message`, optional `polls` | Fails a `task: video` job with that error after `polls` status reads                                                                                                   |
+| `decision`    | `answers`                           | Answers for a `task: decision` rule, keyed by question id: a probability, an option, a score, explicit probabilities, or `null` for a refusal                          |
 
 Passing a JSON string for `tool_call.arguments` fails validation at startup and on `PUT /_ai/rules`.
 
@@ -640,7 +641,8 @@ Open `http://localhost:4014/` for read-only Calls and Rules tabs.
 ## Limits
 
 - `@ai-sdk/openai` 3.x and 4.x cannot parse native refusal parts, in non-streaming calls and in streams. Script refusal-like content as `text`, or use the `openai` SDK.
-- Chat Completions carries no reasoning text, only reasoning tokens in usage, and omits OpenRouter's `reasoning` extensions.
+- Chat Completions carries reasoning text only when the answering text rule sets `reasoningField`: `reasoning` for OpenRouter, Groq, Ollama, and current vLLM, or `reasoning_content` for DeepSeek, Fireworks, xAI, and older vLLM. Streamed deltas follow the rule's event order, so reasoning a rule scripts first arrives first, and a JSON reply puts the joined text on the message. Without a field, Chat replies keep OpenAI's shape, report only reasoning tokens in usage, and omit OpenRouter's `reasoning` extensions.
+- Reasoning replay is not validated, so a follow-up tool turn may omit the earlier `reasoning_content`; DeepSeek upstream rejects that.
 - The AI SDK sends only PDFs and images unless `passThroughUnsupportedFiles` is set. Chat Completions accepts only PDF files and no file URLs.
 - On the OpenAI routes, result-changing features outside this version return a native 400 naming the feature: hosted tools, custom tools, allowed tool choice, background mode, the Conversations API, multiple candidates, audio input and output on Responses, and legacy functions.
 - Paths with no route return the native 404 naming the supported paths: the Gemini Interactions API, embeddings, image variations, file uploads, input item listing, OpenAI token counting, and response cancellation.

@@ -131,6 +131,7 @@ ai:
 If the project config uses a `services:` map, put this seed under `services.<name>.seed` without the `ai:` wrapper. A top-level `ai:` block starts a separate service.
 
 - Set exactly one of `reply`, `variants`, or `error` per rule.
+- `reasoningField` (`reasoning_content` or `reasoning`) sends a text rule's `reasoning` text in that Chat Completions field; omit it to report only reasoning tokens.
 - `times` counts matches, including errors, faults, and retries. Exhausted rules are skipped; omit `times` for no limit.
 
 ### Matchers
@@ -530,17 +531,20 @@ To return a specific object, add this rule under `ai.rules` before starting (or 
 
 ### Reasoning
 
-Responses returns a reasoning summary; Messages returns signed `thinking` before text or tool calls. Chat reports only `reasoning_tokens` in usage.
+Responses returns a reasoning summary; Messages returns signed `thinking` before text or tool calls. Chat Completions sends the same text in the rule's `reasoningField`, `reasoning_content` or `reasoning`, and reports only `reasoning_tokens` in usage without one.
 
 Add this rule under `ai.rules` before starting (or install it with `PUT /_ai/rules`), then send a prompt containing `explain`:
 
 ```yaml
 - id: think-first
   match: { textContains: explain }
+  reasoningField: reasoning_content
   reply:
     - { type: reasoning, text: The user wants a short explanation. }
     - { type: text, text: Here is the explanation. }
 ```
+
+`reasoningField` names the field an OpenAI-compatible provider uses: `reasoning` for OpenRouter, Groq, Ollama, and current vLLM, or `reasoning_content` for DeepSeek, Fireworks, xAI, and older vLLM.
 
 ```bash
 curl -s http://localhost:4014/v1/responses \
