@@ -1421,6 +1421,7 @@ const result = await generateText({ model: "anthropic/claude-sonnet-5", prompt: 
 | GET    | `/`                                 | Read-only inspector with Calls and Rules tabs                          |
 
 - Any path prefix works, such as `/api/v1`. Unsupported data paths default to a native OpenAI 404 naming the supported paths.
+- `/v1/responses` replies carry the documented Responses object fields, including `store`, `image.context_compression`, `input_transformations`, `tool_usage`, `service_tier`, `text.verbosity`, a model-dependent `reasoning.context`, and `phase` on assistant messages.
 - Messages client tools accept an optional `input_schema`. Hosted tool types return a 400.
 - Errors on `/v1/messages` use Anthropic's envelope. Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, return `not_found_error` in that envelope.
 

@@ -430,6 +430,7 @@ curl -X PUT http://localhost:4014/_ai/rules \
 - `POST /_ai/reset` or `reset()` restores seeded rules and budgets, clears calls and stored responses, and cancels active streams. The HTTP route returns `{ "reset": true }`.
 - Responses stores the most recent 1000 replies and resolves `previous_response_id` and `item_reference` before matching. `store: false` skips storage but still records the call.
 - Unknown references continue with empty context and appear as unresolved in the call record. A tool call without a matching `function_call_output` returns 400 unless its referenced history is missing.
+- Every reply carries the documented response object, including `store`, `image.context_compression`, `input_transformations`, `tool_usage`, `service_tier` and a model-dependent `reasoning.context` (`all_turns` from `gpt-5.6`, `current_turn` before). Streamed deltas carry a deterministic `obfuscation` pad unless the request sets `stream_options.include_obfuscation: false`.
 
 ## Recipes
 
