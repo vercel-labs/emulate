@@ -1,5 +1,5 @@
 import type { Context, RouteContext, Store, WebhookDispatcher } from "@emulators/core";
-import { createCallbackEgressPolicy, parseCallbackHttpUrl } from "@emulators/core";
+import { createCallbackEgressPolicy, parseCallbackHttpUrl, parseCallbackOriginUrl } from "@emulators/core";
 import { getCalendarById } from "./calendar-helpers.js";
 import type { GoogleCalendarChannel } from "./entities.js";
 import { googleApiError } from "./helpers.js";
@@ -10,7 +10,6 @@ const channelIdLimit = 64;
 const channelTokenLimit = 256;
 const channelLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 const deliveryTimeoutMs = 5000;
-const callbackEgressPolicy = createCallbackEgressPolicy();
 const notifiedStores = new WeakSet<Store>();
 
 function createResourceId(userEmail: string, calendarId: string): string {
@@ -23,11 +22,13 @@ function createResourceId(userEmail: string, calendarId: string): string {
   return hash.toString(16).padStart(16, "0");
 }
 
-function isLoopbackCallbackHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host.startsWith("::ffff:127.")) return true;
-  return /^127(?:\.\d{1,3}){3}$/.test(host);
+/** The callback origins the operator allowlists for watch channels; read per delivery so revoking one takes effect. */
+function calendarWatchAllowedOrigins(store: Store): string[] {
+  return store.getData<string[]>("google.calendar_watch_allowed_origins") ?? [];
+}
+
+function isAllowlistedCallbackUrl(url: URL, allowedOrigins: readonly string[]): boolean {
+  return allowedOrigins.some((origin) => parseCallbackOriginUrl(origin)?.toLowerCase() === url.origin.toLowerCase());
 }
 
 function channelHeaders(
@@ -50,20 +51,22 @@ function channelHeaders(
 /** Sends one notification and records the outcome, never failing the committed event write. */
 async function deliverChannelChange(
   webhooks: WebhookDispatcher,
+  store: Store,
   gs: GoogleStore,
   channel: GoogleCalendarChannel,
   state: "sync" | "exists",
   messageNumber: number,
 ): Promise<void> {
   const url = parseCallbackHttpUrl(channel.address);
+  const allowedOrigins = calendarWatchAllowedOrigins(store);
   let status: number | null = null;
-  if (url) {
+  if (url && (url.protocol === "https:" || isAllowlistedCallbackUrl(url, allowedOrigins))) {
     try {
       const response = await webhooks.sendPinned({
         url,
         method: "POST",
         headers: channelHeaders(channel, state, messageNumber),
-        policy: callbackEgressPolicy,
+        policy: createCallbackEgressPolicy(allowedOrigins),
         redirect: "manual",
         timeoutMs: deliveryTimeoutMs,
       });
@@ -94,7 +97,7 @@ async function notifyCalendarChange(
     channels.map(async (channel) => {
       const messageNumber = channel.message_number + 1;
       gs.calendarChannels.update(channel.id, { message_number: messageNumber });
-      await deliverChannelChange(webhooks, gs, channel, "exists", messageNumber);
+      await deliverChannelChange(webhooks, store, gs, channel, "exists", messageNumber);
     }),
   );
 }
@@ -173,20 +176,27 @@ export function calendarNotificationRoutes({ app, store, webhooks, baseUrl }: Ro
         "INVALID_ARGUMENT",
       );
     }
-    if (address.protocol === "http:" && !isLoopbackCallbackHost(address.hostname)) {
+    const allowedOrigins = calendarWatchAllowedOrigins(store);
+    if (address.protocol === "http:" && !isAllowlistedCallbackUrl(address, allowedOrigins)) {
       return googleApiError(
         c,
         400,
-        "Remote callback addresses must use HTTPS; HTTP is allowed on loopback hosts only.",
+        "Remote callback addresses must use HTTPS; allowlist the exact origin in google.calendar_watch_allowed_origins to accept HTTP.",
         "invalidArgument",
         "INVALID_ARGUMENT",
       );
     }
-    if (await webhooks.findBlockedAddress(address, callbackEgressPolicy, AbortSignal.timeout(deliveryTimeoutMs))) {
+    if (
+      await webhooks.findBlockedAddress(
+        address,
+        createCallbackEgressPolicy(allowedOrigins),
+        AbortSignal.timeout(deliveryTimeoutMs),
+      )
+    ) {
       return googleApiError(
         c,
         400,
-        "Callback address must not point at a private, link-local, or metadata address.",
+        "Callback address must be a public address unless its exact origin is allowlisted in google.calendar_watch_allowed_origins.",
         "invalidArgument",
         "INVALID_ARGUMENT",
       );
@@ -225,7 +235,7 @@ export function calendarNotificationRoutes({ app, store, webhooks, baseUrl }: Ro
       last_delivery_status: null,
     });
 
-    await deliverChannelChange(webhooks, gs, channel, "sync", channel.message_number);
+    await deliverChannelChange(webhooks, store, gs, channel, "sync", channel.message_number);
 
     return c.json({
       kind: "api#channel",

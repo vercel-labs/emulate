@@ -1,5 +1,6 @@
 import type { AppEnv, RouteContext, ServicePlugin, Store, TokenMap, WebhookDispatcher } from "@emulators/core";
 import type { Hono } from "@emulators/core";
+import { parseCallbackOriginUrl } from "@emulators/core";
 import {
   createLabelRecord,
   createStoredMessage,
@@ -125,6 +126,7 @@ export interface GoogleSeedDriveItem {
 export interface GoogleSeedConfig {
   port?: number;
   strict_scopes?: boolean;
+  calendar_watch_allowed_origins?: string[];
   users?: GoogleSeedUser[];
   oauth_clients?: Array<{
     client_id: string;
@@ -306,6 +308,16 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: GoogleSee
   const gs = getGoogleStore(store);
   if (config.strict_scopes !== undefined) {
     store.setData("google.strict_scopes", config.strict_scopes);
+  }
+
+  if (config.calendar_watch_allowed_origins !== undefined) {
+    const origins: string[] = [];
+    for (const candidate of config.calendar_watch_allowed_origins) {
+      const origin = parseCallbackOriginUrl(candidate);
+      if (!origin) throw new Error("Google calendar_watch_allowed_origins must be absolute http(s) origins");
+      origins.push(origin);
+    }
+    store.setData("google.calendar_watch_allowed_origins", origins);
   }
 
   if (config.users) {

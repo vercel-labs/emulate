@@ -269,6 +269,14 @@ export function parseCallbackHttpUrl(value: unknown): URL | undefined {
   }
 }
 
+/** Accepts an exact callback origin such as `https://receiver.example:8443`, with no path, query, fragment, or credentials. */
+export function parseCallbackOriginUrl(value: unknown): string | undefined {
+  const url = parseCallbackHttpUrl(value);
+  if (!url) return undefined;
+  if (url.pathname !== "/" || url.search || url.hash) return undefined;
+  return url.origin;
+}
+
 function ipv4Octets(host: string): number[] | undefined {
   const parts = host.split(".");
   if (parts.length !== 4) return undefined;
@@ -313,10 +321,6 @@ function ipv4MappedOctets(groups: readonly number[]): number[] | undefined {
   return [high >> 8, high & 0xff, low >> 8, low & 0xff];
 }
 
-function isLoopbackIpv4(octets: readonly number[]): boolean {
-  return octets[0] === 127;
-}
-
 function isBlockedIpv4(octets: readonly number[]): boolean {
   const first = octets[0];
   const second = octets[1];
@@ -329,25 +333,10 @@ function isBlockedIpv4(octets: readonly number[]): boolean {
   return first >= 224;
 }
 
-function isLoopbackAddress(address: string): boolean {
-  const host = bareHostname(address);
-  const version = isIP(host);
-  if (version === 4) {
-    const octets = ipv4Octets(host);
-    return octets ? isLoopbackIpv4(octets) : false;
-  }
-  if (version !== 6) return false;
-  const groups = ipv6Groups(host);
-  if (!groups) return false;
-  const mapped = ipv4MappedOctets(groups);
-  if (mapped) return isLoopbackIpv4(mapped);
-  return groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1;
-}
-
-/** Private, carrier-grade NAT, link-local, metadata, unspecified, multicast, and ULA destinations are refused. */
+/** Loopback, private, carrier-grade NAT, link-local, metadata, unspecified, multicast, and ULA destinations are refused. */
 function isBlockedCallbackAddress(address: string): boolean {
   const host = bareHostname(address);
-  if (!host || BLOCKED_CALLBACK_HOSTS.has(host)) return true;
+  if (!host || isLocalhostName(host) || BLOCKED_CALLBACK_HOSTS.has(host)) return true;
   const version = isIP(host);
   if (version === 4) {
     const octets = ipv4Octets(host);
@@ -358,6 +347,7 @@ function isBlockedCallbackAddress(address: string): boolean {
   if (!groups) return true;
   const mapped = ipv4MappedOctets(groups);
   if (mapped) return isBlockedIpv4(mapped);
+  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return true;
   if (groups.every((group) => group === 0)) return true;
   const first = groups[0]!;
   if ((first & 0xffc0) === 0xfe80) return true;
@@ -365,30 +355,22 @@ function isBlockedCallbackAddress(address: string): boolean {
   return (first & 0xff00) === 0xff00;
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  if (isLocalhostName(hostname)) return true;
-  const host = bareHostname(hostname);
-  return isIP(host) !== 0 && isLoopbackAddress(host);
-}
-
 /**
- * The address policy for callback receivers: an allowlisted origin always passes, a receiver named `localhost`,
- * a `.localhost` name, or a loopback literal stays reachable, and every other destination must be a public
- * address. Every resolved address is checked, so a public name that points at a private or metadata address is
- * refused before a connection opens.
+ * The address policy for callback receivers: an exact allowlisted origin always passes, and every other
+ * destination must be a public address. Every resolved address is checked, so a public name that points at a
+ * loopback, private, or metadata address is refused before a connection opens.
  */
 export function createCallbackEgressPolicy(allowedOrigins: readonly string[] = []): WebhookEgressPolicy {
   const allowed = new Set(
     allowedOrigins.flatMap((origin) => {
-      const parsed = parseCallbackHttpUrl(origin);
-      return parsed ? [parsed.origin.toLowerCase()] : [];
+      const parsed = parseCallbackOriginUrl(origin);
+      return parsed ? [parsed.toLowerCase()] : [];
     }),
   );
 
   return {
     allowsAddress(url: URL, address: string): boolean {
       if (allowed.has(url.origin.toLowerCase())) return true;
-      if (isLoopbackAddress(address)) return isLoopbackHost(url.hostname);
       return !isBlockedCallbackAddress(address);
     },
   };

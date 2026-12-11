@@ -33,6 +33,7 @@ export { type ServicePlugin, type RouteContext, type RegisterOptions } from "./p
 export {
   WebhookDispatcher,
   parseCallbackHttpUrl,
+  parseCallbackOriginUrl,
   createCallbackEgressPolicy,
   type WebhookSubscription,
   type WebhookDelivery,

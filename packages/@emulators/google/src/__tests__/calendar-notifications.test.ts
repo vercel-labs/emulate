@@ -55,6 +55,7 @@ async function startReceiver() {
   return {
     messages,
     port,
+    origin: `http://127.0.0.1:${port}`,
     address: `http://127.0.0.1:${port}/callback`,
     close: () => close(server),
   };
@@ -63,6 +64,7 @@ async function startReceiver() {
 interface TestAppOptions {
   strict?: boolean;
   accessTokens?: Array<[string, { email: string; scopes: string[] }]>;
+  allowedOrigins?: string[];
 }
 
 function createTestApp(options: TestAppOptions = {}) {
@@ -79,6 +81,7 @@ function createTestApp(options: TestAppOptions = {}) {
   googlePlugin.register(app as any, store, webhooks, base, tokenMap);
   seedFromConfig(store, base, {
     ...(options.strict ? { strict_scopes: true } : {}),
+    ...(options.allowedOrigins ? { calendar_watch_allowed_origins: options.allowedOrigins } : {}),
     users: [
       { email: "owner@example.com", name: "Owner" },
       { email: "other@example.com", name: "Other" },
@@ -123,7 +126,7 @@ describe("Calendar watch channels", () => {
   it("delivers sync on registration and exists for committed writes", async () => {
     const receiver = await startReceiver();
     try {
-      const { request, gs } = createTestApp();
+      const { request, gs } = createTestApp({ allowedOrigins: [receiver.origin] });
       const watch = await request(`${eventsPath}/watch`, {
         method: "POST",
         body: {
@@ -204,7 +207,7 @@ describe("Calendar watch channels", () => {
   it("sends nothing for reads and failed writes", async () => {
     const receiver = await startReceiver();
     try {
-      const { request } = createTestApp();
+      const { request } = createTestApp({ allowedOrigins: [receiver.origin] });
       expect(
         (
           await request(`${eventsPath}/watch`, {
@@ -228,7 +231,7 @@ describe("Calendar watch channels", () => {
   it("requires the matching channel and resource ids to stop", async () => {
     const receiver = await startReceiver();
     try {
-      const { request, gs } = createTestApp();
+      const { request, gs } = createTestApp({ allowedOrigins: [receiver.origin] });
       const watch = await request(`${eventsPath}/watch`, {
         method: "POST",
         body: { id: "stop-channel", type: "webhook", address: receiver.address },
@@ -285,7 +288,7 @@ describe("Calendar watch channels", () => {
   it("validates channel input and callback addresses", async () => {
     const receiver = await startReceiver();
     try {
-      const { request, gs } = createTestApp();
+      const { request, gs } = createTestApp({ allowedOrigins: [receiver.origin] });
       const valid = { id: "channel-a", type: "web_hook", address: receiver.address };
       expect((await request(`${eventsPath}/watch`, { method: "POST", body: valid })).status).toBe(200);
 
@@ -328,7 +331,7 @@ describe("Calendar watch channels", () => {
   it("caps the requested lifetime at seven days", async () => {
     const receiver = await startReceiver();
     try {
-      const { request } = createTestApp();
+      const { request } = createTestApp({ allowedOrigins: [receiver.origin] });
       const requested = Date.now() + 30 * 24 * 60 * 60 * 1000;
       const watch = await request(`${eventsPath}/watch`, {
         method: "POST",
@@ -345,7 +348,7 @@ describe("Calendar watch channels", () => {
   it("accepts params.ttl in seconds", async () => {
     const receiver = await startReceiver();
     try {
-      const { request } = createTestApp();
+      const { request } = createTestApp({ allowedOrigins: [receiver.origin] });
       const watch = await request(`${eventsPath}/watch`, {
         method: "POST",
         body: { id: "ttl-channel", type: "web_hook", address: receiver.address, params: { ttl: "60" } },
@@ -362,7 +365,7 @@ describe("Calendar watch channels", () => {
   it("shares one resourceId across overlapping watches and stops them independently", async () => {
     const receiver = await startReceiver();
     try {
-      const { request } = createTestApp();
+      const { request } = createTestApp({ allowedOrigins: [receiver.origin] });
       const first = await request(`${eventsPath}/watch`, {
         method: "POST",
         body: { id: "watch-a", type: "web_hook", address: receiver.address },
@@ -409,7 +412,7 @@ describe("Calendar watch channels", () => {
   it("scopes channels to the authenticated user and calendar", async () => {
     const receiver = await startReceiver();
     try {
-      const { request } = createTestApp();
+      const { request } = createTestApp({ allowedOrigins: [receiver.origin] });
       expect(
         (
           await request(`${eventsPath}/watch`, {
@@ -455,7 +458,7 @@ describe("Calendar watch channels", () => {
     });
     const port = await listen(server);
     try {
-      const { request, gs } = createTestApp();
+      const { request, gs } = createTestApp({ allowedOrigins: [`http://127.0.0.1:${port}`] });
       expect(
         (
           await request(`${eventsPath}/watch`, {
@@ -488,6 +491,7 @@ describe("Calendar watch channels", () => {
     try {
       const { request } = createTestApp({
         strict: true,
+        allowedOrigins: [receiver.origin],
         accessTokens: [
           ["readonly-token", { email: "owner@example.com", scopes: [calendarReadScope] }],
           ["gmail-token", { email: "owner@example.com", scopes: [gmailReadScope] }],
@@ -536,7 +540,7 @@ describe("Calendar watch channels", () => {
   it("prunes an expired channel when its id is reused so stop halts the replacement", async () => {
     const receiver = await startReceiver();
     try {
-      const { store, request } = createTestApp();
+      const { store, request } = createTestApp({ allowedOrigins: [receiver.origin] });
       const first = await request(`${eventsPath}/watch`, {
         method: "POST",
         body: { id: "reused-after-expiry", type: "web_hook", address: receiver.address },
@@ -565,6 +569,100 @@ describe("Calendar watch channels", () => {
         ).status,
       ).toBe(200);
       expect(receiver.messages.length).toBe(deliveredBefore);
+    } finally {
+      await receiver.close();
+    }
+  });
+});
+
+describe("Calendar watch channel callback isolation", () => {
+  it("refuses loopback callback addresses by default", async () => {
+    const receiver = await startReceiver();
+    try {
+      const { request, gs } = createTestApp();
+      for (const [index, address] of [
+        `http://127.0.0.1:${receiver.port}/hook`,
+        `https://127.0.0.1:${receiver.port}/hook`,
+        `http://localhost:${receiver.port}/hook`,
+        `https://localhost:${receiver.port}/hook`,
+        `https://[::1]:${receiver.port}/hook`,
+      ].entries()) {
+        const response = await request(`${eventsPath}/watch`, {
+          method: "POST",
+          body: { id: `blocked-${index}`, type: "web_hook", address },
+        });
+        expect(response.status, address).toBe(400);
+        expect(await response.json(), address).toMatchObject({ error: { errors: [{ reason: "invalidArgument" }] } });
+      }
+      expect(receiver.messages).toHaveLength(0);
+      expect(gs.calendarChannels.all()).toHaveLength(0);
+    } finally {
+      await receiver.close();
+    }
+  });
+
+  it("delivers to an allowlisted local origin and refuses other loopback origins", async () => {
+    const receiver = await startReceiver();
+    try {
+      const { request, gs } = createTestApp({ allowedOrigins: [receiver.origin] });
+      expect(
+        (
+          await request(`${eventsPath}/watch`, {
+            method: "POST",
+            body: { id: "allowed-channel", type: "web_hook", address: receiver.address },
+          })
+        ).status,
+      ).toBe(200);
+      expect(receiver.messages).toHaveLength(1);
+
+      for (const [index, address] of [
+        `http://127.0.0.1:${receiver.port + 1}/hook`,
+        `http://localhost:${receiver.port}/hook`,
+      ].entries()) {
+        const response = await request(`${eventsPath}/watch`, {
+          method: "POST",
+          body: { id: `refused-${index}`, type: "web_hook", address },
+        });
+        expect(response.status, address).toBe(400);
+      }
+      expect(receiver.messages).toHaveLength(1);
+      expect(gs.calendarChannels.all()).toHaveLength(1);
+    } finally {
+      await receiver.close();
+    }
+  });
+
+  it("rejects an allowlist entry that is not an exact origin", () => {
+    expect(() =>
+      seedFromConfig(new Store(), base, { calendar_watch_allowed_origins: ["http://127.0.0.1:8080/path"] }),
+    ).toThrow(/absolute http\(s\) origins/);
+  });
+
+  it("stops delivering once the operator revokes the allowed origin", async () => {
+    const receiver = await startReceiver();
+    try {
+      const { store, request, gs } = createTestApp({ allowedOrigins: [receiver.origin] });
+      expect(
+        (
+          await request(`${eventsPath}/watch`, {
+            method: "POST",
+            body: { id: "revoked-channel", type: "web_hook", address: receiver.address },
+          })
+        ).status,
+      ).toBe(200);
+      expect(receiver.messages).toHaveLength(1);
+
+      store.setData("google.calendar_watch_allowed_origins", []);
+      expect(
+        (
+          await request(eventsPath, {
+            method: "POST",
+            body: { summary: "After revoke", start: { date: "2026-09-07" }, end: { date: "2026-09-08" } },
+          })
+        ).status,
+      ).toBe(200);
+      expect(receiver.messages).toHaveLength(1);
+      expect(gs.calendarChannels.all()[0]).toMatchObject({ last_delivery_status: null, message_number: 2 });
     } finally {
       await receiver.close();
     }

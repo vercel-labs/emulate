@@ -2,7 +2,12 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createHmac } from "crypto";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { WebhookDispatcher, createCallbackEgressPolicy, parseCallbackHttpUrl } from "../webhooks.js";
+import {
+  WebhookDispatcher,
+  createCallbackEgressPolicy,
+  parseCallbackHttpUrl,
+  parseCallbackOriginUrl,
+} from "../webhooks.js";
 
 describe("WebhookDispatcher", () => {
   describe("register", () => {
@@ -755,10 +760,15 @@ describe("callback egress policies", () => {
     expect(parseCallbackHttpUrl("")).toBeUndefined();
   });
 
-  it("blocks metadata, private, link-local, unique-local, and mapped addresses", () => {
+  it("blocks loopback, metadata, private, link-local, unique-local, and mapped addresses by default", () => {
     const policy = createCallbackEgressPolicy();
     const target = new URL("http://receiver.example/hook");
     for (const address of [
+      "127.0.0.1",
+      "127.4.5.6",
+      "::1",
+      "::ffff:127.0.0.1",
+      "localhost",
       "169.254.169.254",
       "metadata.google.internal",
       "0.0.0.0",
@@ -781,16 +791,40 @@ describe("callback egress policies", () => {
     expect(policy.allowsAddress(target, "2001:db8::1")).toBe(true);
   });
 
-  it("allows loopback only for a loopback host", () => {
+  it("denies loopback callback origins unless the exact origin is allowlisted", () => {
     const policy = createCallbackEgressPolicy();
-    for (const host of ["127.0.0.1", "localhost", "callback.localhost", "[::1]"]) {
-      const url = new URL(`http://${host}:3000/hook`);
-      expect(policy.allowsAddress(url, "127.0.0.1"), host).toBe(true);
-      expect(policy.allowsAddress(url, "::1"), host).toBe(true);
+    for (const url of [
+      "http://127.0.0.1:3000/hook",
+      "https://127.0.0.1/hook",
+      "http://localhost:3000/hook",
+      "https://localhost/hook",
+      "https://[::1]:3000/hook",
+      "https://[::ffff:127.0.0.1]:3000/hook",
+    ]) {
+      const target = new URL(url);
+      expect(policy.allowsAddress(target, "127.0.0.1"), url).toBe(false);
+      expect(policy.allowsAddress(target, "::1"), url).toBe(false);
     }
-    const publicName = new URL("http://receiver.example/hook");
-    expect(policy.allowsAddress(publicName, "127.0.0.1")).toBe(false);
-    expect(policy.allowsAddress(publicName, "::ffff:127.0.0.1")).toBe(false);
+  });
+
+  it("permits only the allowlisted origin with its own scheme, host, and port", () => {
+    const policy = createCallbackEgressPolicy(["HTTP://127.0.0.1:3000"]);
+    expect(policy.allowsAddress(new URL("http://127.0.0.1:3000/hook"), "127.0.0.1")).toBe(true);
+    expect(policy.allowsAddress(new URL("http://127.0.0.1:3001/hook"), "127.0.0.1")).toBe(false);
+    expect(policy.allowsAddress(new URL("https://127.0.0.1:3000/hook"), "127.0.0.1")).toBe(false);
+    expect(policy.allowsAddress(new URL("http://localhost:3000/hook"), "127.0.0.1")).toBe(false);
+  });
+
+  it("accepts only exact callback origins", () => {
+    expect(parseCallbackOriginUrl("http://127.0.0.1:8080")).toBe("http://127.0.0.1:8080");
+    expect(parseCallbackOriginUrl("HTTPS://Callback.Example")).toBe("https://callback.example");
+    expect(parseCallbackOriginUrl("https://callback.example/")).toBe("https://callback.example");
+    expect(parseCallbackOriginUrl("https://callback.example/hook")).toBeUndefined();
+    expect(parseCallbackOriginUrl("https://callback.example?retry=1")).toBeUndefined();
+    expect(parseCallbackOriginUrl("https://callback.example#fragment")).toBeUndefined();
+    expect(parseCallbackOriginUrl("https://user:pass@callback.example")).toBeUndefined();
+    expect(parseCallbackOriginUrl("ftp://callback.example")).toBeUndefined();
+    expect(parseCallbackOriginUrl(undefined)).toBeUndefined();
   });
 
   it("lets an allowlisted origin reach a private address", () => {
@@ -835,7 +869,7 @@ describe("WebhookDispatcher sendPinned", () => {
       const response = await dispatcher.sendPinned({
         url: new URL(`http://127.0.0.1:${port}/callback`),
         headers: { "X-Goog-Channel-ID": "channel-1" },
-        policy: createCallbackEgressPolicy(),
+        policy: createCallbackEgressPolicy([`http://127.0.0.1:${port}`]),
         redirect: "manual",
         timeoutMs: 2000,
       });
@@ -862,7 +896,7 @@ describe("WebhookDispatcher sendPinned", () => {
       const response = await dispatcher.sendPinned({
         url: new URL(`http://127.0.0.1:${port}/callback`),
         headers: {},
-        policy: createCallbackEgressPolicy(),
+        policy: createCallbackEgressPolicy([`http://127.0.0.1:${port}`]),
         redirect: "manual",
       });
 
@@ -906,6 +940,36 @@ describe("WebhookDispatcher sendPinned", () => {
         policy: createCallbackEgressPolicy(),
       }),
     ).rejects.toThrow(/blocked egress/);
+  });
+
+  it("refuses a loopback origin unless it is allowlisted", async () => {
+    let connections = 0;
+    const server = createServer((_req, res) => {
+      connections++;
+      res.writeHead(200).end("ok");
+    });
+    const port = await listen(server);
+    try {
+      const dispatcher = new WebhookDispatcher();
+      await expect(
+        dispatcher.sendPinned({
+          url: new URL(`http://127.0.0.1:${port}/callback`),
+          headers: {},
+          policy: createCallbackEgressPolicy(),
+        }),
+      ).rejects.toThrow(/blocked egress/);
+      expect(connections).toBe(0);
+
+      const allowed = await dispatcher.sendPinned({
+        url: new URL(`http://127.0.0.1:${port}/callback`),
+        headers: {},
+        policy: createCallbackEgressPolicy([`http://127.0.0.1:${port}`]),
+      });
+      expect(allowed.status).toBe(200);
+      expect(connections).toBe(1);
+    } finally {
+      await close(server);
+    }
   });
 
   it("stops waiting for a stalled resolver when the timeout expires", async () => {
