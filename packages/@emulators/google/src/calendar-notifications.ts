@@ -204,8 +204,12 @@ export function calendarNotificationRoutes({ app, store, webhooks, baseUrl }: Ro
       );
     }
 
-    if (gs.calendarChannels.all().some((channel) => channel.channel_id === channelId && channel.expiration > now)) {
+    const existingChannels = gs.calendarChannels.findBy("channel_id", channelId);
+    if (existingChannels.some((channel) => channel.expiration > now)) {
       return googleApiError(c, 400, "Channel ID is already in use.", "channelIdNotUnique", "INVALID_ARGUMENT");
+    }
+    for (const expired of existingChannels) {
+      gs.calendarChannels.delete(expired.id);
     }
 
     const channel = gs.calendarChannels.insert({
@@ -246,14 +250,16 @@ export function calendarNotificationRoutes({ app, store, webhooks, baseUrl }: Ro
       return googleApiError(c, 400, "id and resourceId are required.", "invalidArgument", "INVALID_ARGUMENT");
     }
 
-    const channel = gs.calendarChannels
+    const matching = gs.calendarChannels
       .findBy("user_email", email)
-      .find((entry) => entry.channel_id === channelId && entry.resource_id === resourceId);
-    if (!channel) {
+      .filter((entry) => entry.channel_id === channelId && entry.resource_id === resourceId);
+    if (matching.length === 0) {
       return googleApiError(c, 404, "Channel not found.", "notFound", "NOT_FOUND");
     }
 
-    gs.calendarChannels.delete(channel.id);
+    for (const channel of matching) {
+      gs.calendarChannels.delete(channel.id);
+    }
     return c.body(null, 204);
   });
 }

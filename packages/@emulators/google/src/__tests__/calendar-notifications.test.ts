@@ -532,4 +532,41 @@ describe("Calendar watch channels", () => {
       await receiver.close();
     }
   });
+
+  it("prunes an expired channel when its id is reused so stop halts the replacement", async () => {
+    const receiver = await startReceiver();
+    try {
+      const { store, request } = createTestApp();
+      const first = await request(`${eventsPath}/watch`, {
+        method: "POST",
+        body: { id: "reused-after-expiry", type: "web_hook", address: receiver.address },
+      });
+      expect(first.status).toBe(200);
+      const gs = getGoogleStore(store);
+      const expired = gs.calendarChannels.findOneBy("channel_id", "reused-after-expiry")!;
+      gs.calendarChannels.update(expired.id, { expiration: Date.now() - 1000 });
+
+      const replacement = await request(`${eventsPath}/watch`, {
+        method: "POST",
+        body: { id: "reused-after-expiry", type: "web_hook", address: receiver.address },
+      });
+      expect(replacement.status).toBe(200);
+      const channel = (await replacement.json()) as { id: string; resourceId: string };
+      expect(gs.calendarChannels.findBy("channel_id", "reused-after-expiry")).toHaveLength(1);
+
+      expect((await request("/calendar/v3/channels/stop", { method: "POST", body: channel })).status).toBe(204);
+      const deliveredBefore = receiver.messages.length;
+      expect(
+        (
+          await request(eventsPath, {
+            method: "POST",
+            body: { summary: "Silent", start: { date: "2026-09-09" }, end: { date: "2026-09-10" } },
+          })
+        ).status,
+      ).toBe(200);
+      expect(receiver.messages.length).toBe(deliveredBefore);
+    } finally {
+      await receiver.close();
+    }
+  });
 });
