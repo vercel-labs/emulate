@@ -87,7 +87,11 @@ export function calendarRoutes({ app, store, baseUrl }: RouteContext): void {
       if (Date.now() > Date.parse(latest.updated_at)) break;
     }
 
-    const source = replace ? requestBody : { ...formatCalendarEventResource(gs, latest), ...requestBody };
+    const existing = replace ? undefined : formatCalendarEventResource(gs, latest);
+    if (existing && "conferenceData" in requestBody && !("hangoutLink" in requestBody)) {
+      delete existing.hangoutLink;
+    }
+    const source = existing ? { ...existing, ...requestBody } : requestBody;
     const parsed = parseEventInput(c, source);
     if (parsed instanceof Response) return parsed;
 

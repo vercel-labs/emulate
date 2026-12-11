@@ -221,6 +221,56 @@ describe("Calendar partial updates", () => {
     expect(patched.status).toBe(200);
     expect(await patched.json()).toMatchObject({ summary: "Still available", transparency: "transparent" });
   });
+
+  it("recomputes hangoutLink when patching conferenceData without an explicit hangoutLink", async () => {
+    const { app } = createTestApp();
+    const created = await request(app, eventsPath, {
+      method: "POST",
+      body: {
+        id: "confevt001",
+        summary: "Sync",
+        start,
+        end,
+        conferenceData: {
+          entryPoints: [{ entryPointType: "video", uri: "https://meet.google.com/old-room" }],
+        },
+      },
+    });
+    expect(created.status).toBe(200);
+    expect(await created.json()).toMatchObject({ hangoutLink: "https://meet.google.com/old-room" });
+
+    const renamed = await request(app, `${eventsPath}/confevt001`, {
+      method: "PATCH",
+      body: { summary: "Renamed sync" },
+    });
+    expect(renamed.status).toBe(200);
+    expect(await renamed.json()).toMatchObject({ hangoutLink: "https://meet.google.com/old-room" });
+
+    const moved = await request(app, `${eventsPath}/confevt001`, {
+      method: "PATCH",
+      body: {
+        conferenceData: {
+          entryPoints: [{ entryPointType: "video", uri: "https://meet.google.com/new-room" }],
+        },
+      },
+    });
+    expect(moved.status).toBe(200);
+    expect(await moved.json()).toMatchObject({
+      hangoutLink: "https://meet.google.com/new-room",
+      conferenceData: {
+        entryPoints: [{ entryPointType: "video", uri: "https://meet.google.com/new-room" }],
+      },
+    });
+
+    const cleared = await request(app, `${eventsPath}/confevt001`, {
+      method: "PATCH",
+      body: { conferenceData: null },
+    });
+    expect(cleared.status).toBe(200);
+    const clearedBody = (await cleared.json()) as Record<string, unknown>;
+    expect(clearedBody.hangoutLink).toBeUndefined();
+    expect(clearedBody.conferenceData).toBeUndefined();
+  });
 });
 
 describe("Calendar recurrence handling", () => {
