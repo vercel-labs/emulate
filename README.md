@@ -1399,6 +1399,10 @@ globalThis.AI_SDK_DEFAULT_PROVIDER = createGateway({ baseURL: "http://localhost:
 const result = await generateText({ model: "anthropic/claude-sonnet-5", prompt: "Hi" });
 ```
 
+### Gemini
+
+Text streams follow Gemini's shape with `usageMetadata` on every event, a turn's function calls in one event, and `finishReason` on a final empty-text event that carries `thoughtSignature` only when the reply made no function call.
+
 ### Routes
 
 | Method | Path                                | Purpose                                                                |
