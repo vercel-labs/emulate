@@ -1115,7 +1115,7 @@ describe("Google plugin integration", () => {
         };
         events: {
           methods: {
-            list: { path: string; httpMethod: string; scopes: string[] };
+            list: { path: string; httpMethod: string; scopes: string[]; parameters: Record<string, unknown> };
             get: { path: string; httpMethod: string; scopes: string[] };
             insert: { path: string; httpMethod: string };
             patch: { path: string; httpMethod: string };
@@ -1125,7 +1125,7 @@ describe("Google plugin integration", () => {
         };
         freebusy: { methods: { query: { path: string; httpMethod: string; scopes: string[] } } };
       };
-      schemas: { Event: { properties: Record<string, unknown> } };
+      schemas: { Event: { properties: Record<string, unknown> }; Events: { properties: Record<string, unknown> } };
     };
 
     expect(body).toMatchObject({
@@ -1153,6 +1153,15 @@ describe("Google plugin integration", () => {
     expect(body.resources.events.methods.list.scopes).not.toContain(
       "https://www.googleapis.com/auth/calendar.events.freebusy",
     );
+    expect(body.resources.events.methods.list.parameters).toMatchObject({
+      syncToken: { type: "string", location: "query" },
+      showDeleted: { type: "boolean", location: "query" },
+      maxResults: { minimum: "1", maximum: "2500" },
+    });
+    expect(body.schemas.Events.properties).toMatchObject({
+      updated: { format: "date-time" },
+      nextSyncToken: { type: "string" },
+    });
 
     expect({
       calendarListList: {

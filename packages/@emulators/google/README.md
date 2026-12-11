@@ -68,6 +68,15 @@ Omitted `PATCH` fields keep their current values, while `PUT` replaces the whole
 already used in the same calendar returns 409, and event writes advance `updated` and `etag`.
 Recurring event writes return 400.
 
+Event lists return `updated` and a final-page `nextSyncToken`. Send `syncToken` to receive only the
+events that changed since then, including a minimal `{ id, status: "cancelled" }` record for each
+deleted event. A sync token belongs to one user and calendar, so replaying it anywhere else returns
+410 `fullSyncRequired`. Tokens cannot be combined with `iCalUID`, `orderBy`,
+`privateExtendedProperty`, `q`, `sharedExtendedProperty`, `timeMin`, `timeMax`, `updatedMin`, or
+`showDeleted=false`, which return 400. The change log keeps at most 1,000 entries and 32 MiB per
+calendar; a change that no longer fits expires older tokens with 410 so clients fall back to a full
+sync. Reset expires every token.
+
 - `GET /discovery/v1/apis/calendar/v3/rest` - public Calendar v3 REST discovery document
 - `GET /calendar/v3/users/:userId/calendarList` - list calendars
 - `GET /calendar/v3/calendars/:calendarId/events` - list events
