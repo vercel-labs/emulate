@@ -1,12 +1,13 @@
 import type { Store } from "@emulators/core";
 import { defaultEvents, estimateUsage, eventText, eventTokens, strictMissFailure, toolCallPrefix } from "./defaults.js";
-import { matchRule, ruleEvents } from "./rules.js";
+import { matchRule, ruleEvents, variantIndex } from "./rules.js";
 import { getAiState, nextId, type AiState } from "./state.js";
 import type {
   AIRequest,
   FinishReason,
   HttpFailure,
   Outcome,
+  ReasoningField,
   Reply,
   ReplyEvent,
   Rule,
@@ -111,22 +112,20 @@ function finishOf(events: ReplyEvent[], ending: Ending, override?: FinishReason)
 }
 
 /** Builds the reply for a set of events after the request's limits; a rule may override the finish reason. */
-function replyOf(request: AIRequest, events: ReplyEvent[], finish?: FinishReason): Reply {
+function replyOf(
+  request: AIRequest,
+  events: ReplyEvent[],
+  finish?: FinishReason,
+  reasoningField?: ReasoningField,
+): Reply {
   const limited = applyLimits(request, events);
   const reply: Reply = {
     events: limited.events,
     finish: finishOf(limited.events, limited.ending, finish),
     usage: estimateUsage(request, limited.events),
+    ...(reasoningField === undefined ? {} : { reasoningField }),
   };
   return limited.ending.kind === "stop_sequence" ? { ...reply, stopSequence: limited.ending.sequence } : reply;
-}
-
-function hashText(value: string): number {
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    hash = Math.imul(hash ^ value.charCodeAt(index), 0x01000193) >>> 0;
-  }
-  return hash;
 }
 
 /**
@@ -154,21 +153,8 @@ function applyVariant(rule: Rule, state: AiState): Rule {
     ...(finish === undefined ? {} : { finish }),
     ...(timing === undefined ? {} : { timing }),
     ...(fault === undefined ? {} : { fault }),
+    ...(rule.reasoningField === undefined ? {} : { reasoningField: rule.reasoningField }),
   };
-}
-
-function variantIndex(seed: number, ruleId: string, hit: number, length: number): number {
-  if (length <= 1) return 0;
-  let state = (seed ^ hashText(ruleId)) >>> 0;
-  const order = Array.from({ length }, (_, index) => index);
-  for (let index = length - 1; index > 0; index -= 1) {
-    state = (Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) + 0x297a2d39) >>> 0;
-    const swap = state % (index + 1);
-    const value = order[index];
-    order[index] = order[swap];
-    order[swap] = value;
-  }
-  return order[hit % length];
 }
 
 function idFactory(state: AiState): (prefix: string) => string {
@@ -198,6 +184,7 @@ export function decide(store: Store, request: AIRequest): Outcome {
         request,
         ruleEvents(rule, () => makeId(toolCallPrefix(request))),
         rule.finish,
+        rule.reasoningField,
       ),
     };
   }

@@ -1,4 +1,5 @@
 import { AiConfigError } from "./errors.js";
+import { parseApiKeySeeds } from "./keys.js";
 import { currentTurn, type Turn } from "./turn.js";
 import type {
   AIRequest,
@@ -9,6 +10,7 @@ import type {
   FinishReason,
   HttpFailure,
   Json,
+  ReasoningField,
   ReplyEvent,
   Rule,
   RuleMatch,
@@ -32,12 +34,33 @@ const DEFAULT_TIMING: Timing = { ttftMs: 0, chunkDelayMs: 0 };
 const DEFAULT_SEED = 1;
 const MAX_TIMER_MS = 2_147_483_647;
 
-const CONFIG_KEYS = new Set(["port", "baseUrl", "strict", "timing", "random", "models", "rules"]);
+const CONFIG_KEYS = new Set([
+  "port",
+  "baseUrl",
+  "strict",
+  "timing",
+  "random",
+  "models",
+  "rules",
+  "keys",
+  "managementKey",
+]);
 const RANDOM_KEYS = new Set(["seed"]);
 const VARIANT_KEYS = new Set(["reply", "error", "finish", "timing", "fault"]);
 const TIMING_KEYS = new Set(["ttftMs", "chunkDelayMs"]);
 const MATCH_KEYS = new Set(["task", "model", "format", "stream", "textContains", "tool", "hasToolResult", "file"]);
-const RULE_KEYS = new Set(["id", "match", "times", "reply", "variants", "finish", "error", "fault", "timing"]);
+const RULE_KEYS = new Set([
+  "id",
+  "match",
+  "times",
+  "reply",
+  "variants",
+  "finish",
+  "error",
+  "fault",
+  "timing",
+  "reasoningField",
+]);
 const ERROR_KEYS = new Set(["status", "message", "type", "code", "param", "headers"]);
 const FAULT_KEYS = new Set(["afterChunks", "kind", "stallMs"]);
 const TEXT_EVENT_KEYS = new Set(["type", "text"]);
@@ -81,6 +104,7 @@ const TASK_EVENTS: Record<AiTask, ReadonlySet<string>> = {
   decision: new Set(["decision"]),
 };
 const FINISH_REASONS: ReadonlySet<string> = new Set(["stop", "tool_calls", "length", "refusal", "content_filter"]);
+const REASONING_FIELDS: ReadonlySet<string> = new Set(["reasoning_content", "reasoning"]);
 const FAULT_KINDS: ReadonlySet<string> = new Set(["disconnect", "stall"]);
 
 /** Validate a seed `ai` block or a `PUT /_ai/rules` body into the canonical config, applying defaults. */
@@ -110,6 +134,9 @@ export function parseConfig(raw: unknown): AiConfig {
   };
   const random = parseRandom(configRaw.random);
   const models = parseModels(configRaw.models);
+  const keys = configRaw.keys === undefined ? undefined : parseApiKeySeeds(configRaw.keys, "keys");
+  const managementKey =
+    configRaw.managementKey === undefined ? undefined : expectString(configRaw.managementKey, "managementKey", true);
 
   if (configRaw.port !== undefined) {
     const port = expectInteger(configRaw.port, "port", 1);
@@ -123,7 +150,15 @@ export function parseConfig(raw: unknown): AiConfig {
   const rules = (rulesRaw ?? []).map((rule, index) => parseRule(rule, `rules[${index}]`));
   assertUniqueRuleIds(rules);
 
-  return { strict, timing, random, models, rules };
+  return {
+    strict,
+    timing,
+    random,
+    models,
+    rules,
+    ...(keys === undefined ? {} : { keys }),
+    ...(managementKey === undefined ? {} : { managementKey }),
+  };
 }
 
 /** Build the initial budgets from each rule's `times`; entries are null for unlimited rules. */
@@ -133,6 +168,83 @@ export function initialBudgets(config: AiConfig): RuleBudgets {
     budgets.set(rule.id, rule.times === undefined ? null : rule.times);
   }
   return budgets;
+}
+
+/**
+ * The first in-budget match for a token count, judged by the outcome it would produce.
+ * An error outcome, whether the rule's own error or the error variant its seeded pick selects,
+ * is consumed, so a later create does not see that failure again. A reply outcome is left
+ * untouched, including the variant pick, so counting before create still gets the scripted reply.
+ */
+export function takeCountingError(
+  config: AiConfig,
+  budgets: RuleBudgets,
+  variantHits: Map<string, number>,
+  request: AIRequest,
+):
+  | { kind: "error"; failure: HttpFailure; matched: RuleSnapshot }
+  | { kind: "skipped" }
+  | { kind: "none"; exhausted: string[] } {
+  const exhausted: string[] = [];
+  const turn = request.task === undefined || request.task === "text" ? currentTurn(request) : mediaTurn(request);
+  for (const rule of config.rules) {
+    if (!matches(rule.match, request, turn)) continue;
+    const remaining = budgetOf(rule, budgets);
+    if (remaining !== null && remaining <= 0) {
+      exhausted.push(rule.id);
+      continue;
+    }
+    const failure = rule.error ?? selectedVariantError(config.random.seed, rule, variantHits);
+    if (!failure) return { kind: "skipped" };
+    const next = remaining === null ? null : remaining - 1;
+    budgets.set(rule.id, next);
+    if (rule.error === undefined) advanceVariant(rule, variantHits);
+    return {
+      kind: "error",
+      failure,
+      matched: { id: rule.id, remaining: next, rule: structuredClone(rule) },
+    };
+  }
+  return { kind: "none", exhausted };
+}
+
+/** The error of the variant the seeded order picks for this rule's next hit, without spending the hit. */
+function selectedVariantError(seed: number, rule: Rule, variantHits: Map<string, number>): HttpFailure | undefined {
+  const variants = rule.variants;
+  if (!variants || variants.length === 0) return undefined;
+  const hit = variantHits.get(rule.id) ?? 0;
+  return variants[variantIndex(seed, rule.id, hit, variants.length)]?.error;
+}
+
+/** Spends the variant hit a consumed error used, so the next call picks the following variant. */
+function advanceVariant(rule: Rule, variantHits: Map<string, number>): void {
+  variantHits.set(rule.id, (variantHits.get(rule.id) ?? 0) + 1);
+}
+
+/**
+ * The variant a rule's seeded order picks for a hit. Each rule counts its own hits, so
+ * interleaved calls still rotate through the same shuffled order.
+ */
+export function variantIndex(seed: number, ruleId: string, hit: number, length: number): number {
+  if (length <= 1) return 0;
+  let state = (seed ^ hashText(ruleId)) >>> 0;
+  const order = Array.from({ length }, (_, index) => index);
+  for (let index = length - 1; index > 0; index -= 1) {
+    state = (Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) + 0x297a2d39) >>> 0;
+    const swap = state % (index + 1);
+    const value = order[index];
+    order[index] = order[swap];
+    order[swap] = value;
+  }
+  return order[hit % length];
+}
+
+function hashText(value: string): number {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 0x01000193) >>> 0;
+  }
+  return hash;
 }
 
 /** Pick the first rule whose conditions hold and whose budget is not used up, consuming one use atomically. */
@@ -357,6 +469,14 @@ function parseRule(raw: unknown, path: string): Rule {
     rule.fault = parseFault(obj.fault, `${path}.fault`);
   }
 
+  if (obj.reasoningField !== undefined) {
+    if (!scripted) throw new AiConfigError("reasoningField does not apply to an error rule", `${path}.reasoningField`);
+    if ((match.task ?? "text") !== "text") {
+      throw new AiConfigError("reasoningField requires a text rule", `${path}.reasoningField`);
+    }
+    rule.reasoningField = parseReasoningField(obj.reasoningField, `${path}.reasoningField`);
+  }
+
   return rule;
 }
 
@@ -424,6 +544,14 @@ function parseFinish(value: unknown, path: string): FinishReason {
     throw new AiConfigError(`expected one of ${[...FINISH_REASONS].join(", ")}`, path);
   }
   return finish as FinishReason;
+}
+
+function parseReasoningField(value: unknown, path: string): ReasoningField {
+  const field = expectString(value, path, true);
+  if (!REASONING_FIELDS.has(field)) {
+    throw new AiConfigError(`expected one of ${[...REASONING_FIELDS].join(", ")}`, path);
+  }
+  return field as ReasoningField;
 }
 
 function parseReply(raw: unknown, path: string, emptyMessage = "a reply needs at least one event"): RuleReplyEvent[] {

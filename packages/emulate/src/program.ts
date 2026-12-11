@@ -26,6 +26,8 @@ Framework adapters:
 
 MCP:
   Run 'npx emulate mcp' for stdio tools backed by CLI commands.
+  Supports protocol 2026-07-28 and legacy versions. Stop runs immediately,
+  list runs alongside a pending start, and other commands queue in order.
 
 Networking:
   Built-in and custom listeners bind to 127.0.0.1 by default.
@@ -96,6 +98,23 @@ AWS API coverage:
   aws.backend.url forwards S3, SQS, IAM, STS, and KMS to an AWS-compatible endpoint; Cognito stays local.
   The URL cannot include credentials.
 
+Google Calendar events:
+  Single events support GET, partial PATCH updates, and full PUT replacements; PUT requires start and end.
+  Creation accepts client IDs of 5 to 1024 base32hex characters, and a duplicate ID in one calendar returns 409.
+  Writes advance updated and etag; gzip bodies and POST with X-HTTP-Method-Override: PATCH are accepted.
+  Recurring event writes return 400 because recurrence expansion and the instances API are not supported.
+
+Google Calendar synchronization:
+  Event lists return updated and a final-page nextSyncToken; syncToken returns only changed events.
+  Tokens belong to one user and calendar, reject filter parameters with 400, and expire with 410.
+  The change log keeps 1,000 entries and 32 MiB per calendar, and a store reset expires every token.
+
+Google Calendar notifications:
+  Watch channels send a sync callback on registration and an exists callback after every committed write.
+  Callback addresses are validated and pinned. Remote callbacks need HTTPS, and loopback, private, link-local,
+  and metadata receivers are refused unless their exact origin is listed in google.calendar_watch_allowed_origins.
+  channels/stop needs the matching id and resourceId, and callback failures never undo an event write.
+
 Google Calendar discovery:
   GET /discovery/v1/apis/calendar/v3/rest returns the public discovery document for the emulated Calendar v3 surface.
 
@@ -117,9 +136,17 @@ Resend API coverage:
   Rejected batches create no emails or webhooks. Validated sends record resend.send_attempts in saved state.
   Idempotency replays and malformed requests do not add attempts; rejected sends can be retried with the same key.
 
+Expo Push API coverage:
+  POST /--/api/v2/push/send takes one message or an array, to as a token or an array, gzip and deflate bodies included.
+  POST /--/api/v2/push/getReceipts returns receipts by ticket id. Ticket ids repeat for the same expo.seed.
+  Failure rules in expo.failures inject ticket, receipt, and whole-request errors; a list of faults cycles
+  in a seed-shuffled order. Set EXPO_BASE_URL to the emulator URL before importing expo-server-sdk.
+  Sent messages at GET /_expo/messages; rules, devices, and reset at /_expo/*; inbox at /inbox.
+
 AI API coverage:
   Serves OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent, unary and streamed.
   Rules script text, structured output, tool calls, reasoning, refusals, errors, and stream faults.
+  A text rule's reasoningField names where Chat Completions carries its reasoning text: reasoning_content or reasoning.
   Serves OpenAI and xAI image generations and edits with real, deterministic image files; match.task: image scopes rules.
   Serves OpenAI speech, transcription, translation, and Chat Completions audio, plus ElevenLabs speech and transcription.
   Serves OpenAI, xAI, and Veo video jobs; each status read advances a job from queued to in_progress to completed or failed.
@@ -136,6 +163,27 @@ AI API coverage:
   Control calls, rules, and reset at /_ai/calls, /_ai/rules, and /_ai/reset; inspect at /.
   In a project config with services, the seed goes under services.<name>.seed, not a top-level ai block.
   Docs: https://emulate.dev/docs/ai
+
+WebAuthn coverage:
+  Serves passkey registration with POST /register/options and POST /register/verify using "none" attestation.
+  Supports ES256 and RS256 credentials and enforces single-use challenges plus origin checks against rp_id.
+  Signs in with POST /authenticate/options and POST /authenticate/verify, scoped by username or discoverable with {}.
+  Lists stored passkeys at GET /credentials and removes one with DELETE /credentials/:id.
+  Inspect and try passkeys in a browser at / (?tab=credentials and ?tab=try).
+  Set webauthn.rp_id to a domain such as localhost; IP literals and cross-origin payloads are rejected.
+  Use http://localhost:<port>, not 127.0.0.1, because WebAuthn rejects IP relying party IDs.
+  Test headless flows with createVirtualAuthenticator from @emulators/webauthn.
+
+Shopify Storefront API coverage:
+  Serves the full 2026-10 Shopify Storefront GraphQL schema at POST /api/:version/graphql.json (and /api/graphql.json).
+  Supports @inContext localization, products, variants, v1_ encoded variant existence/availability, collections,
+  faceted ProductFilter filtering, search, predictiveSearch, cart CRUD and discount codes, menus, pages, blogs,
+  articles, sitemap, metafields, metaobjects, deterministic PNG placeholders at /cdn/shop/files/*, and a local
+  checkout page at /cart/c/:token that decrements tracked inventory and completes the cart.
+  Tokenless access, X-Shopify-Storefront-Access-Token, and Shopify-Storefront-Private-Token are accepted by default;
+  set shopify.strict_tokens, shopify.strict_scopes, or shopify.strict_coverage to enforce strict validation.
+  Use 'npx emulate --service shopify --portless' for https://shopify.emulate.localhost with SDKs that require HTTPS.
+  Docs: https://emulate.dev/docs/shopify
 
 Microsoft OAuth coverage:
   Refresh tokens are bound to the issuing client and require its client_id and client_secret, or client_secret_basic.
@@ -157,7 +205,9 @@ Configuration:
   --generated-secrets-file <path>.
 
 Twilio API coverage:
-  Accounts, API keys, phone numbers, Messaging, Verify, Voice, Conversations, webhooks, simulators, and inspector.
+  Accounts, API keys, phone numbers, available phone number search, Messaging, Verify, Voice, Conversations, webhooks,
+  simulators, and inspector. Search numbers to buy with GET
+  /2010-04-01/Accounts/{AccountSid}/AvailablePhoneNumbers/{CountryCode}/{Local|Mobile|TollFree}.json.
 
 Slack interactivity:
   Configure slack.oauth_apps[].interactivity_url and slack.signing_secret for signed button and modal callbacks.
@@ -175,6 +225,11 @@ Slack app lifecycle:
 Slack message limits:
   Slack text fields are limited to 40,000 Unicode characters. Longer text is truncated safely,
   and successful Web API responses include message_truncated warning metadata.
+
+Slack user groups:
+  POST /api/usergroups.create, update, disable, enable, users.list, and users.update manage user groups.
+  Handles are unique among groups, active members, and channels; bots, guests, and external users cannot join.
+  Default channels gain group members automatically. Seed slack.usergroups[] with users and channels by name or ID.
 
 Slack channel privacy:
   POST /api/admin.conversations.convertToPrivate and convertToPublic accept channel_id.

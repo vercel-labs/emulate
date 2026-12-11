@@ -7,6 +7,7 @@ import {
   createSlackTestApp as createTestApp,
   registerSlackEventSubscription,
   slackTestBaseUrl as base,
+  slackTestToken,
   type SlackTestApp,
 } from "./helpers.js";
 import { SLACK_MESSAGE_TEXT_LIMIT, normalizeSlackMessageText } from "../helpers.js";
@@ -60,6 +61,73 @@ describe("Slack plugin - auth.test", () => {
     const body = (await res.json()) as any;
     expect(body.ok).toBe(false);
     expect(body.error).toBe("not_authed");
+  });
+});
+
+describe("Slack plugin - token argument", () => {
+  const form = { "Content-Type": "application/x-www-form-urlencoded" };
+
+  it("authenticates a token sent in a form-encoded body", async () => {
+    const { app } = createTestApp();
+    const res = await app.request(`${base}/api/auth.test`, {
+      method: "POST",
+      headers: form,
+      body: new URLSearchParams({ token: slackTestToken }).toString(),
+    });
+    const body = (await res.json()) as any;
+    expect(body.ok).toBe(true);
+    expect(body.user_id).toBe("U000000001");
+  });
+
+  it("leaves the form body readable by the method", async () => {
+    const { app, store } = createTestApp();
+    const res = await app.request(`${base}/api/chat.postMessage`, {
+      method: "POST",
+      headers: form,
+      body: new URLSearchParams({ token: slackTestToken, channel: "C000000001", text: "from a form" }).toString(),
+    });
+    const body = (await res.json()) as any;
+    expect(body.ok).toBe(true);
+    expect(getSlackStore(store).messages.findOneBy("ts", body.ts)?.text).toBe("from a form");
+  });
+
+  it("resolves a seeded Slack token sent as an argument, and the header still wins", async () => {
+    const { app, store } = createTestApp();
+    seedFromConfig(store, base, {
+      users: [{ name: "alice" }],
+      tokens: [{ token: "xoxp-form-token", user: "alice", scopes: ["chat:write"] }],
+    });
+    const alice = getSlackStore(store).users.findOneBy("name", "alice")!;
+
+    const formOnly = await app.request(`${base}/api/auth.test`, {
+      method: "POST",
+      headers: form,
+      body: "token=xoxp-form-token",
+    });
+    expect(((await formOnly.json()) as any).user_id).toBe(alice.user_id);
+
+    const both = await app.request(`${base}/api/auth.test`, {
+      method: "POST",
+      headers: { ...form, Authorization: `Bearer ${slackTestToken}` },
+      body: "token=xoxp-form-token",
+    });
+    expect(((await both.json()) as any).user_id).toBe("U000000001");
+  });
+
+  it("does not accept a token from the query string", async () => {
+    const { app } = createTestApp();
+    const res = await app.request(`${base}/api/auth.test?token=${slackTestToken}`, { method: "GET" });
+    expect(((await res.json()) as any).error).toBe("not_authed");
+  });
+
+  it("does not accept a token from a JSON body", async () => {
+    const { app } = createTestApp();
+    const res = await app.request(`${base}/api/auth.test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: slackTestToken }),
+    });
+    expect(((await res.json()) as any).error).toBe("not_authed");
   });
 });
 
@@ -1359,6 +1427,88 @@ describe("Slack plugin - conversations", () => {
     expect(body.messages.length).toBe(2);
   });
 
+  it("limits conversation history to the oldest and latest bounds", async () => {
+    const ss = getSlackStore(store);
+    const channel = ss.channels.all()[0].channel_id;
+    const insert = (ts: string, text: string) =>
+      ss.messages.insert({
+        ts,
+        channel_id: channel,
+        user: "U000000001",
+        text,
+        type: "message" as const,
+        reply_count: 0,
+        reply_users: [],
+        reactions: [],
+      });
+    const history = async (range: Record<string, unknown>) =>
+      (await (
+        await app.request(`${base}/api/conversations.history`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ channel, ...range }),
+        })
+      ).json()) as any;
+    const texts = async (range: Record<string, unknown>) =>
+      ((await history(range)).messages ?? []).map((message: any) => message.text);
+
+    insert("1700000000.000001", "first");
+    insert("1700000000.000002", "second");
+    insert("1700000000.000004", "third");
+    insert("1700000000.000100", "fourth");
+
+    expect(await texts({ oldest: "1700000000.000002" })).toEqual(["fourth", "third"]);
+    expect(await texts({ latest: "1700000000.000004" })).toEqual(["second", "first"]);
+    expect(await texts({ oldest: "1700000000.000001", latest: "1700000000.000100" })).toEqual(["third", "second"]);
+    expect(await texts({ oldest: "1700000000.000001", latest: "1700000000.000100", inclusive: true })).toEqual([
+      "fourth",
+      "third",
+      "second",
+      "first",
+    ]);
+    expect(await texts({ oldest: "1700000000.000002", inclusive: "1" })).toEqual(["fourth", "third", "second"]);
+    expect(await texts({ oldest: "0", latest: "" })).toEqual(["fourth", "third", "second", "first"]);
+    expect(await texts({ oldest: "1700000000.000001" })).toEqual(["fourth", "third", "second"]);
+
+    expect((await history({ oldest: "yesterday" })).error).toBe("invalid_ts_oldest");
+    expect((await history({ latest: "1.2.3" })).error).toBe("invalid_ts_latest");
+
+    for (const oldest of ["9".repeat(100_000), "1".repeat(16)]) {
+      expect((await history({ oldest })).error).toBe("invalid_ts_oldest");
+    }
+    for (const latest of ["9".repeat(100_000), " ".repeat(40) + "1700000000"]) {
+      expect((await history({ latest })).error).toBe("invalid_ts_latest");
+    }
+
+    const firstPage = await history({ oldest: "1700000000.000001", limit: 2 });
+    expect(firstPage.messages.map((message: any) => message.text)).toEqual(["fourth", "third"]);
+    expect(firstPage.has_more).toBe(true);
+    expect(firstPage.response_metadata.next_cursor).toBe("1700000000.000002");
+
+    const secondPage = await history({
+      oldest: "1700000000.000001",
+      limit: 2,
+      cursor: firstPage.response_metadata.next_cursor,
+    });
+    expect(secondPage.messages.map((message: any) => message.text)).toEqual(["second"]);
+    expect(secondPage.has_more).toBe(false);
+
+    const boundedPage = await history({ latest: "1700000000.000004", limit: 2 });
+    expect(boundedPage.messages.map((message: any) => message.text)).toEqual(["second", "first"]);
+    expect(boundedPage.has_more).toBe(false);
+    expect(boundedPage.response_metadata.next_cursor).toBe("");
+  });
+
+  it("reports channel_not_found before invalid history bounds", async () => {
+    const res = await app.request(`${base}/api/conversations.history`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ channel: "C000000999", oldest: "yesterday" }),
+    });
+    const body = (await res.json()) as any;
+    expect(body.error).toBe("channel_not_found");
+  });
+
   it("gets thread replies", async () => {
     const ss = getSlackStore(store);
     const ch = ss.channels.all()[0];
@@ -1389,6 +1539,58 @@ describe("Slack plugin - conversations", () => {
     const body = (await res.json()) as any;
     expect(body.ok).toBe(true);
     expect(body.messages.length).toBe(3); // parent + 2 replies (Slack includes the parent)
+  });
+
+  it("limits thread replies to the oldest and latest bounds without dropping the parent", async () => {
+    const ss = getSlackStore(store);
+    const channel = ss.channels.all()[0].channel_id;
+    const parentTs = "1700000001.000001";
+    const insert = (ts: string, text: string, threadTs?: string) =>
+      ss.messages.insert({
+        ts,
+        channel_id: channel,
+        user: "U000000001",
+        text,
+        type: "message" as const,
+        ...(threadTs ? { thread_ts: threadTs } : {}),
+        reply_count: 0,
+        reply_users: [],
+        reactions: [],
+      });
+    const replies = async (range: Record<string, unknown>) =>
+      (await (
+        await app.request(`${base}/api/conversations.replies`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ channel, ts: parentTs, ...range }),
+        })
+      ).json()) as any;
+    const texts = async (range: Record<string, unknown>) =>
+      ((await replies(range)).messages ?? []).map((message: any) => message.text);
+
+    insert(parentTs, "parent");
+    insert("1700000001.000002", "reply 1", parentTs);
+    insert("1700000001.000004", "reply 2", parentTs);
+    insert("1700000001.000100", "reply 3", parentTs);
+
+    expect(await texts({})).toEqual(["parent", "reply 1", "reply 2", "reply 3"]);
+    expect(await texts({ oldest: "1700000001.000002" })).toEqual(["parent", "reply 2", "reply 3"]);
+    expect(await texts({ latest: "1700000001.000004" })).toEqual(["parent", "reply 1"]);
+    expect(await texts({ oldest: "1700000001.000002", inclusive: true })).toEqual([
+      "parent",
+      "reply 1",
+      "reply 2",
+      "reply 3",
+    ]);
+    expect((await replies({ oldest: "yesterday" })).error).toBe("invalid_ts_oldest");
+    expect((await replies({ latest: "1.2.3" })).error).toBe("invalid_ts_latest");
+
+    for (const oldest of ["9".repeat(100_000), "1".repeat(16)]) {
+      expect((await replies({ oldest })).error).toBe("invalid_ts_oldest");
+    }
+    for (const latest of ["9".repeat(100_000), " ".repeat(40) + "1700000000"]) {
+      expect((await replies({ latest })).error).toBe("invalid_ts_latest");
+    }
   });
 
   it("joins and leaves a channel", async () => {
@@ -3017,7 +3219,7 @@ describe("Slack plugin - files", () => {
     const urlRes = await app.request(`${base}/api/files.getUploadURLExternal`, {
       method: "POST",
       headers: authHeaders(),
-      body: JSON.stringify({ filename: "deploy.txt", length: Buffer.byteLength(content), alt_text: "Deploy log" }),
+      body: JSON.stringify({ filename: "deploy.txt", length: Buffer.byteLength(content), alt_txt: "Deploy log" }),
     });
     const upload = (await urlRes.json()) as any;
     expect(upload.ok).toBe(true);

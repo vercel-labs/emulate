@@ -66,6 +66,12 @@ describe("Slack auth.revoke", () => {
     const res = await app.request(`${slackTestBaseUrl}/api/auth.revoke`, form({ token: slackTestToken }));
     expect(await res.json()).toEqual({ ok: true, revoked: true });
     expect(await (await authTest(app, slackTestToken)).json()).toEqual({ ok: false, error: "invalid_auth" });
+    expect(
+      await (await app.request(`${slackTestBaseUrl}/api/auth.test`, form({ token: slackTestToken }))).json(),
+    ).toEqual({
+      ok: false,
+      error: "invalid_auth",
+    });
   });
 
   it("rejects a token that was never issued and one that was already revoked", async () => {
@@ -85,7 +91,10 @@ describe("Slack auth.revoke", () => {
     const store = new Store();
     const tokenMap: TokenMap = new Map([[slackTestToken, { login: "U000000001", id: 1, scopes: [] }]]);
     const app = new Hono();
-    app.use("*", authMiddleware(tokenMap, undefined, { login: "U000000001", id: 1, scopes: [] }));
+    app.use(
+      "*",
+      authMiddleware(tokenMap, undefined, { login: "U000000001", id: 1, scopes: [] }, slackPlugin.requestToken),
+    );
     slackPlugin.register(app as any, store, new WebhookDispatcher(), slackTestBaseUrl, tokenMap);
     slackPlugin.seed?.(store, slackTestBaseUrl);
     seedFromConfig(store, slackTestBaseUrl, { tokens: [{ token: slackTestToken, user_id: "U000000001" }] });

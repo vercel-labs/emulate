@@ -34,9 +34,24 @@ beforeEach(async () => {
 
 interface GeminiPart {
   text?: string;
+  thought?: boolean;
   inlineData?: { mimeType: string; data: string };
-  functionCall?: { name: string; args: Record<string, unknown> };
+  functionCall?: { id?: string; name: string; args: Record<string, unknown> };
   thoughtSignature?: string;
+}
+
+interface GeminiUsage {
+  promptTokenCount: number;
+  candidatesTokenCount: number;
+  totalTokenCount: number;
+  thoughtsTokenCount?: number;
+  promptTokensDetails?: Array<{ modality: string; tokenCount: number }>;
+  serviceTier?: string;
+}
+
+interface GeminiChunk {
+  candidates: Array<{ finishReason?: string; content: { role: string; parts: GeminiPart[] } }>;
+  usageMetadata?: GeminiUsage;
 }
 
 async function generate(model: string, body: unknown, stream = false): Promise<Response> {
@@ -52,25 +67,69 @@ async function partsOf(response: Response): Promise<GeminiPart[]> {
   return body.candidates[0].content.parts;
 }
 
+async function chunksOf(response: Response): Promise<GeminiChunk[]> {
+  const stream = await response.text();
+  return stream
+    .split("\n")
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => JSON.parse(line.slice(6)) as GeminiChunk);
+}
+
+async function setRules(rules: unknown[]): Promise<void> {
+  const response = await fetch(`${origin}/_ai/rules`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ rules }),
+  });
+  expect(response.status).toBe(200);
+}
+
 describe("gemini contract", () => {
   it("answers and streams text with the shared rules and defaults", async () => {
     expect(await partsOf(await generate("gemini-3-flash", { contents: [{ parts: [{ text: "hello" }] }] }))).toEqual([
-      { text: "hello" },
+      { text: "hello", thoughtSignature: expect.any(String) },
     ]);
-    const stream = await (
-      await generate("gemini-3-flash", { contents: [{ parts: [{ text: "two words" }] }] }, true)
-    ).text();
-    const chunks = stream
-      .split("\n")
-      .filter((line) => line.startsWith("data: "))
-      .map(
-        (line) =>
-          JSON.parse(line.slice(6)) as {
-            candidates: Array<{ finishReason?: string; content: { parts: GeminiPart[] } }>;
-          },
-      );
+    const chunks = await chunksOf(
+      await generate("gemini-3-flash", { contents: [{ parts: [{ text: "two words" }] }] }, true),
+    );
     expect(chunks.map((chunk) => chunk.candidates[0].content.parts[0].text).join("")).toBe("two words");
     expect(chunks.at(-1)?.candidates[0].finishReason).toBe("STOP");
+  });
+
+  it("reports prompt modalities and the requested service tier", async () => {
+    const text = (await (await generate("gemini-3-flash", { contents: [{ parts: [{ text: "hello" }] }] })).json()) as {
+      usageMetadata: GeminiUsage;
+    };
+    expect(text.usageMetadata).toEqual({
+      promptTokenCount: expect.any(Number),
+      candidatesTokenCount: expect.any(Number),
+      totalTokenCount: expect.any(Number),
+      promptTokensDetails: [{ modality: "TEXT", tokenCount: expect.any(Number) }],
+      serviceTier: "standard",
+    });
+    const image = (await (
+      await generate("gemini-3-flash", {
+        contents: [{ parts: [{ text: "describe" }, { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }] }],
+        serviceTier: "priority",
+      })
+    ).json()) as { usageMetadata: GeminiUsage };
+    const details = image.usageMetadata.promptTokensDetails ?? [];
+    expect(details.map((detail) => detail.modality).sort()).toEqual(["IMAGE", "TEXT"]);
+    expect(details.reduce((sum, detail) => sum + detail.tokenCount, 0)).toBe(image.usageMetadata.promptTokenCount);
+    expect(image.usageMetadata.serviceTier).toBe("priority");
+  });
+
+  it("reports video prompt tokens separately", async () => {
+    const video = (await (
+      await generate("gemini-3-flash", {
+        contents: [
+          { parts: [{ text: "describe" }, { inlineData: { mimeType: "video/mp4", data: "AAAAIGZ0eXBpc29t" } }] },
+        ],
+      })
+    ).json()) as { usageMetadata: GeminiUsage };
+    const details = video.usageMetadata.promptTokensDetails ?? [];
+    expect(details.map((detail) => detail.modality).sort()).toEqual(["TEXT", "VIDEO"]);
+    expect(details.reduce((sum, detail) => sum + detail.tokenCount, 0)).toBe(video.usageMetadata.promptTokenCount);
   });
 
   it("returns function calls with a thought signature when a tool is forced", async () => {
@@ -93,6 +152,138 @@ describe("gemini contract", () => {
     );
     expect(parts[0].functionCall?.name).toBe("get_weather");
     expect(parts[0].thoughtSignature).toEqual(expect.any(String));
+  });
+
+  it("signs only the last text part of a reply that makes no function call", async () => {
+    await setRules([
+      {
+        id: "parts",
+        match: {},
+        reply: [
+          { type: "reasoning", text: "hmm" },
+          { type: "text", text: "first " },
+          { type: "text", text: "second" },
+        ],
+      },
+    ]);
+    const parts = await partsOf(
+      await generate("gemini-3-flash", {
+        contents: [{ parts: [{ text: "hello" }] }],
+        generationConfig: { thinkingConfig: { includeThoughts: true } },
+      }),
+    );
+    expect(parts.map((part) => part.text)).toEqual(["hmm", "first ", "second"]);
+    expect(parts[0]).toEqual({ text: "hmm", thought: true });
+    expect(parts[1]).toEqual({ text: "first " });
+    expect(parts[2]).toEqual({ text: "second", thoughtSignature: expect.any(String) });
+  });
+
+  it("streams text in Gemini's frame shape", async () => {
+    const chunks = await chunksOf(
+      await generate("gemini-3-flash", { contents: [{ parts: [{ text: "two words" }] }] }, true),
+    );
+    const terminal = chunks.at(-1);
+    expect(terminal?.candidates[0].finishReason).toBe("STOP");
+    expect(terminal?.candidates[0].content.parts).toEqual([{ text: "", thoughtSignature: expect.any(String) }]);
+    expect(chunks.slice(0, -1).every((chunk) => chunk.candidates[0].finishReason === undefined)).toBe(true);
+    for (const chunk of chunks) {
+      expect(chunk.usageMetadata).toEqual({
+        promptTokenCount: expect.any(Number),
+        candidatesTokenCount: expect.any(Number),
+        totalTokenCount: expect.any(Number),
+        promptTokensDetails: [{ modality: "TEXT", tokenCount: expect.any(Number) }],
+        serviceTier: "standard",
+      });
+      expect(chunk.usageMetadata?.promptTokensDetails?.[0].tokenCount).toBe(chunk.usageMetadata?.promptTokenCount);
+    }
+  });
+
+  it("streams parallel calls together and signs only the first call", async () => {
+    await setRules([
+      {
+        id: "calls",
+        match: {},
+        reply: [
+          { type: "tool_call", id: "call_a", name: "find_order", arguments: { orderNumber: "A-1" } },
+          { type: "tool_call", id: "call_b", name: "track_parcel", arguments: { parcelId: "P-1" } },
+        ],
+      },
+    ]);
+    const chunks = await chunksOf(
+      await generate("gemini-3-flash", { contents: [{ parts: [{ text: "where" }] }] }, true),
+    );
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0].candidates[0]).toEqual({
+      content: {
+        role: "model",
+        parts: [
+          {
+            functionCall: { id: "call_a", name: "find_order", args: { orderNumber: "A-1" } },
+            thoughtSignature: expect.any(String),
+          },
+          { functionCall: { id: "call_b", name: "track_parcel", args: { parcelId: "P-1" } } },
+        ],
+      },
+      index: 0,
+    });
+    expect(chunks[1].candidates[0]).toEqual({
+      content: { role: "model", parts: [{ text: "" }] },
+      finishReason: "STOP",
+      index: 0,
+    });
+    for (const chunk of chunks) {
+      expect(chunk.usageMetadata).toEqual({
+        promptTokenCount: expect.any(Number),
+        candidatesTokenCount: expect.any(Number),
+        totalTokenCount: expect.any(Number),
+        promptTokensDetails: [{ modality: "TEXT", tokenCount: expect.any(Number) }],
+        serviceTier: "standard",
+      });
+    }
+  });
+
+  it("signs one call per turn across hidden and visible reasoning", async () => {
+    await setRules([
+      {
+        id: "interleaved",
+        match: {},
+        reply: [
+          { type: "tool_call", id: "call_a", name: "find_order", arguments: { orderNumber: "A-1" } },
+          { type: "reasoning", text: "consider the parcel" },
+          { type: "tool_call", id: "call_b", name: "track_parcel", arguments: { parcelId: "P-1" } },
+        ],
+      },
+    ]);
+    const hidden = await chunksOf(
+      await generate("gemini-3-flash", { contents: [{ parts: [{ text: "where" }] }] }, true),
+    );
+    const signed = {
+      functionCall: { id: "call_a", name: "find_order", args: { orderNumber: "A-1" } },
+      thoughtSignature: expect.any(String),
+    };
+    const unsigned = { functionCall: { id: "call_b", name: "track_parcel", args: { parcelId: "P-1" } } };
+    expect(hidden).toHaveLength(2);
+    expect(hidden[0].candidates[0].content.parts).toEqual([signed, unsigned]);
+    expect(hidden[1].candidates[0].content.parts).toEqual([{ text: "" }]);
+    expect(hidden.some((chunk) => chunk.candidates[0].content.parts.some((part) => part.thought === true))).toBe(false);
+    const visible = await chunksOf(
+      await generate(
+        "gemini-3-flash",
+        {
+          contents: [{ parts: [{ text: "where" }] }],
+          generationConfig: { thinkingConfig: { includeThoughts: true } },
+        },
+        true,
+      ),
+    );
+    const visibleCalls = visible.filter((chunk) =>
+      chunk.candidates[0].content.parts.some((part) => part.functionCall !== undefined),
+    );
+    expect(visibleCalls).toHaveLength(2);
+    expect(visibleCalls[0].candidates[0].content.parts).toEqual([signed]);
+    expect(visibleCalls[1].candidates[0].content.parts).toEqual([unsigned]);
+    expect(visible.some((chunk) => chunk.candidates[0].content.parts.some((part) => part.thought === true))).toBe(true);
+    expect(visible.at(-1)?.candidates[0].content.parts).toEqual([{ text: "" }]);
   });
 
   it("reads snake_case field names and keeps schema property names", async () => {

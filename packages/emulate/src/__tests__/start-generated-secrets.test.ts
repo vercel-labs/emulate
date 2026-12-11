@@ -1,13 +1,37 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import { createServer as createNodeServer } from "node:net";
+import { Server } from "node:http";
+import { createServer as createNodeServer, type AddressInfo } from "node:net";
 import { access, chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { closeHttpServer } from "../api.js";
 import { prepareStartServices, startCommand } from "../commands/start.js";
 import { SERVICE_REGISTRY } from "../registry.js";
 
 const directories: string[] = [];
+let listeners: Server[];
+let beforeSigint: NodeJS.SignalsListener[];
+let beforeSigterm: NodeJS.SignalsListener[];
+
+beforeEach(() => {
+  listeners = vi.spyOn(Server.prototype, "listen").mock.contexts as Server[];
+  beforeSigint = process.listeners("SIGINT");
+  beforeSigterm = process.listeners("SIGTERM");
+});
+
+function expectShutdown(): void {
+  const shutdown = process.listeners("SIGTERM").find((listener) => !beforeSigterm.includes(listener));
+  expect(shutdown).toBeDefined();
+  const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+    throw new Error("test shutdown");
+  }) as typeof process.exit);
+  try {
+    expect(() => shutdown?.("SIGTERM")).toThrow("test shutdown");
+  } finally {
+    exit.mockRestore();
+  }
+}
 
 function createAppJwt(appId: string, privateKey: string): string {
   const nowSeconds = Math.floor(Date.now() / 1000);
@@ -27,6 +51,13 @@ async function temporaryDirectory(): Promise<string> {
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  for (const listener of process.listeners("SIGINT")) {
+    if (!beforeSigint.includes(listener)) process.removeListener("SIGINT", listener);
+  }
+  for (const listener of process.listeners("SIGTERM")) {
+    if (!beforeSigterm.includes(listener)) process.removeListener("SIGTERM", listener);
+  }
+  await Promise.all(listeners.map(closeHttpServer));
   for (const directory of directories.splice(0)) {
     await rm(directory, { recursive: true, force: true });
   }
@@ -56,11 +87,9 @@ describe("CLI generated secrets", () => {
     );
     const stdout = vi.spyOn(console, "log").mockImplementation(() => undefined);
     const stderr = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const beforeSigint = process.listeners("SIGINT");
-    const beforeSigterm = process.listeners("SIGTERM");
 
     await startCommand({
-      port: 14990,
+      port: 0,
       service: "github",
       seed: seedPath,
       generatedSecretsFile: destination,
@@ -79,7 +108,8 @@ describe("CLI generated secrets", () => {
       label: "Generated",
     });
     const privateKey = artifact.generatedSecrets[0]!.value;
-    const response = await fetch("http://localhost:14990/app", {
+    const { port } = listeners[0].address() as AddressInfo;
+    const response = await fetch(`http://localhost:${port}/app`, {
       headers: { Authorization: `Bearer ${createAppJwt("91", privateKey)}` },
     });
     expect(response.status).toBe(200);
@@ -87,19 +117,7 @@ describe("CLI generated secrets", () => {
     expect(stdout.mock.calls.flat().join("\n")).not.toContain(privateKey);
     expect(stderr.mock.calls.flat().join("\n")).not.toContain(privateKey);
 
-    const shutdown = process.listeners("SIGTERM").find((listener) => !beforeSigterm.includes(listener));
-    expect(shutdown).toBeDefined();
-    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
-      throw new Error("test shutdown");
-    }) as typeof process.exit);
-    expect(() => shutdown?.("SIGTERM")).toThrow("test shutdown");
-    exit.mockRestore();
-    for (const listener of process.listeners("SIGINT")) {
-      if (!beforeSigint.includes(listener)) process.removeListener("SIGINT", listener);
-    }
-    for (const listener of process.listeners("SIGTERM")) {
-      if (!beforeSigterm.includes(listener)) process.removeListener("SIGTERM", listener);
-    }
+    expectShutdown();
   }, 20000);
 
   it("materializes usable generated keys in service order and excludes explicit keys", async () => {
@@ -138,11 +156,9 @@ describe("CLI generated secrets", () => {
     const seedPath = join(directory, "seed.yaml");
     const destination = join(directory, "secrets.json");
     await writeFile(seedPath, "vercel:\n  users:\n    - username: developer\n");
-    const beforeSigint = process.listeners("SIGINT");
-    const beforeSigterm = process.listeners("SIGTERM");
 
     await startCommand({
-      port: 15005,
+      port: 0,
       service: "vercel",
       seed: seedPath,
       generatedSecretsFile: destination,
@@ -153,18 +169,7 @@ describe("CLI generated secrets", () => {
       generatedSecrets: [],
     });
 
-    const shutdown = process.listeners("SIGTERM").find((listener) => !beforeSigterm.includes(listener));
-    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
-      throw new Error("test shutdown");
-    }) as typeof process.exit);
-    expect(() => shutdown?.("SIGTERM")).toThrow("test shutdown");
-    exit.mockRestore();
-    for (const listener of process.listeners("SIGINT")) {
-      if (!beforeSigint.includes(listener)) process.removeListener("SIGINT", listener);
-    }
-    for (const listener of process.listeners("SIGTERM")) {
-      if (!beforeSigterm.includes(listener)) process.removeListener("SIGTERM", listener);
-    }
+    expectShutdown();
   });
 
   it("preserves missing private keys without the flag", async () => {
@@ -193,7 +198,7 @@ describe("CLI generated secrets", () => {
 
     await expect(
       startCommand({
-        port: 15020,
+        port: 0,
         service: "github",
         seed: seedPath,
         generatedSecretsFile: destination,
@@ -207,7 +212,7 @@ describe("CLI generated secrets", () => {
     expect(loadService).not.toHaveBeenCalled();
     expect(process.listenerCount("SIGINT")).toBe(sigintListeners);
     expect(process.listenerCount("SIGTERM")).toBe(sigtermListeners);
-    await expect(fetch("http://localhost:15020/user")).rejects.toThrow();
+    expect(listeners).toHaveLength(0);
   });
 
   it("stays silent and closed when another writer wins after key generation starts", async () => {
@@ -234,7 +239,7 @@ describe("CLI generated secrets", () => {
 
     await expect(
       startCommand({
-        port: 15025,
+        port: 0,
         service: "github",
         seed: seedPath,
         generatedSecretsFile: destination,
@@ -248,7 +253,7 @@ describe("CLI generated secrets", () => {
     expect((await readdir(directory)).sort()).toEqual(["secrets.json", "seed.yaml"]);
     expect(stdout).not.toHaveBeenCalled();
     expect(stderr).not.toHaveBeenCalled();
-    await expect(fetch("http://localhost:15025/user")).rejects.toThrow();
+    expect(listeners).toHaveLength(0);
   });
 
   it("does not generate keys when the destination parent is unwritable", async () => {
@@ -261,7 +266,7 @@ describe("CLI generated secrets", () => {
     try {
       await expect(
         startCommand({
-          port: 15030,
+          port: 0,
           service: "github",
           seed: seedPath,
           generatedSecretsFile: join(outputDirectory, "secrets.json"),
@@ -277,10 +282,10 @@ describe("CLI generated secrets", () => {
     const seedPath = join(directory, "seed.yaml");
     await writeFile(seedPath, "github:\n  apps:\n    - app_id: 401\n      slug: missing\n      name: Missing\n");
 
-    await expect(startCommand({ port: 15040, service: "github", seed: seedPath })).rejects.toThrow(
+    await expect(startCommand({ port: 0, service: "github", seed: seedPath })).rejects.toThrow(
       'GitHub App "missing" requires private_key',
     );
-    await expect(fetch("http://localhost:15040/user")).rejects.toThrow();
+    expect(listeners).toHaveLength(0);
   });
 
   it("preserves portless aliases and URLs after preparation", async () => {
@@ -317,7 +322,7 @@ describe("CLI generated secrets", () => {
     try {
       await expect(
         startCommand({
-          port: 15060,
+          port: 0,
           service: "vercel",
           seed: seedPath,
           generatedSecretsFile: destination,
@@ -332,26 +337,13 @@ describe("CLI generated secrets", () => {
 
     expect(await readFile(logPath, "utf8")).toBe("--version\n");
     await expect(access(destination)).rejects.toMatchObject({ code: "ENOENT" });
-    const beforeSigint = process.listeners("SIGINT");
-    const beforeSigterm = process.listeners("SIGTERM");
     await startCommand({
-      port: 15060,
+      port: 0,
       service: "vercel",
       seed: seedPath,
       generatedSecretsFile: destination,
     });
-    const shutdown = process.listeners("SIGTERM").find((listener) => !beforeSigterm.includes(listener));
-    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
-      throw new Error("test shutdown");
-    }) as typeof process.exit);
-    expect(() => shutdown?.("SIGTERM")).toThrow("test shutdown");
-    exit.mockRestore();
-    for (const listener of process.listeners("SIGINT")) {
-      if (!beforeSigint.includes(listener)) process.removeListener("SIGINT", listener);
-    }
-    for (const listener of process.listeners("SIGTERM")) {
-      if (!beforeSigterm.includes(listener)) process.removeListener("SIGTERM", listener);
-    }
+    expectShutdown();
   });
 
   it("removes registered aliases and the artifact when a later alias fails", async () => {
@@ -454,7 +446,7 @@ describe("CLI generated secrets", () => {
 
     await expect(
       startCommand({
-        port: 15068,
+        port: 0,
         service: "vercel",
         seed: seedPath,
         generatedSecretsFile: destination,
@@ -462,30 +454,30 @@ describe("CLI generated secrets", () => {
     ).rejects.toThrow("forced seed failure");
 
     await expect(access(destination)).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(fetch("http://localhost:15068/v2/user")).rejects.toThrow();
+    expect(listeners).toHaveLength(0);
   });
 
   it("closes an earlier listener and removes the artifact when a later listener cannot bind", async () => {
     const directory = await temporaryDirectory();
     const seedPath = join(directory, "seed.yaml");
     const destination = join(directory, "secrets.json");
-    const basePort = 15070;
-    await writeFile(seedPath, "vercel: {}\nresend: {}\n");
     const blocker = createNodeServer();
     await new Promise<void>((resolve, reject) => {
       blocker.once("error", reject);
-      blocker.listen(basePort + 1, resolve);
+      blocker.listen(0, "127.0.0.1", resolve);
     });
+    const { port: blockedPort } = blocker.address() as AddressInfo;
 
     try {
+      await writeFile(seedPath, `vercel: {}\nresend:\n  port: ${blockedPort}\n`);
       await expect(
         startCommand({
-          port: basePort,
+          port: 0,
           service: "vercel,resend",
           seed: seedPath,
           generatedSecretsFile: destination,
         }),
-      ).rejects.toMatchObject({ code: "EADDRINUSE" });
+      ).rejects.toMatchObject({ code: "EADDRINUSE", port: blockedPort });
     } finally {
       await new Promise<void>((resolve, reject) => {
         blocker.close((error) => {
@@ -496,26 +488,16 @@ describe("CLI generated secrets", () => {
     }
 
     await expect(access(destination)).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(fetch(`http://localhost:${basePort}/v2/user`)).rejects.toThrow();
-    const beforeSigint = process.listeners("SIGINT");
-    const beforeSigterm = process.listeners("SIGTERM");
+    expect(listeners).toHaveLength(1);
+    expect(listeners[0].listening).toBe(false);
+    await writeFile(seedPath, "vercel: {}\nresend:\n  port: 0\n");
     await startCommand({
-      port: basePort,
+      port: 0,
       service: "vercel,resend",
       seed: seedPath,
       generatedSecretsFile: destination,
     });
-    const shutdown = process.listeners("SIGTERM").find((listener) => !beforeSigterm.includes(listener));
-    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
-      throw new Error("test shutdown");
-    }) as typeof process.exit);
-    expect(() => shutdown?.("SIGTERM")).toThrow("test shutdown");
-    exit.mockRestore();
-    for (const listener of process.listeners("SIGINT")) {
-      if (!beforeSigint.includes(listener)) process.removeListener("SIGINT", listener);
-    }
-    for (const listener of process.listeners("SIGTERM")) {
-      if (!beforeSigterm.includes(listener)) process.removeListener("SIGTERM", listener);
-    }
+    expect(listeners.slice(1).map((server) => server.listening)).toEqual([true, true]);
+    expectShutdown();
   });
 });

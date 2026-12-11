@@ -42,6 +42,8 @@ export interface SlackUser extends Entity {
   user_id: string;
   team_id: string;
   is_stranger?: boolean;
+  is_restricted?: boolean;
+  is_ultra_restricted?: boolean;
   name: string;
   real_name: string;
   email: string;
@@ -118,6 +120,7 @@ export interface SlackMessage extends Entity {
   name?: string;
   edited?: { user: string; ts: string };
   thread_ts?: string;
+  parent_user_id?: string;
   reply_count: number;
   reply_users: string[];
   reactions: Array<{ name: string; users: string[]; count: number }>;
@@ -131,6 +134,7 @@ export interface SlackScheduledMessage extends Entity {
   scheduled_message_id: string;
   channel_id: string;
   user: string;
+  team?: string;
   text: string;
   type: "delayed_message";
   subtype: "bot_message";
@@ -150,6 +154,7 @@ export interface SlackScheduledMessage extends Entity {
   client_msg_id?: string;
   reply_broadcast?: boolean;
   thread_ts?: string;
+  parent_user_id?: string;
   post_at: number;
   date_created: number;
 }
@@ -161,6 +166,12 @@ export interface SlackBot extends Entity {
   name: string;
   deleted: boolean;
   icons: { image_48: string };
+}
+
+export interface SlackEventSubscription {
+  request_url: string;
+  bot_events: string[];
+  signing_secret?: string;
 }
 
 export interface SlackOAuthApp extends Entity {
@@ -175,6 +186,7 @@ export interface SlackOAuthApp extends Entity {
   bot_user_id?: string;
   bot_name?: string;
   interactivity_url?: string;
+  event_subscriptions?: SlackEventSubscription;
 }
 
 export interface SlackInstallation extends Entity {
@@ -367,4 +379,20 @@ export interface SlackInteractionDelivery extends Entity {
   payload: SlackJsonObject;
   status_code: number | null;
   success: boolean;
+}
+
+export interface SlackUsergroup extends Entity {
+  usergroup_id: string;
+  team_id: string;
+  name: string;
+  handle: string;
+  description: string;
+  channels: string[];
+  users: string[];
+  date_create: number;
+  date_update: number;
+  date_delete: number;
+  created_by: string;
+  updated_by: string;
+  deleted_by: string | null;
 }

@@ -4,6 +4,7 @@ import { fixedSid, twilioSid } from "./ids.js";
 import { getTwilioStore } from "./store.js";
 import { accountRoutes } from "./routes/accounts.js";
 import { phoneNumberRoutes } from "./routes/phone-numbers.js";
+import { availablePhoneNumberRoutes } from "./routes/available-phone-numbers.js";
 import { messagingServiceRoutes } from "./routes/messaging-services.js";
 import { messageRoutes } from "./routes/messages.js";
 import { verifyRoutes } from "./routes/verify.js";
@@ -37,6 +38,27 @@ export interface TwilioSeedConfig {
     voice_url?: string;
     voice_method?: string;
     status_callback?: string;
+  }>;
+  available_phone_numbers?: Array<{
+    phone_number: string;
+    friendly_name?: string;
+    iso_country?: string;
+    type?: "local" | "mobile" | "toll_free";
+    lata?: string;
+    locality?: string;
+    rate_center?: string;
+    latitude?: string;
+    longitude?: string;
+    region?: string;
+    postal_code?: string;
+    address_requirements?: "none" | "any" | "local" | "foreign";
+    beta?: boolean;
+    capabilities?: {
+      voice?: boolean;
+      sms?: boolean;
+      mms?: boolean;
+      fax?: boolean;
+    };
   }>;
   messaging_services?: Array<{
     sid?: string;
@@ -177,6 +199,29 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: TwilioSee
     });
   }
 
+  for (const number of config.available_phone_numbers ?? []) {
+    const values = {
+      phone_number: number.phone_number,
+      friendly_name: number.friendly_name ?? number.phone_number,
+      iso_country: (number.iso_country ?? "US").toUpperCase(),
+      type: number.type ?? "local",
+      lata: number.lata ?? null,
+      locality: number.locality ?? null,
+      rate_center: number.rate_center ?? null,
+      latitude: number.latitude ?? null,
+      longitude: number.longitude ?? null,
+      region: number.region ?? null,
+      postal_code: number.postal_code ?? null,
+      address_requirements: number.address_requirements ?? "none",
+      beta: number.beta ?? false,
+      capabilities: { voice: true, sms: true, mms: true, fax: false, ...number.capabilities },
+    };
+    const existing = ts.availablePhoneNumbers.findOneBy("phone_number", number.phone_number);
+    if (existing) ts.availablePhoneNumbers.update(existing.id, values);
+    else ts.availablePhoneNumbers.insert(values);
+  }
+
+  const seededMessagingServices: Array<{ sid: string; phoneNumbers: string[] }> = [];
   for (const serviceCfg of config.messaging_services ?? []) {
     let service = serviceCfg.sid
       ? ts.messagingServices.findOneBy("sid", serviceCfg.sid)
@@ -189,6 +234,8 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: TwilioSee
         account_sid: account.sid,
         friendly_name: serviceCfg.friendly_name,
         inbound_request_url: serviceCfg.inbound_request_url ?? null,
+        fallback_url: null,
+        fallback_method: "POST",
         status_callback: serviceCfg.status_callback ?? null,
       });
     } else {
@@ -198,20 +245,44 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: TwilioSee
         status_callback: serviceCfg.status_callback ?? service.status_callback,
       })!;
     }
-    for (const numberRef of serviceCfg.phone_numbers ?? []) {
+    seededMessagingServices.push({ sid: service.sid, phoneNumbers: serviceCfg.phone_numbers ?? [] });
+  }
+
+  // Resolve the Service that finally owns each number across the whole config before
+  // touching assignments. Settling them one Service at a time would move a number that a
+  // later Service also lists and mint a fresh assignment SID on every replay.
+  const finalServiceByNumber = new Map<string, string>();
+  for (const { sid, phoneNumbers } of seededMessagingServices) {
+    for (const numberRef of phoneNumbers) {
       const phoneNumber =
         ts.phoneNumbers.findOneBy("phone_number", numberRef) ?? ts.phoneNumbers.findOneBy("sid", numberRef);
-      if (!phoneNumber) continue;
-      const alreadyAssigned = ts.messagingServicePhoneNumbers
-        .findBy("service_sid", service.sid)
-        .some((item) => item.phone_number_sid === phoneNumber.sid);
-      if (alreadyAssigned) continue;
+      if (phoneNumber) finalServiceByNumber.set(phoneNumber.sid, sid);
+    }
+  }
+
+  for (const [phoneNumberSid, serviceSid] of finalServiceByNumber) {
+    const assignments = ts.messagingServicePhoneNumbers.findBy("phone_number_sid", phoneNumberSid);
+    // Keeping the record already on the winning Service, or rewriting the first one in
+    // place, leaves its SID alone across replays. Duplicates from older seeds collapse
+    // into that single record.
+    const assignment = assignments.find((candidate) => candidate.service_sid === serviceSid) ?? assignments[0];
+    if (!assignment) {
       ts.messagingServicePhoneNumbers.insert({
         sid: twilioSid("PN"),
         account_sid: account.sid,
-        service_sid: service.sid,
-        phone_number_sid: phoneNumber.sid,
+        service_sid: serviceSid,
+        phone_number_sid: phoneNumberSid,
       });
+      continue;
+    }
+    if (assignment.service_sid !== serviceSid || assignment.account_sid !== account.sid) {
+      ts.messagingServicePhoneNumbers.update(assignment.id, {
+        account_sid: account.sid,
+        service_sid: serviceSid,
+      });
+    }
+    for (const duplicate of assignments) {
+      if (duplicate.id !== assignment.id) ts.messagingServicePhoneNumbers.delete(duplicate.id);
     }
   }
 
@@ -262,6 +333,7 @@ export const twilioPlugin: ServicePlugin = {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
     accountRoutes(ctx);
     phoneNumberRoutes(ctx);
+    availablePhoneNumberRoutes(ctx);
     messagingServiceRoutes(ctx);
     messageRoutes(ctx);
     verifyRoutes(ctx);

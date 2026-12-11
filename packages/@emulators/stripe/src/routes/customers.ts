@@ -2,6 +2,7 @@ import type { RouteContext } from "@emulators/core";
 import { getStripeStore } from "../store.js";
 import { stripeId, parseStripeBody, stripeError, stripeList } from "../helpers.js";
 import { formatCustomer } from "../formatters.js";
+import { changedAttributes, dispatchStripeEvent } from "../events.js";
 
 export function customerRoutes({ app, store, webhooks }: RouteContext): void {
   const ss = getStripeStore(store);
@@ -16,12 +17,7 @@ export function customerRoutes({ app, store, webhooks }: RouteContext): void {
       metadata: (body.metadata as Record<string, string>) ?? {},
     });
 
-    await webhooks.dispatch(
-      "customer.created",
-      undefined,
-      { type: "customer.created", data: { object: formatCustomer(customer) } },
-      "stripe",
-    );
+    await dispatchStripeEvent(webhooks, store, "customer.created", formatCustomer(customer));
 
     return c.json(formatCustomer(customer), 200);
   });
@@ -50,19 +46,18 @@ export function customerRoutes({ app, store, webhooks }: RouteContext): void {
         "resource_missing",
       );
     const body = await parseStripeBody(c);
+    const before = formatCustomer(customer);
     const updated = ss.customers.update(customer.id, {
       ...(body.email !== undefined && { email: body.email as string }),
       ...(body.name !== undefined && { name: body.name as string }),
       ...(body.description !== undefined && { description: body.description as string }),
       ...(body.metadata !== undefined && { metadata: body.metadata as Record<string, string> }),
     });
+    const after = formatCustomer(updated!);
 
-    await webhooks.dispatch(
-      "customer.updated",
-      undefined,
-      { type: "customer.updated", data: { object: formatCustomer(updated!) } },
-      "stripe",
-    );
+    await dispatchStripeEvent(webhooks, store, "customer.updated", after, {
+      previousAttributes: changedAttributes(before, after),
+    });
 
     return c.json(formatCustomer(updated!));
   });
@@ -91,12 +86,7 @@ export function customerRoutes({ app, store, webhooks }: RouteContext): void {
 
     ss.customers.delete(customer.id);
 
-    await webhooks.dispatch(
-      "customer.deleted",
-      undefined,
-      { type: "customer.deleted", data: { object: { ...formatCustomer(customer), deleted: true } } },
-      "stripe",
-    );
+    await dispatchStripeEvent(webhooks, store, "customer.deleted", { ...formatCustomer(customer), deleted: true });
 
     return c.json({ id: customer.stripe_id, object: "customer", deleted: true });
   });

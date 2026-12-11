@@ -86,7 +86,7 @@ export function githubAppIdentityContract(h) {
       await expect(h.requestApp(handler)).rejects.toThrow("storage unavailable");
       expect((await auth(handler, privateKey)).status).toBe(200);
       expect(await key(handler)).toBe(privateKey);
-      expect(attempts).toBe(2);
+      expect(attempts).toBe(3);
     });
     it("retries generated identity preparation after initialize fails", async () => {
       const persistence = memory();
@@ -139,16 +139,16 @@ export function githubAppIdentityContract(h) {
       const handler = create({
         ...persistence,
         async save(data) {
-          if (++attempts === 2) throw new Error("storage unavailable");
+          if (++attempts === 2 || attempts === 3) throw new Error("storage unavailable");
           await persistence.save(data);
         },
       });
       const privateKey = await key(handler);
       expect((await auth(handler, privateKey)).status).toBe(200);
       await auth(handler, privateKey, "POST");
-      await vi.waitFor(() => expect(attempts).toBe(2));
-      await auth(handler, privateKey, "POST");
       await vi.waitFor(() => expect(attempts).toBe(3));
+      await auth(handler, privateKey, "POST");
+      await vi.waitFor(() => expect(attempts).toBe(4));
       expect(await key(handler)).toBe(privateKey);
     });
     it("retries after a transient persistence load failure", async () => {
