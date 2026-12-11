@@ -22,6 +22,7 @@ import { bindTokenMap } from "./tokens.js";
 import { oauthRoutes } from "./routes/oauth.js";
 import { teamsRoutes } from "./routes/teams.js";
 import { botFrameworkRoutes } from "./routes/botframework.js";
+import { inspectorRoutes } from "./routes/inspector.js";
 import { mailRoutes } from "./routes/mail.js";
 
 export { getMicrosoftStore, type MicrosoftStore } from "./store.js";
@@ -439,6 +440,7 @@ export const microsoftPlugin: ServicePlugin = {
     mailRoutes(ctx);
     teamsRoutes(ctx);
     botFrameworkRoutes(ctx);
+    inspectorRoutes(ctx);
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);

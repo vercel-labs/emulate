@@ -178,9 +178,14 @@ Shopify Storefront API coverage:
   Use 'npx emulate --service shopify --portless' for https://shopify.emulate.localhost with SDKs that require HTTPS.
   Docs: https://emulate.dev/docs/shopify
 
-Microsoft OAuth coverage:
+Microsoft OAuth, Outlook mail, Teams, and Bot Framework coverage:
   Refresh tokens are bound to the issuing client and require its client_id and client_secret, or client_secret_basic.
   Legacy refresh records without a stored client binding remain supported.
+  Outlook mail covers mailFolders, messages, drafts, sendMail, delta sync, and raw MIME under /v1.0/me and /v1.0/users/:userId.
+  Microsoft Graph Teams covers teams, channels, members, channel messages and replies, chats, subscriptions, and inspector.
+  Bot Framework v3 covers /v3/conversations, activities, members, incoming webhooks, and /_microsoft/simulate/* endpoints.
+  Set microsoft.strict_scopes: true in seed config to enforce issued tokens and Microsoft Graph/Bot Framework scopes.
+  Set microsoft.allowed_callback_hosts to allow local or specific hosts for Graph /v1.0/subscriptions and Bot Framework messaging_endpoint callbacks.
 
 Webhook signatures:
   Stripe webhook secrets produce a Stripe-Signature header for raw-body verification.

@@ -1635,19 +1635,38 @@ Sign in with Apple emulation with authorization code flow, PKCE support, RS256 I
 - `POST /auth/token` - token exchange (authorization code and refresh token grants)
 - `POST /auth/revoke` - token revocation
 
-## Microsoft Entra ID
+## Microsoft Entra ID and Teams
 
-Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, and OIDC discovery.
+Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Teams, and Bot Framework v3 emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, Teams channels/chats/messages, Graph change notifications, incoming webhooks, activity simulators, and an inspector UI.
+
+### OAuth and OIDC
 
 - `GET /.well-known/openid-configuration` - OIDC discovery document
 - `GET /:tenant/v2.0/.well-known/openid-configuration` - tenant-scoped OIDC discovery
-- `GET /discovery/v2.0/keys` - JSON Web Key Set (JWKS)
-- `GET /oauth2/v2.0/authorize` - authorization endpoint (shows user picker)
-- `POST /oauth2/v2.0/token` - token exchange (authorization code, refresh token, client credentials)
+- `GET /v1/.well-known/openidconfiguration` and `GET /botframework/v1/.well-known/openidconfiguration` - Bot Framework OpenID metadata
+- `GET /discovery/v2.0/keys` and `GET /v1/.well-known/keys` - JSON Web Key Set (JWKS)
+- `GET /oauth2/v2.0/authorize` and `GET /:tenant/oauth2/v2.0/authorize` - authorization endpoint (shows user picker)
+- `POST /oauth2/v2.0/token` and `POST /:tenant/oauth2/v2.0/token` - token exchange (authorization code, refresh token, client credentials)
 - `GET /oidc/userinfo` - OpenID Connect user info
-- `GET /v1.0/me` - Microsoft Graph user profile
+- `GET /v1.0/me`, `GET /v1.0/users`, `GET /v1.0/users/:id` - Microsoft Graph user profiles
 - `GET /oauth2/v2.0/logout` - end session / logout
 - `POST /oauth2/v2.0/revoke` - token revocation
+
+`grant_type=client_credentials` accepts a single `/.default` scope: `https://graph.microsoft.com/.default`, `https://api.botframework.com/.default`, or `.default`. Any other scope or multiple scopes return `400 invalid_scope`. Graph application tokens carry the `app_roles` configured on the matching `oauth_clients` entry.
+
+### Microsoft Teams Graph, Bot Framework, and Webhooks
+
+- `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST /v1.0/teams` (`POST` returns `202` with `Location` operation polling), `GET/PATCH /v1.0/teams/:teamId`, `GET /v1.0/teams/:teamId/operations/:operationId`, `GET/POST /v1.0/teams/:teamId/members`, `DELETE /v1.0/teams/:teamId/members/:membershipId` - teams and memberships
+- `GET/POST /v1.0/teams/:teamId/channels`, `GET/PATCH/DELETE /v1.0/teams/:teamId/channels/:channelId`, `GET/POST /v1.0/teams/:teamId/channels/:channelId/members`, `DELETE /v1.0/teams/:teamId/channels/:channelId/members/:membershipId` - channels and private/shared memberships
+- `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages`, `GET/PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId`, `POST .../messages/:messageId/softDelete`, `GET/POST .../messages/:messageId/replies`, `GET/PATCH .../replies/:replyId`, `POST .../replies/:replyId/softDelete` - channel messages and thread replies (also accepts OData `('id')` paths). Message `POST` and `softDelete` are delegated-only (`403 ErrorAccessDenied` for application tokens); delegated `PATCH` updates content (`204 No Content`), application `PATCH` updates only `policyViolation` (`200 OK`)
+- `GET /v1.0/me/chats`, `GET/POST /v1.0/chats`, `GET/PATCH /v1.0/chats/:chatId`, `GET/POST /v1.0/chats/:chatId/members`, `DELETE /v1.0/chats/:chatId/members/:membershipId`, `GET/POST /v1.0/chats/:chatId/messages`, `GET/PATCH /v1.0/chats/:chatId/messages/:messageId`, `POST .../softDelete` - 1:1 and group chats (delegated tokens reach only chats they belong to; application tokens reach any chat). Chat message `POST` and `softDelete` are delegated-only, with `softDelete` also at `POST /v1.0/users/:userId/chats/:chatId/messages/:messageId/softDelete` and `POST /v1.0/me/chats/:chatId/messages/:messageId/softDelete`; delegated `PATCH` updates content (`204 No Content`), application `PATCH` updates only `policyViolation` (`200 OK`)
+- `GET/POST /v1.0/subscriptions`, `PATCH/DELETE /v1.0/subscriptions/:id` - Graph change notifications with `validationToken` handshake. Supports `teams/getAllMessages`, `teams/:teamId/channels/:channelId/messages` (roots and replies), `chats/getAllMessages`, `chats/:chatId/messages`, and `users/:userId/chats/getAllMessages`; other resources return `400 InvalidRequest`. Duplicate active subscriptions return `409 Conflict`, and `includeResourceData: true` requires `encryptionCertificate` and `encryptionCertificateId`
+- `POST /v3/conversations`, `POST /v3/conversations/:conversationId/activities`, `POST/PUT/DELETE /v3/conversations/:conversationId/activities/:activityId`, `GET /v3/conversations/:conversationId/members` - Bot Framework v3 Connector API
+- `POST /webhooks/teams/:webhookId` - channel incoming webhooks
+- `POST /_microsoft/simulate/message`, `POST /_microsoft/simulate/invoke`, `POST /_microsoft/simulate/reaction` - inbound Teams activity simulators
+- `GET /` - Microsoft Inspector UI
+
+`POST /v3/conversations` creates a 1:1 bot DM, or targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). Proactive group chat creation returns `400 BadRequest`; seed `bot_app_id` on an existing group chat to emulate an installed bot there. The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`. Set `microsoft.allowed_callback_hosts` for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks (responses capped at 64 KiB). Deleting a channel cascades to messages, replies, members, incoming webhooks, and subscriptions. The public read-only inspector at `GET /` redacts incoming webhook IDs/URLs, URL credentials/queries, and subscription `clientState`.
 
 Refresh token requests must include the `client_id` and `client_secret` of the client that received the token. Refresh tokens rotate after successful use. Legacy refresh records without a stored client binding remain supported.
 
@@ -2016,7 +2035,7 @@ packages/
     ai/             # OpenAI Responses, Chat Completions, and Anthropic Messages
     webauthn/       # WebAuthn relying party and virtual authenticator
     apple/          # Apple Sign In / OIDC
-    microsoft/      # Microsoft Entra ID OAuth 2.0 / OIDC + Graph /me
+    microsoft/      # Microsoft Entra ID OAuth 2.0 / OIDC + Teams Graph & Bot Framework
     aws/            # AWS S3, SQS, IAM, STS
 apps/
   web/              # Documentation site (Next.js)
@@ -2048,6 +2067,6 @@ Tokens are configured in the seed config and map to users. Pass them as `Authori
 
 **Apple**: OIDC authorization code flow with RS256 ID tokens. On first auth per user/client pair, a `user` JSON blob is included.
 
-**Microsoft**: OIDC authorization code flow with PKCE support. Also supports client credentials grants. Microsoft Graph `/v1.0/me` available.
+**Microsoft**: OIDC authorization code flow with PKCE support, client credentials grants for OAuth clients and Teams bots, Microsoft Graph `/v1.0/me`, `/v1.0/users`, Teams channels/chats/messages/subscriptions, Bot Framework v3, incoming webhooks, and optional `microsoft.strict_scopes: true`.
 
 **AWS**: Bearer tokens or IAM access key credentials. Default key pair always seeded: `AKIAIOSFODNN7EXAMPLE` / `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`.
