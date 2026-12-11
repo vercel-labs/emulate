@@ -1131,7 +1131,7 @@ describe("Google plugin integration", () => {
           };
         };
         channels: { methods: { stop: { path: string; httpMethod: string; scopes: string[] } } };
-        freebusy: { methods: { query: { path: string; httpMethod: string } } };
+        freebusy: { methods: { query: { path: string; httpMethod: string; scopes: string[] } } };
       };
       schemas: {
         Event: { properties: Record<string, unknown> };
@@ -1160,6 +1160,9 @@ describe("Google plugin integration", () => {
     expect(body.resources.calendarList.methods.list.parameters).not.toHaveProperty("maxResults");
     expect(body.resources.calendarList.methods.list.parameters).not.toHaveProperty("pageToken");
     expect(body.resources.events.methods.list.scopes).toContain(
+      "https://www.googleapis.com/auth/calendar.events.readonly",
+    );
+    expect(body.resources.events.methods.list.scopes).not.toContain(
       "https://www.googleapis.com/auth/calendar.events.freebusy",
     );
     expect(body.resources.events.methods.list.parameters).toMatchObject({
@@ -1216,6 +1219,12 @@ describe("Google plugin integration", () => {
       freebusyQuery: { path: "freeBusy", httpMethod: "POST" },
     });
     expect(body.resources.events.methods.get.scopes).toContain(
+      "https://www.googleapis.com/auth/calendar.events.readonly",
+    );
+    expect(body.resources.events.methods.get.scopes).not.toContain(
+      "https://www.googleapis.com/auth/calendar.events.freebusy",
+    );
+    expect(body.resources.freebusy.methods.query.scopes).toContain(
       "https://www.googleapis.com/auth/calendar.events.freebusy",
     );
     expect(body.schemas.Event.properties).toHaveProperty("organizer");

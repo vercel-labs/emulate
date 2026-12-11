@@ -512,7 +512,8 @@ curl http://localhost:4002/calendar/v3/users/me/calendarList \
 `PATCH` updates only the fields you send and keeps the rest, while `PUT` replaces the whole event and
 therefore requires `start` and `end`. A client-supplied event ID must be 5 to 1024 base32hex
 characters, and reusing an ID in the same calendar returns 409. Strict scope mode accepts
-`calendar.events` for writes and `calendar.events.readonly` or `calendar.events.freebusy` for reads.
+`calendar.events` for writes, `calendar.events.readonly` for event reads, and `calendar.freebusy`
+or `calendar.events.freebusy` for `freeBusy`.
 
 ```bash
 # List events (filter by time range, search, order)

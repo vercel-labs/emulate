@@ -1,4 +1,4 @@
-import type { Context, RouteContext, Store, WebhookDispatcher } from "@emulators/core";
+import type { RouteContext, Store, WebhookDispatcher } from "@emulators/core";
 import { createCallbackEgressPolicy, parseCallbackHttpUrl, parseCallbackOriginUrl } from "@emulators/core";
 import { getCalendarById } from "./calendar-helpers.js";
 import type { GoogleCalendarChannel } from "./entities.js";
@@ -125,14 +125,6 @@ export function calendarNotificationRoutes({ app, store, webhooks, baseUrl }: Ro
     });
   }
 
-  const readBody = async (c: Context) => {
-    try {
-      return await parseGoogleBody(c);
-    } catch {
-      return googleApiError(c, 400, "Malformed request body.", "invalidArgument", "INVALID_ARGUMENT");
-    }
-  };
-
   app.post("/calendar/v3/calendars/:calendarId/events/watch", async (c) => {
     const email = requireGoogleAuth(c);
     if (email instanceof Response) return email;
@@ -142,8 +134,7 @@ export function calendarNotificationRoutes({ app, store, webhooks, baseUrl }: Ro
       return googleApiError(c, 404, "Requested entity was not found.", "notFound", "NOT_FOUND");
     }
 
-    const body = await readBody(c);
-    if (body instanceof Response) return body;
+    const body = await parseGoogleBody(c);
 
     const channelId = typeof body.id === "string" ? body.id.trim() : "";
     if (!channelId || channelId.length > channelIdLimit) {
@@ -251,8 +242,7 @@ export function calendarNotificationRoutes({ app, store, webhooks, baseUrl }: Ro
     const email = requireGoogleAuth(c);
     if (email instanceof Response) return email;
 
-    const body = await readBody(c);
-    if (body instanceof Response) return body;
+    const body = await parseGoogleBody(c);
 
     const channelId = typeof body.id === "string" ? body.id : "";
     const resourceId = typeof body.resourceId === "string" ? body.resourceId : "";
