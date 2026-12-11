@@ -64,7 +64,7 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
   app.onError(renderError);
   if (plugin.cors !== false) app.use("*", cors(plugin.cors));
   app.use("*", createErrorHandler(docsUrl));
-  app.use("*", authMiddleware(tokenMap, options.appKeyResolver, options.fallbackUser));
+  app.use("*", authMiddleware(tokenMap, options.appKeyResolver, options.fallbackUser, plugin.requestToken));
 
   if (plugin.rateLimit !== false) {
     const rateLimitCounters = new Map<string, { remaining: number; resetAt: number }>();
