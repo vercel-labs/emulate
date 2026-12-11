@@ -32,6 +32,9 @@ export {
 export { type ServicePlugin, type RouteContext, type RegisterOptions } from "./plugin.js";
 export {
   WebhookDispatcher,
+  parseCallbackHttpUrl,
+  parseCallbackOriginUrl,
+  createCallbackEgressPolicy,
   type WebhookSubscription,
   type WebhookDelivery,
   type WebhookHeaderContext,
@@ -43,6 +46,7 @@ export {
   type WebhookTransport,
   type WebhookTransportRequest,
   type WebhookTransportResponse,
+  type WebhookPinnedRequestOptions,
 } from "./webhooks.js";
 export {
   errorHandler,

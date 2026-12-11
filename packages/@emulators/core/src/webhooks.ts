@@ -111,6 +111,17 @@ export interface WebhookDispatchOptions {
   redirect?: WebhookRedirectPolicy;
 }
 
+/** One pinned callback delivery that does not need a registered subscription. */
+export interface WebhookPinnedRequestOptions {
+  url: URL;
+  method?: string;
+  headers: Record<string, string>;
+  body?: string;
+  policy: WebhookEgressPolicy;
+  redirect?: WebhookRedirectPolicy;
+  timeoutMs?: number;
+}
+
 const MAX_DELIVERIES = 1000;
 const MAX_REDIRECTS = 20;
 const DELIVERY_TIMEOUT_MS = 10_000;
@@ -219,6 +230,150 @@ async function sendToValidatedAddress(
     }
   }
   throw lastError instanceof Error ? lastError : new Error(`no reachable address for ${request.url.hostname}`);
+}
+
+/** Settles a lookup with the signal so a stalled resolver cannot outlive the delivery timeout. */
+async function resolveWithinSignal<T>(lookup: Promise<T>, signal: AbortSignal): Promise<T> {
+  const reason = (): Error =>
+    signal.reason instanceof Error ? signal.reason : new Error("The callback address lookup was aborted.");
+  if (signal.aborted) throw reason();
+
+  let onAbort = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(reason());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([lookup, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+const BLOCKED_CALLBACK_HOSTS = new Set(["metadata", "metadata.google.internal"]);
+
+/** Only absolute HTTP(S) URLs without embedded credentials can receive callbacks. */
+export function parseCallbackHttpUrl(value: unknown): URL | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    if (url.username || url.password) return undefined;
+    if (!url.hostname) return undefined;
+    return url;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Accepts an exact callback origin such as `https://receiver.example:8443`, with no path, query, fragment, or credentials. */
+export function parseCallbackOriginUrl(value: unknown): string | undefined {
+  const url = parseCallbackHttpUrl(value);
+  if (!url) return undefined;
+  if (url.pathname !== "/" || url.search || url.hash) return undefined;
+  return url.origin;
+}
+
+function ipv4Octets(host: string): number[] | undefined {
+  const parts = host.split(".");
+  if (parts.length !== 4) return undefined;
+  const octets = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : Number.NaN));
+  return octets.every((value) => Number.isInteger(value) && value >= 0 && value <= 255) ? octets : undefined;
+}
+
+function ipv6Part(part: string): number[] | undefined {
+  if (!part) return [];
+  const groups: number[] = [];
+  for (const group of part.split(":")) {
+    if (group.includes(".")) {
+      const octets = ipv4Octets(group);
+      if (!octets) return undefined;
+      groups.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!);
+      continue;
+    }
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return undefined;
+    groups.push(parseInt(group, 16));
+  }
+  return groups;
+}
+
+function ipv6Groups(host: string): number[] | undefined {
+  const halves = host.split("::");
+  if (halves.length > 2) return undefined;
+  const head = ipv6Part(halves[0] ?? "");
+  if (!head) return undefined;
+  if (halves.length === 1) return head.length === 8 ? head : undefined;
+  const tail = ipv6Part(halves[1] ?? "");
+  if (!tail) return undefined;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return undefined;
+  return [...head, ...new Array<number>(missing).fill(0), ...tail];
+}
+
+function ipv4MappedOctets(groups: readonly number[]): number[] | undefined {
+  if (!groups.slice(0, 5).every((group) => group === 0) || groups[5] !== 0xffff) return undefined;
+  const high = groups[6];
+  const low = groups[7];
+  if (high === undefined || low === undefined) return undefined;
+  return [high >> 8, high & 0xff, low >> 8, low & 0xff];
+}
+
+function isBlockedIpv4(octets: readonly number[]): boolean {
+  const first = octets[0];
+  const second = octets[1];
+  if (first === undefined || second === undefined) return true;
+  if (first === 0 || first === 10 || first === 127) return true;
+  if (first === 100 && second >= 64 && second <= 127) return true;
+  if (first === 169 && second === 254) return true;
+  if (first === 172 && second >= 16 && second <= 31) return true;
+  if (first === 192 && second === 168) return true;
+  return first >= 224;
+}
+
+/** Loopback, private, carrier-grade NAT, link-local, metadata, unspecified, multicast, and ULA destinations are refused. */
+function isBlockedCallbackAddress(address: string): boolean {
+  const host = bareHostname(address);
+  if (!host || isLocalhostName(host) || BLOCKED_CALLBACK_HOSTS.has(host)) return true;
+  const version = isIP(host);
+  if (version === 4) {
+    const octets = ipv4Octets(host);
+    return octets ? isBlockedIpv4(octets) : true;
+  }
+  if (version !== 6) return false;
+  const groups = ipv6Groups(host);
+  if (!groups) return true;
+  const mapped = ipv4MappedOctets(groups);
+  if (mapped) return isBlockedIpv4(mapped);
+  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return true;
+  if (groups.every((group) => group === 0)) return true;
+  const first = groups[0]!;
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xfe00) === 0xfc00) return true;
+  return (first & 0xff00) === 0xff00;
+}
+
+/**
+ * The address policy for callback receivers: an exact allowlisted origin always passes, and every other
+ * destination must be a public address. Every resolved address is checked, so a public name that points at a
+ * loopback, private, or metadata address is refused before a connection opens.
+ */
+export function createCallbackEgressPolicy(allowedOrigins: readonly string[] = []): WebhookEgressPolicy {
+  const allowed = new Set(
+    allowedOrigins.flatMap((origin) => {
+      const parsed = parseCallbackOriginUrl(origin);
+      return parsed ? [parsed.toLowerCase()] : [];
+    }),
+  );
+
+  return {
+    allowsAddress(url: URL, address: string): boolean {
+      if (allowed.has(url.origin.toLowerCase())) return true;
+      return !isBlockedCallbackAddress(address);
+    },
+  };
 }
 
 function githubHeaders({ event, body, subscription, deliveryId }: WebhookHeaderContext): Record<string, string> {
@@ -388,8 +543,8 @@ export class WebhookDispatcher {
     return delivery;
   }
 
-  private deliverySignal(): AbortSignal {
-    const timeout = AbortSignal.timeout(DELIVERY_TIMEOUT_MS);
+  private deliverySignal(timeoutMs: number = DELIVERY_TIMEOUT_MS): AbortSignal {
+    const timeout = AbortSignal.timeout(timeoutMs);
     return this.options.signal ? AbortSignal.any([this.options.signal, timeout]) : timeout;
   }
 
@@ -402,16 +557,51 @@ export class WebhookDispatcher {
 
   /**
    * Reports the first resolved address the policy refuses, so a caller can turn away a request URL before it is
-   * stored. An unresolvable name is left to the delivery attempt, which refuses to connect without an address.
+   * stored. An unresolvable or abandoned name is left to the delivery attempt, which refuses to connect without
+   * an address.
    */
-  async findBlockedAddress(url: URL, policy: WebhookEgressPolicy): Promise<string | undefined> {
+  async findBlockedAddress(url: URL, policy: WebhookEgressPolicy, signal?: AbortSignal): Promise<string | undefined> {
     let addresses: WebhookResolvedAddress[];
     try {
-      addresses = await this.resolveAddresses(url.hostname);
+      const lookup = this.resolveAddresses(url.hostname);
+      addresses = signal ? await resolveWithinSignal(lookup, signal) : await lookup;
     } catch {
       return undefined;
     }
     return addresses.find((resolved) => !policy.allowsAddress(url, resolved.address))?.address;
+  }
+
+  /**
+   * Delivers one request to an address the policy approves without registering a subscription. The hostname is
+   * resolved per attempt, every resolved address is checked, and the connection is pinned to an accepted address.
+   */
+  async sendPinned(options: WebhookPinnedRequestOptions): Promise<WebhookTransportResponse> {
+    const transport = this.options.transport ?? sendPinnedRequest;
+    const signal = this.deliverySignal(options.timeoutMs);
+    const redirect = options.redirect ?? "follow";
+    let target = options.url;
+    let method = options.method ?? "POST";
+    let body: string | undefined = options.body;
+
+    for (let hop = 0; ; hop++) {
+      const addresses = await resolveWithinSignal(this.resolveAddresses(target.hostname), signal);
+      const refused = addresses.find((address) => !options.policy.allowsAddress(target, address.address));
+      if (refused) throw new Error(`blocked egress address for ${target.hostname}`);
+
+      const response = await sendToValidatedAddress(
+        transport,
+        { url: target, method, headers: options.headers, body, signal },
+        addresses,
+      );
+      if (redirect !== "follow" || !isRedirectStatus(response.status) || !response.location) return response;
+      if (hop >= MAX_REDIRECTS) throw new Error(`redirect limit reached for ${options.url.hostname}`);
+
+      target = new URL(response.location, target);
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && method !== "GET")) {
+        method = "GET";
+        body = undefined;
+      }
+    }
   }
 
   private async deliverFetched(

@@ -109,6 +109,12 @@ Google Calendar synchronization:
   Tokens belong to one user and calendar, reject filter parameters with 400, and expire with 410.
   The change log keeps 1,000 entries and 32 MiB per calendar, and a store reset expires every token.
 
+Google Calendar notifications:
+  Watch channels send a sync callback on registration and an exists callback after every committed write.
+  Callback addresses are validated and pinned. Remote callbacks need HTTPS, and loopback, private, link-local,
+  and metadata receivers are refused unless their exact origin is listed in google.calendar_watch_allowed_origins.
+  channels/stop needs the matching id and resourceId, and callback failures never undo an event write.
+
 Google Calendar discovery:
   GET /discovery/v1/apis/calendar/v3/rest returns the public discovery document for the emulated Calendar v3 surface.
 

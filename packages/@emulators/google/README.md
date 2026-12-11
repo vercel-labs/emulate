@@ -77,6 +77,20 @@ deleted event. A sync token belongs to one user and calendar, so replaying it an
 calendar; a change that no longer fits expires older tokens with 410 so clients fall back to a full
 sync. Reset expires every token.
 
+Watch channels push changes to a local callback. `POST /calendar/v3/calendars/:calendarId/events/watch`
+accepts a channel `id` of up to 64 characters, `type` `web_hook` or `webhook`, an `address`, an optional
+`token` of up to 256 characters, and an optional `expiration` in milliseconds or `params.ttl` in seconds,
+capped at seven days. Registration returns an `api#channel` and sends one `sync` notification; every
+committed create, update, or delete then sends an `exists` notification with the `X-Goog-*` headers plus
+the expiration or token headers when set. Callback addresses must be absolute URLs without embedded
+credentials. Remote callbacks require HTTPS, and loopback, private, carrier-grade NAT, link-local,
+unique-local, and metadata addresses are refused by default. To reach a local or private receiver, list
+its exact `scheme://host:port` origin in `google.calendar_watch_allowed_origins`; the emulator re-checks
+that allowlist on every delivery, so removing an origin stops later notifications.
+Delivery waits for the receiver with a five second timeout and no retries, and a failure is recorded
+without undoing the write.
+`POST /calendar/v3/channels/stop` requires the matching `id` and `resourceId` and ends delivery.
+
 - `GET /discovery/v1/apis/calendar/v3/rest` - public Calendar v3 REST discovery document
 - `GET /calendar/v3/users/:userId/calendarList` - list calendars
 - `GET /calendar/v3/calendars/:calendarId/events` - list events
@@ -85,6 +99,8 @@ sync. Reset expires every token.
 - `PATCH /calendar/v3/calendars/:calendarId/events/:eventId` - update supplied event fields
 - `PUT /calendar/v3/calendars/:calendarId/events/:eventId` - replace an event
 - `DELETE /calendar/v3/calendars/:calendarId/events/:eventId` - delete event
+- `POST /calendar/v3/calendars/:calendarId/events/watch` - watch events with a callback channel
+- `POST /calendar/v3/channels/stop` - stop a watch channel
 - `POST /calendar/v3/freeBusy` - free/busy query
 
 ### Drive
