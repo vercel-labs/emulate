@@ -7,7 +7,9 @@ import {
   findLabelById,
   findLabelByName,
   generateUid,
+  googleApiError,
 } from "./helpers.js";
+import { GoogleBodyError } from "./route-helpers.js";
 import { createCalendarEventRecord, createCalendarRecord } from "./calendar-helpers.js";
 import { createDriveItemRecord } from "./drive-helpers.js";
 import { calendarRoutes } from "./routes/calendar.js";
@@ -506,6 +508,16 @@ export const googlePlugin: ServicePlugin = {
   name: "google",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
+    app.use("*", async (c, next) => {
+      try {
+        await next();
+      } catch (error) {
+        if (error instanceof GoogleBodyError) {
+          return googleApiError(c, 400, error.message, "invalidArgument", "INVALID_ARGUMENT");
+        }
+        throw error;
+      }
+    });
     app.use("*", googleAuthMiddleware(app, store));
     oauthRoutes(ctx);
     calendarRoutes(ctx);
