@@ -984,8 +984,11 @@ function isTruthySlackBoolean(value: unknown): boolean {
   return normalized === "true" || normalized === "1";
 }
 
+const MAX_SLACK_TS_LENGTH = 32;
+
 function slackTsMicros(ts: string): bigint | undefined {
-  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(ts.trim());
+  if (ts.length > MAX_SLACK_TS_LENGTH) return undefined;
+  const match = /^(\d{1,15})(?:\.(\d{1,6}))?$/.exec(ts.trim());
   if (!match) return undefined;
   return BigInt(match[1]) * 1_000_000n + BigInt((match[2] ?? "").padEnd(6, "0"));
 }
