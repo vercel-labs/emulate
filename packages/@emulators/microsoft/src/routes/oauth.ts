@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "crypto";
+import { createHash, randomBytes, randomUUID } from "crypto";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import type { RouteContext } from "@emulators/core";
 import {
@@ -42,6 +42,8 @@ type StoredRefreshToken = {
 };
 
 const PENDING_CODE_TTL_MS = 10 * 60 * 1000;
+const ISSUED_CODE_PATTERN = /^[0-9a-f]{40}$/;
+const REFRESH_TOKEN_PREFIX = "r_microsoft_";
 
 function getPendingCodes(store: Store): Map<string, PendingCode> {
   let map = store.getData<Map<string, PendingCode>>("microsoft.oauth.pendingCodes");
@@ -338,63 +340,121 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       }
     }
 
+    // Entra ID answers every token error in one envelope: the AADSTS code, a trace and correlation id and the
+    // time, both in the description and as fields.
+    const tokenError = (status: 400 | 401, error: string, code: number, message: string) => {
+      const timestamp = new Date()
+        .toISOString()
+        .replace("T", " ")
+        .replace(/\.\d+Z$/, "Z");
+      const traceId = randomUUID();
+      const correlationId = randomUUID();
+      return c.json(
+        {
+          error,
+          error_description: `AADSTS${code}: ${message} Trace ID: ${traceId} Correlation ID: ${correlationId} Timestamp: ${timestamp}`,
+          error_codes: [code],
+          timestamp,
+          trace_id: traceId,
+          correlation_id: correlationId,
+          error_uri: `https://login.microsoftonline.com/error?code=${code}`,
+        },
+        status,
+      );
+    };
+    const malformedGrant = () =>
+      tokenError(400, "invalid_grant", 9002313, "Invalid request. Request is malformed or invalid.");
+    const expiredGrant = () =>
+      tokenError(
+        400,
+        "invalid_grant",
+        70008,
+        "The provided authorization code or refresh token has expired due to inactivity. Send a new interactive authorization request for this user and resource.",
+      );
+    const userNotFound = () =>
+      tokenError(400, "invalid_grant", 50034, "The user account does not exist in the directory.");
+
     const validateClientCredentials = () => {
       if (ms.oauthClients.all().length === 0) return null;
 
       const client = ms.oauthClients.findOneBy("client_id", client_id);
       if (!client) {
-        return c.json({ error: "invalid_client", error_description: "The client_id is incorrect." }, 401);
+        return tokenError(
+          401,
+          "invalid_client",
+          700016,
+          `Application with identifier '${client_id}' was not found in the directory.`,
+        );
       }
       if (!constantTimeSecretEqual(client_secret, client.client_secret)) {
-        return c.json({ error: "invalid_client", error_description: "The client_secret is incorrect." }, 401);
+        return tokenError(
+          401,
+          "invalid_client",
+          7000215,
+          `Invalid client secret provided. Ensure the secret being sent in the request is the client secret value, not the client secret ID, for a secret added to app '${client_id}'.`,
+        );
       }
 
       return null;
     };
 
     if (grant_type === "authorization_code") {
+      const pendingMap = getPendingCodes(store);
+      const pending = pendingMap.get(code);
+      // Entra ID reads the code before the client, so a code it never issued fails as malformed whatever the credentials.
+      if (!pending && !ISSUED_CODE_PATTERN.test(code)) return malformedGrant();
+
       const clientError = validateClientCredentials();
       if (clientError) return clientError;
 
-      const pendingMap = getPendingCodes(store);
-      const pending = pendingMap.get(code);
       if (!pending) {
-        return c.json({ error: "invalid_grant", error_description: "The code is incorrect or expired." }, 400);
+        return tokenError(
+          400,
+          "invalid_grant",
+          54005,
+          "OAuth2 Authorization code was already redeemed, please retry with a new valid code or use an existing refresh token.",
+        );
       }
       if (isPendingCodeExpired(pending)) {
         pendingMap.delete(code);
-        return c.json({ error: "invalid_grant", error_description: "The code is incorrect or expired." }, 400);
+        return expiredGrant();
       }
 
       // Verify redirect_uri matches the one used in the authorization request (RFC 6749 §4.1.3)
       if (pending.redirectUri && redirect_uri && pending.redirectUri !== redirect_uri) {
         pendingMap.delete(code);
-        return c.json(
-          {
-            error: "invalid_grant",
-            error_description: "The redirect_uri does not match the one used in the authorization request.",
-          },
+        return tokenError(
           400,
+          "invalid_grant",
+          50011,
+          `The redirect URI '${redirect_uri}' specified in the request does not match the redirect URI used in the authorization request.`,
         );
       }
 
       // PKCE verification
+      const pkceMismatch = () =>
+        tokenError(
+          400,
+          "invalid_grant",
+          50148,
+          "The code_verifier does not match the code_challenge supplied in the authorization request for PKCE.",
+        );
       if (pending.codeChallenge !== null) {
         if (code_verifier === undefined) {
-          return c.json({ error: "invalid_grant", error_description: "PKCE verification failed." }, 400);
+          return pkceMismatch();
         }
         const method = (pending.codeChallengeMethod ?? "plain").toLowerCase();
         if (method === "s256") {
           const expected = createHash("sha256").update(code_verifier).digest("base64url");
           if (expected !== pending.codeChallenge) {
-            return c.json({ error: "invalid_grant", error_description: "PKCE verification failed." }, 400);
+            return pkceMismatch();
           }
         } else if (method === "plain") {
           if (code_verifier !== pending.codeChallenge) {
-            return c.json({ error: "invalid_grant", error_description: "PKCE verification failed." }, 400);
+            return pkceMismatch();
           }
         } else {
-          return c.json({ error: "invalid_grant", error_description: "PKCE verification failed." }, 400);
+          return pkceMismatch();
         }
       }
 
@@ -403,11 +463,11 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
 
       const user = ms.users.findOneBy("email", pending.email as MicrosoftUser["email"]);
       if (!user) {
-        return c.json({ error: "invalid_grant", error_description: "User not found." }, 400);
+        return userNotFound();
       }
 
       const accessToken = "microsoft_" + randomBytes(20).toString("base64url");
-      const refreshToken = "r_microsoft_" + randomBytes(20).toString("base64url");
+      const refreshToken = REFRESH_TOKEN_PREFIX + randomBytes(20).toString("base64url");
       const scopes = pending.scope ? pending.scope.split(/\s+/).filter(Boolean) : [];
 
       if (tokenMap) {
@@ -448,25 +508,25 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     }
 
     if (grant_type === "refresh_token") {
+      const refreshMap = getRefreshTokens(store);
+      const stored = refreshMap.get(refresh_token);
+      if (!stored && !refresh_token.startsWith(REFRESH_TOKEN_PREFIX)) return malformedGrant();
+
       const clientError = validateClientCredentials();
       if (clientError) return clientError;
 
-      const refreshMap = getRefreshTokens(store);
-      const stored = refreshMap.get(refresh_token);
-      if (!stored) {
-        return c.json({ error: "invalid_grant", error_description: "The refresh_token is invalid." }, 400);
-      }
+      if (!stored) return expiredGrant();
       if (stored.clientId && stored.clientId !== client_id) {
-        return c.json({ error: "invalid_grant", error_description: "The refresh_token is invalid." }, 400);
+        return tokenError(400, "invalid_grant", 70000, "The refresh token was issued to another client.");
       }
 
       const user = ms.users.findOneBy("email", stored.email as MicrosoftUser["email"]);
       if (!user) {
-        return c.json({ error: "invalid_grant", error_description: "User not found." }, 400);
+        return userNotFound();
       }
 
       const accessToken = "microsoft_" + randomBytes(20).toString("base64url");
-      const newRefreshToken = "r_microsoft_" + randomBytes(20).toString("base64url");
+      const newRefreshToken = REFRESH_TOKEN_PREFIX + randomBytes(20).toString("base64url");
       const scopes = stored.scope ? stored.scope.split(/\s+/).filter(Boolean) : [];
 
       if (tokenMap) {
@@ -538,12 +598,11 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       });
     }
 
-    return c.json(
-      {
-        error: "unsupported_grant_type",
-        error_description: "Only authorization_code, refresh_token, and client_credentials are supported.",
-      },
+    return tokenError(
       400,
+      "unsupported_grant_type",
+      70003,
+      "Only authorization_code, refresh_token, and client_credentials are supported.",
     );
   });
 
