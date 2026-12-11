@@ -61,6 +61,8 @@ function getPendingCodeIfValid(store: Store, code: string): PendingCode | undefi
 }
 
 const SERVICE_LABEL = "GitHub";
+const TOKEN_ERRORS_DOC =
+  "https://docs.github.com/apps/managing-oauth-apps/troubleshooting-oauth-app-access-token-request-errors/";
 
 export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): void {
   const gh = getGitHubStore(store);
@@ -232,6 +234,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         {
           error: "incorrect_client_credentials",
           error_description: "The client_id and/or client_secret passed are incorrect.",
+          error_uri: `${TOKEN_ERRORS_DOC}#incorrect-client-credentials`,
         },
         200,
       );
@@ -240,9 +243,10 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     const oauthAppsConfigured = gh.oauthApps.all().length > 0;
     if (oauthAppsConfigured) {
       const oauthApp = gh.oauthApps.findOneBy("client_id", bodyClientId);
+      // GitHub answers an unknown client_id with a plain 404, unlike a wrong secret.
       if (!oauthApp) {
         debug("github.oauth", `[OAuth token] REJECTED: client_id not found in oauthApps`);
-        return incorrectClientCredentials();
+        return c.json({ error: "Not Found" }, 404);
       }
       if (!constantTimeSecretEqual(actualSecret, oauthApp.client_secret)) {
         debug("github.oauth", `[OAuth token] REJECTED: client_secret mismatch`);
@@ -254,7 +258,14 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
     }
 
     const badVerificationCode = () =>
-      c.json({ error: "bad_verification_code", error_description: "The code passed is incorrect or expired." }, 200);
+      c.json(
+        {
+          error: "bad_verification_code",
+          error_description: "The code passed is incorrect or expired.",
+          error_uri: `${TOKEN_ERRORS_DOC}#bad-verification-code`,
+        },
+        200,
+      );
 
     const pending = getPendingCodeIfValid(store, code);
     if (!pending) {
