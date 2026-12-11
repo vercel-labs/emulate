@@ -159,6 +159,12 @@ stripe:
       product_name: T-Shirt
       currency: usd
       unit_amount: 2500
+    - id: price_tshirt_monthly
+      product_name: T-Shirt
+      currency: usd
+      unit_amount: 2000
+      recurring:
+        interval: month
   webhooks:
     - url: http://localhost:3000/api/webhooks/stripe
       events: ['*']
@@ -277,6 +283,29 @@ curl http://localhost:4000/v1/charges
 
 Charges are created automatically when a payment intent is confirmed.
 
+### Subscriptions and Invoices
+
+```bash
+# Create a recurring price, then subscribe (the first invoice is paid at once)
+curl -X POST http://localhost:4000/v1/prices \
+  -d "product=prod_xxx" -d "currency=usd" -d "unit_amount=2000" -d "recurring[interval]=month"
+curl -X POST http://localhost:4000/v1/subscriptions \
+  -d "customer=cus_xxx" -d "items[0][price]=price_xxx" -d "default_payment_method=pm_card_visa"
+
+# Cancel at period end, or switch price now (billed with a proration credit unless proration_behavior=none)
+curl -X POST http://localhost:4000/v1/subscriptions/sub_xxx -d "cancel_at_period_end=true"
+curl -X POST http://localhost:4000/v1/subscriptions/sub_xxx \
+  -d "items[0][id]=si_xxx" -d "items[0][price]=price_yyy" -d "billing_cycle_anchor[type]=now"
+
+# Cancel now; list (canceled ones only with status=canceled or status=all)
+curl -X DELETE http://localhost:4000/v1/subscriptions/sub_xxx
+curl "http://localhost:4000/v1/subscriptions?customer=cus_xxx&status=all"
+
+# Invoices and their payments
+curl "http://localhost:4000/v1/invoices?subscription=sub_xxx"
+curl "http://localhost:4000/v1/invoice_payments?invoice=in_xxx"
+```
+
 ### Customer Sessions
 
 ```bash
@@ -312,6 +341,11 @@ Webhooks configured with a `secret` include `Stripe-Signature: t=<timestamp>,v1=
 | `charge.succeeded` | Payment intent confirmed (charge auto-created) |
 | `checkout.session.completed` | Checkout completed via hosted page |
 | `checkout.session.expired` | Checkout session expired |
+| `customer.subscription.created` | Subscription created |
+| `customer.subscription.updated` | Subscription updated (with `previous_attributes`) |
+| `customer.subscription.deleted` | Subscription canceled |
+| `invoice.created`, `invoice.finalized`, `invoice.paid`, `invoice.payment_succeeded` | A subscription invoice billed and paid |
+| `invoice_payment.paid` | A subscription invoice's payment recorded |
 
 ### Webhook handler example
 
