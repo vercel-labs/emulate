@@ -23,12 +23,22 @@ import {
   formatRepo,
   formatUser,
   generateNodeId,
-  generateSha,
   getNextIssueNumber,
   lookupRepo,
   timestamp,
+  type PullRequestLive,
 } from "../helpers.js";
-import { findOrCreateCommit } from "../git-helpers.js";
+import {
+  diffTrees,
+  findCommitBySha,
+  findMergeBase,
+  findMergeBaseAcross,
+  findOrCreateCommit,
+  findOrCreateTree,
+  flattenTree,
+  formatFileDiff,
+  listAncestors,
+} from "../git-helpers.js";
 
 function findPull(gh: GitHubStore, repoId: number, pullNumber: number): GitHubPullRequest | undefined {
   return gh.pullRequests.findBy("repo_id", repoId).find((p) => p.number === pullNumber);
@@ -146,6 +156,67 @@ function walkCommitsToBase(gh: GitHubStore, repo: GitHubRepo, headSha: string, b
   return out.reverse();
 }
 
+/** The tip of the pull request's head branch, which moves with every commit pushed to it. */
+function liveHeadSha(gh: GitHubStore, pr: GitHubPullRequest): string {
+  if (pr.merged) return pr.head_sha;
+  const headRepo = gh.repos.get(pr.head_repo_id);
+  if (!headRepo) return pr.head_sha;
+  const branch = gh.branches.findBy("repo_id", headRepo.id).find((b) => b.name === pr.head_ref);
+  return branch?.sha ?? pr.head_sha;
+}
+
+/** The tip of the base branch, which decides the merge base for the pull request's diff. */
+function liveBaseSha(gh: GitHubStore, pr: GitHubPullRequest): string {
+  // After a merge the base branch includes the pull request's own commits, which would make its diff empty.
+  if (pr.merged) return pr.base_sha;
+  const baseRepo = gh.repos.get(pr.base_repo_id);
+  if (!baseRepo) return pr.base_sha;
+  const branch = gh.branches.findBy("repo_id", baseRepo.id).find((b) => b.name === pr.base_ref);
+  return branch?.sha ?? pr.base_sha;
+}
+
+/** Commits reachable from the head but not from the merge base, oldest first, as GitHub lists them. */
+function commitsInPull(gh: GitHubStore, pr: GitHubPullRequest): GitHubCommit[] {
+  const headRepo = gh.repos.get(pr.head_repo_id);
+  if (!headRepo) return [];
+  const headSha = liveHeadSha(gh, pr);
+  if (!findCommitBySha(gh, headRepo.id, headSha)) return [];
+  const mergeBase = findMergeBaseAcross(gh, pr.base_repo_id, liveBaseSha(gh, pr), headRepo.id, headSha);
+  if (!mergeBase) return [];
+  const baseAncestors = new Set(listAncestors(gh, headRepo.id, mergeBase.sha).map((commit) => commit.sha));
+  return listAncestors(gh, headRepo.id, headSha)
+    .filter((commit) => !baseAncestors.has(commit.sha))
+    .reverse();
+}
+
+/** The three-dot diff GitHub shows for a pull request: merge base tree to live head tree. */
+function filesInPull(gh: GitHubStore, pr: GitHubPullRequest): ReturnType<typeof diffTrees> {
+  const headRepo = gh.repos.get(pr.head_repo_id);
+  if (!headRepo) return [];
+  const headSha = liveHeadSha(gh, pr);
+  const headCommit = findCommitBySha(gh, headRepo.id, headSha);
+  if (!headCommit) return [];
+  const mergeBase = findMergeBaseAcross(gh, pr.base_repo_id, liveBaseSha(gh, pr), headRepo.id, headSha);
+  if (!mergeBase) return [];
+  return diffTrees(gh, headRepo.id, mergeBase.tree_sha, headCommit.tree_sha);
+}
+
+function pullLive(gh: GitHubStore, pr: GitHubPullRequest): PullRequestLive | undefined {
+  if (pr.merged) return undefined;
+  const headSha = liveHeadSha(gh, pr);
+  const headRepo = gh.repos.get(pr.head_repo_id);
+  if (!headRepo || !findCommitBySha(gh, headRepo.id, headSha)) return undefined;
+  const commits = commitsInPull(gh, pr);
+  const files = filesInPull(gh, pr);
+  return {
+    headSha,
+    commits: Math.max(1, commits.length),
+    additions: files.reduce((sum, file) => sum + file.additions, 0),
+    deletions: files.reduce((sum, file) => sum + file.deletions, 0),
+    changedFiles: files.length,
+  };
+}
+
 function insertCommit(
   gh: GitHubStore,
   repo: GitHubRepo,
@@ -173,6 +244,82 @@ function insertCommit(
     parent_shas: opts.parentShas,
     user_id: u?.id ?? null,
   });
+}
+
+type FlatEntry = { mode: string; type: "blob" | "commit"; sha: string; size?: number };
+
+/** Write a flat path map back as nested trees, matching the shape the contents routes persist. */
+function treeShaFromEntries(gh: GitHubStore, repoId: number, files: Map<string, FlatEntry>): string {
+  interface PendingTree {
+    files: Map<string, FlatEntry>;
+    dirs: Map<string, PendingTree>;
+  }
+  const root: PendingTree = { files: new Map(), dirs: new Map() };
+  for (const [path, entry] of files) {
+    const parts = path.split("/");
+    let current = root;
+    for (const part of parts.slice(0, -1)) {
+      let child = current.dirs.get(part);
+      if (!child) {
+        child = { files: new Map(), dirs: new Map() };
+        current.dirs.set(part, child);
+      }
+      current = child;
+    }
+    current.files.set(parts.at(-1)!, entry);
+  }
+
+  const write = (pending: PendingTree): string => {
+    const entries: Array<{ path: string; mode: string; type: "blob" | "commit" | "tree"; sha: string; size?: number }> =
+      [];
+    for (const [name, child] of [...pending.dirs].sort(([left], [right]) => left.localeCompare(right))) {
+      entries.push({ path: name, mode: "040000", type: "tree", sha: write(child) });
+    }
+    for (const [name, entry] of [...pending.files].sort(([left], [right]) => left.localeCompare(right))) {
+      entries.push({ path: name, mode: entry.mode, type: entry.type, sha: entry.sha, size: entry.size });
+    }
+    return findOrCreateTree(gh, repoId, entries).sha;
+  };
+  return write(root);
+}
+
+/**
+ * The tree a merge commit gets: the base tip with the pull request's changes applied. Merging three ways from the
+ * branch point keeps files added on either side, instead of letting the head tree drop base-only changes.
+ */
+function mergedTreeSha(
+  gh: GitHubStore,
+  baseRepo: GitHubRepo,
+  baseSha: string,
+  headRepo: GitHubRepo,
+  headSha: string,
+): string | undefined {
+  if (baseRepo.id !== headRepo.id) return undefined;
+  const baseCommit = findCommitBySha(gh, baseRepo.id, baseSha);
+  const headCommit = findCommitBySha(gh, headRepo.id, headSha);
+  if (!baseCommit || !headCommit) return undefined;
+  const mergeBase = findMergeBase(gh, baseRepo.id, baseSha, headSha);
+  if (!mergeBase) return undefined;
+
+  const base = flattenTree(gh, baseRepo.id, baseCommit.tree_sha);
+  const head = flattenTree(gh, baseRepo.id, headCommit.tree_sha);
+  const common = flattenTree(gh, baseRepo.id, mergeBase.tree_sha);
+  const same = (left?: FlatEntry, right?: FlatEntry) =>
+    (!left && !right) || (!!left && !!right && left.sha === right.sha && left.mode === right.mode);
+
+  const files = new Map<string, FlatEntry>();
+  for (const path of new Set([...base.blobs.keys(), ...head.blobs.keys()])) {
+    const ours = base.blobs.get(path);
+    const theirs = head.blobs.get(path);
+    const before = common.blobs.get(path);
+    let chosen: FlatEntry | undefined;
+    if (same(ours, theirs)) chosen = ours;
+    else if (same(before, ours)) chosen = theirs;
+    else if (same(before, theirs)) chosen = ours;
+    else chosen = theirs;
+    if (chosen) files.set(path, chosen);
+  }
+  return treeShaFromEntries(gh, baseRepo.id, files);
 }
 
 function formatCommitApi(commit: GitHubCommit, repo: GitHubRepo, baseUrl: string) {
@@ -262,7 +409,7 @@ function sortPulls(
   return sorted;
 }
 
-function checkMergeRequirements(gh: GitHubStore, pr: GitHubPullRequest) {
+function checkMergeRequirements(gh: GitHubStore, pr: GitHubPullRequest, headSha: string) {
   const baseRepo = gh.repos.get(pr.base_repo_id);
   if (!baseRepo) throw new ApiError(422, "Base repository not found");
 
@@ -272,7 +419,7 @@ function checkMergeRequirements(gh: GitHubStore, pr: GitHubPullRequest) {
 
   const checks = rule.required_status_checks;
   if (checks && checks.contexts.length > 0) {
-    const runs = gh.checkRuns.findBy("repo_id", baseRepo.id).filter((r) => r.head_sha === pr.head_sha);
+    const runs = gh.checkRuns.findBy("repo_id", baseRepo.id).filter((r) => r.head_sha === headSha);
     for (const ctx of checks.contexts) {
       const ok = runs.some((r) => r.name === ctx && r.status === "completed" && r.conclusion === "success");
       if (!ok) {
@@ -356,7 +503,7 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
     const start = (page - 1) * per_page;
     const pageItems = list.slice(start, start + per_page);
     const body = pageItems
-      .map((p) => formatPullRequest(p, gh, baseUrl))
+      .map((p) => formatPullRequest(p, gh, baseUrl, pullLive(gh, p)))
       .filter((x): x is NonNullable<typeof x> => x !== null);
     return c.json(body);
   });
@@ -459,10 +606,20 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
     } as Omit<GitHubPullRequest, "id" | "created_at" | "updated_at">);
     gh.pullRequests.update(prRow.id, { node_id: generateNodeId("PullRequest", prRow.id) });
 
+    const live = pullLive(gh, gh.pullRequests.get(prRow.id)!);
+    if (live) {
+      gh.pullRequests.update(prRow.id, {
+        commits: live.commits,
+        additions: live.additions,
+        deletions: live.deletions,
+        changed_files: live.changedFiles,
+      });
+    }
+
     adjustRepoOpenIssues(gh, repo.id, 1);
 
     const pr = gh.pullRequests.get(prRow.id)!;
-    const prFmt = formatPullRequest(pr, gh, baseUrl)!;
+    const prFmt = formatPullRequest(pr, gh, baseUrl, pullLive(gh, pr))!;
     const ownerLogin = ownerLoginOf(gh, repo);
 
     webhooks.dispatch(
@@ -494,7 +651,7 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
     const pr = findPull(gh, repo.id, pullNumber);
     if (!pr) throw notFoundResponse();
 
-    const fmt = formatPullRequest(pr, gh, baseUrl);
+    const fmt = formatPullRequest(pr, gh, baseUrl, pullLive(gh, pr));
     if (!fmt) throw notFoundResponse();
     return c.json(fmt);
   });
@@ -564,7 +721,7 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
     }
 
     const fresh = gh.pullRequests.get(pr.id)!;
-    const prFmt = formatPullRequest(fresh, gh, baseUrl)!;
+    const prFmt = formatPullRequest(fresh, gh, baseUrl, pullLive(gh, fresh))!;
     const ownerLogin = ownerLoginOf(gh, repo);
 
     if (body.state === "closed" && pr.state === "open") {
@@ -631,7 +788,9 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
     }
 
     const body = await parseJsonBody(c);
-    if (typeof body.sha === "string" && body.sha !== pr.head_sha) {
+    const liveHead = liveHeadSha(gh, pr);
+    const liveBase = liveBaseSha(gh, pr);
+    if (typeof body.sha === "string" && body.sha !== liveHead) {
       throw new ApiError(422, "Head sha is out of date");
     }
 
@@ -647,13 +806,13 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
       throw new ApiError(422, "Rebase merges are not allowed on this repository.");
     }
 
-    checkMergeRequirements(gh, pr);
+    checkMergeRequirements(gh, pr, liveHead);
 
     const baseRepo = gh.repos.get(pr.base_repo_id)!;
     const headRepo = gh.repos.get(pr.head_repo_id)!;
 
-    const baseCommit = gh.commits.findBy("repo_id", baseRepo.id).find((x) => x.sha === pr.base_sha);
-    const headCommit = gh.commits.findBy("repo_id", headRepo.id).find((x) => x.sha === pr.head_sha);
+    const baseCommit = findCommitBySha(gh, baseRepo.id, liveBase);
+    const headCommit = findCommitBySha(gh, headRepo.id, liveHead);
 
     if (!baseCommit || !headCommit) {
       throw new ApiError(422, "Could not resolve commits to merge.");
@@ -668,18 +827,22 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
 
     const fullMessage = commitMessage ? `${commitTitle}\n\n${commitMessage}` : commitTitle;
 
+    // Freeze the counts as of the merge; the base branch moves on afterwards.
+    const live = pullLive(gh, pr);
+    const treeSha = mergedTreeSha(gh, baseRepo, liveBase, headRepo, liveHead) ?? headCommit.tree_sha;
+
     let mergeCommit: GitHubCommit;
     if (mergeMethod === "merge") {
       mergeCommit = insertCommit(gh, baseRepo, {
-        treeSha: headCommit.tree_sha,
-        parentShas: [pr.base_sha, pr.head_sha],
+        treeSha,
+        parentShas: [liveBase, liveHead],
         message: fullMessage,
         user: actor,
       });
     } else {
       mergeCommit = insertCommit(gh, baseRepo, {
-        treeSha: headCommit.tree_sha,
-        parentShas: [pr.base_sha],
+        treeSha,
+        parentShas: [liveBase],
         message: fullMessage,
         user: actor,
       });
@@ -689,6 +852,16 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
 
     const now = timestamp();
     gh.pullRequests.update(pr.id, {
+      head_sha: liveHead,
+      base_sha: liveBase,
+      ...(live
+        ? {
+            commits: live.commits,
+            additions: live.additions,
+            deletions: live.deletions,
+            changed_files: live.changedFiles,
+          }
+        : {}),
       merged: true,
       merged_at: now,
       merged_by_id: actor.id,
@@ -754,7 +927,7 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
     const headRepo = gh.repos.get(pr.head_repo_id);
     if (!headRepo) throw notFoundResponse();
 
-    const chain = walkCommitsToBase(gh, headRepo, pr.head_sha, pr.base_sha);
+    const chain = commitsInPull(gh, pr);
     const { page, per_page } = parsePagination(c);
     const total = chain.length;
     setLinkHeader(c, total, page, per_page);
@@ -777,28 +950,17 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
     const pr = findPull(gh, repo.id, pullNumber);
     if (!pr) throw notFoundResponse();
 
+    const headSha = liveHeadSha(gh, pr);
+    const files = filesInPull(gh, pr);
+    const mergeBase = findMergeBaseAcross(gh, pr.base_repo_id, liveBaseSha(gh, pr), pr.head_repo_id, headSha);
+
     const { page, per_page } = parsePagination(c);
-    const n = pr.changed_files;
-    const stubNames = Array.from({ length: n }, (_, i) => `file${i + 1}.ts`);
-    const total = stubNames.length;
+    const total = files.length;
     setLinkHeader(c, total, page, per_page);
     const start = (page - 1) * per_page;
-    const pageNames = stubNames.slice(start, start + per_page);
+    const pageFiles = files.slice(start, start + per_page);
 
-    return c.json(
-      pageNames.map((filename, i) => ({
-        sha: generateSha(),
-        filename,
-        status: "modified",
-        additions: 1,
-        deletions: 0,
-        changes: 1,
-        blob_url: `${baseUrl}/${repo.full_name}/blob/${pr.head_sha}/${filename}`,
-        raw_url: `${baseUrl}/${repo.full_name}/raw/${pr.head_sha}/${filename}`,
-        contents_url: `${baseUrl}/repos/${repo.full_name}/contents/${encodeURIComponent(filename)}?ref=${pr.head_ref}`,
-        patch: "",
-      })),
-    );
+    return c.json(pageFiles.map((file) => formatFileDiff(file, repo, mergeBase?.sha ?? null, headSha, baseUrl)));
   });
 
   app.post("/repos/:owner/:repo/pulls/:pull_number/requested_reviewers", async (c) => {
@@ -840,7 +1002,7 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
 
     gh.pullRequests.update(pr.id, { requested_reviewer_ids, requested_team_ids });
     const fresh = gh.pullRequests.get(pr.id)!;
-    const prFmt = formatPullRequest(fresh, gh, baseUrl)!;
+    const prFmt = formatPullRequest(fresh, gh, baseUrl, pullLive(gh, fresh))!;
     const ownerLogin = ownerLoginOf(gh, repo);
 
     webhooks.dispatch(
@@ -895,7 +1057,7 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
 
     gh.pullRequests.update(pr.id, { requested_reviewer_ids, requested_team_ids });
     const fresh = gh.pullRequests.get(pr.id)!;
-    return c.json(formatPullRequest(fresh, gh, baseUrl)!);
+    return c.json(formatPullRequest(fresh, gh, baseUrl, pullLive(gh, fresh))!);
   });
 
   app.put("/repos/:owner/:repo/pulls/:pull_number/update-branch", async (c) => {
@@ -915,7 +1077,9 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
     }
 
     const body = (await parseJsonBody(c)) as { expected_head_sha?: unknown };
-    if (typeof body.expected_head_sha === "string" && body.expected_head_sha !== pr.head_sha) {
+    const liveHead = liveHeadSha(gh, pr);
+    const liveBase = liveBaseSha(gh, pr);
+    if (typeof body.expected_head_sha === "string" && body.expected_head_sha !== liveHead) {
       throw new ApiError(422, "Head sha is out of date");
     }
 
@@ -925,15 +1089,17 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
 
     assertRepoPermission(gh, c.get("authUser"), headRepo, "contents", "write");
 
-    const headCommit = gh.commits.findBy("repo_id", headRepo.id).find((x) => x.sha === pr.head_sha);
-    const baseCommit = gh.commits.findBy("repo_id", baseRepo.id).find((x) => x.sha === pr.base_sha);
+    const headCommit = findCommitBySha(gh, headRepo.id, liveHead);
+    const baseCommit = findCommitBySha(gh, baseRepo.id, liveBase);
     if (!headCommit || !baseCommit) throw new ApiError(422, "Could not resolve commits.");
 
+    const live = pullLive(gh, pr);
     const actor = assertAuthenticatedActor(gh, c.get("authUser"));
     const mergeMsg = `Merge branch '${pr.base_ref}' into ${pr.head_ref}`;
+    const treeSha = mergedTreeSha(gh, baseRepo, liveBase, headRepo, liveHead) ?? headCommit.tree_sha;
     const newCommit = insertCommit(gh, headRepo, {
-      treeSha: headCommit.tree_sha,
-      parentShas: [pr.head_sha, pr.base_sha],
+      treeSha,
+      parentShas: [liveHead, liveBase],
       message: mergeMsg,
       user: actor,
     });
@@ -941,7 +1107,8 @@ export function pullsRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
     updateBranchSha(gh, headRepo, pr.head_ref, newCommit.sha);
     const next = gh.pullRequests.update(pr.id, {
       head_sha: newCommit.sha,
-      commits: pr.commits + 1,
+      base_sha: liveBase,
+      commits: (live?.commits ?? pr.commits) + 1,
     });
     if (!next) throw notFoundResponse();
 

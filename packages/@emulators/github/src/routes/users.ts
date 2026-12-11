@@ -1,6 +1,6 @@
-import type { RouteContext } from "@emulators/core";
+import type { AuthUser, RouteContext } from "@emulators/core";
 import { ApiError, parseJsonBody, parsePagination, setLinkHeader, unauthorized } from "@emulators/core";
-import { assertAuthenticatedUser, canAccessRepo, notFoundResponse } from "../route-helpers.js";
+import { assertAuthenticatedUser, canAccessRepo, getActorUser, notFoundResponse } from "../route-helpers.js";
 import { getGitHubStore } from "../store.js";
 import type { GitHubStore } from "../store.js";
 import type { GitHubRepo, GitHubUser } from "../entities.js";
@@ -21,6 +21,85 @@ function listReposForUser(gh: GitHubStore, user: GitHubUser, type: "all" | "owne
   for (const r of owned) map.set(r.id, r);
   for (const r of member) map.set(r.id, r);
   return Array.from(map.values());
+}
+
+type Affiliation = "owner" | "collaborator" | "organization_member";
+
+const AFFILIATIONS: readonly Affiliation[] = ["owner", "collaborator", "organization_member"];
+
+const VISIBILITIES = ["all", "public", "private", "internal"] as const;
+type Visibility = (typeof VISIBILITIES)[number];
+
+/** The repositories a caller reaches through each affiliation: owned, collaborated on, or owned by an org they belong to. */
+function reposForAffiliations(gh: GitHubStore, user: GitHubUser, affiliations: Set<Affiliation>): GitHubRepo[] {
+  const out = new Map<number, GitHubRepo>();
+
+  if (affiliations.has("owner")) {
+    for (const repo of gh.repos.all()) {
+      if (repo.owner_id === user.id && repo.owner_type === "User") out.set(repo.id, repo);
+    }
+  }
+
+  if (affiliations.has("collaborator")) {
+    for (const collaboration of gh.collaborators.findBy("user_id", user.id)) {
+      const repo = gh.repos.get(collaboration.repo_id);
+      if (!repo) continue;
+      // An owner's own repositories are an owner affiliation, not a collaborator one.
+      if (repo.owner_id === user.id && repo.owner_type === "User") continue;
+      out.set(repo.id, repo);
+    }
+  }
+
+  if (affiliations.has("organization_member")) {
+    const orgIds = new Set<number>();
+    for (const membership of gh.teamMembers.findBy("user_id", user.id)) {
+      const team = gh.teams.get(membership.team_id);
+      if (team) orgIds.add(team.org_id);
+    }
+    for (const repo of gh.repos.all()) {
+      if (repo.owner_type === "Organization" && orgIds.has(repo.owner_id)) out.set(repo.id, repo);
+    }
+  }
+
+  return Array.from(out.values());
+}
+
+function repoVisibility(repo: GitHubRepo): Visibility {
+  if (repo.visibility === "internal") return "internal";
+  return repo.private ? "private" : "public";
+}
+
+/** A classic token needs the repo scope before its user sees any private repository. */
+function tokenSeesPrivateRepos(authUser: AuthUser | undefined): boolean {
+  if (!authUser) return false;
+  if (authUser.installation) return true;
+  return authUser.scopes.includes("repo");
+}
+
+/** Whether a member reaches a private organization repository through an org-wide, team, or collaborator grant. */
+function orgMemberCanReadRepo(gh: GitHubStore, user: GitHubUser, repo: GitHubRepo): boolean {
+  if (repo.owner_type !== "Organization") return true;
+  const org = gh.orgs.get(repo.owner_id);
+  if (!org) return false;
+  if (org.default_repository_permission !== "none") return true;
+  if (gh.collaborators.findBy("repo_id", repo.id).some((collaborator) => collaborator.user_id === user.id)) {
+    return true;
+  }
+
+  const memberships = gh.teamMembers.findBy("user_id", user.id).filter((membership) => {
+    return gh.teams.get(membership.team_id)?.org_id === org.id;
+  });
+  const isAdmin = memberships.some((membership) => {
+    const team = gh.teams.get(membership.team_id);
+    return team?.slug === "members" && membership.role === "maintainer";
+  });
+  if (isAdmin) return true;
+
+  return memberships.some((membership) => {
+    const team = gh.teams.get(membership.team_id);
+    if (!team || team.permission === "none") return false;
+    return gh.teamRepos.findBy("team_id", team.id).some((link) => link.repo_id === repo.id);
+  });
 }
 
 function sortRepos(
@@ -129,11 +208,37 @@ export function usersRoutes({ app, store, baseUrl }: RouteContext): void {
     const authUser = c.get("authUser");
     const user = assertAuthenticatedUser(gh, authUser);
 
-    const typeRaw = (c.req.query("type") ?? "all").toLowerCase();
-    if (typeRaw !== "all" && typeRaw !== "owner" && typeRaw !== "member") {
-      throw new ApiError(422, "Invalid type parameter");
+    // `affiliation` names which relationships to include; GitHub ignores `type` when it is present.
+    const affiliationRaw = c.req.query("affiliation");
+    let affiliations: Set<Affiliation>;
+    if (affiliationRaw !== undefined) {
+      const parts = affiliationRaw
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (parts.length === 0 || !parts.every((part) => (AFFILIATIONS as readonly string[]).includes(part))) {
+        throw new ApiError(422, "Invalid affiliation parameter");
+      }
+      affiliations = new Set(parts as Affiliation[]);
+    } else {
+      const typeRaw = (c.req.query("type") ?? "all").toLowerCase();
+      if (typeRaw !== "all" && typeRaw !== "owner" && typeRaw !== "member") {
+        throw new ApiError(422, "Invalid type parameter");
+      }
+      // `member` means repositories reached through a collaborator row or organization membership.
+      affiliations =
+        typeRaw === "owner"
+          ? new Set<Affiliation>(["owner"])
+          : typeRaw === "member"
+            ? new Set<Affiliation>(["collaborator", "organization_member"])
+            : new Set<Affiliation>(AFFILIATIONS);
     }
-    const type = typeRaw as "all" | "owner" | "member";
+
+    const visibilityRaw = (c.req.query("visibility") ?? "all").toLowerCase();
+    if (!(VISIBILITIES as readonly string[]).includes(visibilityRaw)) {
+      throw new ApiError(422, "Invalid visibility parameter");
+    }
+    const visibility = visibilityRaw as Visibility;
 
     const sortRaw = (c.req.query("sort") ?? "full_name").toLowerCase();
     if (sortRaw !== "created" && sortRaw !== "updated" && sortRaw !== "pushed" && sortRaw !== "full_name") {
@@ -149,9 +254,13 @@ export function usersRoutes({ app, store, baseUrl }: RouteContext): void {
     }
 
     const { page, per_page } = parsePagination(c);
-    const allRepos = sortRepos(listReposForUser(gh, user, type), sort, direction).filter((r) =>
-      canAccessRepo(gh, authUser, r),
-    );
+    const allRepos = sortRepos(reposForAffiliations(gh, user, affiliations), sort, direction).filter((repo) => {
+      if (!canAccessRepo(gh, authUser, repo)) return false;
+      if (visibility !== "all" && repoVisibility(repo) !== visibility) return false;
+      if (repo.private && !tokenSeesPrivateRepos(authUser)) return false;
+      if (repo.private && !orgMemberCanReadRepo(gh, user, repo)) return false;
+      return true;
+    });
     const total = allRepos.length;
     const start = (page - 1) * per_page;
     const items = allRepos.slice(start, start + per_page).map((r) => formatRepo(r, gh, baseUrl));
@@ -207,8 +316,15 @@ export function usersRoutes({ app, store, baseUrl }: RouteContext): void {
       throw new ApiError(422, "Invalid direction parameter");
     }
 
+    const authUser = c.get("authUser");
+    const viewer = authUser ? getActorUser(gh, authUser) : undefined;
     const { page, per_page } = parsePagination(c);
-    const allRepos = sortRepos(listReposForUser(gh, user, type), sort, direction);
+    const allRepos = sortRepos(listReposForUser(gh, user, type), sort, direction).filter((repo) => {
+      if (!canAccessRepo(gh, authUser, repo)) return false;
+      if (repo.private && !tokenSeesPrivateRepos(authUser)) return false;
+      if (repo.private && viewer && !orgMemberCanReadRepo(gh, viewer, repo)) return false;
+      return true;
+    });
     const total = allRepos.length;
     const start = (page - 1) * per_page;
     const items = allRepos.slice(start, start + per_page).map((r) => formatRepo(r, gh, baseUrl));
