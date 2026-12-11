@@ -1,0 +1,113 @@
+---
+title: "Clerk"
+---
+
+Clerk Backend API and OAuth emulation with seeded users and a confidential OAuth application, so one set of records backs both the management API and the sign-in flows.
+
+## Start
+
+```bash
+npx emulate --service clerk
+```
+
+When Clerk is the only enabled service, it starts on `http://localhost:4000`. When all services are started, it uses `http://localhost:4011`.
+
+The management routes under `/v1` need an `Authorization` header. The emulator accepts any non-empty bearer token, such as `Bearer sk_test_local`, and does not check which user it names. A request without the header returns `401` with code `UNAUTHORIZED`. Discovery, JWKS, authorize, token, and userinfo routes ignore the header.
+
+List routes accept `limit` (default 10, maximum 500) and `offset`, and return `data`, `total_count`, and `has_more`. A lookup for a missing record returns `404` with code `RESOURCE_NOT_FOUND`.
+
+## Defaults
+
+- User with the email `test@example.com` and the password `test_password`, first name `Test`, last name `User`, and a verified primary email address.
+- OAuth application with the client ID `clerk_emulate_client`, the secret `clerk_emulate_secret`, the name `Emulate App`, scopes `openid`, `profile`, and `email`, and the redirect URI `http://localhost:3000/api/auth/callback/clerk`.
+- No organization. `GET /v1/organizations` starts empty.
+
+The seeded user and OAuth application stay in place when you add seed config. A seed user is skipped when its first email address already exists.
+
+## Seed Config
+
+```yaml
+clerk:
+  users:
+    - first_name: Test
+      last_name: User
+      email_addresses:
+        - test@example.com
+      password: test_password
+  oauth_applications:
+    - client_id: clerk_emulate_client
+      client_secret: clerk_emulate_secret
+      name: Emulate App
+      redirect_uris:
+        - http://localhost:3000/api/auth/callback/clerk
+```
+
+Add an `organizations` list to seed organizations. Each entry takes a `name`, an optional `slug`, and `members` with an `email` and a `role`, where the email must already belong to a seeded user.
+
+## Users
+
+- `GET /v1/users` lists users. `query` matches first name, last name, username, and email address, `email_address` filters by exact address, and `order_by` accepts `created_at`, `updated_at`, and their `-` prefixed forms.
+- `GET /v1/users/count` returns the number of users in `total_count`.
+- `POST /v1/users` creates a user. `email_address` takes one address or an array, and each address is stored verified with the `email_code` strategy.
+- `GET /v1/users/:userId` returns one user.
+- `PATCH /v1/users/:userId` updates names, `username`, `external_id`, the primary email and phone IDs, metadata, and `password`.
+- `DELETE /v1/users/:userId` deletes the user along with its email addresses, memberships, and sessions.
+- `POST /v1/users/:userId/ban`, `/unban`, `/lock`, and `/unlock` set the matching flag.
+- `PATCH /v1/users/:userId/metadata` merges `public_metadata`, `private_metadata`, and `unsafe_metadata` instead of replacing them.
+- `POST /v1/users/:userId/verify_password` compares `password` with the stored one and returns `{ "object": "verification", "verified": true }` or `false`. Passwords are stored and compared as plain strings.
+
+## Email addresses
+
+- `GET /v1/email_addresses/:emailId` returns one address.
+- `POST /v1/email_addresses` creates an address from `user_id` and `email_address`. `verified` and `primary` default to `false`, and a missing `user_id` or `email_address` returns `422` with code `INVALID_REQUEST_BODY`.
+- `PATCH /v1/email_addresses/:emailId` sets `verified` and `primary`. Making an address primary clears the previous one.
+- `DELETE /v1/email_addresses/:emailId` removes the address. Deleting the primary address promotes the next address the user has.
+
+## Organizations
+
+- `GET /v1/organizations` lists organizations, newest first. `query` matches name and slug.
+- `POST /v1/organizations` creates an organization from `name`, deriving the slug from the name unless you pass `slug`. A missing name returns `422` with code `INVALID_REQUEST_BODY`. Passing `created_by` adds that user as `org:admin`.
+- `GET /v1/organizations/:orgId` returns one organization and accepts an ID or a slug. The other organization routes take the ID.
+- `PATCH /v1/organizations/:orgId` updates `name`, `slug`, metadata, `max_allowed_memberships`, and `admin_delete_enabled`.
+- `DELETE /v1/organizations/:orgId` deletes the organization along with its memberships and invitations.
+- `PATCH /v1/organizations/:orgId/metadata` merges `public_metadata` and `private_metadata`.
+
+## Memberships
+
+- `GET /v1/organizations/:orgId/memberships` lists memberships, filtered by `role` when given.
+- `POST /v1/organizations/:orgId/memberships` adds a user by `user_id` with the role defaulting to `org:member`, and returns `422` with code `DUPLICATE_RECORD` when the user is already a member.
+- `PATCH /v1/organizations/:orgId/memberships/:userId` changes the role and replaces `permissions` with the defaults for that role.
+- `DELETE /v1/organizations/:orgId/memberships/:userId` removes the membership and lowers `members_count`.
+- `PATCH /v1/organizations/:orgId/memberships/:userId/metadata` merges `public_metadata` and `private_metadata`.
+
+## Invitations
+
+- `GET /v1/organizations/:orgId/invitations` lists invitations, filtered by `status` when given.
+- `GET /v1/organizations/:orgId/invitations/:invitationId` returns one invitation.
+- `POST /v1/organizations/:orgId/invitations` creates a `pending` invitation from `email_address`, with the role defaulting to `org:member` and `expires_in_days` to 30. A missing address returns `422` with code `INVALID_REQUEST_BODY`.
+- `POST /v1/organizations/:orgId/invitations/bulk` creates one invitation per entry in `email_addresses`.
+- `POST /v1/organizations/:orgId/invitations/:invitationId/revoke` marks a pending invitation `revoked`, and returns `422` with code `INVALID_REQUEST_BODY` for an invitation that is no longer pending.
+
+New invitations raise `pending_invitations_count` on the organization, and revoking one lowers it again.
+
+## Sessions
+
+- `GET /v1/sessions` lists sessions, newest first, filtered by `user_id`.
+- `GET /v1/sessions/:sessionId` returns one session.
+- `POST /v1/sessions` creates an `active` session for `user_id` with `client_id` defaulting to `client_emulate`, and records the sign-in on the user. A missing `user_id` returns `422` with code `INVALID_REQUEST_BODY`.
+- `POST /v1/sessions/:sessionId/revoke` sets the session status to `revoked`.
+- `POST /v1/sessions/:sessionId/tokens` returns `{ "object": "token", "jwt": "..." }` for an active session. The token is RS256 signed with the `emulate-clerk-1` key and expires after one hour. It carries `sid`, adds `org_id`, `org_role`, `org_slug`, and `org_permissions` when the user belongs to an organization, and adds `metadata` when the user has public metadata.
+- `POST /v1/sessions/:sessionId/tokens/:template` returns the same token without the organization claims. The template name does not change the result.
+
+Both token routes return `422` with code `SESSION_NOT_ACTIVE` for a session that is not active.
+
+## OAuth and OIDC
+
+- `GET /.well-known/openid-configuration` returns discovery metadata for the emulator base URL.
+- `GET /v1/jwks` returns the RS256 signing key used for ID tokens and session tokens.
+- `GET /oauth/authorize` renders a sign-in page listing the seeded users. `response_type` must be `code`, and `redirect_uri` must match a redirect URI registered on the client.
+- `POST /oauth/authorize/callback` takes the selected `user_ref` and redirects to `redirect_uri` with `code`, along with `state` when the authorize request sent one.
+- `POST /oauth/token` exchanges a code for an `access_token`, an `id_token`, and an active session. It accepts `client_secret_post` and `client_secret_basic`, verifies PKCE for `plain` and `S256` challenges, and checks the client secret unless the application is public. Only the `authorization_code` grant is supported.
+- `GET /oauth/userinfo` returns `sub`, `name`, `email`, `email_verified`, and `picture` for the access token.
+
+Codes are single use and expire after 10 minutes. The `id_token` carries `sub`, `sid`, `email`, `email_verified`, and `name`, is issued by the emulator base URL, and uses the client ID as its audience.

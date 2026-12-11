@@ -37,6 +37,7 @@ export const docsSections: NavSection[] = [
       { name: "MongoDB Atlas", href: "/docs/mongoatlas" },
       { name: "Resend", href: "/docs/resend" },
       { name: "Stripe", href: "/docs/stripe" },
+      { name: "Clerk API", label: "Clerk", href: "/docs/clerk" },
       { name: "AI Responses", label: "AI", href: "/docs/ai" },
       { name: "Expo Push", href: "/docs/expo" },
       { name: "WebAuthn", href: "/docs/webauthn" },
