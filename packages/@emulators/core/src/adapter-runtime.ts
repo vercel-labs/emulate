@@ -508,9 +508,13 @@ export function createAdapterRuntime(
                   : pendingSave,
               );
               for (const service of apps?.values() ?? []) service.webhooks.clear();
-              const errors = [...settled, finalFlush].filter(
-                (result): result is PromiseRejectedResult => result.status === "rejected",
-              );
+              const errors = settled.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+              if (finalFlush.status === "rejected") {
+                // A lone failed final save keeps its own error so callers see the underlying cause;
+                // combined with hook failures it is reported through the aggregate below.
+                if (errors.length === 0) throw finalFlush.reason;
+                errors.push(finalFlush);
+              }
               if (errors.length)
                 throw new AggregateError(
                   errors.map((result) => result.reason),
