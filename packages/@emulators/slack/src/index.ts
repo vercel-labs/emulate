@@ -32,6 +32,13 @@ import { filesRoutes } from "./routes/files.js";
 import { pinsRoutes } from "./routes/pins.js";
 import { bookmarksRoutes } from "./routes/bookmarks.js";
 import { viewsRoutes } from "./routes/views.js";
+import {
+  isEligibleUsergroupMember,
+  isUsergroupDisabled,
+  syncUsergroupMembersToDefaultChannels,
+  usergroupsRoutes,
+  validateUsergroupFields,
+} from "./routes/usergroups.js";
 import { eventRetryRoutes } from "./routes/event-retries.js";
 import { eventSubscriptionRoutes } from "./routes/event-subscriptions.js";
 import { interactionRoutes } from "./routes/interactions.js";
@@ -66,6 +73,14 @@ export interface SlackSeedConfig {
   }>;
   bots?: Array<{
     name: string;
+  }>;
+  usergroups?: Array<{
+    name: string;
+    handle?: string;
+    description?: string;
+    users?: string[];
+    channels?: string[];
+    disabled?: boolean;
   }>;
   oauth_apps?: Array<{
     app_id?: string;
@@ -140,6 +155,8 @@ const DEFAULT_SLACK_SCOPES = [
   "reactions:read",
   "reactions:write",
   "team:read",
+  "usergroups:read",
+  "usergroups:write",
 ];
 
 function seedDefaults(store: Store, _baseUrl: string): void {
@@ -309,6 +326,36 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
         creator,
         num_members: ss.users.all().length,
       });
+    }
+  }
+
+  if (config.usergroups) {
+    const creator = ss.users.all().find((user) => !user.deleted && !user.is_bot)?.user_id ?? "U000000001";
+    const now = Math.floor(Date.now() / 1000);
+    for (const ug of config.usergroups) {
+      const name = ug.name.trim();
+      const handle = (ug.handle ?? "").trim();
+      const channels = [...new Set((ug.channels ?? []).map((ref) => resolveSeedUsergroupChannel(ss, ug.name, ref)))];
+      const users = [...new Set((ug.users ?? []).map((ref) => resolveSeedUsergroupUser(ss, teamId, ug.name, ref)))];
+      const validationError = validateUsergroupFields(ss, { name, handle, channels });
+      if (validationError) throw new Error(`Slack seed usergroup "${ug.name}" is invalid: ${validationError}`);
+
+      const group = ss.usergroups.insert({
+        usergroup_id: generateSlackId("S"),
+        team_id: teamId,
+        name,
+        handle,
+        description: ug.description ?? "",
+        channels,
+        users,
+        date_create: now,
+        date_update: now,
+        date_delete: ug.disabled ? now : 0,
+        created_by: creator,
+        updated_by: creator,
+        deleted_by: ug.disabled ? creator : null,
+      });
+      if (!isUsergroupDisabled(group)) syncUsergroupMembersToDefaultChannels(ss, group.users, group.channels);
     }
   }
 
@@ -508,6 +555,7 @@ export const slackPlugin: ServicePlugin = {
       filesRoutes(ctx);
       pinsRoutes(ctx);
       bookmarksRoutes(ctx);
+      usergroupsRoutes(ctx);
       viewsRoutes(ctx);
       interactionRoutes(ctx);
       eventRetryRoutes(ctx);
@@ -684,6 +732,29 @@ function seedOAuthInstallation(
 function resolveSeedTokenUserId(ss: ReturnType<typeof getSlackStore>, userRef: string | undefined): string | undefined {
   if (!userRef) return undefined;
   return ss.users.findOneBy("user_id", userRef)?.user_id ?? ss.users.findOneBy("name", userRef)?.user_id ?? userRef;
+}
+
+/** Resolves a seeded user group member by user ID or name, rejecting unknown, inactive, and ineligible users. */
+function resolveSeedUsergroupUser(
+  ss: ReturnType<typeof getSlackStore>,
+  teamId: string,
+  groupName: string,
+  ref: string,
+): string {
+  const user = ss.users.findOneBy("user_id", ref) ?? ss.users.findOneBy("name", ref);
+  if (!user) throw new Error(`Slack seed usergroup "${groupName}" references unknown user "${ref}"`);
+  if (user.deleted) throw new Error(`Slack seed usergroup "${groupName}" references inactive user "${ref}"`);
+  if (!isEligibleUsergroupMember(user, teamId)) {
+    throw new Error(`Slack seed usergroup "${groupName}" references ineligible user "${ref}"`);
+  }
+  return user.user_id;
+}
+
+/** Resolves a seeded user group default channel by channel ID or name, rejecting unknown channels. */
+function resolveSeedUsergroupChannel(ss: ReturnType<typeof getSlackStore>, groupName: string, ref: string): string {
+  const channel = ss.channels.findOneBy("channel_id", ref) ?? ss.channels.findOneBy("name", ref);
+  if (!channel) throw new Error(`Slack seed usergroup "${groupName}" references unknown channel "${ref}"`);
+  return channel.channel_id;
 }
 
 function slugifySlackBotName(value: string): string {
