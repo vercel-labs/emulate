@@ -618,6 +618,8 @@ stripe:
     - product_name: Pro Plan
       currency: usd
       unit_amount: 2000
+      recurring:
+        interval: month
   strict_scopes: false
 
 mongoatlas:
