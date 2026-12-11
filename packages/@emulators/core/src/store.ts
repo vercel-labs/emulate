@@ -31,6 +31,60 @@ export interface CollectionSnapshot<T extends Entity = Entity> {
   indexFields: string[];
 }
 
+/**
+ * The ordered fields of a composite index, such as `["repo_id", "number"]`. A row is found by the combined value of
+ * every field, so a lookup never scans the other rows stored for any one of them.
+ */
+export type CompositeIndexFields<T> = readonly (keyof T)[];
+
+/** The stored definition of one composite index: its field order and the buckets keyed by the combined row values. */
+type CompositeIndex<T> = {
+  fields: (keyof T)[];
+  keys: Map<string, Set<number>>;
+};
+
+/** A stable identity for a composite index definition, independent of the order the fields are requested in. */
+function compositeSignature(fields: readonly (string | number | symbol)[]): string {
+  return JSON.stringify(fields.map(String).sort());
+}
+
+/**
+ * Encodes one component of a composite index key together with its type, so values that are only equal after
+ * stringification, such as `1` and `"1"`, land in separate buckets, while `null` and `undefined` keep distinct keys.
+ * Returns `null` for a value an index cannot represent (objects, functions, and symbols), which leaves the row out of
+ * the bucket and makes a lookup that selects such a value fall back to a scan.
+ */
+function encodeKeyPart(value: unknown): string | null {
+  switch (typeof value) {
+    case "undefined":
+      return "undefined";
+    case "string":
+      return `string:${value}`;
+    case "number":
+      return `number:${Object.is(value, -0) ? "-0" : String(value)}`;
+    case "bigint":
+      return `bigint:${value.toString()}`;
+    case "boolean":
+      return value ? "boolean:true" : "boolean:false";
+    default:
+      return value === null ? "null" : null;
+  }
+}
+
+/**
+ * The index key for a row's (or a selection's) field values, or `null` when a value cannot be represented in an index.
+ * Each component keeps its type, so the keyed lookup matches the exact equality a full scan would apply.
+ */
+function compositeKey(values: readonly unknown[]): string | null {
+  const parts: string[] = [];
+  for (const value of values) {
+    const part = encodeKeyPart(value);
+    if (part === null) return null;
+    parts.push(part);
+  }
+  return JSON.stringify(parts);
+}
+
 export interface StoreSnapshot {
   collections: Record<string, CollectionSnapshot>;
   data: Record<string, unknown>;
@@ -63,42 +117,131 @@ export function deserializeValue(value: unknown): unknown {
 export class Collection<T extends Entity> {
   private items = new Map<number, T>();
   private indexes = new Map<string, Map<string | number, Set<number>>>();
+  private compositeIndexes = new Map<string, CompositeIndex<T>>();
   private autoId = 1;
-  readonly fieldNames: string[];
+  private indexFields: (keyof T)[];
+  fieldNames: string[];
 
   constructor(
-    private indexFields: (keyof T)[] = [],
+    indexFields: (keyof T)[] = [],
     private onWrite: () => void = () => {},
+    compositeIndexFields: CompositeIndexFields<T>[] = [],
   ) {
-    this.fieldNames = indexFields.map(String).sort();
+    this.indexFields = [];
+    this.fieldNames = [];
     for (const field of indexFields) {
-      this.indexes.set(String(field), new Map());
+      this.addIndexField(field);
     }
+    for (const fields of compositeIndexFields) {
+      this.addCompositeIndex(fields);
+    }
+  }
+
+  /**
+   * Registers a single-field index over `field`, backfilled from the rows already stored. Registering a field that is
+   * already indexed is a no-op, so a schema that gains an index can reconcile with a collection created from an older
+   * snapshot, and the reverse, without dropping rows.
+   */
+  addIndexField(field: keyof T): void {
+    const name = String(field);
+    if (this.indexes.has(name)) return;
+    this.indexFields.push(field);
+    this.fieldNames = [...this.fieldNames, name].sort();
+    this.indexes.set(name, new Map());
+    for (const item of this.items.values()) {
+      this.addSingleIndexEntry(field, item);
+    }
+  }
+
+  /** The ordered field names of every registered composite index. */
+  get compositeFieldNames(): string[][] {
+    return [...this.compositeIndexes.values()].map((index) => index.fields.map(String));
+  }
+
+  /**
+   * Registers a composite index over `fields`, so `findOneByFields` and `findByFields` resolve rows by the combined
+   * value of those fields in constant time. Registering the same definition again is a no-op, and an index added after
+   * rows were inserted is backfilled from them, so a repeated `Store.collection` call can reconcile definitions safely.
+   */
+  addCompositeIndex(fields: CompositeIndexFields<T>): void {
+    if (fields.length < 2) {
+      throw new RangeError("addCompositeIndex: a composite index needs at least two fields");
+    }
+    if (fields.some((field) => typeof field === "symbol")) {
+      throw new TypeError("addCompositeIndex: symbol fields are not supported");
+    }
+    const names = fields.map(String);
+    if (new Set(names).size !== names.length) {
+      throw new RangeError(`addCompositeIndex: duplicate field in [${names.join(", ")}]`);
+    }
+    const signature = compositeSignature(names);
+    if (this.compositeIndexes.has(signature)) return;
+    const index: CompositeIndex<T> = { fields: [...fields], keys: new Map() };
+    this.compositeIndexes.set(signature, index);
+    for (const item of this.items.values()) {
+      this.addToCompositeIndex(index, item);
+    }
+  }
+
+  private addToCompositeIndex(index: CompositeIndex<T>, item: T): void {
+    const key = compositeKey(index.fields.map((field) => item[field]));
+    if (key === null) return;
+    let ids = index.keys.get(key);
+    if (!ids) {
+      ids = new Set();
+      index.keys.set(key, ids);
+    }
+    ids.add(item.id);
+  }
+
+  private removeFromCompositeIndex(index: CompositeIndex<T>, item: T): void {
+    const key = compositeKey(index.fields.map((field) => item[field]));
+    if (key === null) return;
+    const ids = index.keys.get(key);
+    if (!ids) return;
+    ids.delete(item.id);
+    if (ids.size === 0) index.keys.delete(key);
+  }
+
+  private addSingleIndexEntry(field: keyof T, item: T): void {
+    const value = item[field];
+    if (value === undefined || value === null) return;
+    const indexMap = this.indexes.get(String(field))!;
+    const key = String(value);
+    let ids = indexMap.get(key);
+    if (!ids) {
+      ids = new Set();
+      indexMap.set(key, ids);
+    }
+    ids.add(item.id);
+  }
+
+  private removeSingleIndexEntry(field: keyof T, item: T): void {
+    const value = item[field];
+    if (value === undefined || value === null) return;
+    const indexMap = this.indexes.get(String(field))!;
+    const key = String(value);
+    const ids = indexMap.get(key);
+    if (!ids) return;
+    ids.delete(item.id);
+    if (ids.size === 0) indexMap.delete(key);
   }
 
   private addToIndex(item: T): void {
     for (const field of this.indexFields) {
-      const value = item[field];
-      if (value === undefined || value === null) continue;
-      const indexMap = this.indexes.get(String(field))!;
-      const key = String(value);
-      if (!indexMap.has(key)) {
-        indexMap.set(key, new Set());
-      }
-      indexMap.get(key)!.add(item.id);
+      this.addSingleIndexEntry(field, item);
+    }
+    for (const index of this.compositeIndexes.values()) {
+      this.addToCompositeIndex(index, item);
     }
   }
 
   private removeFromIndex(item: T): void {
     for (const field of this.indexFields) {
-      const value = item[field];
-      if (value === undefined || value === null) continue;
-      const indexMap = this.indexes.get(String(field))!;
-      const key = String(value);
-      const ids = indexMap.get(key);
-      if (!ids) continue;
-      ids.delete(item.id);
-      if (ids.size === 0) indexMap.delete(key);
+      this.removeSingleIndexEntry(field, item);
+    }
+    for (const index of this.compositeIndexes.values()) {
+      this.removeFromCompositeIndex(index, item);
     }
   }
 
@@ -115,6 +258,10 @@ export class Collection<T extends Entity> {
       created_at: now,
       updated_at: now,
     } as unknown as T;
+    // Replacing an explicit id must drop the previous row's index memberships, or the new row is found under a tuple
+    // the old row had and the index drifts from the stored rows.
+    const previous = this.items.get(id);
+    if (previous) this.removeFromIndex(previous);
     this.items.set(id, item);
     this.addToIndex(item);
     this.onWrite();
@@ -140,10 +287,120 @@ export class Collection<T extends Entity> {
     return this.findBy(field, value)[0];
   }
 
+  /** Enumerable own string and symbol keys of a field selection object. */
+  private selectionKeys(values: Partial<T>): (string | symbol)[] {
+    const keys: (string | symbol)[] = Object.keys(values);
+    for (const sym of Object.getOwnPropertySymbols(values)) {
+      if (Object.prototype.propertyIsEnumerable.call(values, sym)) keys.push(sym);
+    }
+    return keys;
+  }
+
+  /** The composite index registered for exactly the selected fields, resolved by its signature. */
+  private compositeIndexFor(selection: (string | symbol)[]): CompositeIndex<T> | undefined {
+    if (selection.length < 2 || selection.some((field) => typeof field === "symbol")) return undefined;
+    return this.compositeIndexes.get(compositeSignature(selection));
+  }
+
+  /**
+   * Rows whose values match every selected field. A composite index over exactly those fields answers the lookup from
+   * one keyed bucket, so a `(repo_id, number)` selection never scans the repository's other rows; a selection no
+   * composite index covers, or one holding a value an index cannot represent, falls back to a scan of the stored rows.
+   */
+  findByFields(values: Partial<T>): T[] {
+    const selection = this.selectionKeys(values);
+    if (selection.length === 0) return [];
+    const index = this.compositeIndexFor(selection);
+    if (index) {
+      const key = compositeKey(index.fields.map((field) => values[field]));
+      if (key !== null) {
+        const ids = index.keys.get(key);
+        if (!ids) return [];
+        return Array.from(ids)
+          .map((id) => this.items.get(id)!)
+          .filter(Boolean);
+      }
+    }
+    return this.all().filter((item) =>
+      selection.every((field) => Object.is(item[field as keyof T], values[field as keyof T])),
+    );
+  }
+
+  /** The first row matching every selected field, resolved through a composite index when one covers the selection. */
+  findOneByFields(values: Partial<T>): T | undefined {
+    const selection = this.selectionKeys(values);
+    if (selection.length === 0) return undefined;
+    const index = this.compositeIndexFor(selection);
+    if (index) {
+      const key = compositeKey(index.fields.map((field) => values[field]));
+      if (key !== null) {
+        const ids = index.keys.get(key);
+        if (!ids) return undefined;
+        for (const id of ids) {
+          const item = this.items.get(id);
+          if (item) return item;
+        }
+        return undefined;
+      }
+    }
+    return this.all().find((item) =>
+      selection.every((field) => Object.is(item[field as keyof T], values[field as keyof T])),
+    );
+  }
+
+  /**
+   * Yields the rows matching every selected field one at a time, so a caller that stops early never builds the whole
+   * result set. A composite index over exactly the selected fields answers from one keyed bucket; otherwise the rows
+   * are scanned.
+   */
+  *iterateByFields(values: Partial<T>): IterableIterator<T> {
+    const selection = this.selectionKeys(values);
+    if (selection.length === 0) return;
+    const index = this.compositeIndexFor(selection);
+    if (index) {
+      const key = compositeKey(index.fields.map((field) => values[field]));
+      if (key !== null) {
+        const ids = index.keys.get(key);
+        if (!ids) return;
+        for (const id of ids) {
+          const item = this.items.get(id);
+          if (item) yield item;
+        }
+        return;
+      }
+    }
+    for (const item of this.items.values()) {
+      if (selection.every((field) => Object.is(item[field as keyof T], values[field as keyof T]))) yield item;
+    }
+  }
+
+  /**
+   * Yields items for an indexed field value one at a time, so a caller that stops early never builds the whole result
+   * bucket. Unindexed fields fall back to a scan of the stored items.
+   */
+  *iterateBy(field: keyof T, value: T[keyof T] | string | number): IterableIterator<T> {
+    if (this.indexes.has(String(field))) {
+      const ids = this.indexes.get(String(field))!.get(String(value));
+      if (!ids) return;
+      for (const id of ids) {
+        const item = this.items.get(id);
+        if (item) yield item;
+      }
+      return;
+    }
+    for (const item of this.items.values()) {
+      if (item[field] === value) yield item;
+    }
+  }
+
+  /**
+   * Applies a partial update and reconciles the index buckets. A field whose value did not change keeps its current
+   * bucket, so iterating a bucket while updating rows that leave its indexed fields alone never removes and re-appends
+   * an id, and such a loop visits every row once.
+   */
   update(id: number, data: Partial<T>): T | undefined {
     const existing = this.items.get(id);
     if (!existing) return undefined;
-    this.removeFromIndex(existing);
     const updated = {
       ...existing,
       ...data,
@@ -151,9 +408,24 @@ export class Collection<T extends Entity> {
       updated_at: new Date().toISOString(),
     } as T;
     this.items.set(id, updated);
-    this.addToIndex(updated);
+    this.reindexUpdated(existing, updated);
     this.onWrite();
     return updated;
+  }
+
+  private reindexUpdated(previous: T, updated: T): void {
+    for (const field of this.indexFields) {
+      const prevKey = previous[field] === undefined || previous[field] === null ? null : String(previous[field]);
+      const nextKey = updated[field] === undefined || updated[field] === null ? null : String(updated[field]);
+      if (prevKey === nextKey) continue;
+      this.removeSingleIndexEntry(field, previous);
+      this.addSingleIndexEntry(field, updated);
+    }
+    for (const index of this.compositeIndexes.values()) {
+      if (index.fields.every((field) => Object.is(previous[field], updated[field]))) continue;
+      this.removeFromCompositeIndex(index, previous);
+      this.addToCompositeIndex(index, updated);
+    }
   }
 
   delete(id: number): boolean {
@@ -207,6 +479,9 @@ export class Collection<T extends Entity> {
     for (const indexMap of this.indexes.values()) {
       indexMap.clear();
     }
+    for (const index of this.compositeIndexes.values()) {
+      index.keys.clear();
+    }
     this.autoId = 1;
     this.onWrite();
   }
@@ -232,6 +507,10 @@ export class Collection<T extends Entity> {
     return removed;
   }
 
+  /**
+   * The persisted shape of the collection. Composite index definitions stay out of it, so a snapshot written before
+   * composite indexes existed still restores; `restore` rebuilds every registered composite index from the items.
+   */
   snapshot(): CollectionSnapshot<T> {
     return {
       items: this.all(),
@@ -267,22 +546,33 @@ export class Store {
     return this._generation;
   }
 
-  collection<T extends Entity>(name: string, indexFields: (keyof T)[] = []): Collection<T> {
+  collection<T extends Entity>(
+    name: string,
+    indexFields: (keyof T)[] = [],
+    compositeIndexFields: CompositeIndexFields<T>[] = [],
+  ): Collection<T> {
     const existing = this.collections.get(name);
     if (existing) {
-      if (indexFields.length > 0) {
-        const requested = indexFields.map(String).sort();
-        if (existing.fieldNames.length !== requested.length || existing.fieldNames.some((f, i) => f !== requested[i])) {
-          throw new Error(
-            `Collection "${name}" already exists with indexes [${existing.fieldNames}] but was requested with [${requested}]`,
-          );
-        }
+      // A repeated call may request single-field indexes the existing collection lacks, for example when a snapshot
+      // written before an index was added is restored first. The missing indexes are added and backfilled from the
+      // stored rows, and indexes the collection already has stay in place, so definitions reconcile in either order.
+      for (const field of indexFields) {
+        existing.addIndexField(field);
+      }
+      // A repeated call may request composite indexes the first call did not. Adding one backfills its buckets from the
+      // stored rows, and an already registered definition is a no-op, so definitions reconcile in either order.
+      for (const fields of compositeIndexFields) {
+        existing.addCompositeIndex(fields);
       }
       return existing as Collection<T>;
     }
-    const col = new Collection<T>(indexFields, () => {
-      this.writeCount++;
-    });
+    const col = new Collection<T>(
+      indexFields,
+      () => {
+        this.writeCount++;
+      },
+      compositeIndexFields,
+    );
     this.collections.set(name, col);
     return col;
   }

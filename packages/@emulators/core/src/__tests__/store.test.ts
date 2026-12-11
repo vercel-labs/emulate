@@ -6,6 +6,18 @@ interface User extends Entity {
   status?: string;
 }
 
+interface Ticket extends Entity {
+  repo: number;
+  number: number;
+  title: string;
+}
+
+interface Lookup extends Entity {
+  a: number | string | null;
+  b: number | string | null;
+  note: string;
+}
+
 describe("Collection", () => {
   describe("CRUD", () => {
     let col: Collection<User>;
@@ -216,6 +228,154 @@ describe("Collection", () => {
       expect(store.writes).toBe(before + 1);
     });
   });
+
+  describe("composite indexes", () => {
+    it("resolves rows by the combined field values without scanning the others", () => {
+      const col = new Collection<Ticket>([], () => {}, [["repo", "number"]]);
+      col.insert({ repo: 1, number: 1, title: "first" });
+      col.insert({ repo: 2, number: 1, title: "second" });
+      col.insert({ repo: 2, number: 2, title: "third" });
+
+      expect(col.findOneByFields({ repo: 2, number: 1 })?.title).toBe("second");
+      expect(col.findByFields({ repo: 2, number: 2 }).map((ticket) => ticket.title)).toEqual(["third"]);
+      expect(col.findOneByFields({ number: 1, repo: 1 })?.title).toBe("first");
+      expect(col.findOneByFields({ repo: 3, number: 1 })).toBeUndefined();
+      expect([...col.iterateByFields({ repo: 1, number: 1 })].map((ticket) => ticket.title)).toEqual(["first"]);
+      // A selection no composite index covers falls back to a scan of the stored rows.
+      expect(col.findOneByFields({ title: "third" })?.number).toBe(2);
+    });
+
+    it("moves a row between buckets on update and removes it on delete", () => {
+      const col = new Collection<Ticket>([], () => {}, [["repo", "number"]]);
+      const ticket = col.insert({ repo: 1, number: 5, title: "moved" });
+      expect(col.findOneByFields({ repo: 1, number: 5 })?.title).toBe("moved");
+
+      col.update(ticket.id, { number: 6 });
+      expect(col.findOneByFields({ repo: 1, number: 5 })).toBeUndefined();
+      expect(col.findOneByFields({ repo: 1, number: 6 })?.title).toBe("moved");
+
+      col.update(ticket.id, { repo: 2 });
+      expect(col.findOneByFields({ repo: 1, number: 6 })).toBeUndefined();
+      expect(col.findOneByFields({ repo: 2, number: 6 })?.title).toBe("moved");
+
+      col.delete(ticket.id);
+      expect(col.findOneByFields({ repo: 2, number: 6 })).toBeUndefined();
+    });
+
+    it("keeps buckets correct through trim and clear", () => {
+      const col = new Collection<Ticket>([], () => {}, [["repo", "number"]]);
+      for (let index = 0; index < 6; index += 1) col.insert({ repo: 1, number: index, title: `t-${index}` });
+
+      expect(col.trim(4)).toBe(2);
+      expect(col.findOneByFields({ repo: 1, number: 0 })).toBeUndefined();
+      expect(col.findOneByFields({ repo: 1, number: 4 })?.title).toBe("t-4");
+
+      col.clear();
+      expect(col.findOneByFields({ repo: 1, number: 4 })).toBeUndefined();
+      const fresh = col.insert({ repo: 1, number: 4, title: "fresh" });
+      expect(col.findOneByFields({ repo: 1, number: 4 })?.id).toBe(fresh.id);
+    });
+
+    it("backfills rows inserted before an index is added and rejects a single-field definition", () => {
+      const col = new Collection<Ticket>();
+      col.insert({ repo: 1, number: 1, title: "early" });
+
+      expect(() => col.addCompositeIndex(["repo"])).toThrow(RangeError);
+      col.addCompositeIndex(["repo", "number"]);
+      col.addCompositeIndex(["repo", "number"]);
+      expect(col.compositeFieldNames).toEqual([["repo", "number"]]);
+      expect(col.findOneByFields({ repo: 1, number: 1 })?.title).toBe("early");
+    });
+
+    it("keeps typed equality and null selections equivalent whether or not the index is registered", () => {
+      const rows: Array<{ a: number | string | null; b: number | string | null; note: string }> = [
+        { a: 1, b: 2, note: "number" },
+        { a: "1", b: 2, note: "string" },
+        { a: 1, b: "2", note: "number-string" },
+        { a: null, b: 2, note: "null" },
+      ];
+      const scan = new Collection<Lookup>();
+      const indexed = new Collection<Lookup>([], () => {}, [["a", "b"]]);
+      for (const row of rows) {
+        scan.insert({ ...row });
+        indexed.insert({ ...row });
+      }
+
+      const selections: Array<Partial<Lookup>> = [
+        { a: 1, b: 2 },
+        { a: "1", b: 2 },
+        { a: 1, b: "2" },
+        { a: null, b: 2 },
+      ];
+      const ids = (items: Lookup[]) => items.map((item) => item.id).sort();
+      for (const selection of selections) {
+        expect(ids(indexed.findByFields(selection))).toEqual(ids(scan.findByFields(selection)));
+        expect(indexed.findOneByFields(selection)?.note).toBe(scan.findOneByFields(selection)?.note);
+        expect(ids([...indexed.iterateByFields(selection)])).toEqual(ids([...scan.iterateByFields(selection)]));
+      }
+
+      // A stringified key collapsed 1 and "1"; the combined index must keep them apart.
+      expect(indexed.findByFields({ a: 1, b: 2 }).map((item) => item.note)).toEqual(["number"]);
+      expect(indexed.findByFields({ a: "1", b: 2 }).map((item) => item.note)).toEqual(["string"]);
+      // An explicit null selection matches by scan, so it must still match once the value is indexed.
+      expect(indexed.findOneByFields({ a: null, b: 2 })?.note).toBe("null");
+      expect(scan.findOneByFields({ a: null, b: 2 })?.note).toBe("null");
+    });
+
+    it("drops the previous tuple when an explicit id replaces a row", () => {
+      const col = new Collection<Ticket>(["repo"], () => {}, [["repo", "number"]]);
+      col.insert({ id: 1, repo: 1, number: 1, title: "old" });
+      col.insert({ id: 1, repo: 2, number: 2, title: "new" });
+
+      // Every lookup API must stop returning the replacement row under the old single-field and composite buckets.
+      expect(col.findBy("repo", 1)).toEqual([]);
+      expect(col.findByFields({ repo: 1, number: 1 })).toEqual([]);
+      expect(col.findOneByFields({ repo: 1, number: 1 })).toBeUndefined();
+      expect([...col.iterateByFields({ repo: 1, number: 1 })]).toEqual([]);
+
+      expect(col.findBy("repo", 2).map((ticket) => ticket.title)).toEqual(["new"]);
+      expect(col.findByFields({ repo: 2, number: 2 }).map((ticket) => ticket.title)).toEqual(["new"]);
+      expect(col.findOneByFields({ repo: 2, number: 2 })?.title).toBe("new");
+      expect([...col.iterateByFields({ repo: 2, number: 2 })].map((ticket) => ticket.title)).toEqual(["new"]);
+    });
+
+    it("rejects duplicate fields and resolves the exact registered signature", () => {
+      const col = new Collection<Lookup>();
+      expect(() => col.addCompositeIndex(["a", "a"])).toThrow(RangeError);
+      col.addCompositeIndex(["a", "b"]);
+      col.insert({ a: 1, b: 2, note: "ab" });
+      col.insert({ a: 1, b: 3, note: "different-b" });
+      col.insert({ a: 1, b: 2, note: "ab-again" });
+
+      // The exact [a, b] index answers the selection, so every row returned carries the requested b.
+      expect(col.findByFields({ a: 1, b: 2 }).map((item) => item.note)).toEqual(["ab", "ab-again"]);
+      expect(col.findByFields({ a: 1, b: 3 }).map((item) => item.note)).toEqual(["different-b"]);
+      expect(col.findOneByFields({ a: 1, b: 2 })?.note).toBe("ab");
+    });
+
+    it("keeps bucket membership stable while iterating and updating non-indexed fields", () => {
+      const composite = new Collection<Ticket>([], () => {}, [["repo", "number"]]);
+      const single = new Collection<Ticket>(["repo"]);
+      for (let index = 0; index < 4; index += 1) {
+        composite.insert({ repo: 7, number: 1, title: `c-${index}` });
+        single.insert({ repo: 7, number: 1, title: `s-${index}` });
+      }
+
+      const compositeVisited: number[] = [];
+      for (const ticket of composite.iterateByFields({ repo: 7, number: 1 })) {
+        compositeVisited.push(ticket.id);
+        composite.update(ticket.id, { title: `${ticket.title}-seen` });
+      }
+      expect(compositeVisited).toEqual([1, 2, 3, 4]);
+
+      const singleVisited: number[] = [];
+      for (const ticket of single.iterateBy("repo", 7)) {
+        singleVisited.push(ticket.id);
+        single.update(ticket.id, { title: `${ticket.title}-seen` });
+      }
+      expect(singleVisited).toEqual([1, 2, 3, 4]);
+    });
+  });
 });
 
 describe("Store", () => {
@@ -315,6 +475,68 @@ describe("Store write counter", () => {
   });
 });
 
+describe("Store composite indexes", () => {
+  it("reconciles composite index definitions across repeated collection calls without counting writes", () => {
+    const store = new Store();
+    const tickets = store.collection<Ticket>("tickets", ["repo"]);
+    tickets.insert({ repo: 1, number: 2, title: "first" });
+
+    const before = store.writes;
+    const reconciled = store.collection<Ticket>(
+      "tickets",
+      ["repo"],
+      [
+        ["repo", "number"],
+        ["repo", "title"],
+      ],
+    );
+    expect(reconciled).toBe(tickets);
+    expect(tickets.compositeFieldNames).toEqual([
+      ["repo", "number"],
+      ["repo", "title"],
+    ]);
+    // Backfilling an index reads the stored rows, which is not a write.
+    expect(store.writes).toBe(before);
+    expect(tickets.findOneByFields({ repo: 1, number: 2 })?.title).toBe("first");
+    expect(tickets.findOneByFields({ repo: 1, title: "first" })?.number).toBe(2);
+
+    store.collection<Ticket>("tickets", ["repo"], [["repo", "number"]]);
+    expect(tickets.compositeFieldNames).toHaveLength(2);
+  });
+
+  it("rebuilds composite indexes on restore without storing them in the snapshot", () => {
+    const store = new Store();
+    const tickets = store.collection<Ticket>("tickets", ["repo"], [["repo", "number"]]);
+    tickets.insert({ repo: 1, number: 2, title: "kept" });
+    tickets.insert({ repo: 1, number: 3, title: "restored" });
+
+    const snapshot = store.snapshot();
+    expect(Object.keys(snapshot.collections.tickets!).sort()).toEqual(["autoId", "indexFields", "items"]);
+
+    // A write after the snapshot must not survive the restore in either the rows or the index buckets.
+    tickets.update(2, { number: 4 });
+    expect(tickets.findOneByFields({ repo: 1, number: 4 })?.title).toBe("restored");
+    store.restore(snapshot);
+    expect(tickets.findOneByFields({ repo: 1, number: 3 })?.title).toBe("restored");
+    expect(tickets.findOneByFields({ repo: 1, number: 4 })).toBeUndefined();
+  });
+
+  it("restores a snapshot written before composite indexes existed", () => {
+    const store = new Store();
+    const tickets = store.collection<Ticket>("tickets", ["repo"], [["repo", "number"]]);
+    const at = new Date(0).toISOString();
+
+    tickets.restore({
+      items: [{ id: 7, repo: 3, number: 9, title: "legacy", created_at: at, updated_at: at }],
+      autoId: 8,
+      indexFields: ["repo"],
+    });
+
+    expect(tickets.findOneByFields({ repo: 3, number: 9 })?.title).toBe("legacy");
+    expect(tickets.findBy("repo", 3).map((ticket) => ticket.title)).toEqual(["legacy"]);
+  });
+});
+
 describe("tracked containers", () => {
   it("counts Map and Set changes as store writes and keeps tracking after restore", () => {
     const store = new Store();
@@ -377,4 +599,32 @@ describe("InsertInput", () => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe("Store index reconciliation", () => {
+  interface Pull extends Entity {
+    repo_id: number;
+    head_repo_id: number;
+  }
+
+  it("restores a snapshot whose index fields predate the current schema, in either order", () => {
+    const old = new Store();
+    old.collection<Pull>("pulls", ["repo_id"]).insert({ repo_id: 1, head_repo_id: 7 });
+    const snapshot = old.snapshot();
+
+    const schemaFirst = new Store();
+    schemaFirst.collection<Pull>("pulls", ["repo_id", "head_repo_id"]);
+    expect(() => schemaFirst.restore(snapshot)).not.toThrow();
+    const pullsA = schemaFirst.collection<Pull>("pulls", ["repo_id", "head_repo_id"]);
+    expect(pullsA.fieldNames).toEqual(["head_repo_id", "repo_id"]);
+    expect(pullsA.findBy("head_repo_id", 7)).toHaveLength(1);
+
+    const restoreFirst = new Store();
+    restoreFirst.restore(snapshot);
+    const pullsB = restoreFirst.collection<Pull>("pulls", ["repo_id", "head_repo_id"]);
+    expect(pullsB.findBy("head_repo_id", 7)).toHaveLength(1);
+    pullsB.insert({ repo_id: 2, head_repo_id: 7 });
+    expect(pullsB.findBy("head_repo_id", 7)).toHaveLength(2);
+    expect(pullsB.findBy("repo_id", 2)).toHaveLength(1);
+  });
 });

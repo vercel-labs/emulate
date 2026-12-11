@@ -3,7 +3,7 @@ import { ApiError, parseJsonBody } from "@emulators/core";
 import { getGitHubStore } from "../store.js";
 import type { GitHubStore } from "../store.js";
 import type { GitHubBranch, GitHubCommit, GitHubRef, GitHubRepo, GitHubTree, GitHubUser } from "../entities.js";
-import { formatRepo, formatUser, generateNodeId, lookupRepo, timestamp } from "../helpers.js";
+import { formatRepo, formatUser, generateNodeId, isWorkflowPath, lookupRepo, timestamp } from "../helpers.js";
 import {
   assertBranchUpdateAllowed,
   assertRepoContentsRead,
@@ -49,10 +49,6 @@ function normalizePath(raw: string, options: { writable?: boolean } = {}): strin
   assertPathByteLimits(measured);
   if (options.writable) assertPathDepthLimit(measured);
   return path;
-}
-
-function isWorkflowPath(path: string): boolean {
-  return path.startsWith(".github/workflows/");
 }
 
 const RAW_CONTENT_MEDIA_TYPES = new Set([

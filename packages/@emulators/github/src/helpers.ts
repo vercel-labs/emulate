@@ -34,6 +34,11 @@ export function generateNodeId(type: string, id: number): string {
   return Buffer.from(`0:${type}${id}`).toString("base64").replace(/=+$/, "");
 }
 
+/** True for paths GitHub gates behind the Workflows permission on top of Contents write. */
+export function isWorkflowPath(path: string): boolean {
+  return path.startsWith(".github/workflows/");
+}
+
 export function generateSha(): string {
   return randomBytes(20).toString("hex");
 }

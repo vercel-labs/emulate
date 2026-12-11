@@ -20,6 +20,7 @@ import {
   notFoundResponse,
   ownerLoginOf,
 } from "../route-helpers.js";
+import { dispatchIssueCommentWebhook } from "../webhook-events.js";
 
 function findIssueByNumber(gh: GitHubStore, repoId: number, number: number): GitHubIssue | undefined {
   return gh.issues.findBy("repo_id", repoId).find((i) => i.number === number);
@@ -496,23 +497,12 @@ export function commentsRoutes({ app, store, webhooks, baseUrl }: RouteContext):
     const comment = gh.comments.get(row.id)!;
 
     adjustIssueCommentCount(gh, issue, 1);
+    // Publish the persisted issue row, matching the snapshot the GraphQL mutation sends for the same event.
+    const issueSnapshot = gh.issues.get(issue.id)!;
 
-    const ownerLogin = ownerLoginOf(gh, repo);
     const commentFmt = formatComment(comment, gh, baseUrl)!;
 
-    webhooks.dispatch(
-      "issue_comment",
-      "created",
-      {
-        action: "created",
-        comment: commentFmt,
-        issue: formatIssue(issue, gh, baseUrl),
-        repository: formatRepo(repo, gh, baseUrl),
-        sender: formatUser(actor, baseUrl),
-      },
-      ownerLogin,
-      repo.name,
-    );
+    void dispatchIssueCommentWebhook(webhooks, gh, repo, issueSnapshot, comment, actor, baseUrl);
 
     return c.json(commentFmt, 201);
   });
