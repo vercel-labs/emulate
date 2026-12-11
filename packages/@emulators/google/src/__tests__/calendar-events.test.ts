@@ -296,7 +296,7 @@ describe("Calendar partial updates", () => {
       for (const payload of ["{", "[]"]) {
         const response = await app.request(`http://localhost${path}`, {
           method: "POST",
-          headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+          headers: { Authorization: "Bearer owner", "Content-Type": "application/json" },
           body: payload,
         });
         expect(response.status).toBe(400);
