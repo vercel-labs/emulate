@@ -116,7 +116,7 @@ export function conversationsRoutes(ctx: RouteContext): void {
       const authUser = c.get("authUser");
       if (!authUser) return slackError(c, "not_authed");
 
-      const token = slackRequestToken(c);
+      const token = await slackRequestToken(c);
       const tokenRecord = token ? ss().tokens.findOneBy("token", token) : undefined;
       const user = getAuthSlackUser(authUser);
       const isUserToken = tokenRecord ? tokenRecord.token_type === "user" : token?.startsWith("xoxp-");

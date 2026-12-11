@@ -155,7 +155,7 @@ export function searchRoutes(ctx: RouteContext): void {
     const authUser = c.get("authUser");
     if (!authUser) return { ok: false, response: slackError(c, "not_authed") };
 
-    if (isSlackBotToken(store, slackRequestToken(c))) {
+    if (isSlackBotToken(store, await slackRequestToken(c))) {
       return { ok: false, response: slackError(c, "not_allowed_token_type") };
     }
 
