@@ -369,6 +369,33 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     notes: "Sets the authed user's manual away or automatic active presence and dispatches presence_change.",
   },
   {
+    family: "users",
+    method: "users.conversations",
+    route: ["GET /api/users.conversations", "POST /api/users.conversations"],
+    status: "partial",
+    testedBy: ["slack-search.test.ts"],
+    notes:
+      "Lists the conversations the calling or requested user belongs to, with types, exclude_archived, and cursor pagination. Private conversations appear only when the caller is also a member, and limit caps at 999.",
+  },
+  {
+    family: "search",
+    method: "search.messages",
+    route: ["GET /api/search.messages", "POST /api/search.messages"],
+    status: "partial",
+    testedBy: ["slack-search.test.ts"],
+    notes:
+      "Requires a user token, since bot tokens return not_allowed_token_type. Matches terms at word boundaries against message text, block text, and attachment text, with quoted phrases, a trailing * prefix wildcard, and the in:, from:, before:, after:, and on: modifiers; in:<@USER_ID> targets a direct message. Other modifiers and highlight are ignored, and results are limited to conversations the caller can read.",
+  },
+  {
+    family: "search",
+    method: "search.all",
+    route: ["GET /api/search.all", "POST /api/search.all"],
+    status: "partial",
+    testedBy: ["slack-search.test.ts"],
+    notes:
+      "Returns the search.messages results with empty files and posts results, so files are never searched, and requires a user token.",
+  },
+  {
     family: "reactions",
     method: "reactions.add",
     route: ["GET /api/reactions.add", "POST /api/reactions.add"],

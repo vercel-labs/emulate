@@ -1122,11 +1122,18 @@ Slack accepts the token as an `Authorization: Bearer <token>` header, or as a `t
 - `POST /api/users.list` - list users (cursor pagination)
 - `POST /api/users.info` - get user info
 - `POST /api/users.lookupByEmail` - lookup by email
+- `POST /api/users.conversations` - list the conversations a user belongs to (cursor pagination, `types`, `exclude_archived`, optional `user`)
 - `GET /api/users.profile.get` / `POST /api/users.profile.get` - get user profile fields
 - `POST /api/users.profile.set` - update profile fields, status, and custom fields
 - `GET /api/users.getPresence` / `POST /api/users.getPresence` - get active or away presence
 - `POST /api/users.setPresence` - set the authed user to away or automatic presence
 - `POST /api/reactions.add` / `reactions.remove` / `reactions.get` - manage reactions
+
+### Search
+- `POST /api/search.messages` - search message text, block text, and attachment text in conversations the caller can read, with quoted phrases and the `in:`, `from:`, `before:`, `after:`, and `on:` modifiers
+- `POST /api/search.all` - the `search.messages` results with empty `files` and `posts` results, since files are not searched
+
+Search requires a user token, and bot tokens return `not_allowed_token_type`. Terms match at word boundaries, and a trailing `*` matches any word with that prefix. Search accepts `sort` (`score` or `timestamp`), `sort_dir`, `count` (default 20, maximum 100), and `page` (maximum 100). `in:<@USER_ID>` limits results to the direct message with that user. Other Slack modifiers, such as `has:` and `is:`, are matched as plain text instead of filters, `highlight` is ignored, and private conversations, DMs, and MPIMs are searched only when the caller is a member.
 
 ### User groups
 - `GET /api/usergroups.list` / `POST /api/usergroups.list` - list user groups (`include_users`, `include_count`, `include_disabled`)
@@ -1261,7 +1268,7 @@ App event receivers are reached only at validated addresses. A `request_url` hos
 
 To test bot handlers, invite an installed app's `bot_user_id` with `conversations.invite`, subscribe to `app_mention`, then post text containing `<@BOT_USER_ID>` with `chat.postMessage`. Channel mentions produce one callback per mentioned app, with outer `api_app_id`, inner `event_ts`, and the original message and thread identity. DMs and MPIMs use `message` events.
 
-Slack scope checks are relaxed by default so local tests can use simple bearer tokens. Set `slack.strict_scopes: true` in seed config to make supported Web API methods return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `team:read`, `usergroups:read`, `usergroups:write`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
+Slack scope checks are relaxed by default so local tests can use simple bearer tokens. Set `slack.strict_scopes: true` in seed config to make supported Web API methods return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `search:read`, `team:read`, `usergroups:read`, `usergroups:write`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
 
 Current Slack limits: Slack Connect invitation and approval flows, per-workspace channel settings, other Enterprise Grid admin APIs, Audit Logs API, SCIM, Legal Holds, Socket Mode, slash commands, shortcuts, and interaction types other than button actions and modal submissions, reminders, stars, calls, canvases, lists, functions, workflows, chat streaming, legacy `files.upload`, exact rate limiting, and paid-plan behavior are not implemented.
 

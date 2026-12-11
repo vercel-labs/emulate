@@ -17,6 +17,13 @@ export async function slackRequestToken(c: Context): Promise<string | undefined>
   return new URLSearchParams(await c.req.raw.clone().text()).get("token")?.trim() || undefined;
 }
 
+/** Reports whether a request token is a bot token, by its stored type or the xoxb- prefix. */
+export function isSlackBotToken(store: Store, token: string | undefined): boolean {
+  if (!token) return false;
+  const record = getSlackStore(store).tokens.findOneBy("token", token);
+  return record ? record.token_type === "bot" : token.startsWith("xoxb-");
+}
+
 export function isSlackTokenRevoked(store: Store, token: string): boolean {
   return store.getData<Set<string>>("slack.revoked_tokens")?.has(token) ?? false;
 }

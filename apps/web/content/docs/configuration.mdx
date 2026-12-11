@@ -248,6 +248,10 @@ slack:
         - bookmarks:write
         - usergroups:read
         - usergroups:write
+      user_scopes:
+        - users:read
+        - users.profile:read
+        - search:read
   tokens:
     - token: xoxb-local-test
       user: developer
@@ -265,6 +269,12 @@ slack:
         - bookmarks:write
         - usergroups:read
         - usergroups:write
+    - token: xoxp-local-user
+      type: user
+      user: developer
+      scopes:
+        - search:read
+        - channels:read
   incoming_webhooks:
     - channel: general
       label: CI Notifications

@@ -32,6 +32,7 @@ import { filesRoutes } from "./routes/files.js";
 import { pinsRoutes } from "./routes/pins.js";
 import { bookmarksRoutes } from "./routes/bookmarks.js";
 import { viewsRoutes } from "./routes/views.js";
+import { searchRoutes } from "./routes/search.js";
 import {
   isEligibleUsergroupMember,
   isUsergroupDisabled,
@@ -154,6 +155,7 @@ const DEFAULT_SLACK_SCOPES = [
   "bookmarks:write",
   "reactions:read",
   "reactions:write",
+  "search:read",
   "team:read",
   "usergroups:read",
   "usergroups:write",
@@ -557,6 +559,7 @@ export const slackPlugin: ServicePlugin = {
       bookmarksRoutes(ctx);
       usergroupsRoutes(ctx);
       viewsRoutes(ctx);
+      searchRoutes(ctx);
       interactionRoutes(ctx);
       eventRetryRoutes(ctx);
       eventSubscriptionRoutes(ctx);
