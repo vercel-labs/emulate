@@ -33,13 +33,15 @@ npm install @emulators/slack
 - `POST /api/conversations.archive` / `conversations.unarchive` — archive/restore channel
 - `POST /api/conversations.rename` — rename channel
 - `POST /api/conversations.setTopic` / `conversations.setPurpose` — update topic/purpose
-- `POST /api/conversations.history` — channel history with rich message fields
-- `POST /api/conversations.replies` — thread replies with rich message fields
+- `POST /api/conversations.history` - channel history with rich message fields, bounded by `oldest` and `latest` (exclusive unless `inclusive` is set)
+- `POST /api/conversations.replies` - thread replies with rich message fields, bounded by `oldest` and `latest` on the replies (the parent message is always returned)
 - `POST /api/conversations.join` / `conversations.leave` — join/leave
 - `POST /api/conversations.invite` / `conversations.kick` — manage membership
 - `POST /api/conversations.open` / `conversations.close` — open/close DMs and MPIMs
 - `POST /api/conversations.mark` — mark read cursor
 - `POST /api/conversations.members` — list members
+
+`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and always returns the parent message.
 
 ### Users & Reactions
 - `POST /api/users.list` — list users (cursor pagination)
@@ -179,7 +181,7 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 
 ## Auth
 
-All Web API endpoints require `Authorization: Bearer <token>`. Seeded OAuth apps create local installation state, and the OAuth v2 flow with user picker UI returns Slack-style bot tokens. Scope checks are relaxed by default for local development. Set `strict_scopes: true` in Slack seed config to return Slack-style `missing_scope` errors when a token lacks the required method scope. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `team:read`, `usergroups:read`, `usergroups:write`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods.
+Slack accepts the token as an `Authorization: Bearer <token>` header, or as a `token` parameter in an `application/x-www-form-urlencoded` request body. Slack does not accept a token in the query string, and a JSON request must send it in the header. For compatibility, the emulator also accepts a `token` argument for `auth.revoke` and `apps.uninstall` in a JSON body or the query string. Seeded OAuth apps create local installation state, and the OAuth v2 flow with user picker UI returns Slack-style bot tokens. Scope checks are relaxed by default for local development. Set `strict_scopes: true` in Slack seed config to return Slack-style `missing_scope` errors when a token lacks the required method scope. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `team:read`, `usergroups:read`, `usergroups:write`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods.
 
 ## Current Limits
 

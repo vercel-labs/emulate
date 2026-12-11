@@ -2,10 +2,19 @@ import type { Context, Store, TokenMap } from "@emulators/core";
 import type { SlackToken } from "./entities.js";
 import { getSlackStore } from "./store.js";
 
-export function slackRequestToken(c: Context): string | undefined {
+/**
+ * The token that authenticates a Slack request: the Authorization header, else the `token` argument
+ * of a URL-encoded POST body. Slack does not accept tokens in the query string or a JSON body, and
+ * the body is read from a clone because the core request body is not cached.
+ */
+export async function slackRequestToken(c: Context): Promise<string | undefined> {
   const authHeader = c.req.header("Authorization");
-  if (!authHeader) return undefined;
-  return authHeader.replace(/^(Bearer|token)\s+/i, "").trim() || undefined;
+  if (authHeader) return authHeader.replace(/^(Bearer|token)\s+/i, "").trim() || undefined;
+  if (!c.req.path.startsWith("/api/")) return undefined;
+  if (c.req.method.toUpperCase() !== "POST") return undefined;
+  const contentType = c.req.header("Content-Type") ?? "";
+  if (contentType.split(";", 1)[0].trim().toLowerCase() !== "application/x-www-form-urlencoded") return undefined;
+  return new URLSearchParams(await c.req.raw.clone().text()).get("token")?.trim() || undefined;
 }
 
 export function isSlackTokenRevoked(store: Store, token: string): boolean {

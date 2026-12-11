@@ -152,7 +152,7 @@ export function conversationsRoutes(ctx: RouteContext): void {
       const authUser = c.get("authUser");
       if (!authUser) return slackError(c, "not_authed");
 
-      const token = slackRequestToken(c);
+      const token = await slackRequestToken(c);
       const tokenRecord = token ? ss().tokens.findOneBy("token", token) : undefined;
       const user = getAuthSlackUser(authUser);
       const isUserToken = tokenRecord ? tokenRecord.token_type === "user" : token?.startsWith("xoxp-");
@@ -526,10 +526,14 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const authUserId = getAuthUserId(authUser);
     if (!canReadConversation(ch, authSlackUser, authUserId)) return slackError(c, "not_in_channel");
 
+    const range = parseSlackTimeRange(body);
+    if (!range.ok) return slackError(c, range.error);
+
     // Get top-level messages (no thread_ts or thread_ts === ts)
     const allMessages = ss()
       .messages.findBy("channel_id", channel)
       .filter((m) => !m.thread_ts || m.thread_ts === m.ts)
+      .filter((m) => range.contains(m.ts))
       .sort((a, b) => (b.ts > a.ts ? 1 : -1));
 
     let startIndex = 0;
@@ -570,9 +574,12 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const authUserId = getAuthUserId(authUser);
     if (!canReadConversation(ch, authSlackUser, authUserId)) return slackError(c, "not_in_channel");
 
+    const range = parseSlackTimeRange(body);
+    if (!range.ok) return slackError(c, range.error);
+
     const allMessages = ss()
       .messages.findBy("channel_id", channel)
-      .filter((m) => m.ts === ts || m.thread_ts === ts)
+      .filter((m) => m.ts === ts || (m.thread_ts === ts && range.contains(m.ts)))
       .sort((a, b) => (a.ts > b.ts ? 1 : -1));
 
     return slackOk(c, {
@@ -975,6 +982,49 @@ function isTruthySlackBoolean(value: unknown): boolean {
   if (typeof value !== "string") return false;
   const normalized = value.toLowerCase();
   return normalized === "true" || normalized === "1";
+}
+
+const MAX_SLACK_TS_LENGTH = 32;
+
+function slackTsMicros(ts: string): bigint | undefined {
+  if (ts.length > MAX_SLACK_TS_LENGTH) return undefined;
+  const match = /^(\d{1,15})(?:\.(\d{1,6}))?$/.exec(ts.trim());
+  if (!match) return undefined;
+  return BigInt(match[1]) * 1_000_000n + BigInt((match[2] ?? "").padEnd(6, "0"));
+}
+
+function slackTsBound(value: unknown): { ok: true; micros: bigint | undefined } | { ok: false } {
+  if (value === undefined || value === null || value === "") return { ok: true, micros: undefined };
+  if (typeof value !== "string" && typeof value !== "number") return { ok: false };
+  const micros = slackTsMicros(String(value));
+  if (micros === undefined) return { ok: false };
+  return { ok: true, micros: micros === 0n ? undefined : micros };
+}
+
+/**
+ * Reads `oldest`, `latest`, and `inclusive` into a predicate over integer microseconds, so bounds compare exactly
+ * instead of through floating point. Zero or empty bounds are unbounded, and each bound is exclusive unless
+ * `inclusive` is set.
+ */
+function parseSlackTimeRange(
+  body: Record<string, unknown>,
+): { ok: true; contains: (ts: string) => boolean } | { ok: false; error: "invalid_ts_oldest" | "invalid_ts_latest" } {
+  const oldest = slackTsBound(body.oldest);
+  if (!oldest.ok) return { ok: false, error: "invalid_ts_oldest" };
+  const latest = slackTsBound(body.latest);
+  if (!latest.ok) return { ok: false, error: "invalid_ts_latest" };
+  const inclusive = isTruthySlackBoolean(body.inclusive);
+
+  return {
+    ok: true,
+    contains: (ts) => {
+      const micros = slackTsMicros(ts);
+      if (micros === undefined) return true;
+      if (oldest.micros !== undefined && (inclusive ? micros < oldest.micros : micros <= oldest.micros)) return false;
+      if (latest.micros !== undefined && (inclusive ? micros > latest.micros : micros >= latest.micros)) return false;
+      return true;
+    },
+  };
 }
 
 function isGeneralChannel(ch: SlackChannel): boolean {
