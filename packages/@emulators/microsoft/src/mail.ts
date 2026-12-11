@@ -1135,6 +1135,92 @@ export function parseMessageInput(body: Record<string, unknown>): MessageInput {
   };
 }
 
+/**
+ * Reads a base64 MIME body as `sendMail` takes it with `Content-Type: text/plain`; null when it is not base64.
+ */
+export function decodeMimeBase64(text: string): string | null {
+  const compact = text.replace(/\s+/g, "");
+  if (!compact || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return null;
+  return Buffer.from(compact, "base64").toString("utf8");
+}
+
+function splitMimeEntity(entity: string): { headers: Map<string, string>; body: string } {
+  const separator = entity.search(/\r?\n\r?\n/);
+  const head = separator === -1 ? entity : entity.slice(0, separator);
+  const body = separator === -1 ? "" : entity.slice(separator).replace(/^\r?\n\r?\n/, "");
+  const headers = new Map<string, string>();
+  for (const line of head.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon > 0) headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+  }
+  return { headers, body };
+}
+
+function decodeTransferEncoding(body: string, encoding: string | undefined): string {
+  switch ((encoding ?? "").toLowerCase()) {
+    case "base64":
+      return Buffer.from(body.replace(/\s+/g, ""), "base64").toString("utf8");
+    case "quoted-printable":
+      return Buffer.from(
+        body
+          .replace(/=\r?\n/g, "")
+          .replace(/=([0-9A-Fa-f]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))),
+        "latin1",
+      ).toString("utf8");
+    default:
+      return body;
+  }
+}
+
+/** The text part a mail client shows: the entity itself, or the first text part of a multipart one. */
+function findMimeTextPart(entity: { headers: Map<string, string>; body: string }): {
+  type: "text" | "html";
+  content: string;
+} {
+  const contentType = entity.headers.get("content-type") ?? "text/plain";
+  const boundary = /boundary="?([^";]+)"?/i.exec(contentType)?.[1];
+  if (contentType.toLowerCase().startsWith("multipart/") && boundary) {
+    const parts = entity.body.split(`--${boundary}`).slice(1);
+    for (const part of parts) {
+      if (part.startsWith("--")) break;
+      // The line break before a boundary belongs to the boundary (RFC 2046), not to the part.
+      const found = findMimeTextPart(splitMimeEntity(part.replace(/^\r?\n/, "").replace(/\r?\n$/, "")));
+      if (found.content) return found;
+    }
+    return { type: "text", content: "" };
+  }
+  const type = contentType.toLowerCase().startsWith("text/html") ? "html" : "text";
+  if (!contentType.toLowerCase().startsWith("text/")) return { type, content: "" };
+  return { type, content: decodeTransferEncoding(entity.body, entity.headers.get("content-transfer-encoding")) };
+}
+
+function parseMimeAddresses(value: string | undefined): MicrosoftRecipient[] {
+  const recipients = [...(value ?? "").matchAll(/(?:"?([^"<,]*?)"?\s*)?<([^>]+)>|([^\s,<>"]+@[^\s,<>"]+)/g)].map(
+    ([, name, angled, bare]) => ({
+      emailAddress: { name: (name ?? "").trim(), address: (angled ?? bare ?? "").trim() },
+    }),
+  );
+  return parseRecipients(recipients);
+}
+
+/** A message from the MIME `sendMail` takes: its addresses, subject, Message-ID and first text part. */
+export function parseMimeMessage(mime: string): MessageInput {
+  const entity = splitMimeEntity(mime);
+  const text = findMimeTextPart(entity);
+  return {
+    subject: normalizeSubject(entity.headers.get("subject")),
+    bodyContentType: text.type,
+    bodyContent: text.content,
+    to: parseMimeAddresses(entity.headers.get("to")),
+    cc: parseMimeAddresses(entity.headers.get("cc")),
+    bcc: parseMimeAddresses(entity.headers.get("bcc")),
+    attachments: [],
+    isRead: false,
+    importance: normalizeImportance(undefined),
+    internetMessageId: entity.headers.get("message-id"),
+  };
+}
+
 /** Graph truncates `bodyPreview` to this many characters. */
 export const MAX_PREVIEW_LENGTH = 255;
 /** Preview extraction reads at most this many leading characters of a body. */

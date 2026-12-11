@@ -12,6 +12,7 @@ import {
   createFolderRecord,
   currentDeltaSeq,
   decodeDeltaToken,
+  decodeMimeBase64,
   deliverMessage,
   encodeDeltaToken,
   ensureMailbox,
@@ -29,6 +30,7 @@ import {
   moveMessage,
   parseMessageFilter,
   parseMessageInput,
+  parseMimeMessage,
   parseOrderBy,
   parseSelect,
   parseSkip,
@@ -369,6 +371,32 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       });
     });
 
+    app.post(`${prefix}/mailFolders/:folderId/childFolders`, async (c) => {
+      const auth = authorize(c, ms, store, "write");
+      if (auth instanceof Response) return auth;
+      const user = auth.user;
+      ensureMailbox(ms, user);
+
+      const parent = resolveFolder(c, ms, user);
+      if (parent instanceof Response) return parent;
+
+      const body = await readJsonBody(c);
+      if (body instanceof Response) return body;
+      const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
+      if (!displayName) {
+        return graphError(c, 400, "BadRequest", "The request body must contain a displayName property.");
+      }
+
+      const folder = createFolderRecord(ms, user, displayName, parent);
+      return c.json(
+        {
+          "@odata.context": `${baseUrl}/v1.0/$metadata#users('${user.email}')/mailFolders('${parent.folder_id}')/childFolders/$entity`,
+          ...formatMailFolder(ms, folder),
+        },
+        201,
+      );
+    });
+
     // ---------- Messages in a folder ----------
 
     app.get(`${prefix}/mailFolders/:folderId/messages`, (c) => {
@@ -674,15 +702,26 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       const user = auth.user;
       ensureMailbox(ms, user);
 
-      const body = await readJsonBody(c);
+      // Graph takes the message as JSON, or as a whole MIME email in base64 with `Content-Type: text/plain`.
+      const isMime = (c.req.header("Content-Type") ?? "").toLowerCase().startsWith("text/plain");
+      const body = isMime ? {} : await readJsonBody(c);
       if (body instanceof Response) return body;
-      const messageBody = asRecord(body.message) ?? body;
 
       let input;
-      try {
-        input = parseMessageInput(messageBody);
-      } catch (error) {
-        return payloadFailure(c, error);
+      if (isMime) {
+        const text = await readCappedText(c);
+        if (text instanceof Response) return text;
+        const mime = decodeMimeBase64(text);
+        if (mime === null) {
+          return graphError(c, 400, "ErrorMimeContentInvalidBase64String", "Invalid base64 string for MIME content.");
+        }
+        input = parseMimeMessage(mime);
+      } else {
+        try {
+          input = parseMessageInput(asRecord(body.message) ?? body);
+        } catch (error) {
+          return payloadFailure(c, error);
+        }
       }
 
       if (input.to.length + input.cc.length + input.bcc.length === 0) {
@@ -708,6 +747,39 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       }
 
       return c.body(null, 202);
+    });
+
+    app.post(`${prefix}/messages/:messageId/move`, async (c) => {
+      const auth = authorize(c, ms, store, "write");
+      if (auth instanceof Response) return auth;
+      const user = auth.user;
+      ensureMailbox(ms, user);
+
+      const message = findMessage(ms, user, c.req.param("messageId") ?? "");
+      if (!message) {
+        return graphError(c, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
+      }
+
+      const body = await readJsonBody(c);
+      if (body instanceof Response) return body;
+      const destinationId = typeof body.destinationId === "string" ? body.destinationId.trim() : "";
+      if (!destinationId) {
+        return graphError(c, 400, "ErrorInvalidRequest", "The request body must contain a destinationId property.");
+      }
+      const destination = findMailFolder(ms, user, destinationId);
+      if (!destination) {
+        return graphError(c, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
+      }
+
+      const moved =
+        message.folder_id === destination.folder_id ? message : moveMessage(ms, store, message, destination);
+      return c.json(
+        {
+          "@odata.context": `${baseUrl}/v1.0/$metadata#users('${user.email}')/messages/$entity`,
+          ...formatMessage(moved),
+        },
+        201,
+      );
     });
 
     app.patch(`${prefix}/messages/:messageId`, async (c) => {
@@ -769,4 +841,57 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       return c.body(null, 204);
     });
   }
+
+  // JSON batching: each request runs as its own call with the batch's credentials, and its answer comes back by id.
+  app.post("/v1.0/$batch", async (c) => {
+    const body = await readJsonBody(c);
+    if (body instanceof Response) return body;
+    const requests = Array.isArray(body.requests) ? body.requests.map(asRecord) : [];
+    if (requests.length === 0 || requests.some((request) => !request)) {
+      return graphError(c, 400, "BadRequest", "The batch request must contain a requests array of objects.");
+    }
+    if (requests.length > MAX_BATCH_REQUESTS) {
+      return graphError(c, 400, "BadRequest", `A batch request can contain at most ${MAX_BATCH_REQUESTS} requests.`);
+    }
+
+    const responses = [];
+    for (const request of requests) {
+      const id = String(request?.id ?? "");
+      const method = String(request?.method ?? "GET").toUpperCase();
+      const url = String(request?.url ?? "");
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(asRecord(request?.headers) ?? {})) {
+        if (typeof value === "string") headers.set(name, value);
+      }
+      const authorization = c.req.header("Authorization");
+      if (authorization) headers.set("Authorization", authorization);
+      const payload = request?.body;
+      if (payload !== undefined && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+      const answer = await app.request(`${baseUrl}/v1.0${url.startsWith("/") ? url : `/${url}`}`, {
+        method,
+        headers,
+        body: payload === undefined ? undefined : typeof payload === "string" ? payload : JSON.stringify(payload),
+      });
+      const text = await answer.text();
+      const answerHeaders: Record<string, string> = {};
+      const contentType = answer.headers.get("Content-Type");
+      if (contentType) answerHeaders["Content-Type"] = contentType;
+      let answerBody: unknown;
+      try {
+        answerBody = text ? JSON.parse(text) : undefined;
+      } catch {
+        answerBody = Buffer.from(text).toString("base64");
+      }
+      responses.push({
+        id,
+        status: answer.status,
+        headers: answerHeaders,
+        ...(answerBody === undefined ? {} : { body: answerBody }),
+      });
+    }
+    return c.json({ responses });
+  });
 }
+
+/** Graph's cap on the requests in one JSON batch. */
+const MAX_BATCH_REQUESTS = 20;
