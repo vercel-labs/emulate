@@ -42,21 +42,17 @@ type ErrorJson = { errors: Array<{ code: string; message: string }> };
 function createApp({ baseUrl = base, fallback = false } = {}) {
   const store = new Store();
   const webhooks = new WebhookDispatcher();
-  const bapiTokenMap: TokenMap = new Map([[SECRET_KEY, { login: "admin", id: 1, scopes: [] }]]);
-  const m2mTokenMap: TokenMap = new Map([
-    ...bapiTokenMap,
+  const tokenMap: TokenMap = new Map([
+    [SECRET_KEY, { login: "admin", id: 1, scopes: [] }],
     [MACHINE_KEY, { login: "machine-one", id: 2, scopes: [] }],
     [OTHER_MACHINE_KEY, { login: "machine-two", id: 3, scopes: [] }],
   ]);
 
   const app = new Hono();
-  app.use(
-    "*",
-    authMiddleware(bapiTokenMap, undefined, fallback ? { login: "fallback", id: 99, scopes: [] } : undefined),
-  );
-  clerkPlugin.register(app as any, store, webhooks, baseUrl, m2mTokenMap);
+  app.use("*", authMiddleware(tokenMap, undefined, fallback ? { login: "fallback", id: 99, scopes: [] } : undefined));
+  clerkPlugin.register(app as any, store, webhooks, baseUrl, tokenMap);
   clerkPlugin.seed?.(store, baseUrl);
-  return { app, store };
+  return { app, store, tokenMap };
 }
 
 function headers(token = SECRET_KEY): Record<string, string> {
@@ -750,9 +746,28 @@ describe("Clerk plugin - M2M tokens", () => {
     expect(unscopedJwtRes.status).toBe(404);
   });
 
-  it("does not accept a machine secret key on secret key routes", async () => {
-    const res = await app.request(`${base}/v1/users`, { headers: { Authorization: `Bearer ${MACHINE_KEY}` } });
-    expect(res.status).toBe(401);
+  it("never authorizes instance-only routes with a machine secret key", async () => {
+    for (const fallback of [false, true]) {
+      const { app: routed, tokenMap } = createApp({ fallback });
+      expect(tokenMap.has(MACHINE_KEY)).toBe(true);
+
+      for (const path of ["/v1/users", "/v1/organizations"]) {
+        for (const machineKey of [MACHINE_KEY, OTHER_MACHINE_KEY, `ak_${"7".repeat(32)}`]) {
+          const res = await get(routed, path, "", machineKey);
+          expect(res.status).toBe(401);
+          expect(await errorCode(res)).toBe("UNAUTHORIZED");
+        }
+
+        const instanceRes = await get(routed, path, "", fallback ? "sk_test_unissued" : SECRET_KEY);
+        expect(instanceRes.status).toBe(200);
+      }
+
+      for (const prefix of PREFIXES) {
+        const created = await post(routed, prefix, {}, MACHINE_KEY);
+        expect(created.status).toBe(201);
+        expect(((await created.json()) as M2MTokenJson).subject).toBe(MACHINE_SUBJECT);
+      }
+    }
   });
 
   it("clears tokens on store reset", async () => {
