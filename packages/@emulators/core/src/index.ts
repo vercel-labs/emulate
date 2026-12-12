@@ -126,3 +126,17 @@ export {
   type CustomRuntimeOptions,
 } from "./custom.js";
 export { type InspectorOptions } from "./custom-inspector.js";
+export {
+  createRecordingProxy,
+  type RecordedExchange,
+  type RecordingProxy,
+  type RecordingProxyOptions,
+} from "./recording.js";
+export {
+  createRedactor,
+  DEFAULT_MAX_BODY_BYTES,
+  DEFAULT_MAX_REQUESTS,
+  MAX_BODY_BYTES_LIMIT,
+  MAX_REQUESTS_LIMIT,
+  type Redactor,
+} from "./redaction.js";
