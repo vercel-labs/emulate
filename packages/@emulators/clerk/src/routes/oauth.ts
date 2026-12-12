@@ -94,11 +94,17 @@ export type ClerkJwtVerification =
   | { status: "expired" }
   | { status: "invalid" };
 
-/** Verifies a JWT issued by the emulator, keeping an expired token distinct from an invalid one. */
-export async function verifyClerkJwt(token: string): Promise<ClerkJwtVerification> {
+/**
+ * Verifies a JWT issued by the emulator, keeping an expired token distinct from an invalid one.
+ * An expected issuer binds the token to one emulator instance.
+ */
+export async function verifyClerkJwt(token: string, expectedIssuer?: string): Promise<ClerkJwtVerification> {
   const { publicKey } = await keyPairPromise;
   try {
-    const { payload } = await jwtVerify(token, publicKey, { algorithms: ["RS256"] });
+    const { payload } = await jwtVerify(token, publicKey, {
+      algorithms: ["RS256"],
+      ...(expectedIssuer ? { issuer: expectedIssuer } : {}),
+    });
     return { status: "valid", payload };
   } catch (error) {
     if (error instanceof errors.JWTExpired) return { status: "expired" };

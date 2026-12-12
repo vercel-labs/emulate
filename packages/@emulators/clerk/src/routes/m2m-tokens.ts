@@ -1,20 +1,25 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { JWTPayload } from "jose";
-import type { Context, TokenMap } from "@emulators/core";
+import type { Context } from "@emulators/core";
 import type { AppEnv, RouteContext } from "@emulators/core";
 import type { ClerkM2MToken } from "../entities.js";
-import { clerkError, readJsonBody } from "../route-helpers.js";
+import { clerkError } from "../route-helpers.js";
 import { getClerkStore } from "../store.js";
 import { signClerkJwt, verifyClerkJwt } from "./oauth.js";
 
 const MOUNTS = ["/v1/m2m_tokens", "/m2m_tokens"];
 const SUBJECT_PATTERN = /^mch_\w{27}$/;
+const TOKEN_ID_PATTERN = /^mt_[0-9A-Fa-f]{32}$/;
+const MACHINE_SECRET_PREFIX = "ak_";
 const SECRET_KEY_PREFIXES = ["sk_test_", "sk_live_"];
+const DEFAULT_TTL_SECONDS = 3600;
 const MAX_SECONDS_UNTIL_EXPIRATION = 2147483647;
 const DEFAULT_LIST_LIMIT = 10;
 const MAX_LIST_LIMIT = 100;
 const RESERVED_JWT_CLAIMS = new Set(["iss", "sub", "exp", "nbf", "iat", "jti"]);
-const DEFAULT_MACHINE_SUBJECT = machineSubject("emulate-clerk-default-machine");
+const CREATE_PROPERTIES = new Set(["token_format", "seconds_until_expiration", "claims", "min_remaining_ttl_seconds"]);
+const VERIFY_PROPERTIES = new Set(["token"]);
+const REVOKE_PROPERTIES = new Set(["revocation_reason"]);
 
 type M2MTokenView = Pick<
   ClerkM2MToken,
@@ -31,7 +36,9 @@ type M2MTokenView = Pick<
   | "updated_at_ms"
 >;
 
-type M2MAuth = { machineSubject: string | null };
+type M2MAuth = { kind: "machine"; machineSubject: string } | { kind: "instance"; machineSubject: null };
+
+type TokenLifetime = { ttlMs: number | null };
 
 /** Stable `mch_` machine subject for a credential, so repeated calls resolve to the same machine. */
 function machineSubject(seed: string): string {
@@ -89,17 +96,18 @@ function bearerToken(c: Context<AppEnv>): string {
 }
 
 /**
- * Authenticates an M2M request. Machine secret keys act for their own derived machine,
- * secret keys act for the instance and may name any machine.
+ * Authenticates an M2M request from the Authorization header alone. Machine secret keys act
+ * for the machine derived from the key, secret keys act for the instance.
  */
-function m2mAuth(c: Context<AppEnv>, tokenMap?: TokenMap): M2MAuth | Response {
+function m2mAuth(c: Context<AppEnv>): M2MAuth | Response {
   const token = bearerToken(c);
 
-  if (token.startsWith("mch_") && SUBJECT_PATTERN.test(token)) return { machineSubject: token };
-  if (token.startsWith("ak_") && token.length > 3) return { machineSubject: machineSubject(token) };
+  if (token.startsWith(MACHINE_SECRET_PREFIX) && token.length > MACHINE_SECRET_PREFIX.length) {
+    return { kind: "machine", machineSubject: machineSubject(token) };
+  }
 
-  const isSecretKey = SECRET_KEY_PREFIXES.some((prefix) => token.startsWith(prefix));
-  if (c.get("authUser") || (isSecretKey && tokenMap?.has(token))) return { machineSubject: null };
+  const isSecretKey = SECRET_KEY_PREFIXES.some((prefix) => token.startsWith(prefix) && token.length > prefix.length);
+  if (isSecretKey) return { kind: "instance", machineSubject: null };
 
   return clerkError(c, 401, "UNAUTHORIZED", "Authentication failed", "Invalid or missing secret key");
 }
@@ -117,35 +125,51 @@ function canVerifyToken(auth: M2MAuth, token: M2MTokenView): boolean {
   return token.subject === auth.machineSubject || token.scopes.includes(auth.machineSubject);
 }
 
-function createSubject(c: Context<AppEnv>, auth: M2MAuth, requested: unknown): string | Response {
-  if (auth.machineSubject !== null) {
-    if (requested === undefined || requested === null || requested === auth.machineSubject) {
-      return auth.machineSubject;
-    }
-    return clerkError(
-      c,
-      403,
-      "authorization_invalid",
-      "Machine secret keys can only issue tokens for their own machine",
-      "subject must match the machine the machine secret key belongs to.",
-    );
-  }
-
-  if (requested === undefined || requested === null) return DEFAULT_MACHINE_SUBJECT;
-  if (typeof requested !== "string" || !SUBJECT_PATTERN.test(requested)) {
-    return clerkError(
-      c,
-      400,
-      "bad_request",
-      "Invalid subject",
-      "subject must match the pattern mch_ followed by 27 word characters.",
-    );
-  }
-  return requested;
+function invalidBody(c: Context<AppEnv>): Response {
+  return clerkError(c, 400, "bad_request", "Invalid request body", "Request body must be a JSON object.");
 }
 
-function parseSecondsUntilExpiration(c: Context<AppEnv>, value: unknown): number | null | Response {
-  if (value === undefined || value === null) return null;
+/** Parses the request body as JSON, rejecting malformed JSON and any non-object value. */
+async function readStrictJsonObject(c: Context<AppEnv>): Promise<Record<string, unknown> | Response> {
+  let parsed: unknown;
+  try {
+    parsed = await c.req.json();
+  } catch {
+    return invalidBody(c);
+  }
+  if (!isJsonObject(parsed)) return invalidBody(c);
+  return parsed;
+}
+
+function rejectUndeclaredProperties(
+  c: Context<AppEnv>,
+  body: Record<string, unknown>,
+  allowed: Set<string>,
+): Response | null {
+  const undeclared = Object.keys(body).find((key) => !allowed.has(key));
+  if (undeclared === undefined) return null;
+  return clerkError(c, 400, "bad_request", "Invalid request body", `"${undeclared}" is not a supported property.`);
+}
+
+function parseTokenFormat(c: Context<AppEnv>, body: Record<string, unknown>): "opaque" | "jwt" | Response {
+  const value = "token_format" in body ? body.token_format : "opaque";
+  if (value !== "opaque" && value !== "jwt") {
+    return clerkError(c, 400, "bad_request", "Invalid token_format", 'token_format must be "opaque" or "jwt".');
+  }
+  return value;
+}
+
+/**
+ * Resolves the token lifetime. An omitted `seconds_until_expiration` uses the machine default TTL,
+ * while an explicit `null` requests a token that never expires.
+ */
+function parseLifetime(c: Context<AppEnv>, body: Record<string, unknown>): TokenLifetime | Response {
+  if (!("seconds_until_expiration" in body) || body.seconds_until_expiration === undefined) {
+    return { ttlMs: DEFAULT_TTL_SECONDS * 1000 };
+  }
+
+  const value = body.seconds_until_expiration;
+  if (value === null) return { ttlMs: null };
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > MAX_SECONDS_UNTIL_EXPIRATION) {
     return clerkError(
       c,
@@ -155,24 +179,11 @@ function parseSecondsUntilExpiration(c: Context<AppEnv>, value: unknown): number
       `seconds_until_expiration must be greater than 0 and at most ${MAX_SECONDS_UNTIL_EXPIRATION}, or null.`,
     );
   }
-  return value;
+  return { ttlMs: Math.max(1, Math.ceil(value * 1000)) };
 }
 
-function parseMinRemainingTtl(c: Context<AppEnv>, value: unknown): number | null | Response {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
-    return clerkError(
-      c,
-      400,
-      "bad_request",
-      "Invalid min_remaining_ttl_seconds",
-      "min_remaining_ttl_seconds must be a non-negative integer.",
-    );
-  }
-  return value;
-}
-
-function parseClaims(c: Context<AppEnv>, value: unknown): Record<string, unknown> | null | Response {
+function parseClaims(c: Context<AppEnv>, body: Record<string, unknown>): Record<string, unknown> | null | Response {
+  const value = "claims" in body ? body.claims : null;
   if (value === undefined || value === null) return null;
   if (!isJsonObject(value)) {
     return clerkError(c, 400, "bad_request", "Invalid claims", "claims must be an object or null.");
@@ -191,68 +202,88 @@ function parseClaims(c: Context<AppEnv>, value: unknown): Record<string, unknown
   return value;
 }
 
-function parseScopes(c: Context<AppEnv>, value: unknown): string[] | Response {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) {
-    return clerkError(c, 400, "bad_request", "Invalid scopes", "scopes must be an array of strings.");
-  }
+function parseMinRemainingTtl(c: Context<AppEnv>, body: Record<string, unknown>): number | null | Response {
+  if (!("min_remaining_ttl_seconds" in body) || body.min_remaining_ttl_seconds === undefined) return null;
 
-  const scopes = value.filter((scope): scope is string => typeof scope === "string");
-  if (scopes.length !== value.length) {
-    return clerkError(c, 400, "bad_request", "Invalid scopes", "scopes must be an array of strings.");
-  }
-  return scopes;
-}
-
-function queryLimit(c: Context<AppEnv>): number {
-  const parsed = Number.parseInt(c.req.query("limit") ?? "", 10);
-  if (!Number.isFinite(parsed)) return DEFAULT_LIST_LIMIT;
-  return Math.min(Math.max(parsed, 1), MAX_LIST_LIMIT);
-}
-
-function queryOffset(c: Context<AppEnv>): number {
-  const parsed = Number.parseInt(c.req.query("offset") ?? "", 10);
-  if (!Number.isFinite(parsed)) return 0;
-  return Math.max(parsed, 0);
-}
-
-async function createToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Response> {
-  const auth = m2mAuth(c, ctx.tokenMap);
-  if (isAuthResponse(auth)) return auth;
-
-  const body = await readJsonBody(c);
-
-  const requestedFormat = body.token_format ?? "opaque";
-  if (requestedFormat !== "opaque" && requestedFormat !== "jwt") {
-    return clerkError(c, 400, "bad_request", "Invalid token_format", 'token_format must be "opaque" or "jwt".');
-  }
-  const tokenFormat = requestedFormat === "jwt" ? "jwt" : "opaque";
-
-  const secondsUntilExpiration = parseSecondsUntilExpiration(c, body.seconds_until_expiration);
-  if (secondsUntilExpiration instanceof Response) return secondsUntilExpiration;
-
-  const claims = parseClaims(c, body.claims);
-  if (claims instanceof Response) return claims;
-
-  const scopes = parseScopes(c, body.scopes);
-  if (scopes instanceof Response) return scopes;
-
-  const minRemainingTtl = parseMinRemainingTtl(c, body.min_remaining_ttl_seconds);
-  if (minRemainingTtl instanceof Response) return minRemainingTtl;
-
-  const subject = createSubject(c, auth, body.subject);
-  if (subject instanceof Response) return subject;
-
-  if (minRemainingTtl !== null && secondsUntilExpiration !== null && minRemainingTtl >= secondsUntilExpiration) {
+  const value = body.min_remaining_ttl_seconds;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
     return clerkError(
       c,
       400,
       "bad_request",
       "Invalid min_remaining_ttl_seconds",
-      "min_remaining_ttl_seconds must be smaller than seconds_until_expiration.",
+      "min_remaining_ttl_seconds must be a non-negative integer.",
+    );
+  }
+  return value;
+}
+
+function parseIntegerQuery(
+  c: Context<AppEnv>,
+  name: string,
+  minimum: number,
+  maximum: number,
+  fallback: number,
+): number | Response {
+  const raw = c.req.query(name);
+  if (raw === undefined || raw === "") return fallback;
+
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    return clerkError(
+      c,
+      400,
+      "bad_request",
+      `Invalid ${name}`,
+      `${name} must be an integer between ${minimum} and ${maximum}.`,
+    );
+  }
+  return value;
+}
+
+async function createToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Response> {
+  const auth = m2mAuth(c);
+  if (isAuthResponse(auth)) return auth;
+  if (auth.machineSubject === null) {
+    return clerkError(
+      c,
+      403,
+      "authorization_invalid",
+      "Creating an M2M token requires a Machine Secret Key",
+      "Creating an M2M token requires a Machine Secret Key.",
     );
   }
 
+  const body = await readStrictJsonObject(c);
+  if (body instanceof Response) return body;
+
+  const undeclared = rejectUndeclaredProperties(c, body, CREATE_PROPERTIES);
+  if (undeclared !== null) return undeclared;
+
+  const tokenFormat = parseTokenFormat(c, body);
+  if (tokenFormat instanceof Response) return tokenFormat;
+
+  const lifetime = parseLifetime(c, body);
+  if (lifetime instanceof Response) return lifetime;
+
+  const claims = parseClaims(c, body);
+  if (claims instanceof Response) return claims;
+
+  const minRemainingTtl = parseMinRemainingTtl(c, body);
+  if (minRemainingTtl instanceof Response) return minRemainingTtl;
+
+  if (minRemainingTtl !== null && lifetime.ttlMs !== null && minRemainingTtl * 1000 >= lifetime.ttlMs) {
+    return clerkError(
+      c,
+      400,
+      "bad_request",
+      "Invalid min_remaining_ttl_seconds",
+      "min_remaining_ttl_seconds must be smaller than the effective token lifetime.",
+    );
+  }
+
+  const subject = auth.machineSubject;
+  const scopes: string[] = [];
   const cs = getClerkStore(ctx.store);
 
   if (tokenFormat === "opaque" && minRemainingTtl !== null) {
@@ -272,20 +303,19 @@ async function createToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Respo
   const nowMs = Date.now();
   const nowSeconds = Math.floor(nowMs / 1000);
   const tokenId = opaqueToken();
-  const expiresAt = secondsUntilExpiration === null ? null : nowSeconds + Math.round(secondsUntilExpiration);
-  const expiration = expiresAt === null ? null : expiresAt * 1000;
+  const expiration = lifetime.ttlMs === null ? null : nowMs + lifetime.ttlMs;
 
   if (tokenFormat === "jwt") {
+    const exp = lifetime.ttlMs === null ? null : Math.ceil((nowMs + lifetime.ttlMs) / 1000);
     const payload: Record<string, unknown> = {
       iss: ctx.baseUrl,
       sub: subject,
       jti: tokenId,
       iat: nowSeconds,
       nbf: nowSeconds,
-      ...(expiresAt !== null ? { exp: expiresAt } : {}),
+      ...(exp === null ? {} : { exp }),
       ...(claims ?? {}),
     };
-    if (scopes.length > 0) payload.scopes = scopes.join(" ");
 
     const token: M2MTokenView = {
       token_id: tokenId,
@@ -321,18 +351,41 @@ async function createToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Respo
 }
 
 function listTokens(c: Context<AppEnv>, ctx: RouteContext): Response {
-  const auth = m2mAuth(c, ctx.tokenMap);
+  const auth = m2mAuth(c);
   if (isAuthResponse(auth)) return auth;
 
-  const subject = auth.machineSubject ?? c.req.query("subject") ?? null;
+  const subject = c.req.query("subject");
+  if (subject === undefined || !SUBJECT_PATTERN.test(subject)) {
+    return clerkError(
+      c,
+      400,
+      "bad_request",
+      "Invalid subject",
+      "subject is required and must match the pattern mch_ followed by 27 word characters.",
+    );
+  }
+  if (auth.machineSubject !== null && subject !== auth.machineSubject) {
+    return clerkError(
+      c,
+      403,
+      "authorization_invalid",
+      "Machine secret keys can only list their own tokens",
+      "subject must match the machine the machine secret key belongs to.",
+    );
+  }
+
+  const limit = parseIntegerQuery(c, "limit", 1, MAX_LIST_LIMIT, DEFAULT_LIST_LIMIT);
+  if (limit instanceof Response) return limit;
+
+  const offset = parseIntegerQuery(c, "offset", 0, Number.MAX_SAFE_INTEGER, 0);
+  if (offset instanceof Response) return offset;
+
   const includeRevoked = c.req.query("revoked") === "true";
   const includeExpired = c.req.query("expired") === "true";
-  const limit = queryLimit(c);
-  const offset = queryOffset(c);
 
   const tokens = getClerkStore(ctx.store)
     .m2mTokens.all()
-    .filter((token) => subject === null || token.subject === subject)
+    .filter((token) => token.subject === subject)
     .filter((token) => includeRevoked || !token.revoked)
     .filter((token) => includeExpired || !isExpired(token))
     .sort((left, right) => right.created_at_ms - left.created_at_ms);
@@ -353,14 +406,14 @@ function scopesFromPayload(payload: JWTPayload): string[] {
 function customClaimsFromPayload(payload: JWTPayload): Record<string, unknown> | null {
   const claims: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(payload)) {
-    if (key === "scopes" || RESERVED_JWT_CLAIMS.has(key)) continue;
+    if (RESERVED_JWT_CLAIMS.has(key)) continue;
     claims[key] = value;
   }
   return Object.keys(claims).length > 0 ? claims : null;
 }
 
-async function verifyJwtToken(c: Context<AppEnv>, token: string, auth: M2MAuth): Promise<Response> {
-  const verification = await verifyClerkJwt(token);
+async function verifyJwtToken(c: Context<AppEnv>, ctx: RouteContext, token: string, auth: M2MAuth): Promise<Response> {
+  const verification = await verifyClerkJwt(token, ctx.baseUrl);
 
   if (verification.status === "expired") {
     return clerkError(c, 400, "m2m_token_expired", "M2M token has expired");
@@ -378,7 +431,7 @@ async function verifyJwtToken(c: Context<AppEnv>, token: string, auth: M2MAuth):
   const payload = verification.payload;
   const subject = typeof payload.sub === "string" ? payload.sub : null;
   const tokenId = typeof payload.jti === "string" ? payload.jti : null;
-  if (subject === null || tokenId === null || !SUBJECT_PATTERN.test(subject) || !tokenId.startsWith("mt_")) {
+  if (subject === null || tokenId === null || !SUBJECT_PATTERN.test(subject) || !TOKEN_ID_PATTERN.test(tokenId)) {
     return clerkError(
       c,
       400,
@@ -411,16 +464,21 @@ async function verifyJwtToken(c: Context<AppEnv>, token: string, auth: M2MAuth):
 }
 
 async function verifyToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Response> {
-  const auth = m2mAuth(c, ctx.tokenMap);
+  const auth = m2mAuth(c);
   if (isAuthResponse(auth)) return auth;
 
-  const body = await readJsonBody(c);
+  const body = await readStrictJsonObject(c);
+  if (body instanceof Response) return body;
+
+  const undeclared = rejectUndeclaredProperties(c, body, VERIFY_PROPERTIES);
+  if (undeclared !== null) return undeclared;
+
   const token = body.token;
   if (typeof token !== "string" || token.length === 0) {
     return clerkError(c, 400, "bad_request", "Invalid token", "token must be a non-empty string.");
   }
 
-  if (token.split(".").length === 3) return verifyJwtToken(c, token, auth);
+  if (token.split(".").length === 3) return verifyJwtToken(c, ctx, token, auth);
 
   const cs = getClerkStore(ctx.store);
   const record = cs.m2mTokens.findOneBy("token", token);
@@ -439,18 +497,27 @@ async function verifyToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Respo
 }
 
 async function revokeToken(c: Context<AppEnv>, ctx: RouteContext, tokenId: string): Promise<Response> {
-  const auth = m2mAuth(c, ctx.tokenMap);
+  const auth = m2mAuth(c);
   if (isAuthResponse(auth)) return auth;
 
-  const cs = getClerkStore(ctx.store);
-  const record = cs.m2mTokens.findOneBy("token_id", tokenId);
-  if (!record || !isVisibleTo(auth, record)) {
-    return clerkError(c, 404, "RESOURCE_NOT_FOUND", "M2M token not found");
+  if (!TOKEN_ID_PATTERN.test(tokenId)) {
+    return clerkError(
+      c,
+      400,
+      "bad_request",
+      "Invalid m2m_token_id",
+      "m2m_token_id must match the pattern mt_ followed by 32 hexadecimal characters.",
+    );
   }
 
-  const body = await readJsonBody(c);
-  const reason = body.revocation_reason ?? null;
-  if (reason !== null && typeof reason !== "string") {
+  const body = await readStrictJsonObject(c);
+  if (body instanceof Response) return body;
+
+  const undeclared = rejectUndeclaredProperties(c, body, REVOKE_PROPERTIES);
+  if (undeclared !== null) return undeclared;
+
+  const reason = "revocation_reason" in body ? body.revocation_reason : null;
+  if (reason !== null && reason !== undefined && typeof reason !== "string") {
     return clerkError(
       c,
       400,
@@ -460,12 +527,21 @@ async function revokeToken(c: Context<AppEnv>, ctx: RouteContext, tokenId: strin
     );
   }
 
+  const cs = getClerkStore(ctx.store);
+  const record = cs.m2mTokens.findOneBy("token_id", tokenId);
+  if (!record || !isVisibleTo(auth, record)) {
+    return clerkError(c, 404, "RESOURCE_NOT_FOUND", "M2M token not found");
+  }
+
   const revoked = cs.m2mTokens.update(record.id, {
     revoked: true,
-    revocation_reason: reason,
+    revocation_reason: reason ?? null,
     updated_at_ms: Date.now(),
   });
-  return c.json(m2mTokenResponse(revoked ?? record, false));
+  if (!revoked) {
+    return clerkError(c, 404, "RESOURCE_NOT_FOUND", "M2M token not found");
+  }
+  return c.json(m2mTokenResponse(revoked, false));
 }
 
 /** Registers the M2M token routes on both the versioned and unversioned BAPI paths. */
