@@ -8,6 +8,7 @@ import { organizationRoutes } from "./routes/organizations.js";
 import { membershipRoutes } from "./routes/memberships.js";
 import { invitationRoutes } from "./routes/invitations.js";
 import { sessionRoutes } from "./routes/sessions.js";
+import { fapiRoutes } from "./routes/fapi.js";
 import { getClerkStore } from "./store.js";
 
 export { getClerkStore, type ClerkStore } from "./store.js";
@@ -22,6 +23,7 @@ export interface ClerkSeedConfig {
     username?: string;
     password?: string;
     external_id?: string;
+    totp_enabled?: boolean;
     public_metadata?: Record<string, unknown>;
     private_metadata?: Record<string, unknown>;
     unsafe_metadata?: Record<string, unknown>;
@@ -99,9 +101,9 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: ClerkSeed
         primary_phone_number_id: null,
         password_enabled: typeof userCfg.password === "string" && userCfg.password.length > 0,
         password_hash: userCfg.password ?? null,
-        totp_enabled: false,
+        totp_enabled: userCfg.totp_enabled ?? false,
         backup_code_enabled: false,
-        two_factor_enabled: false,
+        two_factor_enabled: userCfg.totp_enabled ?? false,
         banned: false,
         locked: false,
         public_metadata: userCfg.public_metadata ?? {},
@@ -227,6 +229,7 @@ export const clerkPlugin: ServicePlugin = {
     membershipRoutes(ctx);
     invitationRoutes(ctx);
     sessionRoutes(ctx);
+    fapiRoutes(ctx);
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);

@@ -1,4 +1,4 @@
-import type { Context } from "@emulators/core";
+import type { Context, Store } from "@emulators/core";
 import type { ContentfulStatusCode } from "@emulators/core";
 import type { AuthUser, TokenMap, AppEnv } from "@emulators/core";
 import type {
@@ -9,6 +9,7 @@ import type {
   ClerkOrganizationInvitation,
   ClerkSession,
 } from "./entities.js";
+import { getClerkStore } from "./store.js";
 import type { ClerkStore } from "./store.js";
 
 export function clerkError(
@@ -223,6 +224,49 @@ export async function readJsonBody(c: Context<AppEnv>): Promise<Record<string, u
   } catch {
     return {};
   }
+}
+
+export interface PrimaryOrgClaims {
+  orgId?: string;
+  orgRole?: string;
+  orgSlug?: string;
+  orgPermissions?: string[];
+}
+
+/**
+ * Session-token org claims for the first organization the user belongs to, which is the
+ * organization a new session activates.
+ */
+export function resolvePrimaryOrgClaims(store: Store, userId: string): PrimaryOrgClaims {
+  const cs = getClerkStore(store);
+  const memberships = cs.memberships.findBy("user_id", userId);
+  return orgClaimsForMembership(cs, memberships[0]);
+}
+
+/**
+ * Session-token org claims for one organization the user belongs to, matched by id or slug.
+ * Returns null when the user has no membership in that organization.
+ */
+export function resolveOrgClaims(store: Store, userId: string, orgRef: string): PrimaryOrgClaims | null {
+  const cs = getClerkStore(store);
+  const membership = cs.memberships.findBy("user_id", userId).find((candidate) => {
+    const org = cs.organizations.findOneBy("clerk_id", candidate.org_id);
+    return org !== undefined && (org.clerk_id === orgRef || org.slug === orgRef);
+  });
+  if (!membership) return null;
+  return orgClaimsForMembership(cs, membership);
+}
+
+function orgClaimsForMembership(cs: ClerkStore, membership: ClerkOrganizationMembership | undefined): PrimaryOrgClaims {
+  if (!membership) return {};
+  const org = cs.organizations.findOneBy("clerk_id", membership.org_id);
+  if (!org) return {};
+  return {
+    orgId: org.clerk_id,
+    orgRole: membership.role,
+    orgSlug: org.slug,
+    orgPermissions: membership.permissions,
+  };
 }
 
 export function findUserByRef(cs: ClerkStore, ref: string): ClerkUser | undefined {
