@@ -1401,5 +1401,36 @@ describe("Clerk plugin - Frontend API", () => {
       expect((await readClient(app, browser)).sign_in.id).toBe(first.response.id);
       expect((await readClient(app, other)).sign_in.id).toBe(second.response.id);
     });
+
+    it("authenticates dev-browser flows through the documented __dev_session query parameter", async () => {
+      const dbRes = await app.request("/v1/dev_browser", { method: "POST" });
+      expect(dbRes.status).toBe(200);
+      const { id: token } = (await dbRes.json()) as { id: string };
+
+      const startRes = await app.request(`/v1/client/sign_ins?__dev_session=${encodeURIComponent(token)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ identifier: "alice@example.com" }).toString(),
+      });
+      expect(startRes.status).toBe(200);
+      const started = await readEnvelope(startRes);
+      const signInId = started.response.id as string;
+
+      const attemptRes = await app.request(
+        `/v1/client/sign_ins/${signInId}/attempt_first_factor?__dev_session=${encodeURIComponent(token)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ strategy: "password", password: "alice123" }).toString(),
+        },
+      );
+      expect(attemptRes.status).toBe(200);
+      expect((await readEnvelope(attemptRes)).response.status).toBe("complete");
+
+      const clientRes = await app.request(`/v1/client?__dev_session=${encodeURIComponent(token)}`);
+      expect(clientRes.status).toBe(200);
+      const client = (await readEnvelope(clientRes)).response;
+      expect(client.sessions).toHaveLength(1);
+    });
   });
 });

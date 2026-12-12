@@ -623,7 +623,11 @@ function devBrowserClientId(store: Store, token: string): string | undefined {
 
 /** Resolves the FAPI client behind a request from a dev-browser token, the `__client` cookie, or `Authorization`. */
 function resolveRequestClientId(c: Context<AppEnv>, store: Store): string | null {
-  const token = c.req.query("__clerk_db_jwt") ?? c.req.query("_clerk_db_jwt") ?? c.req.header("Clerk-Db-Jwt");
+  const token =
+    c.req.query("__dev_session") ??
+    c.req.query("__clerk_db_jwt") ??
+    c.req.query("_clerk_db_jwt") ??
+    c.req.header("Clerk-Db-Jwt");
   if (token) return devBrowserClientId(store, token) ?? null;
 
   const cookieClientId = readCookie(c.req.header("Cookie"), CLIENT_COOKIE);
