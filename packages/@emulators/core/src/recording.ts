@@ -27,7 +27,7 @@ const DECODED_BODY_HEADERS = [
 
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
-const URL_PATTERN = /https?:\/\/[^\s"'<>]+/g;
+const SAFE_ERROR_CODE = /^[A-Za-z][A-Za-z0-9_]{0,31}$/;
 
 type StreamingRequestInit = RequestInit & { duplex?: "half" };
 
@@ -90,36 +90,13 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
       ? Buffer.from(`${decode(target.username)}:${decode(target.password)}`).toString("base64")
       : undefined;
   const credentials = upstreamBasic ? `Basic ${upstreamBasic}` : undefined;
-  const secrets = [
-    options.upstream,
-    target.username,
-    target.password,
-    decode(target.username),
-    decode(target.password),
-    upstreamBasic,
-  ]
-    .filter((secret): secret is string => Boolean(secret && secret.length > 0))
-    .sort((a, b) => b.length - a.length);
   const exchanges: RecordedExchange[] = [];
   const pending = new Set<Promise<void>>();
 
-  function redactUrls(text: string): string {
-    return text.replace(URL_PATTERN, (match) => {
-      try {
-        return redactor.redactUrl(match);
-      } catch {
-        return "[redacted-url]";
-      }
-    });
-  }
-
-  function failureResponse(error: unknown, requestAuthorization?: string | null): Response {
-    const raw = error instanceof Error && error.message ? error.message : "unknown error";
-    const sensitive = [requestAuthorization, credentials, ...secrets]
-      .filter((secret): secret is string => Boolean(secret))
-      .sort((a, b) => b.length - a.length);
-    const message = sensitive.reduce((text, secret) => text.split(secret).join("[redacted]"), redactUrls(raw));
-    return new Response(`Upstream request failed: ${message}`, {
+  function failureResponse(error: unknown): Response {
+    const code = safeErrorCode(error);
+    const body = code ? `Upstream request failed (${code})` : "Upstream request failed";
+    return new Response(body, {
       status: 502,
       headers: { "content-type": "text/plain; charset=utf-8" },
     });
@@ -173,7 +150,7 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
     try {
       upstreamResponse = await fetchUpstream(`${targetBase}${requestUrl.pathname}${requestUrl.search}`, init);
     } catch (error) {
-      return failureResponse(error, request.headers.get("authorization"));
+      return failureResponse(error);
     }
 
     const responseHeaders = forwardedResponseHeaders(upstreamResponse, request.method);
@@ -242,9 +219,21 @@ function forwardRequestHeaders(source: Headers): Headers {
   const headers = new Headers(source);
   const connection = headers.get("connection");
   for (const name of HOP_BY_HOP_HEADERS) headers.delete(name);
-  for (const name of connection ? connection.split(",") : []) headers.delete(name.trim().toLowerCase());
+  for (const name of connection ? connection.split(",") : []) {
+    const trimmed = name.trim().toLowerCase();
+    if (trimmed) headers.delete(trimmed);
+  }
   headers.delete("accept-encoding");
   return headers;
+}
+
+function safeErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const candidate = error as { code?: unknown; cause?: { code?: unknown }; name?: unknown };
+  for (const value of [candidate.code, candidate.cause?.code, candidate.name]) {
+    if (typeof value === "string" && value !== "Error" && SAFE_ERROR_CODE.test(value)) return value;
+  }
+  return undefined;
 }
 
 /** Copies upstream headers and drops `Content-Length` whenever the forwarded body may differ in length. */

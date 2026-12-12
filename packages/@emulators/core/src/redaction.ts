@@ -24,9 +24,15 @@ const SENSITIVE_KEYS = [
 
 const SENSITIVE_SUFFIX = /(?:^|_)(?:token|secret|password|api_key|private_key|cookie|credential|signature)$/;
 
+const SENSITIVE_QUERY_KEYS = new Set(["code"]);
+
 const URL_HEADERS = new Set(["location", "link", "referer"]);
 
-const URL_PATTERN = /https?:\/\/[^\s"'<>]+/g;
+const URL_PATTERN = /https?:\/\/[^\s"'<>]+/gi;
+
+const LINK_TARGET_PATTERN = /<([^>]+)>/g;
+
+const ABSOLUTE_URL_PREFIX = /^https?:\/\//i;
 
 /** Masks secret field names and values in headers, query strings, and parsed bodies. */
 export interface Redactor {
@@ -74,37 +80,75 @@ export function createRedactor(extraKeys: readonly string[] = [], maxBodyBytes =
     return sensitive.has(normalized) || SENSITIVE_SUFFIX.test(normalized);
   }
 
+  function isSensitiveQueryKey(key: string): boolean {
+    return isSensitiveKey(key) || SENSITIVE_QUERY_KEYS.has(key.toLowerCase());
+  }
+
   function redactValue(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(redactValue);
+    if (typeof value === "string") {
+      if (ABSOLUTE_URL_PREFIX.test(value) && value.includes("?")) {
+        try {
+          return redactUrl(value);
+        } catch {
+          return "[redacted-url]";
+        }
+      }
+      return value;
+    }
     if (!value || typeof value !== "object") return value;
     return Object.fromEntries(
       Object.entries(value).map(([key, item]) => [key, isSensitiveKey(key) ? "[redacted]" : redactValue(item)]),
     );
   }
 
+  function redactUrlOrRelative(target: string): string {
+    const trimmed = target.trim();
+    if (ABSOLUTE_URL_PREFIX.test(trimmed)) {
+      try {
+        return redactUrl(trimmed);
+      } catch {
+        return "[redacted-url]";
+      }
+    }
+    if (trimmed.startsWith("/") || trimmed.includes("?")) {
+      try {
+        const parsed = new URL(trimmed, "http://placeholder.invalid");
+        return redactPath(parsed);
+      } catch {
+        return "[redacted-url]";
+      }
+    }
+    return target;
+  }
+
+  function redactUrlHeader(headerName: string, value: string): string {
+    if (headerName === "link") {
+      return value.replace(LINK_TARGET_PATTERN, (_, target: string) => `<${redactUrlOrRelative(target)}>`);
+    }
+    const trimmed = value.trim();
+    if (ABSOLUTE_URL_PREFIX.test(trimmed) || trimmed.startsWith("/") || trimmed.includes("?")) {
+      return redactUrlOrRelative(trimmed);
+    }
+    return value.replace(URL_PATTERN, (match) => redactUrlOrRelative(match));
+  }
+
   function redactHeaders(headers: Headers): Record<string, string> {
     return Object.fromEntries(
       [...headers].map(([key, value]): [string, string] => {
         if (isSensitiveKey(key)) return [key, "[redacted]"];
-        const safe = URL_HEADERS.has(key.toLowerCase()) ? redactUrls(value) : value;
+        const lower = key.toLowerCase();
+        const safe = URL_HEADERS.has(lower) ? redactUrlHeader(lower, value) : value;
         return [key, safe.slice(0, limit)];
       }),
     );
   }
 
-  function redactUrls(text: string): string {
-    return text.replace(URL_PATTERN, (match) => {
-      try {
-        return redactUrl(match);
-      } catch {
-        return "[redacted-url]";
-      }
-    });
-  }
-
   function redactPath(url: URL): string {
     const safe = new URL(url);
-    for (const key of [...safe.searchParams.keys()]) if (isSensitiveKey(key)) safe.searchParams.set(key, "[redacted]");
+    for (const key of [...safe.searchParams.keys()]) {
+      if (isSensitiveQueryKey(key)) safe.searchParams.set(key, "[redacted]");
+    }
     return `${safe.pathname}${safe.search}`;
   }
 

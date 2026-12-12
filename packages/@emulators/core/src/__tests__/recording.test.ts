@@ -386,27 +386,66 @@ describe("createRecordingProxy", () => {
       upstream: "http://user:upstream-password@127.0.0.1:9",
       fetch: async (input, init) => {
         const target = new URL(String(input));
-        throw new Error(`request ${target.href} failed with ${new Headers(init?.headers).get("authorization")}`);
+        throw new Error(
+          `request ${target.pathname}${target.search} failed with ${new Headers(init?.headers).get("authorization")} and ${new Headers(init?.headers).get("x-api-key")}`,
+        );
       },
     });
 
     const response = await proxy.fetch(
       new Request("http://proxy.test/data?token=query-secret&X-Amz-Signature=signature-secret", {
-        headers: { authorization },
+        headers: { authorization, "x-api-key": "custom-api-key-secret" },
       }),
     );
     expect(response.status).toBe(502);
     const body = await response.text();
-    expect(body).toContain("127.0.0.1:9/data");
-    expect(body).toContain("[redacted]");
+    expect(body).toBe("Upstream request failed");
     for (const secret of [
       "query-secret",
       "signature-secret",
       "upstream-password",
+      "custom-api-key-secret",
       authorization,
       authorization.slice("Basic ".length),
     ])
       expect(body).not.toContain(secret);
+  });
+
+  it("redacts relative URL headers, OAuth redirect codes, and presigned URLs in JSON bodies", async () => {
+    const url = await upstream((_request, response) => {
+      response.writeHead(302, {
+        "content-type": "application/json",
+        location: "/callback?access_token=rel-access&code=oauth-auth-code&state=ok",
+        link: '</object?X-Amz-Signature=rel-sig&page=2>; rel="next"',
+      });
+      response.end(
+        JSON.stringify({
+          code: "REDIRECT_NOTICE",
+          downloadUrl: "HTTPS://cdn.example.test/file.zip?X-Amz-Signature=body-sig&keep=1",
+        }),
+      );
+    });
+    const proxy = createRecordingProxy({ upstream: url });
+
+    const response = await proxy.fetch(new Request("http://proxy.test/oauth/start?code=query-oauth-code"));
+    expect(response.status).toBe(302);
+    await response.text();
+    await proxy.flush();
+
+    const [exchange] = proxy.recordings();
+    expect(exchange.path).toContain("code=%5Bredacted%5D");
+    expect(exchange.responseHeaders.location).toBe(
+      "/callback?access_token=%5Bredacted%5D&code=%5Bredacted%5D&state=ok",
+    );
+    expect(exchange.responseHeaders.link).toBe('</object?X-Amz-Signature=%5Bredacted%5D&page=2>; rel="next"');
+    expect(exchange.responseBody).toEqual({
+      code: "REDIRECT_NOTICE",
+      downloadUrl: "https://cdn.example.test/file.zip?X-Amz-Signature=%5Bredacted%5D&keep=1",
+    });
+    const serialized = JSON.stringify(exchange);
+    for (const secret of ["rel-access", "oauth-auth-code", "rel-sig", "body-sig", "query-oauth-code"]) {
+      expect(serialized).not.toContain(secret);
+    }
   });
 
   it("waits for in-flight upstream requests when flushed", async () => {
