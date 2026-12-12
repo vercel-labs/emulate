@@ -28,6 +28,8 @@ export {
   type MiddlewareHandler,
   type Next,
   type ServeOptions,
+  type ListeningServer,
+  type TlsOptions,
 } from "./http.js";
 export { type ServicePlugin, type RouteContext, type RegisterOptions } from "./plugin.js";
 export {
