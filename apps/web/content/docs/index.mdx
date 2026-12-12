@@ -57,6 +57,9 @@ npx emulate init --service github
 
 # List available services
 npx emulate list
+
+# Record real API traffic into a seed config
+npx emulate record --service github --upstream https://api.github.com
 ```
 
 
@@ -131,6 +134,26 @@ The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
 For access from a container or another machine, use `npx emulate start --host 0.0.0.0`. Set `--base-url` to a URL reachable by those clients when using OAuth redirects or other advertised URLs.
 
 To serve HTTPS from your own certificate, pass both `--tls-cert` and `--tls-key`. Advertised URLs then use `https://` unless another base URL source applies. Passing one flag without the other, a missing or unreadable file, and `--portless` combined with either flag all stop startup with an error. `--base-url` stays allowed with TLS because it only overrides the advertised URL, so a custom reverse proxy or hostname can present its own certificate.
+
+## Record a seed config
+
+`npx emulate record` runs a proxy in front of a real API and writes the entities it observed into a seed config when you stop it, which saves writing fixture data by hand.
+
+```bash
+# Record GitHub traffic into emulate.config.yaml
+npx emulate record --service github --upstream https://api.github.com
+
+# Record Stripe traffic into another file, replacing it if it exists
+npx emulate record --service stripe --upstream https://api.stripe.com --port 4001 -o stripe.seed.yaml --force
+```
+
+Point your app at the proxy URL printed by the command instead of the real host, run the flows you want covered, then press Ctrl+C. Each request reaches the upstream API with its method, path, query, and body intact, apart from hop-by-hop headers. Response bodies reach the client decoded, so the upstream `content-encoding`, `content-length`, and `transfer-encoding` headers are dropped. The command keeps the newest 100 exchanges.
+
+The flags are `-s, --service` and `-u, --upstream` for the service and its real base URL, `-p, --port` for the proxy port (default `4000`), `--host` for the listening address (default `127.0.0.1`), `-o, --output` for the file to write (default `emulate.config.yaml`), and `-f, --force` to replace an output file that already exists.
+
+GitHub extraction writes `users`, `orgs`, and `repos` from successful `/user`, `/users/:login`, `/orgs/:org`, and `/user/orgs` responses, plus repo payloads and repo lists. Each extracted repo owner is also written to `users` or `orgs`, since a repo whose owner is missing is not seeded. Stripe extraction writes `customers`, `products`, and `prices` from single responses, list responses, and expanded `product` objects, and keeps a price only when it can resolve the product name that seeds it.
+
+Recorded bodies keep the first 8 KB, and a JSON body past that cap is skipped for extraction while the client still receives the full response. Credential fields in headers and JSON bodies are stored as `[redacted]`, and the printed upstream URL never includes credentials.
 
 ## Programmatic API
 
