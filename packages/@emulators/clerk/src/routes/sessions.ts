@@ -132,13 +132,7 @@ export function sessionRoutes({ app, store, baseUrl, tokenMap }: RouteContext): 
     const user = cs.users.findOneBy("clerk_id", session.user_id);
     if (!user) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "User not found");
 
-    const jwt = await createSessionToken(
-      store,
-      user,
-      sessionId,
-      baseUrl,
-      resolvePrimaryOrgClaims(store, user.clerk_id),
-    );
+    const jwt = await createSessionToken(store, user, sessionId, baseUrl);
 
     cs.sessions.update(session.id, { last_active_at: nowUnix() });
 

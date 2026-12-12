@@ -69,6 +69,61 @@ async function signInWithPassword(app: Hono, email: string, password: string): P
   return readEnvelope(res);
 }
 
+function userByEmail(store: Store, email: string) {
+  const cs = getClerkStore(store);
+  const emailRecord = cs.emailAddresses.findOneBy("email_address", email);
+  return emailRecord ? cs.users.findOneBy("clerk_id", emailRecord.user_id) : undefined;
+}
+
+function insertUserWithEmail(store: Store, email: string): void {
+  const cs = getClerkStore(store);
+  const now = Math.floor(Date.now() / 1000);
+  const user = cs.users.insert({
+    clerk_id: "user_conflict",
+    username: null,
+    first_name: null,
+    last_name: null,
+    image_url: null,
+    profile_image_url: null,
+    external_id: null,
+    primary_email_address_id: null,
+    primary_phone_number_id: null,
+    password_enabled: false,
+    password_hash: null,
+    totp_enabled: false,
+    backup_code_enabled: false,
+    two_factor_enabled: false,
+    banned: false,
+    locked: false,
+    public_metadata: {},
+    private_metadata: {},
+    unsafe_metadata: {},
+    last_active_at: null,
+    last_sign_in_at: null,
+    created_at_unix: now,
+    updated_at_unix: now,
+  });
+  cs.emailAddresses.insert({
+    email_id: "idn_conflict",
+    email_address: email,
+    user_id: user.clerk_id,
+    verification_status: "verified",
+    verification_strategy: "email_code",
+    is_primary: true,
+    reserved: false,
+    created_at_unix: now,
+    updated_at_unix: now,
+  });
+}
+
+function authInit(fields: Record<string, string>): RequestInit {
+  return {
+    method: "POST",
+    headers: { Authorization: "Bearer sk_test_emulate", "Content-Type": "application/json" },
+    body: JSON.stringify(fields),
+  };
+}
+
 describe("Clerk plugin - Frontend API", () => {
   let app: Hono;
   let store: Store;
@@ -89,8 +144,11 @@ describe("Clerk plugin - Frontend API", () => {
       expect(environment.auth_config.first_factors).toEqual(["password", "email_code"]);
       expect(environment.user_settings.attributes.email_address.first_factors).toEqual(["email_code"]);
       expect(environment.user_settings.attributes.authenticator_app.second_factors).toEqual(["totp"]);
-      expect(environment.user_settings.sign_in.second_factor).toEqual({ required: false, enabled: true });
+      expect(environment.user_settings.sign_in.second_factor).toEqual({ required: false });
+      expect(environment.user_settings.sign_up.progressive).toBe(false);
       expect(environment.organization_settings.enabled).toBe(true);
+      expect(environment.organization_settings.force_organization_selection).toBeUndefined();
+      expect(environment.organization_settings.organization_creation_defaults).toBeUndefined();
       expect(environment.api_keys_settings.enabled).toBe(false);
       expect(environment.protect_config).toEqual({ loaders: [] });
       expect(environment.maintenance_mode).toBe(false);
@@ -139,14 +197,56 @@ describe("Clerk plugin - Frontend API", () => {
       expect(client.sessions[0].id).toBe(second.response.created_session_id);
       expect(client.last_active_session_id).toBe(second.response.created_session_id);
     });
+
+    it("never lists or mutates sessions owned by another client", async () => {
+      await signInWithPassword(app, "alice@example.com", "alice123");
+      const bob = userByEmail(store, "bob@example.com")!;
+      const created = await app.request(
+        `${base}/v1/sessions`,
+        authInit({ user_id: bob.clerk_id, client_id: "client_other" }),
+      );
+      const foreign = (await created.json()) as { id: string };
+
+      const { client } = await readEnvelope(await app.request(`${base}/v1/client`));
+      expect(client.sessions).toHaveLength(1);
+      expect(client.sessions[0].user.id).not.toBe(bob.clerk_id);
+
+      expect((await app.request(`${base}/v1/client/sessions/${foreign.id}`)).status).toBe(404);
+      expect((await app.request(`${base}/v1/client/sessions/${foreign.id}/tokens`, { method: "POST" })).status).toBe(
+        404,
+      );
+      expect((await app.request(`${base}/v1/client/sessions/${foreign.id}/touch`, { method: "POST" })).status).toBe(
+        404,
+      );
+      expect((await app.request(`${base}/v1/client/sessions/${foreign.id}/end`, { method: "POST" })).status).toBe(404);
+      expect((await app.request(`${base}/v1/client/sessions/${foreign.id}`, { method: "DELETE" })).status).toBe(404);
+      expect(getClerkStore(store).sessions.findOneBy("clerk_id", foreign.id)?.status).toBe("active");
+    });
+
+    it("ends only its own sessions on sign-out-all", async () => {
+      await signInWithPassword(app, "alice@example.com", "alice123");
+      const bob = userByEmail(store, "bob@example.com")!;
+      const created = await app.request(
+        `${base}/v1/sessions`,
+        authInit({ user_id: bob.clerk_id, client_id: "client_other" }),
+      );
+      const foreign = (await created.json()) as { id: string };
+
+      const res = await app.request(`${base}/v1/client/sessions`, { method: "DELETE" });
+      expect(res.status).toBe(200);
+      const cs = getClerkStore(store);
+      expect(cs.sessions.findOneBy("clerk_id", foreign.id)?.status).toBe("active");
+      expect(cs.sessions.all().filter((session) => session.status === "active")).toHaveLength(1);
+    });
   });
 
   describe("sign in", () => {
     it("walks needs_first_factor to complete with a password", async () => {
       const created = await app.request(`${base}/v1/client/sign_ins`, formInit({ identifier: "alice@example.com" }));
       const { response: createdSignIn } = await readEnvelope(created);
-      expect(createdSignIn.object).toBe("sign_in");
+      expect(createdSignIn.object).toBe("sign_in_attempt");
       expect(createdSignIn.status).toBe("needs_first_factor");
+      expect(createdSignIn.abandon_at).toBeGreaterThan(Date.now());
       expect(createdSignIn.supported_first_factors.map((factor: any) => factor.strategy)).toEqual([
         "password",
         "email_code",
@@ -276,6 +376,130 @@ describe("Clerk plugin - Frontend API", () => {
       const body = (await res.json()) as { errors: Array<{ code: string }> };
       expect(body.errors[0].code).toBe("client_state_invalid");
     });
+
+    it("rejects a banned user", async () => {
+      const user = userByEmail(store, "alice@example.com")!;
+      getClerkStore(store).users.update(user.id, { banned: true });
+
+      const res = await app.request(
+        `${base}/v1/client/sign_ins`,
+        formInit({ identifier: "alice@example.com", password: "alice123" }),
+      );
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { errors: Array<{ code: string; message: string }> };
+      expect(body.errors[0]).toMatchObject({ code: "user_banned", message: "Your account has been banned." });
+    });
+
+    it("rejects a locked user", async () => {
+      const user = userByEmail(store, "alice@example.com")!;
+      getClerkStore(store).users.update(user.id, { locked: true });
+
+      const res = await app.request(
+        `${base}/v1/client/sign_ins`,
+        formInit({ identifier: "alice@example.com", password: "alice123" }),
+      );
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { errors: Array<{ code: string; message: string }> };
+      expect(body.errors[0]).toMatchObject({ code: "user_locked", message: "Your account is locked." });
+    });
+
+    it("refuses an email code that has expired", async () => {
+      const created = await app.request(`${base}/v1/client/sign_ins`, formInit({ identifier: "alice@example.com" }));
+      const { response: signIn } = await readEnvelope(created);
+      await app.request(
+        `${base}/v1/client/sign_ins/${signIn.id}/prepare_first_factor`,
+        formInit({ strategy: "email_code" }),
+      );
+
+      const attempts = store.getData<Map<string, Record<string, any>>>("clerk.fapi.signIns")!;
+      const stored = attempts.get(signIn.id)!;
+      attempts.set(signIn.id, {
+        ...stored,
+        firstFactorVerification: { ...stored.firstFactorVerification, expireAt: Date.now() - 1000 },
+      });
+
+      const res = await app.request(
+        `${base}/v1/client/sign_ins/${signIn.id}/attempt_first_factor`,
+        formInit({ strategy: "email_code", code: "424242" }),
+      );
+      expect(res.status).toBe(422);
+      const body = (await res.json()) as { errors: Array<{ code: string }> };
+      expect(body.errors[0].code).toBe("verification_expired");
+    });
+
+    it("counts a wrong email code as a verification attempt", async () => {
+      const created = await app.request(`${base}/v1/client/sign_ins`, formInit({ identifier: "alice@example.com" }));
+      const { response: signIn } = await readEnvelope(created);
+      await app.request(
+        `${base}/v1/client/sign_ins/${signIn.id}/prepare_first_factor`,
+        formInit({ strategy: "email_code" }),
+      );
+
+      const res = await app.request(
+        `${base}/v1/client/sign_ins/${signIn.id}/attempt_first_factor`,
+        formInit({ strategy: "email_code", code: "111111" }),
+      );
+      expect(res.status).toBe(422);
+
+      const check = await readEnvelope(await app.request(`${base}/v1/client/sign_ins/${signIn.id}`));
+      expect(check.response.first_factor_verification).toMatchObject({ status: "unverified", attempts: 1 });
+    });
+
+    it("rejects a banned user between the two factors", async () => {
+      const { response: signIn } = await signInWithPassword(app, "mfa@example.com", "mfa12345");
+      const user = userByEmail(store, "mfa@example.com")!;
+      getClerkStore(store).users.update(user.id, { banned: true });
+
+      const res = await app.request(
+        `${base}/v1/client/sign_ins/${signIn.id}/attempt_second_factor`,
+        formInit({ strategy: "totp", code: "424242" }),
+      );
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { errors: Array<{ code: string }> };
+      expect(body.errors[0].code).toBe("user_banned");
+    });
+
+    it("rejects a second factor when the user was deleted after the first", async () => {
+      const { response: signIn } = await signInWithPassword(app, "mfa@example.com", "mfa12345");
+      const user = userByEmail(store, "mfa@example.com")!;
+      getClerkStore(store).users.delete(user.id);
+
+      const res = await app.request(
+        `${base}/v1/client/sign_ins/${signIn.id}/attempt_second_factor`,
+        formInit({ strategy: "totp", code: "424242" }),
+      );
+      expect(res.status).toBe(422);
+      const body = (await res.json()) as { errors: Array<{ code: string }> };
+      expect(body.errors[0].code).toBe("form_identifier_not_found");
+    });
+
+    it("rejects a password paired with a different strategy", async () => {
+      const res = await app.request(
+        `${base}/v1/client/sign_ins`,
+        formInit({ identifier: "alice@example.com", password: "alice123", strategy: "email_code" }),
+      );
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { errors: Array<{ code: string }> };
+      expect(body.errors[0].code).toBe("strategy_for_user_invalid");
+    });
+
+    it("keeps snapshots stable when an attempt moves on", async () => {
+      const created = await app.request(`${base}/v1/client/sign_ins`, formInit({ identifier: "alice@example.com" }));
+      const { response: signIn } = await readEnvelope(created);
+      const snapshot = store.snapshot();
+
+      const attempted = await app.request(
+        `${base}/v1/client/sign_ins/${signIn.id}/attempt_first_factor`,
+        formInit({ strategy: "password", password: "alice123" }),
+      );
+      expect((await readEnvelope(attempted)).response.status).toBe("complete");
+
+      store.restore(snapshot);
+      const restored = await readEnvelope(await app.request(`${base}/v1/client/sign_ins/${signIn.id}`));
+      expect(restored.response.status).toBe("needs_first_factor");
+      expect(restored.response.created_session_id).toBeNull();
+      expect(getClerkStore(store).sessions.all()).toHaveLength(0);
+    });
   });
 
   describe("sign up", () => {
@@ -291,9 +515,14 @@ describe("Clerk plugin - Frontend API", () => {
         }),
       );
       const { response: signUp } = await readEnvelope(created);
-      expect(signUp.object).toBe("sign_up");
+      expect(signUp.object).toBe("sign_up_attempt");
       expect(signUp.status).toBe("missing_requirements");
       expect(signUp.unverified_fields).toEqual(["email_address"]);
+      expect(signUp.password_enabled).toBe(true);
+      expect(signUp.has_password).toBeUndefined();
+      expect(signUp.custom_action).toBe(false);
+      expect(signUp.external_id).toBeNull();
+      expect(signUp.abandon_at).toBeGreaterThan(Date.now());
 
       await app.request(
         `${base}/v1/client/sign_ups/${signUp.id}/prepare_verification`,
@@ -363,8 +592,79 @@ describe("Clerk plugin - Frontend API", () => {
       expect(body.errors[0].code).toBe("form_code_incorrect");
 
       const check = await app.request(`${base}/v1/client/sign_ups/${signUp.id}`);
-      expect((await readEnvelope(check)).response.status).toBe("missing_requirements");
+      const checked = await readEnvelope(check);
+      expect(checked.response.status).toBe("missing_requirements");
+      expect(checked.response.verifications.email_address).toMatchObject({ status: "unverified", attempts: 1 });
       expect(getClerkStore(store).emailAddresses.findOneBy("email_address", "bad-code@example.com")).toBeUndefined();
+    });
+
+    it("refuses a sign-up email code that has expired", async () => {
+      const email = "expired-code@example.com";
+      const created = await app.request(
+        `${base}/v1/client/sign_ups`,
+        formInit({ email_address: email, password: "newpass123" }),
+      );
+      const { response: signUp } = await readEnvelope(created);
+      await app.request(
+        `${base}/v1/client/sign_ups/${signUp.id}/prepare_verification`,
+        formInit({ strategy: "email_code" }),
+      );
+
+      const attempts = store.getData<Map<string, Record<string, any>>>("clerk.fapi.signUps")!;
+      const stored = attempts.get(signUp.id)!;
+      attempts.set(signUp.id, {
+        ...stored,
+        emailVerification: { ...stored.emailVerification, expireAt: Date.now() - 1000 },
+      });
+
+      const res = await app.request(
+        `${base}/v1/client/sign_ups/${signUp.id}/attempt_verification`,
+        formInit({ code: "424242" }),
+      );
+      expect(res.status).toBe(422);
+      const body = (await res.json()) as { errors: Array<{ code: string }> };
+      expect(body.errors[0].code).toBe("verification_expired");
+      expect(getClerkStore(store).emailAddresses.findOneBy("email_address", email)).toBeUndefined();
+    });
+
+    it("rejects a sign-up whose email was taken before verification finished", async () => {
+      const email = "race@example.com";
+      const created = await app.request(
+        `${base}/v1/client/sign_ups`,
+        formInit({ email_address: email, password: "newpass123" }),
+      );
+      const { response: signUp } = await readEnvelope(created);
+      await app.request(
+        `${base}/v1/client/sign_ups/${signUp.id}/prepare_verification`,
+        formInit({ strategy: "email_code" }),
+      );
+      insertUserWithEmail(store, email);
+
+      const res = await app.request(
+        `${base}/v1/client/sign_ups/${signUp.id}/attempt_verification`,
+        formInit({ code: "424242" }),
+      );
+      expect(res.status).toBe(422);
+      const body = (await res.json()) as { errors: Array<{ code: string }> };
+      expect(body.errors[0].code).toBe("form_identifier_exists");
+      expect(getClerkStore(store).sessions.all()).toHaveLength(0);
+      expect(getClerkStore(store).emailAddresses.findBy("email_address", email)).toHaveLength(1);
+    });
+
+    it("rejects an attempt_verification that names another strategy", async () => {
+      const created = await app.request(
+        `${base}/v1/client/sign_ups`,
+        formInit({ email_address: "strategy@example.com", password: "newpass123" }),
+      );
+      const { response: signUp } = await readEnvelope(created);
+
+      const res = await app.request(
+        `${base}/v1/client/sign_ups/${signUp.id}/attempt_verification`,
+        formInit({ strategy: "password", code: "424242" }),
+      );
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { errors: Array<{ code: string }> };
+      expect(body.errors[0].code).toBe("strategy_for_user_invalid");
     });
   });
 
@@ -408,6 +708,21 @@ describe("Clerk plugin - Frontend API", () => {
       expect(res.status).toBe(403);
     });
 
+    it("uses the organization a touch activated when organization_id is omitted", async () => {
+      const { response } = await signInWithPassword(app, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+
+      await app.request(`${base}/v1/client/sessions/${sessionId}/touch`, formInit({ active_organization_id: "" }));
+      const personalRes = await app.request(`${base}/v1/client/sessions/${sessionId}/tokens`, { method: "POST" });
+      const personal = (await personalRes.json()) as { jwt: string };
+      expect(decodeJwt(personal.jwt).org_id).toBeUndefined();
+
+      await app.request(`${base}/v1/client/sessions/${sessionId}/touch`, formInit({ active_organization_id: "acme" }));
+      const orgRes = await app.request(`${base}/v1/client/sessions/${sessionId}/tokens`, { method: "POST" });
+      const org = (await orgRes.json()) as { jwt: string };
+      expect(decodeJwt(org.jwt).org_slug).toBe("acme");
+    });
+
     it("issues a token for a JWT template", async () => {
       const { response } = await signInWithPassword(app, "alice@example.com", "alice123");
       const res = await app.request(`${base}/v1/client/sessions/${response.created_session_id}/tokens/supabase`, {
@@ -430,7 +745,91 @@ describe("Clerk plugin - Frontend API", () => {
       const { response: touched, client } = await readEnvelope(res);
       expect(touched.id).toBe(sessionId);
       expect(touched.last_active_at).toBeGreaterThan(0);
+      expect(touched.last_active_organization_id).toMatch(/^org_/);
       expect(client.last_active_session_id).toBe(sessionId);
+    });
+
+    it("activates and clears the session organization on touch", async () => {
+      const { response } = await signInWithPassword(app, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+
+      const cleared = await readEnvelope(
+        await app.request(`${base}/v1/client/sessions/${sessionId}/touch`, formInit({ active_organization_id: "" })),
+      );
+      expect(cleared.response.last_active_organization_id).toBeNull();
+      expect(cleared.client.sessions[0].last_active_organization_id).toBeNull();
+
+      const activated = await readEnvelope(
+        await app.request(
+          `${base}/v1/client/sessions/${sessionId}/touch`,
+          formInit({ active_organization_id: "acme" }),
+        ),
+      );
+      expect(activated.response.last_active_organization_id).toMatch(/^org_/);
+      expect(activated.client.last_active_session_id).toBe(sessionId);
+      expect(activated.client.sessions[0].last_active_organization_id).toBe(
+        activated.response.last_active_organization_id,
+      );
+
+      const unknown = await readEnvelope(
+        await app.request(
+          `${base}/v1/client/sessions/${sessionId}/touch`,
+          formInit({ active_organization_id: "org_missing" }),
+        ),
+      );
+      expect(unknown.response.last_active_organization_id).toBe(activated.response.last_active_organization_id);
+    });
+
+    it("returns a session the client owns", async () => {
+      const { response } = await signInWithPassword(app, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+
+      const res = await app.request(`${base}/v1/client/sessions/${sessionId}`);
+      expect(res.status).toBe(200);
+      const { response: session } = await readEnvelope(res);
+      expect(session.id).toBe(sessionId);
+      expect(session.status).toBe("active");
+      expect(session.last_active_token.jwt).toBeTruthy();
+    });
+
+    it("remembers the touched session even when a newer session exists", async () => {
+      const first = await signInWithPassword(app, "alice@example.com", "alice123");
+      const second = await signInWithPassword(app, "bob@example.com", "bob12345");
+      const sessionId = first.response.created_session_id as string;
+
+      const before = await readEnvelope(await app.request(`${base}/v1/client`));
+      expect(before.client.last_active_session_id).toBe(second.response.created_session_id);
+
+      await app.request(`${base}/v1/client/sessions/${sessionId}/touch`, { method: "POST" });
+
+      const after = await readEnvelope(await app.request(`${base}/v1/client`));
+      expect(after.client.last_active_session_id).toBe(sessionId);
+    });
+
+    it("omits last_active_token for a revoked session", async () => {
+      const { response } = await signInWithPassword(app, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+
+      const revoked = await app.request(`${base}/v1/sessions/${sessionId}/revoke`, {
+        method: "POST",
+        headers: { Authorization: "Bearer sk_test_emulate" },
+      });
+      expect(revoked.status).toBe(200);
+
+      const { response: session } = await readEnvelope(await app.request(`${base}/v1/client/sessions/${sessionId}`));
+      expect(session.status).toBe("revoked");
+      expect(session.last_active_token).toBeNull();
+    });
+
+    it("refuses to touch a session that is no longer active", async () => {
+      const { response } = await signInWithPassword(app, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+      await app.request(`${base}/v1/client/sessions/${sessionId}/end`, { method: "POST" });
+
+      const res = await app.request(`${base}/v1/client/sessions/${sessionId}/touch`, { method: "POST" });
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { errors: Array<{ code: string }> };
+      expect(body.errors[0].code).toBe("resource_forbidden");
     });
 
     it("ends a session", async () => {
@@ -440,6 +839,7 @@ describe("Clerk plugin - Frontend API", () => {
       const res = await app.request(`${base}/v1/client/sessions/${sessionId}/end`, { method: "POST" });
       const { response: ended, client } = await readEnvelope(res);
       expect(ended.status).toBe("ended");
+      expect(ended.last_active_token).toBeNull();
       expect(client.sessions).toHaveLength(0);
 
       const tokenRes = await app.request(`${base}/v1/client/sessions/${sessionId}/tokens`, { method: "POST" });
@@ -453,6 +853,7 @@ describe("Clerk plugin - Frontend API", () => {
       const res = await app.request(`${base}/v1/client/sessions/${sessionId}/remove`, { method: "POST" });
       const { response: removed } = await readEnvelope(res);
       expect(removed.id).toBe(sessionId);
+      expect(removed.last_active_token).toBeNull();
       expect(getClerkStore(store).sessions.findOneBy("clerk_id", sessionId)).toBeUndefined();
     });
 
@@ -516,6 +917,25 @@ describe("Clerk plugin - Frontend API", () => {
     });
   });
 
+  describe("backend API session tokens", () => {
+    it("keeps JWT template tokens free of organization claims", async () => {
+      const { response } = await signInWithPassword(app, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+      const headers = { Authorization: "Bearer sk_test_emulate" };
+
+      const plain = await app.request(`${base}/v1/sessions/${sessionId}/tokens`, { method: "POST", headers });
+      expect(plain.status).toBe(200);
+      expect(decodeJwt(((await plain.json()) as { jwt: string }).jwt).org_slug).toBe("acme");
+
+      const template = await app.request(`${base}/v1/sessions/${sessionId}/tokens/supabase`, {
+        method: "POST",
+        headers,
+      });
+      expect(template.status).toBe(200);
+      expect(decodeJwt(((await template.json()) as { jwt: string }).jwt).org_id).toBeUndefined();
+    });
+  });
+
   describe("organization memberships", () => {
     it("lists the memberships of the session user", async () => {
       const { response } = await signInWithPassword(app, "alice@example.com", "alice123");
@@ -561,6 +981,20 @@ describe("Clerk plugin - Frontend API", () => {
       expect(clientAfter.client.sign_up).toBeNull();
       expect((await app.request(`${base}/v1/client/sign_ins/${signIn.id}`)).status).toBe(404);
       expect((await app.request(`${base}/v1/client/sign_ups/${signUp.id}`)).status).toBe(404);
+    });
+
+    it("clears the active session and its organization when the store resets", async () => {
+      const { response } = await signInWithPassword(app, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+      await app.request(`${base}/v1/client/sessions/${sessionId}/touch`, formInit({ active_organization_id: "acme" }));
+
+      store.reset();
+
+      const { client } = await readEnvelope(await app.request(`${base}/v1/client`));
+      expect(client.sessions).toEqual([]);
+      expect(client.last_active_session_id).toBeNull();
+      expect(store.getData("clerk.fapi.client.activeSessionId")).toBeUndefined();
+      expect(store.getData("clerk.fapi.sessions.activeOrganization")).toBeUndefined();
     });
 
     it("replaces the previous attempt when a new sign-in starts", async () => {

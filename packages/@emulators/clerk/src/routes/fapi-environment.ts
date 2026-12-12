@@ -157,12 +157,12 @@ export function buildEnvironmentJson(baseUrl: string): Record<string, unknown> {
       social: {},
       saml: { enabled: false, self_serve_sso: false },
       enterprise_sso: { enabled: false, self_serve_sso: false },
-      sign_in: { second_factor: { required: false, enabled: true } },
+      sign_in: { second_factor: { required: false } },
       sign_up: {
         captcha_enabled: false,
         captcha_widget_type: "invisible",
         custom_action_required: false,
-        progressive: true,
+        progressive: false,
         mode: "public",
         legal_consent_enabled: false,
       },
@@ -213,8 +213,6 @@ export function buildEnvironmentJson(baseUrl: string): Record<string, unknown> {
       },
       slug: { disabled: false },
       creator_role: "org:admin",
-      force_organization_selection: false,
-      organization_creation_defaults: { enabled: true },
     },
     commerce_settings: {
       billing: {

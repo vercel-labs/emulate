@@ -1,13 +1,15 @@
 import type { Store } from "@emulators/core";
 import type { ClerkEmailAddress, ClerkOrganizationMembership, ClerkSession, ClerkUser } from "../entities.js";
-import { resolvePrimaryOrgClaims } from "../route-helpers.js";
+import { resolveOrgClaims, resolvePrimaryOrgClaims, type PrimaryOrgClaims } from "../route-helpers.js";
 import { getClerkStore } from "../store.js";
 import type { ClerkStore } from "../store.js";
 import { createSessionToken } from "./oauth.js";
 
-const CLIENT_ID = "client_emulate";
+export const CLIENT_ID = "client_emulate";
 const CLIENT_CREATED_AT_KEY = "clerk.fapi.client.createdAt";
+const CLIENT_ACTIVE_SESSION_KEY = "clerk.fapi.client.activeSessionId";
 const LAST_AUTH_STRATEGY_KEY = "clerk.fapi.client.lastAuthenticationStrategy";
+const SESSION_ACTIVE_ORGANIZATION_KEY = "clerk.fapi.sessions.activeOrganization";
 
 function toMillis(seconds: number): number {
   return seconds * 1000;
@@ -134,9 +136,44 @@ export function recordAuthenticationStrategy(store: Store, strategy: string): vo
   store.setData(LAST_AUTH_STRATEGY_KEY, strategy);
 }
 
+function sessionActiveOrganizations(store: Store): Map<string, string | null> {
+  let organizations = store.getData<Map<string, string | null>>(SESSION_ACTIVE_ORGANIZATION_KEY);
+  if (!organizations) {
+    organizations = store.track(new Map<string, string | null>());
+    store.setData(SESSION_ACTIVE_ORGANIZATION_KEY, organizations);
+  }
+  return organizations;
+}
+
+/** Records the session clerk-js should treat as the client's active session. */
+export function setActiveSession(store: Store, sessionId: string): void {
+  store.setData(CLIENT_ACTIVE_SESSION_KEY, sessionId);
+}
+
+/** Returns the active session recorded for the client, if any. */
+export function activeSessionId(store: Store): string | undefined {
+  return store.getData<string>(CLIENT_ACTIVE_SESSION_KEY);
+}
+
+/** Records the organization a session activated, or null when it switched to the personal account. */
+export function setSessionActiveOrganization(store: Store, sessionId: string, organizationId: string | null): void {
+  sessionActiveOrganizations(store).set(sessionId, organizationId);
+}
+
+/**
+ * Org claims for a session: the organization it activated, the user's primary organization when
+ * none was recorded, or no claims when it was switched to the personal account.
+ */
+export function sessionOrgClaims(store: Store, user: ClerkUser, session: ClerkSession): PrimaryOrgClaims {
+  const organizationId = sessionActiveOrganizations(store).get(session.clerk_id);
+  if (organizationId === undefined) return resolvePrimaryOrgClaims(store, user.clerk_id);
+  if (organizationId === null) return {};
+  return resolveOrgClaims(store, user.clerk_id, organizationId) ?? {};
+}
+
 /**
  * Builds a `Client.Session` payload with the embedded user, public user data, org memberships,
- * and a live session token in `last_active_token`.
+ * and a session token in `last_active_token` while the session is active.
  */
 export async function buildSessionJson(
   store: Store,
@@ -149,15 +186,16 @@ export async function buildSessionJson(
 
   let lastActiveToken: Record<string, unknown> | null = null;
   let lastActiveOrganizationId: string | null = null;
-  let userJson: Record<string, unknown> | null = null;
 
   if (user) {
-    const orgClaims = resolvePrimaryOrgClaims(store, user.clerk_id);
+    const orgClaims = sessionOrgClaims(store, user, session);
     lastActiveOrganizationId = orgClaims.orgId ?? null;
-    const jwt = await createSessionToken(store, user, session.clerk_id, baseUrl, orgClaims);
-    lastActiveToken = { object: "token", jwt };
-    userJson = fapiUserJson(store, user);
+    if (session.status === "active") {
+      const jwt = await createSessionToken(store, user, session.clerk_id, baseUrl, orgClaims);
+      lastActiveToken = { object: "token", jwt };
+    }
   }
+  const userJson = user ? fapiUserJson(store, user) : null;
 
   return {
     object: "session",
@@ -196,7 +234,7 @@ export interface FapiClientJsonInput {
   signUp?: Record<string, unknown> | null;
 }
 
-/** Builds a `Client.Client` payload with every active session of the emulated client. */
+/** Builds a `Client.Client` payload with every active session owned by the emulated FAPI client. */
 export async function buildClientJson(
   store: Store,
   baseUrl: string,
@@ -205,10 +243,16 @@ export async function buildClientJson(
   const cs = getClerkStore(store);
   const sessions = cs.sessions
     .all()
-    .filter((session) => session.status === "active")
+    .filter((session) => session.status === "active" && session.client_id === CLIENT_ID)
     .sort((a, b) => b.created_at_unix - a.created_at_unix || b.id - a.id);
   const sessionJsons = await Promise.all(sessions.map((session) => buildSessionJson(store, baseUrl, session)));
   const now = Date.now();
+  const recorded = activeSessionId(store);
+  const lastActiveSessionId =
+    input.activeSessionId ??
+    sessions.find((session) => session.clerk_id === recorded)?.clerk_id ??
+    sessionJsons[0]?.id ??
+    null;
 
   let createdAt = store.getData<number>(CLIENT_CREATED_AT_KEY);
   if (createdAt === undefined) {
@@ -222,7 +266,7 @@ export async function buildClientJson(
     sessions: sessionJsons,
     sign_in: input.signIn ?? null,
     sign_up: input.signUp ?? null,
-    last_active_session_id: input.activeSessionId ?? sessionJsons[0]?.id ?? null,
+    last_active_session_id: lastActiveSessionId,
     last_authentication_strategy: store.getData<string>(LAST_AUTH_STRATEGY_KEY) ?? null,
     cookie_expires_at: null,
     captcha_bypass: true,

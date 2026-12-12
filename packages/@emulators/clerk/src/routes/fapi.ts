@@ -6,11 +6,15 @@ import { getClerkStore } from "../store.js";
 import type { ClerkStore } from "../store.js";
 import { buildEnvironmentJson } from "./fapi-environment.js";
 import {
+  CLIENT_ID,
   buildClientJson,
   buildSessionJson,
   fapiMembershipJson,
   fapiResponse,
   recordAuthenticationStrategy,
+  sessionOrgClaims,
+  setActiveSession,
+  setSessionActiveOrganization,
   type FapiClientJsonInput,
 } from "./fapi-serializers.js";
 import { createSessionToken } from "./oauth.js";
@@ -19,6 +23,7 @@ const EMAIL_CODE = "424242";
 const TOTP_CODE = "424242";
 const MIN_PASSWORD_LENGTH = 8;
 const CODE_TTL_MS = 10 * 60 * 1000;
+const ABANDON_TTL_MS = 24 * 60 * 60 * 1000;
 const DEV_BROWSER_TOKEN = "emulate_dev_browser_jwt";
 
 const SIGN_INS_KEY = "clerk.fapi.signIns";
@@ -31,6 +36,10 @@ const CODE_INCORRECT = "Incorrect code";
 const IDENTIFIER_NOT_FOUND = "Couldn't find your account.";
 const IDENTIFIER_EXISTS = "That email address is taken. Please try another.";
 const INVALID_STATE_LONG = "We were unable to complete this action for this client. Start a new attempt.";
+const INVALID_STRATEGY = "Invalid verification strategy";
+const VERIFICATION_EXPIRED = "This verification has expired. You must create a new one.";
+const USER_BANNED = "Your account has been banned.";
+const USER_LOCKED = "Your account is locked.";
 
 type SignInStatus = "needs_identifier" | "needs_first_factor" | "needs_second_factor" | "complete";
 type SignUpStatus = "missing_requirements" | "complete";
@@ -50,6 +59,7 @@ interface PendingSignIn {
   firstFactorVerification: Verification | null;
   secondFactorVerification: Verification | null;
   createdSessionId: string | null;
+  abandonAt: number;
 }
 
 interface PendingSignUp {
@@ -62,6 +72,7 @@ interface PendingSignUp {
   status: SignUpStatus;
   createdUserId: string | null;
   createdSessionId: string | null;
+  abandonAt: number;
 }
 
 type SignInEvent =
@@ -80,7 +91,7 @@ interface TransitionFailure {
   longMessage: string;
 }
 
-type TransitionOutcome = { ok: true } | TransitionFailure;
+type TransitionOutcome<T> = { ok: true; value: T } | TransitionFailure;
 
 function failure(status: number, code: string, message: string, longMessage = message): TransitionFailure {
   return { ok: false, status, code, message, longMessage };
@@ -88,6 +99,29 @@ function failure(status: number, code: string, message: string, longMessage = me
 
 function invalidState(): TransitionFailure {
   return failure(400, "client_state_invalid", "Invalid action", INVALID_STATE_LONG);
+}
+
+function verificationNotSent(): TransitionFailure {
+  return failure(
+    400,
+    "verification_not_sent",
+    "not sent",
+    "You need to send a verification code before attempting to verify.",
+  );
+}
+
+function verificationExpiredFailure(): TransitionFailure {
+  return failure(422, "verification_expired", "expired", VERIFICATION_EXPIRED);
+}
+
+function verificationIsExpired(verification: Verification): boolean {
+  return verification.expireAt !== null && Date.now() > verification.expireAt;
+}
+
+function userRestriction(user: ClerkUser): TransitionFailure | null {
+  if (user.banned) return failure(403, "user_banned", USER_BANNED);
+  if (user.locked) return failure(403, "user_locked", USER_LOCKED);
+  return null;
 }
 
 function verificationJson(verification: Verification | null): Record<string, unknown> | null {
@@ -162,6 +196,7 @@ function startSignIn(store: Store): PendingSignIn {
     firstFactorVerification: null,
     secondFactorVerification: null,
     createdSessionId: null,
+    abandonAt: Date.now() + ABANDON_TTL_MS,
   };
   attempts.set(signIn.id, signIn);
   store.setData(ACTIVE_SIGN_IN_KEY, signIn.id);
@@ -186,22 +221,36 @@ function startSignUp(
     status: "missing_requirements",
     createdUserId: null,
     createdSessionId: null,
+    abandonAt: Date.now() + ABANDON_TTL_MS,
   };
   attempts.set(signUp.id, signUp);
   store.setData(ACTIVE_SIGN_UP_KEY, signUp.id);
   return signUp;
 }
 
+function commitSignIn(store: Store, signIn: PendingSignIn): PendingSignIn {
+  const saved = { ...signIn };
+  signIns(store).set(saved.id, saved);
+  return saved;
+}
+
+function commitSignUp(store: Store, signUp: PendingSignUp): PendingSignUp {
+  const saved = { ...signUp };
+  signUps(store).set(saved.id, saved);
+  return saved;
+}
+
 function userOf(cs: ClerkStore, signIn: PendingSignIn): ClerkUser | undefined {
   return signIn.userId === null ? undefined : cs.users.findOneBy("clerk_id", signIn.userId);
 }
 
+/** Creates an active session for the FAPI client and records it as the client's active session. */
 function createSession(store: Store, userId: string): ClerkSession {
   const now = nowUnix();
-  return getClerkStore(store).sessions.insert({
+  const session = getClerkStore(store).sessions.insert({
     clerk_id: generateClerkId("sess_"),
     user_id: userId,
-    client_id: "client_emulate",
+    client_id: CLIENT_ID,
     status: "active",
     last_active_at: now,
     expire_at: now + 86400,
@@ -209,6 +258,8 @@ function createSession(store: Store, userId: string): ClerkSession {
     created_at_unix: now,
     updated_at_unix: now,
   });
+  setActiveSession(store, session.clerk_id);
+  return session;
 }
 
 function completeSignIn(store: Store, signIn: PendingSignIn, strategy: string): void {
@@ -222,90 +273,91 @@ function completeSignIn(store: Store, signIn: PendingSignIn, strategy: string): 
  * Applies one event to a sign-in attempt, moving it through
  * `needs_identifier -> needs_first_factor -> needs_second_factor -> complete`.
  */
-function transitionSignIn(store: Store, signIn: PendingSignIn, event: SignInEvent): TransitionOutcome {
+function transitionSignIn(store: Store, signIn: PendingSignIn, event: SignInEvent): TransitionOutcome<PendingSignIn> {
   const cs = getClerkStore(store);
+  const next: PendingSignIn = { ...signIn };
 
   switch (event.kind) {
     case "identify": {
-      if (signIn.status !== "needs_identifier") return invalidState();
+      if (next.status !== "needs_identifier") return invalidState();
       const email = cs.emailAddresses.findOneBy("email_address", event.identifier);
       const user = email === undefined ? undefined : cs.users.findOneBy("clerk_id", email.user_id);
       if (!user) return failure(422, "form_identifier_not_found", IDENTIFIER_NOT_FOUND);
-      signIn.userId = user.clerk_id;
-      signIn.identifier = event.identifier;
-      signIn.status = "needs_first_factor";
-      return { ok: true };
+      next.userId = user.clerk_id;
+      next.identifier = event.identifier;
+      next.status = "needs_first_factor";
+      return { ok: true, value: commitSignIn(store, next) };
     }
 
     case "prepare_first_factor": {
-      if (signIn.status !== "needs_first_factor") return invalidState();
+      if (next.status !== "needs_first_factor") return invalidState();
       if (event.strategy !== "email_code") {
-        return failure(400, "strategy_for_user_invalid", "Invalid verification strategy");
+        return failure(400, "strategy_for_user_invalid", INVALID_STRATEGY);
       }
-      signIn.firstFactorVerification = {
+      next.firstFactorVerification = {
         status: "unverified",
         strategy: event.strategy,
         attempts: 0,
         expireAt: Date.now() + CODE_TTL_MS,
       };
-      return { ok: true };
+      return { ok: true, value: commitSignIn(store, next) };
     }
 
     case "verify_first_factor": {
-      if (signIn.status !== "needs_first_factor") return invalidState();
-      const user = userOf(cs, signIn);
+      if (next.status !== "needs_first_factor") return invalidState();
+      const user = userOf(cs, next);
       if (!user) return failure(422, "form_identifier_not_found", IDENTIFIER_NOT_FOUND);
+      const restriction = userRestriction(user);
+      if (restriction) return restriction;
 
       if (event.strategy === "password") {
         if (user.password_hash !== event.credential) {
           return failure(422, "form_password_incorrect", PASSWORD_INCORRECT);
         }
-        signIn.firstFactorVerification = { status: "verified", strategy: "password", attempts: null, expireAt: null };
+        next.firstFactorVerification = { status: "verified", strategy: "password", attempts: null, expireAt: null };
       } else if (event.strategy === "email_code") {
-        if (!signIn.firstFactorVerification) {
-          return failure(
-            400,
-            "verification_not_sent",
-            "not sent",
-            "You need to send a verification code before attempting to verify.",
-          );
-        }
+        const verification = next.firstFactorVerification;
+        if (!verification) return verificationNotSent();
+        if (verificationIsExpired(verification)) return verificationExpiredFailure();
         if (event.credential !== EMAIL_CODE) {
+          next.firstFactorVerification = { ...verification, attempts: (verification.attempts ?? 0) + 1 };
+          commitSignIn(store, next);
           return failure(422, "form_code_incorrect", CODE_INCORRECT);
         }
-        signIn.firstFactorVerification = {
-          ...signIn.firstFactorVerification,
-          status: "verified",
-        };
+        next.firstFactorVerification = { ...verification, status: "verified" };
       } else {
-        return failure(400, "strategy_for_user_invalid", "Invalid verification strategy");
+        return failure(400, "strategy_for_user_invalid", INVALID_STRATEGY);
       }
 
       if (user.totp_enabled) {
-        signIn.status = "needs_second_factor";
+        next.status = "needs_second_factor";
       } else {
-        completeSignIn(store, signIn, event.strategy);
+        completeSignIn(store, next, event.strategy);
       }
-      return { ok: true };
+      return { ok: true, value: commitSignIn(store, next) };
     }
 
     case "verify_second_factor": {
-      if (signIn.status !== "needs_second_factor") return invalidState();
+      if (next.status !== "needs_second_factor") return invalidState();
       if (event.strategy !== "totp") {
-        return failure(400, "strategy_for_user_invalid", "Invalid verification strategy");
+        return failure(400, "strategy_for_user_invalid", INVALID_STRATEGY);
       }
+      const user = userOf(cs, next);
+      if (!user) return failure(422, "form_identifier_not_found", IDENTIFIER_NOT_FOUND);
+      const restriction = userRestriction(user);
+      if (restriction) return restriction;
       if (event.credential !== TOTP_CODE) {
         return failure(422, "form_code_incorrect", CODE_INCORRECT);
       }
-      signIn.secondFactorVerification = { status: "verified", strategy: "totp", attempts: 0, expireAt: null };
-      completeSignIn(store, signIn, "totp");
-      return { ok: true };
+      next.secondFactorVerification = { status: "verified", strategy: "totp", attempts: 0, expireAt: null };
+      completeSignIn(store, next, "totp");
+      return { ok: true, value: commitSignIn(store, next) };
     }
   }
 }
 
 /** Applies one event to a sign-up attempt, moving it from `missing_requirements` to `complete`. */
-function transitionSignUp(store: Store, signUp: PendingSignUp, event: SignUpEvent): TransitionOutcome {
+function transitionSignUp(store: Store, signUp: PendingSignUp, event: SignUpEvent): TransitionOutcome<PendingSignUp> {
   if (signUp.status === "complete") {
     return failure(
       400,
@@ -315,49 +367,51 @@ function transitionSignUp(store: Store, signUp: PendingSignUp, event: SignUpEven
     );
   }
 
+  const next: PendingSignUp = { ...signUp };
+
   switch (event.kind) {
     case "prepare_verification": {
       if (event.strategy !== "email_code") {
-        return failure(400, "strategy_for_user_invalid", "Invalid verification strategy");
+        return failure(400, "strategy_for_user_invalid", INVALID_STRATEGY);
       }
-      signUp.emailVerification = {
+      next.emailVerification = {
         status: "unverified",
         strategy: "email_code",
         attempts: 0,
         expireAt: Date.now() + CODE_TTL_MS,
       };
-      return { ok: true };
+      return { ok: true, value: commitSignUp(store, next) };
     }
 
     case "verify_email": {
-      if (!signUp.emailVerification) {
-        return failure(
-          400,
-          "verification_not_sent",
-          "not sent",
-          "You need to send a verification code before attempting to verify.",
-        );
-      }
+      const verification = next.emailVerification;
+      if (!verification) return verificationNotSent();
+      if (verificationIsExpired(verification)) return verificationExpiredFailure();
       if (event.code !== EMAIL_CODE) {
+        next.emailVerification = { ...verification, attempts: (verification.attempts ?? 0) + 1 };
+        commitSignUp(store, next);
         return failure(422, "form_code_incorrect", CODE_INCORRECT);
       }
-      signUp.emailVerification = { ...signUp.emailVerification, status: "verified" };
 
       const cs = getClerkStore(store);
+      if (cs.emailAddresses.findOneBy("email_address", next.emailAddress)) {
+        return failure(422, "form_identifier_exists", IDENTIFIER_EXISTS);
+      }
+
       const now = nowUnix();
       const userId = generateClerkId("user_");
       const user = cs.users.insert({
         clerk_id: userId,
         username: null,
-        first_name: signUp.firstName,
-        last_name: signUp.lastName,
+        first_name: next.firstName,
+        last_name: next.lastName,
         image_url: null,
         profile_image_url: null,
         external_id: null,
         primary_email_address_id: null,
         primary_phone_number_id: null,
         password_enabled: true,
-        password_hash: signUp.password,
+        password_hash: next.password,
         totp_enabled: false,
         backup_code_enabled: false,
         two_factor_enabled: false,
@@ -373,7 +427,7 @@ function transitionSignUp(store: Store, signUp: PendingSignUp, event: SignUpEven
       });
       const email = cs.emailAddresses.insert({
         email_id: generateClerkId("idn_"),
-        email_address: signUp.emailAddress,
+        email_address: next.emailAddress,
         user_id: userId,
         verification_status: "verified",
         verification_strategy: "email_code",
@@ -384,11 +438,12 @@ function transitionSignUp(store: Store, signUp: PendingSignUp, event: SignUpEven
       });
       cs.users.update(user.id, { primary_email_address_id: email.email_id });
 
-      signUp.status = "complete";
-      signUp.createdUserId = userId;
-      signUp.createdSessionId = createSession(store, userId).clerk_id;
+      next.emailVerification = { ...verification, status: "verified" };
+      next.status = "complete";
+      next.createdUserId = userId;
+      next.createdSessionId = createSession(store, userId).clerk_id;
       recordAuthenticationStrategy(store, "email_code");
-      return { ok: true };
+      return { ok: true, value: commitSignUp(store, next) };
     }
   }
 }
@@ -413,7 +468,7 @@ function signInJson(store: Store, signIn: PendingSignIn): Record<string, unknown
   }
 
   return {
-    object: "sign_in",
+    object: "sign_in_attempt",
     id: signIn.id,
     status: signIn.status,
     supported_identifiers: ["email_address"],
@@ -431,13 +486,14 @@ function signInJson(store: Store, signIn: PendingSignIn): Record<string, unknown
     first_factor_verification: verificationJson(signIn.firstFactorVerification),
     second_factor_verification: verificationJson(signIn.secondFactorVerification),
     created_session_id: signIn.createdSessionId,
+    abandon_at: signIn.abandonAt,
     timezone: null,
   };
 }
 
 function signUpJson(signUp: PendingSignUp): Record<string, unknown> {
   return {
-    object: "sign_up",
+    object: "sign_up_attempt",
     id: signUp.id,
     status: signUp.status,
     required_fields: ["email_address", "password"],
@@ -458,11 +514,13 @@ function signUpJson(signUp: PendingSignUp): Record<string, unknown> {
     external_account: null,
     first_name: signUp.firstName,
     last_name: signUp.lastName,
-    has_password: true,
+    password_enabled: true,
     unsafe_metadata: {},
+    custom_action: false,
+    external_id: null,
     created_session_id: signUp.createdSessionId,
     created_user_id: signUp.createdUserId,
-    abandon_at: null,
+    abandon_at: signUp.abandonAt,
     legal_accepted_at: null,
     locale: null,
     timezone: null,
@@ -509,6 +567,11 @@ function readPagination(c: Context<AppEnv>): { limit: number; offset: number } {
 export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   const cs = getClerkStore(store);
 
+  const ownedSession = (c: Context<AppEnv>): ClerkSession | undefined => {
+    const session = cs.sessions.findOneBy("clerk_id", c.req.param("sessionId"));
+    return session?.client_id === CLIENT_ID ? session : undefined;
+  };
+
   app.post("/v1/dev_browser", (c) => {
     c.header("Clerk-Db-Jwt", DEV_BROWSER_TOKEN);
     return c.json({ id: DEV_BROWSER_TOKEN });
@@ -529,7 +592,11 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
 
   app.post("/v1/client/sign_ins", async (c) => {
     const body = await readFapiBody(c);
-    const signIn = startSignIn(store);
+    if (body.password !== undefined && body.strategy !== undefined && body.strategy !== "password") {
+      return clerkError(c, 400, "strategy_for_user_invalid", INVALID_STRATEGY);
+    }
+
+    let signIn = startSignIn(store);
 
     if (body.identifier) {
       const identified = transitionSignIn(store, signIn, { kind: "identify", identifier: body.identifier });
@@ -537,6 +604,7 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
         abandonSignIn(store, signIn);
         return respondWithFailure(c, identified);
       }
+      signIn = identified.value;
       if (body.password !== undefined) {
         const verified = transitionSignIn(store, signIn, {
           kind: "verify_first_factor",
@@ -544,6 +612,7 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
           credential: body.password,
         });
         if (!verified.ok) return respondWithFailure(c, verified);
+        signIn = verified.value;
       }
     }
 
@@ -557,20 +626,20 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   });
 
   app.post("/v1/client/sign_ins/:signInId/prepare_first_factor", async (c) => {
+    const body = await readFapiBody(c);
     const signIn = signIns(store).get(c.req.param("signInId"));
     if (!signIn) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Sign-in not found");
 
-    const body = await readFapiBody(c);
     const prepared = transitionSignIn(store, signIn, { kind: "prepare_first_factor", strategy: body.strategy ?? "" });
     if (!prepared.ok) return respondWithFailure(c, prepared);
-    return respond(c, store, baseUrl, signInJson(store, signIn));
+    return respond(c, store, baseUrl, signInJson(store, prepared.value));
   });
 
   app.post("/v1/client/sign_ins/:signInId/attempt_first_factor", async (c) => {
+    const body = await readFapiBody(c);
     const signIn = signIns(store).get(c.req.param("signInId"));
     if (!signIn) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Sign-in not found");
 
-    const body = await readFapiBody(c);
     const strategy = body.strategy ?? "password";
     const verified = transitionSignIn(store, signIn, {
       kind: "verify_first_factor",
@@ -578,24 +647,24 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
       credential: strategy === "password" ? (body.password ?? "") : (body.code ?? ""),
     });
     if (!verified.ok) return respondWithFailure(c, verified);
-    return respond(c, store, baseUrl, signInJson(store, signIn), {
-      activeSessionId: signIn.createdSessionId,
+    return respond(c, store, baseUrl, signInJson(store, verified.value), {
+      activeSessionId: verified.value.createdSessionId,
     });
   });
 
   app.post("/v1/client/sign_ins/:signInId/attempt_second_factor", async (c) => {
+    const body = await readFapiBody(c);
     const signIn = signIns(store).get(c.req.param("signInId"));
     if (!signIn) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Sign-in not found");
 
-    const body = await readFapiBody(c);
     const verified = transitionSignIn(store, signIn, {
       kind: "verify_second_factor",
       strategy: body.strategy ?? "totp",
       credential: body.code ?? "",
     });
     if (!verified.ok) return respondWithFailure(c, verified);
-    return respond(c, store, baseUrl, signInJson(store, signIn), {
-      activeSessionId: signIn.createdSessionId,
+    return respond(c, store, baseUrl, signInJson(store, verified.value), {
+      activeSessionId: verified.value.createdSessionId,
     });
   });
 
@@ -638,38 +707,50 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   });
 
   app.post("/v1/client/sign_ups/:signUpId/prepare_verification", async (c) => {
+    const body = await readFapiBody(c);
     const signUp = signUps(store).get(c.req.param("signUpId"));
     if (!signUp) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Sign-up not found");
 
-    const body = await readFapiBody(c);
     const prepared = transitionSignUp(store, signUp, {
       kind: "prepare_verification",
       strategy: body.strategy ?? "email_code",
     });
     if (!prepared.ok) return respondWithFailure(c, prepared);
-    return respond(c, store, baseUrl, signUpJson(signUp));
+    return respond(c, store, baseUrl, signUpJson(prepared.value));
   });
 
   app.post("/v1/client/sign_ups/:signUpId/attempt_verification", async (c) => {
+    const body = await readFapiBody(c);
     const signUp = signUps(store).get(c.req.param("signUpId"));
     if (!signUp) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Sign-up not found");
+    if (body.strategy !== undefined && body.strategy !== "email_code") {
+      return clerkError(c, 400, "strategy_for_user_invalid", INVALID_STRATEGY);
+    }
 
-    const body = await readFapiBody(c);
     const verified = transitionSignUp(store, signUp, { kind: "verify_email", code: body.code ?? "" });
     if (!verified.ok) return respondWithFailure(c, verified);
-    return respond(c, store, baseUrl, signUpJson(signUp), { activeSessionId: signUp.createdSessionId });
+    return respond(c, store, baseUrl, signUpJson(verified.value), {
+      activeSessionId: verified.value.createdSessionId,
+    });
+  });
+
+  app.get("/v1/client/sessions/:sessionId", async (c) => {
+    const session = ownedSession(c);
+    if (!session) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Session not found");
+
+    return respond(c, store, baseUrl, await buildSessionJson(store, baseUrl, session));
   });
 
   app.post("/v1/client/sessions/:sessionId/tokens", async (c) => {
-    const session = cs.sessions.findOneBy("clerk_id", c.req.param("sessionId"));
+    const body = await readFapiBody(c);
+    const session = ownedSession(c);
     if (!session) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Session not found");
     if (session.status !== "active") return clerkError(c, 403, "resource_forbidden", "Access denied");
 
     const user = cs.users.findOneBy("clerk_id", session.user_id);
     if (!user) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "User not found");
 
-    const body = await readFapiBody(c);
-    let orgClaims = resolvePrimaryOrgClaims(store, user.clerk_id);
+    let orgClaims = sessionOrgClaims(store, user, session);
     if (body.organization_id === "") {
       orgClaims = {};
     } else if (body.organization_id !== undefined) {
@@ -692,7 +773,7 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   });
 
   app.post("/v1/client/sessions/:sessionId/tokens/:templateName", async (c) => {
-    const session = cs.sessions.findOneBy("clerk_id", c.req.param("sessionId"));
+    const session = ownedSession(c);
     if (!session) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Session not found");
     if (session.status !== "active") return clerkError(c, 403, "resource_forbidden", "Access denied");
 
@@ -711,10 +792,23 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   });
 
   app.post("/v1/client/sessions/:sessionId/touch", async (c) => {
-    const session = cs.sessions.findOneBy("clerk_id", c.req.param("sessionId"));
+    const body = await readFapiBody(c);
+    const session = ownedSession(c);
     if (!session) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Session not found");
+    if (session.status !== "active") return clerkError(c, 403, "resource_forbidden", "Access denied");
+
+    const user = cs.users.findOneBy("clerk_id", session.user_id);
+    if (body.active_organization_id !== undefined) {
+      if (body.active_organization_id === "") {
+        setSessionActiveOrganization(store, session.clerk_id, null);
+      } else if (user) {
+        const claims = resolveOrgClaims(store, user.clerk_id, body.active_organization_id);
+        if (claims?.orgId) setSessionActiveOrganization(store, session.clerk_id, claims.orgId);
+      }
+    }
 
     cs.sessions.update(session.id, { last_active_at: nowUnix() });
+    setActiveSession(store, session.clerk_id);
     const touched = cs.sessions.findOneBy("clerk_id", session.clerk_id)!;
     return respond(c, store, baseUrl, await buildSessionJson(store, baseUrl, touched), {
       activeSessionId: touched.clerk_id,
@@ -722,7 +816,7 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   });
 
   app.post("/v1/client/sessions/:sessionId/end", async (c) => {
-    const session = cs.sessions.findOneBy("clerk_id", c.req.param("sessionId"));
+    const session = ownedSession(c);
     if (!session) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Session not found");
 
     cs.sessions.update(session.id, { status: "ended", updated_at_unix: nowUnix() });
@@ -731,7 +825,7 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   });
 
   const removeSession = async (c: Context<AppEnv>): Promise<Response> => {
-    const session = cs.sessions.findOneBy("clerk_id", c.req.param("sessionId"));
+    const session = ownedSession(c);
     if (!session) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Session not found");
 
     cs.sessions.update(session.id, { status: "ended", updated_at_unix: nowUnix() });
@@ -746,7 +840,7 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   const endAllSessions = (): void => {
     const now = nowUnix();
     for (const session of cs.sessions.all()) {
-      if (session.status === "active") {
+      if (session.status === "active" && session.client_id === CLIENT_ID) {
         cs.sessions.update(session.id, { status: "ended", updated_at_unix: now });
       }
     }
