@@ -142,6 +142,7 @@ npx emulate list
 | `--seed` | auto-detect | Path to seed config (YAML or JSON) |
 | `--base-url` | none | Override advertised base URL (supports `{service}` template) |
 | `--portless` | off | Serve over HTTPS via portless (auto-registers aliases) |
+| `--slug` | none | Namespace slug for portless URLs: `<service>.<slug>.emulate.localhost` (requires `--portless`) |
 | `--generated-secrets-file` | none | Generate omitted service secrets and write them to a new owner-only JSON file |
 
 The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
@@ -173,6 +174,20 @@ slack   https://slack.emulate.localhost
 If portless is not installed, emulate will prompt to install it (`npm i -g portless`).
 
 The `--portless` flag overwrites any existing portless aliases matching `*.emulate`. Aliases are removed automatically when emulate shuts down.
+
+To run several emulate instances with portless at the same time, pass `--slug` to namespace each one and give each instance its own `--port`:
+
+```bash
+npx emulate start --portless --slug project-a --port 4000
+# github  https://github.project-a.emulate.localhost
+# google  https://google.project-a.emulate.localhost
+
+npx emulate start --portless --slug project-b --port 5000
+# github  https://github.project-b.emulate.localhost
+# google  https://google.project-b.emulate.localhost
+```
+
+Each service is served at `<service>.<slug>.emulate.localhost`, so instances with different slugs keep separate aliases. Each instance also needs its own `--port` base, because a second instance on the default port 4000 fails with `EADDRINUSE`.
 
 For a custom base URL without portless (any reverse proxy), use `--base-url` or the `EMULATE_BASE_URL` env var:
 

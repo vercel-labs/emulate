@@ -121,6 +121,7 @@ describe("MCP command discovery", () => {
         host: { type: "string", default: "127.0.0.1" },
         generatedSecretsFile: { type: "string" },
         baseUrl: { type: "string" },
+        slug: { type: "string" },
         watch: { type: "boolean" },
       },
     });

@@ -16,7 +16,7 @@ import {
 } from "./commands/start.js";
 import { closeHttpServer, waitForListening } from "./api.js";
 import { resolveBaseUrl } from "./base-url.js";
-import { portlessBaseUrl, type PortlessAlias } from "./portless.js";
+import { portlessAliasName, portlessBaseUrl, validatePortlessOptions, type PortlessAlias } from "./portless.js";
 import type { GeneratedSecretRecord } from "./generated-secrets-file.js";
 
 export interface ProjectOptions extends StartOptions {
@@ -46,7 +46,7 @@ export async function prepareProject(
   onDependenciesChange?: (files: string[]) => void,
   signal?: AbortSignal,
 ) {
-  if (options.portless && options.baseUrl) throw new Error("--portless and --base-url are mutually exclusive");
+  validatePortlessOptions(options);
   signal?.throwIfAborted();
   const config = await abortable(loadConfig(options, onDependenciesChange), signal, (config) => config.loader.close());
   const servers: Server[] = [];
@@ -103,11 +103,11 @@ export async function prepareProject(
       const baseUrl = resolveBaseUrl({
         service: service.name,
         port,
-        baseUrl: options.portless ? portlessBaseUrl(service.name) : options.baseUrl,
+        baseUrl: options.portless ? portlessBaseUrl(service.name, options.slug) : options.baseUrl,
         seedBaseUrl: service.baseUrl,
         hostname: options.host,
       });
-      if (options.portless) metadata.aliases.push({ name: `${service.name}.emulate`, port });
+      if (options.portless) metadata.aliases.push({ name: portlessAliasName(service.name, options.slug), port });
       if (typeof service.emulator === "string") {
         const input = JSON.stringify(service.seed ?? {});
         const existing = retained[service.name];
@@ -181,6 +181,46 @@ export async function prepareProject(
         });
       }
     }
+    async function bind() {
+      try {
+        for (const item of prepared) {
+          if (closed) throw new Error("Project closed during startup");
+          try {
+            await assertPortFree(options.host, item.port);
+            const server = serve({
+              ...item,
+              hostname: options.host,
+              fetch: (request) =>
+                accepting ? item.fetch(request) : Response.json({ error: "Starting" }, { status: 503 }),
+            });
+            servers.push(server);
+            await waitForListening(server);
+          } catch (error) {
+            const service = metadata.services.find((service) => service.port === item.port)!;
+            throw new Error(
+              `Cannot listen for ${service.name} on port ${item.port}: ${error instanceof Error ? error.message : error}`,
+              { cause: error },
+            );
+          }
+        }
+      } catch (error) {
+        await close().catch((cleanup) => console.error(cleanup));
+        throw error;
+      }
+    }
+    async function activate() {
+      try {
+        for (const activation of activations) {
+          if (closed) throw new Error("Project closed during startup");
+          await activation();
+        }
+        if (closed) throw new Error("Project closed during startup");
+        accepting = true;
+      } catch (error) {
+        await close().catch((cleanup) => console.error(cleanup));
+        throw error;
+      }
+    }
     signal?.throwIfAborted();
     metadata.dependencies = [...config.loader.dependencies];
     return {
@@ -189,38 +229,18 @@ export async function prepareProject(
       watchDependencies(listener: (files: string[]) => void) {
         config.loader.onDependenciesChange = listener;
       },
+      /**
+       * Listens on every service port while still answering 503. Does not commit buffered persistence yet.
+       * Closes the project and rethrows when a listener cannot bind.
+       */
+      bind,
+      /**
+       * Commits buffered persistence and starts serving real responses. Closes the project and rethrows on failure.
+       */
+      activate,
       async start() {
-        try {
-          for (const item of prepared) {
-            if (closed) throw new Error("Project closed during startup");
-            try {
-              await assertPortFree(options.host, item.port);
-              const server = serve({
-                ...item,
-                hostname: options.host,
-                fetch: (request) =>
-                  accepting ? item.fetch(request) : Response.json({ error: "Starting" }, { status: 503 }),
-              });
-              servers.push(server);
-              await waitForListening(server);
-            } catch (error) {
-              const service = metadata.services.find((service) => service.port === item.port)!;
-              throw new Error(
-                `Cannot listen for ${service.name} on port ${item.port}: ${error instanceof Error ? error.message : error}`,
-                { cause: error },
-              );
-            }
-          }
-          for (const activate of activations) {
-            if (closed) throw new Error("Project closed during startup");
-            await activate();
-          }
-          if (closed) throw new Error("Project closed during startup");
-          accepting = true;
-        } catch (error) {
-          await close().catch((cleanup) => console.error(cleanup));
-          throw error;
-        }
+        await bind();
+        await activate();
       },
     };
   } catch (error) {

@@ -14,6 +14,11 @@ function close() {
   })());
 }
 let handling = Promise.resolve();
+function forwardDependencies() {
+  run!.watchDependencies((dependencies) => {
+    if (process.connected) process.send?.({ type: "dependencies", dependencies }, () => {});
+  });
+}
 process.on(
   "message",
   (message: { type: string; options?: ProjectOptions; retained?: Record<string, RetainedSeed>; reload?: boolean }) => {
@@ -47,10 +52,15 @@ process.on(
             controller.signal,
           ));
           process.send?.({ type: "prepared", metadata: run.metadata });
+        } else if (message.type === "bind") {
+          forwardDependencies();
+          await run!.bind();
+          process.send?.({ type: "bound" });
+        } else if (message.type === "activate") {
+          await run!.activate();
+          process.send?.({ type: "started" });
         } else if (message.type === "start") {
-          run!.watchDependencies((dependencies) => {
-            if (process.connected) process.send?.({ type: "dependencies", dependencies }, () => {});
-          });
+          forwardDependencies();
           await run!.start();
           process.send?.({ type: "started" });
         }

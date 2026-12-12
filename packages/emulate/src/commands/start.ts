@@ -7,10 +7,11 @@ import pc from "picocolors";
 import {
   ensurePortless,
   registerAlias,
-  registerAliases,
   removeAlias,
   removeAliases,
+  portlessAliasName,
   portlessBaseUrl,
+  validatePortlessOptions,
   type PortlessAlias,
 } from "../portless.js";
 import { resolveBaseUrl } from "../base-url.js";
@@ -33,6 +34,7 @@ export interface StartOptions {
   seed?: string;
   baseUrl?: string;
   portless?: boolean;
+  slug?: string;
   generatedSecretsFile?: string;
 }
 
@@ -108,7 +110,7 @@ function inferServicesFromConfig(config: SeedConfig): ServiceName[] | null {
 export async function prepareStartServices(
   services: ServiceName[],
   seedConfig: SeedConfig | null,
-  options: Pick<StartOptions, "port" | "host" | "baseUrl" | "portless">,
+  options: Pick<StartOptions, "port" | "host" | "baseUrl" | "portless" | "slug">,
   materializeGeneratedSecrets: boolean,
 ): Promise<{
   prepared: PreparedService[];
@@ -136,14 +138,14 @@ export async function prepareStartServices(
     const port = (svcSeedConfig?.port as number | undefined) ?? options.port + i;
 
     if (options.portless) {
-      portlessAliases.push({ name: `${svc}.emulate`, port });
+      portlessAliases.push({ name: portlessAliasName(svc, options.slug), port });
     }
 
     const seedBaseUrl =
       typeof svcSeedConfig?.baseUrl === "string" && svcSeedConfig.baseUrl.length > 0
         ? svcSeedConfig.baseUrl
         : undefined;
-    const effectiveBaseUrl = options.portless ? portlessBaseUrl(svc) : options.baseUrl;
+    const effectiveBaseUrl = options.portless ? portlessBaseUrl(svc, options.slug) : options.baseUrl;
     const baseUrl = resolveBaseUrl({
       service: svc,
       port,
@@ -224,79 +226,57 @@ function reportCleanupError(stage: string, error: unknown): void {
   console.error(`Warning: startup cleanup failed for ${stage}: ${message}`);
 }
 
-async function rollbackStartup(
-  httpServers: HttpServer[],
-  stores: Store[],
-  registeredAliases: PortlessAlias[],
-  generatedSecretsFile: PublishedGeneratedSecretsFile,
-): Promise<void> {
-  for (const server of [...httpServers].reverse()) {
-    try {
-      await closeServer(server);
-    } catch (error) {
-      reportCleanupError("listener", error);
-    }
-  }
-  for (const store of [...stores].reverse()) {
-    try {
-      store.reset();
-    } catch (error) {
-      reportCleanupError("store", error);
-    }
-  }
-  for (const alias of [...registeredAliases].reverse()) {
-    try {
-      removeAlias(alias);
-    } catch (error) {
-      reportCleanupError("portless alias", error);
-    }
-  }
-  try {
-    await generatedSecretsFile.rollback();
-  } catch (error) {
-    reportCleanupError("generated secrets file", error);
-  }
+function resolveServices(requested: string | undefined, seedConfig: SeedConfig | null): ServiceName[] {
+  if (requested) return requested.split(",").map((service) => service.trim()) as ServiceName[];
+  if (seedConfig) return inferServicesFromConfig(seedConfig) ?? [...SERVICE_NAMES];
+  return [...SERVICE_NAMES];
 }
 
-function installShutdown(portlessAliases: PortlessAlias[], stores: Store[], httpServers: HttpServer[]): void {
-  const shutdown = () => {
-    console.log(`\n${pc.dim("Shutting down...")}`);
-    if (portlessAliases.length > 0) {
-      removeAliases(portlessAliases);
-    }
-    for (const store of stores) {
-      store.reset();
-    }
-    for (const server of httpServers) {
-      server.close();
-    }
-    process.exit(0);
-  };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
+function resolveTokens(seedConfig: SeedConfig | null): Tokens {
+  if (!seedConfig?.tokens) {
+    return { test_token_admin: { login: "admin", id: 2, scopes: ["repo", "user", "admin:org", "admin:repo_hook"] } };
+  }
+  const tokens: Tokens = {};
+  let tokenId = 100;
+  for (const [token, user] of Object.entries(seedConfig.tokens)) {
+    tokens[token] = { login: user.login, id: tokenId++, scopes: user.scopes };
+  }
+  return tokens;
 }
 
-export async function startCommand(options: StartOptions): Promise<void> {
-  const { port: basePort } = options;
+export type StartupState = "planned" | "bound" | "aliases_registered" | "running" | "rolled_back" | "stopped";
 
-  if (options.portless && options.baseUrl) {
-    console.error("--portless and --base-url are mutually exclusive.");
-    process.exit(1);
+const startupTransitions: Record<StartupState, readonly StartupState[]> = {
+  planned: ["bound", "rolled_back"],
+  bound: ["aliases_registered", "rolled_back"],
+  aliases_registered: ["running", "rolled_back"],
+  running: ["stopped"],
+  rolled_back: [],
+  stopped: [],
+};
+
+function advanceStartup(state: StartupState, next: StartupState): StartupState {
+  if (!startupTransitions[state].includes(next)) {
+    throw new Error(`Invalid startup transition: ${state} -> ${next}`);
   }
+  return next;
+}
+
+interface StartupPlan {
+  prepared: PreparedService[];
+  portlessAliases: PortlessAlias[];
+  tokens: Tokens;
+  configSource: string | null;
+  generatedSecrets: GeneratedSecretRecord[];
+  generatedSecretsTarget?: GeneratedSecretsFileTarget;
+}
+
+async function planStartup(options: StartOptions): Promise<StartupPlan> {
+  validatePortlessOptions(options);
 
   const loaded = loadSeedConfig(options.seed);
   const seedConfig = loaded?.config ?? null;
-  const configSource = loaded?.source ?? null;
-
-  let services: ServiceName[];
-  if (options.service) {
-    services = options.service.split(",").map((s) => s.trim()) as ServiceName[];
-  } else if (seedConfig) {
-    services = inferServicesFromConfig(seedConfig) ?? [...SERVICE_NAMES];
-  } else {
-    services = [...SERVICE_NAMES];
-  }
-
+  const services = resolveServices(options.service, seedConfig);
   for (const svc of services) {
     if (!SERVICE_REGISTRY[svc]) {
       console.error(`Unknown service: ${svc}`);
@@ -304,81 +284,120 @@ export async function startCommand(options: StartOptions): Promise<void> {
     }
   }
 
-  const tokens: Tokens = {};
-  if (seedConfig?.tokens) {
-    let tokenId = 100;
-    for (const [token, user] of Object.entries(seedConfig.tokens)) {
-      tokens[token] = { login: user.login, id: tokenId++, scopes: user.scopes };
-    }
-  } else {
-    tokens["test_token_admin"] = { login: "admin", id: 2, scopes: ["repo", "user", "admin:org", "admin:repo_hook"] };
-  }
-
-  let generatedSecretsTarget: GeneratedSecretsFileTarget | undefined;
-  if (options.generatedSecretsFile) {
-    generatedSecretsTarget = await preflightGeneratedSecretsFile(options.generatedSecretsFile);
-  }
-
-  if (options.portless && !generatedSecretsTarget) {
-    await ensurePortless();
-  }
+  const tokens = resolveTokens(seedConfig);
+  const generatedSecretsTarget = options.generatedSecretsFile
+    ? await preflightGeneratedSecretsFile(options.generatedSecretsFile)
+    : undefined;
+  if (options.portless) await ensurePortless({ throwOnFailure: true });
 
   const { prepared, portlessAliases, generatedSecrets } = await prepareStartServices(
     services,
     seedConfig,
-    { port: basePort, host: options.host, baseUrl: options.baseUrl, portless: options.portless },
+    {
+      port: options.port,
+      host: options.host,
+      baseUrl: options.baseUrl,
+      portless: options.portless,
+      slug: options.slug,
+    },
     Boolean(generatedSecretsTarget),
   );
 
+  return {
+    prepared,
+    portlessAliases,
+    tokens,
+    configSource: loaded?.source ?? null,
+    generatedSecrets,
+    generatedSecretsTarget,
+  };
+}
+
+export async function startCommand(options: StartOptions): Promise<void> {
+  let state: StartupState = "planned";
   const serviceUrls: Array<{ name: string; url: string }> = [];
   const stores: Store[] = [];
   const httpServers: HttpServer[] = [];
+  const registeredAliases: PortlessAlias[] = [];
+  let publishedSecretsFile: PublishedGeneratedSecretsFile | undefined;
+  let publishing: Promise<PublishedGeneratedSecretsFile> | undefined;
+  let interrupting = false;
 
-  if (!generatedSecretsTarget) {
-    if (portlessAliases.length > 0) {
-      registerAliases(portlessAliases);
+  async function rollbackToCleanState(): Promise<void> {
+    if (state === "running" || state === "rolled_back" || state === "stopped") return;
+    state = advanceStartup(state, "rolled_back");
+    for (const server of [...httpServers].reverse()) {
+      try {
+        await closeServer(server);
+      } catch (error) {
+        reportCleanupError("listener", error);
+      }
     }
-
-    for (const preparedService of prepared) {
-      const { svc, port, baseUrl } = preparedService;
-      serviceUrls.push({ name: svc, url: baseUrl });
-      const { app, store, webhooks } = createPreparedServiceServer(preparedService, tokens);
-      stores.push(store);
-      seedPreparedService(preparedService, store, webhooks);
-      await assertPortFree(options.host, port);
-      const httpServer = serve({
-        fetch: app.fetch,
-        port,
-        hostname: options.host,
-        abortOnClose: preparedService.loadedSvc.plugin.abortOnClose,
-      });
-      httpServers.push(httpServer);
+    for (const store of [...stores].reverse()) {
+      try {
+        store.reset();
+      } catch (error) {
+        reportCleanupError("store", error);
+      }
     }
-
-    printBanner(serviceUrls, tokens, configSource, options.host);
-    installShutdown(portlessAliases, stores, httpServers);
-    return;
+    for (const alias of [...registeredAliases].reverse()) {
+      try {
+        removeAlias(alias);
+      } catch (error) {
+        reportCleanupError("portless alias", error);
+      }
+    }
+    try {
+      publishedSecretsFile = (await publishing?.catch(() => undefined)) ?? publishedSecretsFile;
+      await publishedSecretsFile?.rollback();
+    } catch (error) {
+      reportCleanupError("generated secrets file", error);
+    }
   }
 
-  const publishedSecretsFile = await publishGeneratedSecretsFile(generatedSecretsTarget, {
-    schemaVersion: 1,
-    generatedSecrets,
-  });
-  const registeredAliases: PortlessAlias[] = [];
+  function stop(): void {
+    if (state !== "running") return;
+    state = advanceStartup(state, "stopped");
+    console.log(`\n${pc.dim("Shutting down...")}`);
+    removeAliases(registeredAliases);
+    for (const store of stores) store.reset();
+    for (const server of httpServers) server.close();
+    process.exit(0);
+  }
+
+  function onSignal(): void {
+    if (interrupting) return;
+    interrupting = true;
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    if (state === "running") {
+      stop();
+      return;
+    }
+    void rollbackToCleanState()
+      .then(() => process.exit(0))
+      .catch((error) => {
+        console.error(error);
+        process.exit(1);
+      });
+  }
 
   try {
-    if (options.portless) {
-      await ensurePortless({ throwOnFailure: true });
-    }
-    for (const alias of portlessAliases) {
-      registerAlias(alias);
-      registeredAliases.push(alias);
+    const plan = await planStartup(options);
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+
+    if (plan.generatedSecretsTarget) {
+      publishedSecretsFile = await (publishing = publishGeneratedSecretsFile(plan.generatedSecretsTarget, {
+        schemaVersion: 1,
+        generatedSecrets: plan.generatedSecrets,
+      }));
     }
 
-    for (const preparedService of prepared) {
+    for (const preparedService of plan.prepared) {
       const { svc, port, baseUrl } = preparedService;
       serviceUrls.push({ name: svc, url: baseUrl });
-      const { app, store, webhooks } = createPreparedServiceServer(preparedService, tokens);
+      const { app, store, webhooks } = createPreparedServiceServer(preparedService, plan.tokens);
       stores.push(store);
       seedPreparedService(preparedService, store, webhooks);
       await assertPortFree(options.host, port);
@@ -391,14 +410,22 @@ export async function startCommand(options: StartOptions): Promise<void> {
       httpServers.push(httpServer);
       await waitForServerListening(httpServer);
     }
+    state = advanceStartup(state, "bound");
 
-    printBanner(serviceUrls, tokens, configSource, options.host);
+    for (const alias of plan.portlessAliases) {
+      registerAlias(alias);
+      registeredAliases.push(alias);
+    }
+    state = advanceStartup(state, "aliases_registered");
+
+    printBanner(serviceUrls, plan.tokens, plan.configSource, options.host);
+    state = advanceStartup(state, "running");
   } catch (error) {
-    await rollbackStartup(httpServers, stores, registeredAliases, publishedSecretsFile);
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await rollbackToCleanState();
     throw error;
   }
-
-  installShutdown(registeredAliases, stores, httpServers);
 }
 
 function printBanner(
