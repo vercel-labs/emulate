@@ -39,15 +39,22 @@ type M2MTokenJson = {
 type M2MTokenListJson = { m2m_tokens: M2MTokenJson[]; total_count: number };
 type ErrorJson = { errors: Array<{ code: string; message: string }> };
 
-function createApp(baseUrl = base) {
+function createApp({ baseUrl = base, fallback = false } = {}) {
   const store = new Store();
   const webhooks = new WebhookDispatcher();
-  const tokenMap: TokenMap = new Map();
-  tokenMap.set(SECRET_KEY, { login: "admin", id: 1, scopes: [] });
+  const bapiTokenMap: TokenMap = new Map([[SECRET_KEY, { login: "admin", id: 1, scopes: [] }]]);
+  const m2mTokenMap: TokenMap = new Map([
+    ...bapiTokenMap,
+    [MACHINE_KEY, { login: "machine-one", id: 2, scopes: [] }],
+    [OTHER_MACHINE_KEY, { login: "machine-two", id: 3, scopes: [] }],
+  ]);
 
   const app = new Hono();
-  app.use("*", authMiddleware(tokenMap));
-  clerkPlugin.register(app as any, store, webhooks, baseUrl, tokenMap);
+  app.use(
+    "*",
+    authMiddleware(bapiTokenMap, undefined, fallback ? { login: "fallback", id: 99, scopes: [] } : undefined),
+  );
+  clerkPlugin.register(app as any, store, webhooks, baseUrl, m2mTokenMap);
   clerkPlugin.seed?.(store, baseUrl);
   return { app, store };
 }
@@ -156,6 +163,36 @@ describe("Clerk plugin - M2M tokens", () => {
     expect(missing.status).toBe(401);
   });
 
+  it("rejects well-formed keys the emulator never issued", async () => {
+    for (const token of ["sk_test_unknown", "sk_live_unknown", "ak_unknown", `ak_${"9".repeat(32)}`]) {
+      for (const path of ["/v1/m2m_tokens", "/v1/m2m_tokens/verify"]) {
+        const res = await post(app, path, { token: "mt_00" }, token);
+        expect(res.status).toBe(401);
+        expect(await errorCode(res)).toBe("UNAUTHORIZED");
+      }
+    }
+  });
+
+  it("accepts a key the emulator never issued only when fallback auth is enabled", async () => {
+    const unissuedMachineKey = `ak_${"7".repeat(32)}`;
+    const fallback = createApp({ fallback: true });
+
+    const created = await post(fallback.app, "/v1/m2m_tokens", {}, unissuedMachineKey);
+    expect(created.status).toBe(201);
+    expect(((await created.json()) as M2MTokenJson).subject).toBe(machineSubject(unissuedMachineKey));
+
+    const instanceCreate = await post(fallback.app, "/v1/m2m_tokens", {}, "sk_test_unissued");
+    expect(instanceCreate.status).toBe(403);
+    expect(await errorCode(instanceCreate)).toBe("authorization_invalid");
+
+    const listed = await get(fallback.app, "/v1/m2m_tokens", `?subject=${MACHINE_SUBJECT}`, "sk_test_unissued");
+    expect(listed.status).toBe(200);
+
+    const forMachineId = await post(fallback.app, "/v1/m2m_tokens", {}, MACHINE_SUBJECT);
+    expect(forMachineId.status).toBe(401);
+    expect(await errorCode(forMachineId)).toBe("UNAUTHORIZED");
+  });
+
   it("rejects subject, scopes and other undeclared create properties", async () => {
     const bodies: Record<string, unknown>[] = [
       { subject: OTHER_MACHINE_SUBJECT },
@@ -223,7 +260,8 @@ describe("Clerk plugin - M2M tokens", () => {
     const payload = decodeJwt(jwt.token!);
     expect(typeof payload.exp).toBe("number");
     expect(payload.exp!).toBeGreaterThan(payload.iat!);
-    expect(jwt.expiration).toBe(jwt.created_at + 200);
+    expect(jwt.expiration).toBe(payload.exp! * 1000);
+    expect(jwt.expiration!).toBeGreaterThan(jwt.created_at);
     expect(jwt.expired).toBe(false);
   });
 
@@ -236,7 +274,8 @@ describe("Clerk plugin - M2M tokens", () => {
     expect(body.id).toMatch(/^mt_[0-9a-f]{32}$/);
     expect(body.subject).toBe(MACHINE_SUBJECT);
     expect(body.scopes).toEqual([]);
-    expect(body.expiration).toBe(body.created_at + 3600 * 1000);
+    expect(body.expiration!).toBeGreaterThanOrEqual(body.created_at + 3600 * 1000);
+    expect(body.expiration!).toBeLessThan(body.created_at + 3601 * 1000);
     expect(body.expired).toBe(false);
     expect(body.token ?? "").toMatch(/^[^.]+\.[^.]+\.[^.]+$/);
 
@@ -245,6 +284,7 @@ describe("Clerk plugin - M2M tokens", () => {
     expect(header.kid).toBe("emulate-clerk-1");
 
     const payload = decodeJwt(body.token!);
+    expect(body.expiration).toBe(payload.exp! * 1000);
     expect(payload.iss).toBe(base);
     expect(payload.sub).toBe(MACHINE_SUBJECT);
     expect(payload.jti).toBe(body.id);
@@ -264,9 +304,8 @@ describe("Clerk plugin - M2M tokens", () => {
 
     const payload = decodeJwt(body.token!);
     expect(payload.exp).toBeGreaterThanOrEqual(before + 600);
-    expect(body.expiration).toBe(body.created_at + 600 * 1000);
-    expect(payload.exp! * 1000).toBeGreaterThanOrEqual(body.expiration!);
-    expect(payload.exp! * 1000 - body.expiration!).toBeLessThan(1000);
+    expect(body.expiration).toBe(payload.exp! * 1000);
+    expect(body.expiration!).toBeGreaterThanOrEqual(body.created_at + 600 * 1000);
   });
 
   it("rejects invalid create bodies", async () => {
@@ -508,8 +547,7 @@ describe("Clerk plugin - M2M tokens", () => {
       expect(body.claims).toEqual({ important_metadata: "Some useful data" });
       expect(body.revoked).toBe(false);
       expect(body.expired).toBe(false);
-      expect(body.expiration!).toBeGreaterThanOrEqual(body.created_at + 3600 * 1000);
-      expect(body.expiration!).toBeLessThanOrEqual(body.created_at + 3601 * 1000);
+      expect(body.expiration).toBe(created.expiration);
       expect(body.last_used_at).toBeNull();
       expect(body.token).toBeUndefined();
     }
@@ -551,7 +589,7 @@ describe("Clerk plugin - M2M tokens", () => {
     const sameInstance = await post(app, "/v1/m2m_tokens/verify", { token: created.token! });
     expect(sameInstance.status).toBe(200);
 
-    const other = createApp(otherBase);
+    const other = createApp({ baseUrl: otherBase });
     const res = await post(other.app, "/v1/m2m_tokens/verify", { token: created.token! });
     expect(res.status).toBe(400);
     expect(await errorCode(res)).toBe("m2m_token_invalid");
@@ -651,7 +689,7 @@ describe("Clerk plugin - M2M tokens", () => {
     expect(foreignRevoke.status).toBe(404);
   });
 
-  it("lets a machine verify a token whose scopes include it", async () => {
+  it("lets a machine verify an opaque token whose stored scopes include it", async () => {
     const machineB = await createToken({}, OTHER_MACHINE_KEY);
 
     const opaque = await createToken({});
@@ -663,30 +701,13 @@ describe("Clerk plugin - M2M tokens", () => {
     expect(opaqueRes.status).toBe(200);
     expect(((await opaqueRes.json()) as M2MTokenJson).scopes).toEqual([OTHER_MACHINE_SUBJECT]);
 
-    const jwt = await createToken({ token_format: "jwt", claims: { scopes: OTHER_MACHINE_SUBJECT } });
-    const jwtRes = await post(app, "/m2m_tokens/verify", { token: jwt.token! }, OTHER_MACHINE_KEY);
-    expect(jwtRes.status).toBe(200);
-
-    const jwtBody = (await jwtRes.json()) as M2MTokenJson;
-    expect(jwtBody.id).toBe(jwt.id);
-    expect(jwtBody.scopes).toEqual([OTHER_MACHINE_SUBJECT]);
-    expect(jwtBody.claims).toEqual({ scopes: OTHER_MACHINE_SUBJECT });
-
     const ownOpaque = await createToken({});
     const ownOpaqueRes = await post(app, "/m2m_tokens/verify", { token: ownOpaque.token! }, MACHINE_KEY);
     expect(ownOpaqueRes.status).toBe(200);
 
-    const ownJwt = await createToken({ token_format: "jwt" });
-    const ownJwtRes = await post(app, "/m2m_tokens/verify", { token: ownJwt.token! }, MACHINE_KEY);
-    expect(ownJwtRes.status).toBe(200);
-
     const unscoped = await createToken({});
     const unscopedRes = await post(app, "/m2m_tokens/verify", { token: unscoped.token! }, OTHER_MACHINE_KEY);
     expect(unscopedRes.status).toBe(404);
-
-    const unscopedJwt = await createToken({ token_format: "jwt" });
-    const unscopedJwtRes = await post(app, "/m2m_tokens/verify", { token: unscopedJwt.token! }, OTHER_MACHINE_KEY);
-    expect(unscopedJwtRes.status).toBe(404);
 
     const list = (await (
       await get(app, "/m2m_tokens", `?subject=${OTHER_MACHINE_SUBJECT}`, OTHER_MACHINE_KEY)
@@ -695,6 +716,38 @@ describe("Clerk plugin - M2M tokens", () => {
 
     const revokeRes = await post(app, `/m2m_tokens/${opaque.id}/revoke`, {}, OTHER_MACHINE_KEY);
     expect(revokeRes.status).toBe(404);
+  });
+
+  it("does not let caller-supplied JWT claims.scopes grant another machine access", async () => {
+    const asList = await createToken({ token_format: "jwt", claims: { scopes: [OTHER_MACHINE_SUBJECT] } });
+    const asString = await createToken({ token_format: "jwt", claims: { scopes: OTHER_MACHINE_SUBJECT } });
+
+    for (const created of [asList, asString]) {
+      const foreign = await post(app, "/m2m_tokens/verify", { token: created.token! }, OTHER_MACHINE_KEY);
+      expect(foreign.status).toBe(404);
+      expect(await errorCode(foreign)).toBe("RESOURCE_NOT_FOUND");
+
+      const issuing = await post(app, "/m2m_tokens/verify", { token: created.token! }, MACHINE_KEY);
+      expect(issuing.status).toBe(200);
+      const issued = (await issuing.json()) as M2MTokenJson;
+      expect(issued.id).toBe(created.id);
+      expect(issued.scopes).toEqual([]);
+      expect(issued.claims).toEqual({ scopes: created.claims!.scopes });
+
+      const instance = await post(app, "/m2m_tokens/verify", { token: created.token! });
+      expect(instance.status).toBe(200);
+      const instanceBody = (await instance.json()) as M2MTokenJson;
+      expect(instanceBody.scopes).toEqual([]);
+      expect(instanceBody.claims).toEqual({ scopes: created.claims!.scopes });
+    }
+
+    const ownJwt = await createToken({ token_format: "jwt" });
+    const ownJwtRes = await post(app, "/m2m_tokens/verify", { token: ownJwt.token! }, MACHINE_KEY);
+    expect(ownJwtRes.status).toBe(200);
+
+    const unscopedJwt = await createToken({ token_format: "jwt" });
+    const unscopedJwtRes = await post(app, "/m2m_tokens/verify", { token: unscopedJwt.token! }, OTHER_MACHINE_KEY);
+    expect(unscopedJwtRes.status).toBe(404);
   });
 
   it("does not accept a machine secret key on secret key routes", async () => {
