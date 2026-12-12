@@ -261,7 +261,7 @@ const github = await createEmulator({
   },
 })
 
-github.url   // 'https://localhost:4001'
+console.log(github.url)
 ```
 
 Both `cert` and `key` are required; an empty or missing one throws before the listener starts.

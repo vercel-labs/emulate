@@ -146,7 +146,7 @@ const github = await createEmulator({
   },
 })
 
-github.url   // 'https://localhost:4001'
+console.log(github.url)
 ```
 
 ### Instance Methods

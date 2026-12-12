@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { createSecureContext } from "node:tls";
 import type { TlsOptions } from "@emulators/core";
 
 export interface LoadTlsOptionsOptions {
@@ -39,14 +40,21 @@ export function loadTlsOptions(options: LoadTlsOptionsOptions): TlsOptions | und
     throw new Error(
       "--portless cannot be combined with --tls-cert and --tls-key because portless terminates HTTPS and proxies HTTP to the local listener.",
     );
-  return { cert: readPem("certificate", tlsCert), key: readPem("key", tlsKey) };
+  const material: TlsOptions = { cert: readPem("certificate", tlsCert), key: readPem("key", tlsKey) };
+  return validateTlsOptions(material);
 }
 
-/** Returns in-memory TLS material for a programmatic `tls` option, rejecting empty or missing cert and key. */
+/** Returns in-memory TLS material for a programmatic `tls` option, rejecting empty, missing, or invalid cert/key PEM. */
 export function validateTlsOptions(tls: Partial<TlsOptions> | undefined): TlsOptions | undefined {
   if (tls === undefined) return undefined;
   const { cert, key } = tls;
   if (!hasPemMaterial(cert) || !hasPemMaterial(key))
     throw new Error("tls requires both cert and key PEM material to enable HTTPS.");
+  try {
+    createSecureContext({ cert, key });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invalid TLS certificate or private key: ${reason}`);
+  }
   return { cert, key };
 }
