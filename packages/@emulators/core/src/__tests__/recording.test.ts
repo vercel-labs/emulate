@@ -445,6 +445,36 @@ describe("createRecordingProxy", () => {
     }
   });
 
+  it("redacts root-relative URLs in JSON response bodies", async () => {
+    const payload = {
+      callback: "/callback?access_token=body-access-token&code=body-auth-code&state=ok",
+      download: "/download?X-Amz-Signature=body-signature&keep=1",
+      notice: "/done#access_token=body-fragment-token",
+      profile: "/v1/users",
+    };
+    const url = await upstream((_request, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify(payload));
+    });
+    const proxy = createRecordingProxy({ upstream: url });
+
+    const response = await proxy.fetch(new Request("http://proxy.test/body"));
+    expect(await response.json()).toEqual(payload);
+
+    await proxy.flush();
+    const [exchange] = proxy.recordings();
+    expect(exchange.responseBody).toEqual({
+      callback: "/callback?access_token=%5Bredacted%5D&code=%5Bredacted%5D&state=ok",
+      download: "/download?X-Amz-Signature=%5Bredacted%5D&keep=1",
+      notice: "/done#access_token=%5Bredacted%5D",
+      profile: "/v1/users",
+    });
+    const serialized = JSON.stringify(exchange);
+    for (const secret of ["body-access-token", "body-auth-code", "body-signature", "body-fragment-token"]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
   it("waits for in-flight upstream requests when flushed", async () => {
     const started = deferred();
     const gate = deferred();
