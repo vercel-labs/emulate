@@ -146,7 +146,6 @@ export function fapiUserJson(store: Store, user: ClerkUser): Record<string, unkn
     saml_accounts: [],
     password_last_updated_at: null,
     public_metadata: user.public_metadata,
-    private_metadata: user.private_metadata,
     unsafe_metadata: user.unsafe_metadata,
     external_id: user.external_id,
     last_sign_in_at: user.last_sign_in_at === null ? null : toMillis(user.last_sign_in_at),
