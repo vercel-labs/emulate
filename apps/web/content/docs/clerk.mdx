@@ -12,7 +12,9 @@ npx emulate --service clerk
 
 When Clerk is the only enabled service, it starts on `http://localhost:4000`. When all services are started, it uses `http://localhost:4011`.
 
-The management routes under `/v1` need an `Authorization` header. The emulator accepts any non-empty bearer token, such as `Bearer sk_test_local`, and does not check which user it names. A request without the header returns `401` with code `UNAUTHORIZED`. Discovery, JWKS, authorize, token, and userinfo routes ignore the header.
+The management routes under `/v1` need an `Authorization` header. The emulator accepts any non-empty bearer token, such as `Bearer sk_test_local`, and does not check which user it names. A request without the header returns `401` with code `UNAUTHORIZED`.
+
+`GET /oauth/userinfo` also needs the header, holding the `access_token` from the token response; without it the route returns `401` with error `invalid_token`. `POST /oauth/token` reads client credentials from the request body or from an `Authorization: Basic` header. `GET /.well-known/openid-configuration`, `GET /v1/jwks`, `GET /oauth/authorize`, and the `POST /oauth/authorize/callback` form post read no `Authorization` header at all.
 
 List routes accept `limit` (default 10, maximum 500) and `offset`, and return `data`, `total_count`, and `has_more`. A lookup for a missing record returns `404` with code `RESOURCE_NOT_FOUND`.
 
@@ -35,12 +37,14 @@ clerk:
         - test@example.com
       password: test_password
   oauth_applications:
-    - client_id: clerk_emulate_client
-      client_secret: clerk_emulate_secret
-      name: Emulate App
+    - client_id: my_custom_client
+      client_secret: my_custom_secret
+      name: My App
       redirect_uris:
-        - http://localhost:3000/api/auth/callback/clerk
+        - http://localhost:3000/api/auth/callback/my-app
 ```
+
+An application entry whose `client_id` already exists is skipped, so seeding `clerk_emulate_client` again leaves the default application unchanged. Use a new `client_id`, as in the example above, to register another application.
 
 Add an `organizations` list to seed organizations. Each entry takes a `name`, an optional `slug`, and `members` with an `email` and a `role`, where the email must already belong to a seeded user.
 
@@ -54,13 +58,13 @@ Add an `organizations` list to seed organizations. Each entry takes a `name`, an
 - `DELETE /v1/users/:userId` deletes the user along with its email addresses, memberships, and sessions.
 - `POST /v1/users/:userId/ban`, `/unban`, `/lock`, and `/unlock` set the matching flag.
 - `PATCH /v1/users/:userId/metadata` merges `public_metadata`, `private_metadata`, and `unsafe_metadata` instead of replacing them.
-- `POST /v1/users/:userId/verify_password` compares `password` with the stored one and returns `{ "object": "verification", "verified": true }` or `false`. Passwords are stored and compared as plain strings.
+- `POST /v1/users/:userId/verify_password` compares `password` with the stored one and returns `{ "object": "verification", "verified": true }` or `{ "object": "verification", "verified": false }`, never a bare boolean. Passwords are stored and compared as plain strings.
 
 ## Email addresses
 
 - `GET /v1/email_addresses/:emailId` returns one address.
 - `POST /v1/email_addresses` creates an address from `user_id` and `email_address`. `verified` and `primary` default to `false`, and a missing `user_id` or `email_address` returns `422` with code `INVALID_REQUEST_BODY`.
-- `PATCH /v1/email_addresses/:emailId` sets `verified` and `primary`. Making an address primary clears the previous one.
+- `PATCH /v1/email_addresses/:emailId` sets `verified` and `primary`. Sending `primary: true` makes the address primary and clears the flag on the previous one. Sending `primary: false` leaves the current primary address unchanged.
 - `DELETE /v1/email_addresses/:emailId` removes the address. Deleting the primary address promotes the next address the user has.
 
 ## Organizations

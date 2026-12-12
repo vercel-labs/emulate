@@ -56,7 +56,7 @@ curl http://localhost:4000/v1/users \
 
 ### Clerk SDK
 
-Set `apiUrl` to the emulator origin. The SDK appends the API version itself, and the emulator serves the Backend API under `/v1`:
+`@clerk/backend` expects `apiUrl` to be the emulator origin without a `/v1` suffix, since the SDK appends the API version path itself:
 
 ```typescript
 import { createClerkClient } from '@clerk/backend'
@@ -70,8 +70,8 @@ const clerk = createClerkClient({
 The same options from the environment:
 
 ```bash
-CLERK_SECRET_KEY=sk_test_emulate
-CLERK_API_URL=http://localhost:4000
+export CLERK_SECRET_KEY=sk_test_emulate
+export CLERK_API_URL=http://localhost:4000
 ```
 
 ```typescript
@@ -202,35 +202,35 @@ curl $BASE/v1/users/count \
   -H "Authorization: Bearer $TOKEN"
 
 # Get user
-curl $BASE/v1/users/<userId> \
+curl "$BASE/v1/users/<userId>" \
   -H "Authorization: Bearer $TOKEN"
 
 # Update user
-curl -X PATCH $BASE/v1/users/<userId> \
+curl -X PATCH "$BASE/v1/users/<userId>" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"first_name": "Updated"}'
 
 # Merge metadata
-curl -X PATCH $BASE/v1/users/<userId>/metadata \
+curl -X PATCH "$BASE/v1/users/<userId>/metadata" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"public_metadata": {"role": "admin"}}'
 
 # Verify a password
-curl -X POST $BASE/v1/users/<userId>/verify_password \
+curl -X POST "$BASE/v1/users/<userId>/verify_password" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"password": "test_password"}'
 
 # Ban, unban, lock, unlock
-curl -X POST $BASE/v1/users/<userId>/ban -H "Authorization: Bearer $TOKEN"
-curl -X POST $BASE/v1/users/<userId>/unban -H "Authorization: Bearer $TOKEN"
-curl -X POST $BASE/v1/users/<userId>/lock -H "Authorization: Bearer $TOKEN"
-curl -X POST $BASE/v1/users/<userId>/unlock -H "Authorization: Bearer $TOKEN"
+curl -X POST "$BASE/v1/users/<userId>/ban" -H "Authorization: Bearer $TOKEN"
+curl -X POST "$BASE/v1/users/<userId>/unban" -H "Authorization: Bearer $TOKEN"
+curl -X POST "$BASE/v1/users/<userId>/lock" -H "Authorization: Bearer $TOKEN"
+curl -X POST "$BASE/v1/users/<userId>/unlock" -H "Authorization: Bearer $TOKEN"
 
 # Delete user, with its email addresses, memberships, and sessions
-curl -X DELETE $BASE/v1/users/<userId> \
+curl -X DELETE "$BASE/v1/users/<userId>" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -252,17 +252,17 @@ curl -X POST $BASE/v1/email_addresses \
   -d '{"user_id": "user_xxx", "email_address": "alt@example.com", "verified": true, "primary": true}'
 
 # Get email address
-curl $BASE/v1/email_addresses/<emailId> \
+curl "$BASE/v1/email_addresses/<emailId>" \
   -H "Authorization: Bearer $TOKEN"
 
 # Mark verified or primary
-curl -X PATCH $BASE/v1/email_addresses/<emailId> \
+curl -X PATCH "$BASE/v1/email_addresses/<emailId>" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"verified": true}'
 
 # Delete email address
-curl -X DELETE $BASE/v1/email_addresses/<emailId> \
+curl -X DELETE "$BASE/v1/email_addresses/<emailId>" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -288,19 +288,19 @@ curl $BASE/v1/organizations/acme \
   -H "Authorization: Bearer $TOKEN"
 
 # Update organization
-curl -X PATCH $BASE/v1/organizations/<orgId> \
+curl -X PATCH "$BASE/v1/organizations/<orgId>" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"name": "Updated Org"}'
 
 # Merge organization metadata
-curl -X PATCH $BASE/v1/organizations/<orgId>/metadata \
+curl -X PATCH "$BASE/v1/organizations/<orgId>/metadata" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"public_metadata": {"plan": "enterprise"}}'
 
 # Delete organization with its memberships and invitations
-curl -X DELETE $BASE/v1/organizations/<orgId> \
+curl -X DELETE "$BASE/v1/organizations/<orgId>" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -314,25 +314,25 @@ curl "$BASE/v1/organizations/<orgId>/memberships?role=org:admin" \
   -H "Authorization: Bearer $TOKEN"
 
 # Add member
-curl -X POST $BASE/v1/organizations/<orgId>/memberships \
+curl -X POST "$BASE/v1/organizations/<orgId>/memberships" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"user_id": "user_xxx", "role": "org:member"}'
 
 # Change role
-curl -X PATCH $BASE/v1/organizations/<orgId>/memberships/<userId> \
+curl -X PATCH "$BASE/v1/organizations/<orgId>/memberships/<userId>" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"role": "org:admin"}'
 
 # Merge membership metadata
-curl -X PATCH $BASE/v1/organizations/<orgId>/memberships/<userId>/metadata \
+curl -X PATCH "$BASE/v1/organizations/<orgId>/memberships/<userId>/metadata" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"public_metadata": {"team": "engineering"}}'
 
 # Remove member
-curl -X DELETE $BASE/v1/organizations/<orgId>/memberships/<userId> \
+curl -X DELETE "$BASE/v1/organizations/<orgId>/memberships/<userId>" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -345,13 +345,13 @@ curl -X DELETE $BASE/v1/organizations/<orgId>/memberships/<userId> \
 
 ```bash
 # Create invitation
-curl -X POST $BASE/v1/organizations/<orgId>/invitations \
+curl -X POST "$BASE/v1/organizations/<orgId>/invitations" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"email_address": "invite@example.com", "role": "org:member", "expires_in_days": 7}'
 
 # Bulk create invitations
-curl -X POST $BASE/v1/organizations/<orgId>/invitations/bulk \
+curl -X POST "$BASE/v1/organizations/<orgId>/invitations/bulk" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"email_addresses": ["a@example.com", "b@example.com"], "role": "org:member"}'
@@ -361,11 +361,11 @@ curl "$BASE/v1/organizations/<orgId>/invitations?status=pending" \
   -H "Authorization: Bearer $TOKEN"
 
 # Get invitation
-curl $BASE/v1/organizations/<orgId>/invitations/<invitationId> \
+curl "$BASE/v1/organizations/<orgId>/invitations/<invitationId>" \
   -H "Authorization: Bearer $TOKEN"
 
 # Revoke invitation
-curl -X POST $BASE/v1/organizations/<orgId>/invitations/<invitationId>/revoke \
+curl -X POST "$BASE/v1/organizations/<orgId>/invitations/<invitationId>/revoke" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -385,23 +385,23 @@ curl "$BASE/v1/sessions?user_id=user_xxx" \
   -H "Authorization: Bearer $TOKEN"
 
 # Get session
-curl $BASE/v1/sessions/<sessionId> \
+curl "$BASE/v1/sessions/<sessionId>" \
   -H "Authorization: Bearer $TOKEN"
 
 # Issue a session token
-curl -X POST $BASE/v1/sessions/<sessionId>/tokens \
+curl -X POST "$BASE/v1/sessions/<sessionId>/tokens" \
   -H "Authorization: Bearer $TOKEN"
 
 # Issue a session token from a template name
-curl -X POST $BASE/v1/sessions/<sessionId>/tokens/default \
+curl -X POST "$BASE/v1/sessions/<sessionId>/tokens/default" \
   -H "Authorization: Bearer $TOKEN"
 
 # Revoke session
-curl -X POST $BASE/v1/sessions/<sessionId>/revoke \
+curl -X POST "$BASE/v1/sessions/<sessionId>/revoke" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-Creating a session requires `user_id` and defaults `client_id` to `client_emulate`. Sessions start `active`, expire after a day, and are abandoned a week after creation. Both token routes answer `{"object": "token", "jwt": "..."}` and fail with `422 SESSION_NOT_ACTIVE` for a revoked session.
+Creating a session requires `user_id` and defaults `client_id` to `client_emulate`. Sessions start `active` and carry `expire_at` one day after creation and `abandon_at` seven days after creation. Both token routes check the session status and not those timestamps, so an `active` session still returns new tokens after either one. They answer `{"object": "token", "jwt": "..."}` and fail with `422 SESSION_NOT_ACTIVE` for a revoked session.
 
 Session tokens are RS256 JWTs with these claims:
 
@@ -444,7 +444,7 @@ The authorization server details:
 - Authorization codes are single use and expire after 10 minutes.
 - `POST /oauth/token` accepts `application/x-www-form-urlencoded` or JSON, and client credentials in the body or an `Authorization: Basic` header.
 - PKCE is supported with both `S256` and `plain` code challenge methods. A challenge sent without a method is treated as `plain`. A code whose challenge fails verification returns `400 invalid_grant`.
-- A confidential application, including the default one, requires the matching `client_secret`. A wrong client or secret returns `401 invalid_client`.
+- A confidential application, including the default one, requires the matching `client_secret`. An unregistered `client_id`, or a wrong `client_secret` on a confidential application, returns `401 invalid_client`. The token exchange does not compare the `client_id` it receives with the one that issued the code.
 - The token response contains `token_type`, `expires_in` (3600), `access_token`, `id_token`, and `scope`. Send the `access_token` to `/oauth/userinfo`. The `id_token` carries `sub`, `sid`, `email`, `email_verified`, and `name`.
 - The `iss` value in the discovery document and in issued tokens is the emulator's advertised base URL. It is `http://localhost:4000` when the CLI runs Clerk alone on the default port. Pass `--base-url` when clients reach the emulator on another origin.
 
@@ -457,7 +457,7 @@ BASE="http://localhost:4000"
 REDIRECT="http://localhost:3000/api/auth/callback/clerk"
 
 # 1. Build a PKCE verifier and challenge
-CODE_VERIFIER=$(openssl rand -base64 32 | tr -d '=/+' | head -c 43)
+CODE_VERIFIER=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=' | head -c 43)
 CODE_CHALLENGE=$(printf '%s' "$CODE_VERIFIER" | openssl dgst -sha256 -binary | base64 | tr -d '=' | tr '/+' '_-')
 
 # 2. Open the authorize URL, then pick the seeded Test User
@@ -479,27 +479,35 @@ For `plain`, send `code_challenge_method=plain` and use the verifier itself as `
 
 ```typescript
 import { createEmulator } from 'emulate'
-import { createClerkClient } from '@clerk/backend'
 
 const emu = await createEmulator({ service: 'clerk', port: 4000 })
+const headers = {
+  Authorization: 'Bearer sk_test_emulate',
+  'Content-Type': 'application/json',
+}
 
-const clerk = createClerkClient({
-  secretKey: 'sk_test_emulate',
-  apiUrl: emu.url,
-})
+try {
+  const userRes = await fetch(`${emu.url}/v1/users`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ email_address: ['jane@example.com'], first_name: 'Jane' }),
+  })
+  const user = (await userRes.json()) as { id: string }
 
-const user = await clerk.users.createUser({
-  emailAddress: ['jane@example.com'],
-  firstName: 'Jane',
-})
+  const orgRes = await fetch(`${emu.url}/v1/organizations`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name: 'Engineering', created_by: user.id }),
+  })
+  const org = (await orgRes.json()) as { id: string; slug: string }
 
-const org = await clerk.organizations.createOrganization({
-  name: 'Engineering',
-  createdBy: user.id,
-})
+  console.log(org.slug)
+} finally {
+  await emu.close()
+}
 ```
 
-`createdBy` already makes the user an `org:admin` of the new organization. Calling `createOrganizationMembership` for the same user returns `422 DUPLICATE_RECORD`.
+`created_by` adds that user as an `org:admin` of the new organization. Posting the same membership again returns `422 DUPLICATE_RECORD`.
 
 ### Inspect a Session Token in a Test
 
