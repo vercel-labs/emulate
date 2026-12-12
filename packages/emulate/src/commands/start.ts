@@ -1,4 +1,12 @@
-import { assertPortFree, createServer, serve, type AppKeyResolver, type Store } from "@emulators/core";
+import {
+  assertPortFree,
+  createServer,
+  serve,
+  type AppKeyResolver,
+  type ListeningServer,
+  type Store,
+  type TlsOptions,
+} from "@emulators/core";
 import { SERVICE_REGISTRY, SERVICE_NAMES, type ServiceName } from "../registry.js";
 import { readFileSync, existsSync } from "fs";
 import { resolve } from "path";
@@ -15,6 +23,7 @@ import {
   type PortlessAlias,
 } from "../portless.js";
 import { resolveBaseUrl } from "../base-url.js";
+import { loadTlsOptions } from "../tls.js";
 import { aiNetworkWarning, isLoopbackHost } from "../ai-network.js";
 import {
   preflightGeneratedSecretsFile,
@@ -36,6 +45,8 @@ export interface StartOptions {
   portless?: boolean;
   slug?: string;
   generatedSecretsFile?: string;
+  tlsCert?: string;
+  tlsKey?: string;
 }
 
 interface SeedConfig {
@@ -110,7 +121,7 @@ function inferServicesFromConfig(config: SeedConfig): ServiceName[] | null {
 export async function prepareStartServices(
   services: ServiceName[],
   seedConfig: SeedConfig | null,
-  options: Pick<StartOptions, "port" | "host" | "baseUrl" | "portless" | "slug">,
+  options: Pick<StartOptions, "port" | "host" | "baseUrl" | "portless" | "slug"> & { protocol?: "http" | "https" },
   materializeGeneratedSecrets: boolean,
 ): Promise<{
   prepared: PreparedService[];
@@ -152,6 +163,7 @@ export async function prepareStartServices(
       baseUrl: effectiveBaseUrl,
       seedBaseUrl,
       hostname: options.host,
+      protocol: options.protocol,
     });
 
     prepared.push({ svc, entry, loadedSvc, svcSeedConfig, port, baseUrl });
@@ -159,8 +171,6 @@ export async function prepareStartServices(
 
   return { prepared, portlessAliases, generatedSecrets };
 }
-
-type HttpServer = ReturnType<typeof serve>;
 
 export function createPreparedServiceServer(preparedService: PreparedService, tokens: Tokens) {
   const { entry, loadedSvc, svcSeedConfig, port, baseUrl } = preparedService;
@@ -192,7 +202,7 @@ export function seedPreparedService(
   }
 }
 
-function waitForServerListening(server: HttpServer): Promise<void> {
+function waitForServerListening(server: ListeningServer): Promise<void> {
   if (server.listening) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const onListening = () => {
@@ -208,7 +218,7 @@ function waitForServerListening(server: HttpServer): Promise<void> {
   });
 }
 
-function closeServer(server: HttpServer): Promise<void> {
+function closeServer(server: ListeningServer): Promise<void> {
   return new Promise((resolve, reject) => {
     server.close((error) => {
       if (!error || (error as NodeJS.ErrnoException).code === "ERR_SERVER_NOT_RUNNING") {
@@ -269,10 +279,12 @@ interface StartupPlan {
   configSource: string | null;
   generatedSecrets: GeneratedSecretRecord[];
   generatedSecretsTarget?: GeneratedSecretsFileTarget;
+  tls?: TlsOptions;
 }
 
 async function planStartup(options: StartOptions): Promise<StartupPlan> {
   validatePortlessOptions(options);
+  const tls = loadTlsOptions(options);
 
   const loaded = loadSeedConfig(options.seed);
   const seedConfig = loaded?.config ?? null;
@@ -299,6 +311,7 @@ async function planStartup(options: StartOptions): Promise<StartupPlan> {
       baseUrl: options.baseUrl,
       portless: options.portless,
       slug: options.slug,
+      protocol: tls ? "https" : "http",
     },
     Boolean(generatedSecretsTarget),
   );
@@ -310,6 +323,7 @@ async function planStartup(options: StartOptions): Promise<StartupPlan> {
     configSource: loaded?.source ?? null,
     generatedSecrets,
     generatedSecretsTarget,
+    tls,
   };
 }
 
@@ -317,7 +331,7 @@ export async function startCommand(options: StartOptions): Promise<void> {
   let state: StartupState = "planned";
   const serviceUrls: Array<{ name: string; url: string }> = [];
   const stores: Store[] = [];
-  const httpServers: HttpServer[] = [];
+  const httpServers: ListeningServer[] = [];
   const registeredAliases: PortlessAlias[] = [];
   let publishedSecretsFile: PublishedGeneratedSecretsFile | undefined;
   let publishing: Promise<PublishedGeneratedSecretsFile> | undefined;
@@ -406,6 +420,7 @@ export async function startCommand(options: StartOptions): Promise<void> {
         port,
         hostname: options.host,
         abortOnClose: preparedService.loadedSvc.plugin.abortOnClose,
+        tls: plan.tls,
       });
       httpServers.push(httpServer);
       await waitForServerListening(httpServer);

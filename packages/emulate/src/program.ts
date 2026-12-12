@@ -34,6 +34,9 @@ Networking:
   Use --host 0.0.0.0 for access from containers or other machines.
   createEmulator accepts hostname for the listening address.
   Use --base-url or baseUrl for advertised URLs reachable by those clients.
+  Use --tls-cert with --tls-key to serve HTTPS from your own PEM files.
+  --base-url still overrides the advertised URL, for a reverse proxy or custom hostname.
+  --portless is a separate HTTPS path and cannot be combined with --tls-cert and --tls-key.
   Use --portless with --slug to namespace portless URLs as <service>.<slug>.emulate.localhost.
 
 Custom emulators:
@@ -269,6 +272,8 @@ Slack event callbacks:
     .option("--base-url <url>", "Override advertised base URL (supports {service} template)")
     .option("--portless", "Serve over HTTPS via portless (auto-registers aliases)")
     .option("--slug <slug>", "Namespace slug for portless URLs: <service>.<slug>.emulate.localhost")
+    .option("--tls-cert <path>", "Path to TLS certificate PEM file (requires --tls-key)")
+    .option("--tls-key <path>", "Path to TLS private key PEM file (requires --tls-cert)")
     .option(
       "--generated-secrets-file <path>",
       "Write service-generated secrets to a new owner-only JSON file (Linux requires setfacl and getfacl)",
@@ -287,6 +292,8 @@ Slack event callbacks:
         portless: opts.portless,
         slug: opts.slug,
         generatedSecretsFile: opts.generatedSecretsFile,
+        tlsCert: opts.tlsCert,
+        tlsKey: opts.tlsKey,
       });
     });
 

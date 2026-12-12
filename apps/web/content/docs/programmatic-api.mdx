@@ -110,10 +110,35 @@ afterAll(() => Promise.all([github.close(), vercel.close()]))
       <td>none</td>
       <td>Override the advertised base URL (used in OAuth redirects, webhook URLs, etc.). Per-service <code>baseUrl</code> in seed config takes highest priority, then this option, then the <code>EMULATE_BASE_URL</code> env var (supports <code>{'{service}'}</code> template), then <code>PORTLESS_URL</code> (supports <code>{'{service}'}</code>, automatically set by the <code>portless</code> CLI wrapper), then <code>{`http://<listening host>:<port>`}</code>, with <code>localhost</code> for loopback and wildcard hosts.</td>
     </tr>
+    <tr>
+      <td><code>tls</code></td>
+      <td>none</td>
+      <td>Serve over HTTPS. Object of the form <code>{`{ cert, key }`}</code>, where each value is PEM material as a <code>string</code> or <code>Buffer</code>. Advertised URLs use <code>https://</code>. Both fields are required, and an empty or missing one throws before the listener starts.</td>
+    </tr>
   </tbody>
 </table>
 
 Use `hostname: '0.0.0.0'` to allow connections from containers or other machines, and `baseUrl` to advertise a URL reachable by those clients. This option also applies to custom definitions passed to `createEmulator`.
+
+### HTTPS
+
+Pass PEM material with `tls` to serve the emulator over HTTPS. Load it from disk, generate it in the test, or read it from a secret store:
+
+```typescript
+import { readFileSync } from 'node:fs'
+import { createEmulator } from 'emulate'
+
+const github = await createEmulator({
+  service: 'github',
+  port: 4001,
+  tls: {
+    cert: readFileSync('./certs/localhost.crt'),
+    key: readFileSync('./certs/localhost.key'),
+  },
+})
+
+github.url // 'https://localhost:4001'
+```
 
 ### Instance methods
 

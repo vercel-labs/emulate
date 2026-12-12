@@ -107,6 +107,16 @@ npx emulate list
       <td>Namespace portless URLs as <code>{'<service>.<slug>.emulate.localhost'}</code> (requires <code>--portless</code>)</td>
     </tr>
     <tr>
+      <td><code>--tls-cert</code></td>
+      <td>none</td>
+      <td>Path to a TLS certificate PEM file; serves HTTPS when paired with <code>--tls-key</code></td>
+    </tr>
+    <tr>
+      <td><code>--tls-key</code></td>
+      <td>none</td>
+      <td>Path to a TLS private key PEM file; serves HTTPS when paired with <code>--tls-cert</code></td>
+    </tr>
+    <tr>
       <td><code>--generated-secrets-file</code></td>
       <td>none</td>
       <td>Generate omitted service secrets and write them to a new owner-only JSON file</td>
@@ -119,6 +129,8 @@ The generated-secrets destination must not exist. emulate removes inherited ACLs
 The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
 
 For access from a container or another machine, use `npx emulate start --host 0.0.0.0`. Set `--base-url` to a URL reachable by those clients when using OAuth redirects or other advertised URLs.
+
+To serve HTTPS from your own certificate, pass both `--tls-cert` and `--tls-key`. Advertised URLs then use `https://` unless another base URL source applies. Passing one flag without the other, a missing or unreadable file, and `--portless` combined with either flag all stop startup with an error. `--base-url` stays allowed with TLS because it only overrides the advertised URL, so a custom reverse proxy or hostname can present its own certificate.
 
 ## Programmatic API
 

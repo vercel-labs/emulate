@@ -143,6 +143,8 @@ npx emulate list
 | `--base-url` | none | Override advertised base URL (supports `{service}` template) |
 | `--portless` | off | Serve over HTTPS via portless (auto-registers aliases) |
 | `--slug` | none | Namespace slug for portless URLs: `<service>.<slug>.emulate.localhost` (requires `--portless`) |
+| `--tls-cert` | none | Path to a TLS certificate PEM file; serves HTTPS when paired with `--tls-key` |
+| `--tls-key` | none | Path to a TLS private key PEM file; serves HTTPS when paired with `--tls-cert` |
 | `--generated-secrets-file` | none | Generate omitted service secrets and write them to a new owner-only JSON file |
 
 The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
@@ -204,6 +206,25 @@ github:
   baseUrl: https://github.emulate.localhost
 ```
 
+## HTTPS with your own certificate
+
+Pass `--tls-cert` and `--tls-key` to serve every service from your own PEM files:
+
+```bash
+npx emulate start --tls-cert ./certs/localhost.crt --tls-key ./certs/localhost.key
+```
+
+Both flags are required. Passing only one of them, or a path that is missing or unreadable, stops startup with an error before any listener opens.
+
+`--portless` cannot be combined with `--tls-cert` and `--tls-key`, because portless terminates HTTPS itself and proxies plain HTTP to the local listener.
+
+`--base-url` stays allowed with a TLS listener. It only overrides the advertised URL, so a custom reverse proxy or hostname can sit in front of the HTTPS listener:
+
+```bash
+npx emulate start --tls-cert ./certs/localhost.crt --tls-key ./certs/localhost.key \
+  --base-url "https://{service}.proxy.test"
+```
+
 ## Programmatic API
 
 ```bash
@@ -224,6 +245,26 @@ vercel.url   // 'http://localhost:4002'
 await github.close()
 await vercel.close()
 ```
+
+To serve HTTPS, pass PEM material as `tls`. Load it from disk, generate it in the test, or read it from a secret store:
+
+```typescript
+import { readFileSync } from 'node:fs'
+import { createEmulator } from 'emulate'
+
+const github = await createEmulator({
+  service: 'github',
+  port: 4001,
+  tls: {
+    cert: readFileSync('./certs/localhost.crt'),
+    key: readFileSync('./certs/localhost.key'),
+  },
+})
+
+github.url   // 'https://localhost:4001'
+```
+
+Both `cert` and `key` are required; an empty or missing one throws before the listener starts.
 
 When a GitHub App omits `private_key`, `createEmulator` generates an RSA-2048 PKCS#1 key for that emulator instance:
 
@@ -290,6 +331,7 @@ afterAll(() => Promise.all([github.close(), vercel.close()]))
 | `hostname` | `127.0.0.1` | Listening address for built-in and custom emulators |
 | `seed` | none | Inline seed data (same shape as YAML config) |
 | `baseUrl` | none | Override advertised base URL. Per-service `baseUrl` in seed config takes highest priority, then this option, then `EMULATE_BASE_URL` env var (supports `{service}`), then `PORTLESS_URL` (supports `{service}`, automatically set by the `portless` CLI wrapper), then `http://<listening host>:<port>`, with `localhost` for loopback and wildcard hosts. |
+| `tls` | none | Serve HTTPS from `{ cert, key }` PEM material, each a `string` or `Buffer`. Advertised URLs use `https://`. |
 
 Use `hostname: '0.0.0.0'` to allow connections from containers or other machines, and `baseUrl` to advertise a URL reachable by those clients.
 

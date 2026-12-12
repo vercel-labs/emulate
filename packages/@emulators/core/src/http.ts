@@ -6,7 +6,13 @@
  */
 import { lookup } from "node:dns/promises";
 import { connect, isIP } from "node:net";
-import { createServer as createNodeServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import {
+  createServer as createHttpServer,
+  type IncomingMessage,
+  type Server as HttpServer,
+  type ServerResponse,
+} from "node:http";
+import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 
 type BodyInit = ConstructorParameters<typeof Response>[0];
 type HeadersInit = ConstructorParameters<typeof Headers>[0];
@@ -57,6 +63,15 @@ interface MatchedHandler<E> {
   params: Record<string, string>;
 }
 
+/** PEM-encoded certificate and private key served over HTTPS. */
+export interface TlsOptions {
+  cert: string | Buffer;
+  key: string | Buffer;
+}
+
+/** A listening HTTP or HTTPS server returned by `serve`. */
+export type ListeningServer = HttpServer | HttpsServer;
+
 export interface ServeOptions {
   fetch: FetchHandler;
   port?: number;
@@ -64,6 +79,8 @@ export interface ServeOptions {
   hostname?: string;
   /** Abort each request's signal and stop writing when the client closes the response before it finishes. */
   abortOnClose?: boolean;
+  /** Serve HTTPS with this certificate and key instead of plain HTTP. */
+  tls?: TlsOptions;
 }
 
 export interface CorsOptions {
@@ -483,16 +500,18 @@ export function cors(options: CorsOptions = {}): MiddlewareHandler {
   };
 }
 
-export function serve(options: ServeOptions): Server {
+/** Starts an HTTP listener, or an HTTPS listener when `tls` is set. */
+export function serve(options: ServeOptions): ListeningServer {
   const port = options.port ?? 3000;
-  const server = createNodeServer(async (req, res) => {
+  const scheme = options.tls ? "https" : "http";
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
     const controller = options.abortOnClose ? new AbortController() : undefined;
     const onClose = () => {
       if (!res.writableFinished) controller?.abort();
     };
     if (controller) res.once("close", onClose);
     try {
-      const request = nodeRequestToFetchRequest(req, controller?.signal);
+      const request = nodeRequestToFetchRequest(req, scheme, controller?.signal);
       const response = await options.fetch(request);
       await writeFetchResponse(res, response, req.method?.toUpperCase() === "HEAD", controller?.signal);
     } catch (err) {
@@ -510,7 +529,10 @@ export function serve(options: ServeOptions): Server {
         res.off("close", onClose);
       }
     }
-  });
+  };
+  const server = options.tls
+    ? createHttpsServer({ cert: options.tls.cert, key: options.tls.key }, handler)
+    : createHttpServer(handler);
   server.listen(port, options.hostname ?? "127.0.0.1");
   return server;
 }
@@ -664,11 +686,11 @@ function hostAuthority(host: string): string {
   return host;
 }
 
-function requestUrl(rawTarget: string, host: string): URL {
+function requestUrl(rawTarget: string, host: string, scheme: "http" | "https"): URL {
   if (!rawTarget.startsWith("/") || rawTarget.startsWith("//") || rawTarget.startsWith("/\\")) {
     throw new BadRequestError("Invalid request target");
   }
-  const base = new URL(`http://${host}`);
+  const base = new URL(`${scheme}://${host}`);
   let url: URL;
   try {
     url = new URL(rawTarget, base);
@@ -681,9 +703,9 @@ function requestUrl(rawTarget: string, host: string): URL {
   return url;
 }
 
-function nodeRequestToFetchRequest(req: IncomingMessage, signal?: AbortSignal): Request {
+function nodeRequestToFetchRequest(req: IncomingMessage, scheme: "http" | "https", signal?: AbortSignal): Request {
   const host = hostAuthority(req.headers.host ?? "localhost");
-  const url = requestUrl(req.url ?? "/", host);
+  const url = requestUrl(req.url ?? "/", host, scheme);
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (value == null) continue;
