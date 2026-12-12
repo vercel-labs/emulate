@@ -134,13 +134,13 @@ export async function projectStartCommand(options: ProjectOptions): Promise<{ cl
 }
 
 async function startProject(options: ProjectOptions, signal: AbortSignal, own: (close: () => Promise<void>) => void) {
+  if (options.portless) await ensurePortless({ throwOnFailure: true, signal });
   const preflighting = options.generatedSecretsFile
     ? preflightGeneratedSecretsFile(options.generatedSecretsFile)
     : undefined;
   own(async () => {
     await preflighting?.catch(() => undefined);
   });
-  if (options.portless) await ensurePortless({ throwOnFailure: true, signal });
   const target = await preflighting;
   signal.throwIfAborted();
   let published: PublishedGeneratedSecretsFile | undefined;
@@ -176,12 +176,15 @@ async function startProject(options: ProjectOptions, signal: AbortSignal, own: (
         generatedSecrets: run.metadata.secrets,
       }));
     signal.throwIfAborted();
-    await run.start();
+    await run.bind();
     signal.throwIfAborted();
     if (options.portless) {
       registerAliases(run.metadata.aliases);
       aliases = run.metadata.aliases;
     }
+    signal.throwIfAborted();
+    await run.activate();
+    signal.throwIfAborted();
     ready = true;
     printReady(run.metadata, false, options.host);
     return;
@@ -245,9 +248,9 @@ async function startProject(options: ProjectOptions, signal: AbortSignal, own: (
       if (stopped) return;
       removeAliases(aliases);
       aliases = [];
-      const started = receive(candidate, "started");
-      candidate.send({ type: "start" });
-      await started;
+      const bound = receive(candidate, "bound");
+      candidate.send({ type: "bind" });
+      await bound;
       if (stopped) return;
       if (options.portless) {
         registerAliases(metadata.aliases);
@@ -258,6 +261,10 @@ async function startProject(options: ProjectOptions, signal: AbortSignal, own: (
           return;
         }
       }
+      const started = receive(candidate, "started");
+      candidate.send({ type: "activate" });
+      await started;
+      if (stopped) return;
       worker = candidate;
       candidate = undefined;
       dependencies = new Set([...configCandidates, ...metadata.dependencies, ...lazyDependencies]);

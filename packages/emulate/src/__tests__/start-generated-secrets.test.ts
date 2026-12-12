@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeHttpServer } from "../api.js";
 import { prepareStartServices, startCommand } from "../commands/start.js";
+import * as secretsFile from "../generated-secrets-file.js";
 import { SERVICE_REGISTRY } from "../registry.js";
 
 const directories: string[] = [];
@@ -264,6 +265,47 @@ describe("CLI generated secrets", () => {
     expect(stdout).not.toHaveBeenCalled();
     expect(stderr).not.toHaveBeenCalled();
     expect(listeners).toHaveLength(0);
+  });
+
+  it("rolls back a published artifact when a signal interrupts startup", async () => {
+    const stdout = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(secretsFile, "preflightGeneratedSecretsFile").mockResolvedValue({
+      path: "/tmp/interrupted-secrets.json",
+      parent: "/tmp",
+      platform: "linux",
+    });
+    let publish!: (file: secretsFile.PublishedGeneratedSecretsFile) => void;
+    vi.spyOn(secretsFile, "publishGeneratedSecretsFile").mockReturnValue(
+      new Promise((resolve) => {
+        publish = resolve;
+      }),
+    );
+    let artifactExists = true;
+    const starting = startCommand({
+      port: 0,
+      service: "vercel",
+      generatedSecretsFile: "/tmp/interrupted-secrets.json",
+    }).catch((error) => error);
+    await vi.waitFor(() => expect(secretsFile.publishGeneratedSecretsFile).toHaveBeenCalledOnce());
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
+    const shutdown = process.listeners("SIGTERM").find((listener) => !beforeSigterm.includes(listener));
+    expect(shutdown).toBeDefined();
+    shutdown!("SIGTERM");
+    expect(process.listeners("SIGTERM")).not.toContain(shutdown);
+    expect(exit).not.toHaveBeenCalled();
+    publish({
+      path: "/tmp/interrupted-secrets.json",
+      identity: { dev: 1n, ino: 1n },
+      rollback: async () => {
+        artifactExists = false;
+      },
+    });
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+    expect(artifactExists).toBe(false);
+    expect(await starting).toBeInstanceOf(Error);
+    expect(stdout).not.toHaveBeenCalled();
+    expect(stderr).not.toHaveBeenCalled();
   });
 
   it("does not generate keys when the destination parent is unwritable", async () => {

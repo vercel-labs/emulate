@@ -480,14 +480,17 @@ This requires the portless proxy to be running (`portless proxy start`). If port
 
 The `--portless` flag overwrites any existing portless aliases matching `*.emulate`. Aliases are removed automatically when emulate shuts down.
 
-To run several instances at the same time, pass `--slug` to namespace each one:
+To run several instances at the same time, pass `--slug` to namespace each one and give each instance its own `--port`:
 
 ```bash
-npx emulate start --portless --slug project-a
+npx emulate start --portless --slug project-a --port 4000
 # github  https://github.project-a.emulate.localhost
+
+npx emulate start --portless --slug project-b --port 5000
+# github  https://github.project-b.emulate.localhost
 ```
 
-Each service is served at `<service>.<slug>.emulate.localhost`, so instances with different slugs keep separate aliases.
+Each service is served at `<service>.<slug>.emulate.localhost`, so instances with different slugs keep separate aliases. Each instance also needs its own `--port` base, because a second instance on the default port 4000 fails with `EADDRINUSE`.
 
 For a single service behind portless:
 
