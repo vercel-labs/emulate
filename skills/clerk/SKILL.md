@@ -56,7 +56,7 @@ curl http://localhost:4000/v1/users \
 
 ### Clerk SDK
 
-`@clerk/backend` expects `apiUrl` to be the emulator origin without a `/v1` suffix, since the SDK appends the API version path itself:
+`@clerk/backend` expects `apiUrl` to be the emulator origin without a `/v1` suffix, since the SDK appends the API version path itself. Note that `@clerk/backend` parses JSON only when `Content-Type` is exact `application/json`, while the emulator emits `application/json; charset=UTF-8`; use `fetch` directly against `/v1/*` if your SDK version returns raw JSON strings:
 
 ```typescript
 import { createClerkClient } from '@clerk/backend'
@@ -240,7 +240,7 @@ List parameters:
 - `email_address` is repeated for each address to match: `?email_address=a@example.com&email_address=b@example.com`.
 - `order_by` accepts `created_at` and `updated_at`. Prefix with `-` for newest first. The default is `-created_at`.
 
-`verify_password` compares the stored password as a plain string and returns `{"object": "verification", "verified": true}`.
+`verify_password` compares the stored password as a plain string and returns `{"object": "verification", "verified": true}` on a match or `{"object": "verification", "verified": false}` on a mismatch.
 
 ### Email Addresses
 
@@ -441,12 +441,12 @@ The authorization server details:
 
 - `GET /oauth/authorize` requires `response_type=code` and a `redirect_uri` registered on the client. Matching ignores a trailing slash and the query string. It renders a user selection page that lists every user in the store.
 - Selecting a user posts to `/oauth/authorize/callback` and redirects to `redirect_uri` with `code` and, when one was supplied, `state`.
-- Authorization codes are single use and expire after 10 minutes.
+- Authorization codes expire after 10 minutes and are deleted once exchanged sequentially.
 - `POST /oauth/token` accepts `application/x-www-form-urlencoded` or JSON, and client credentials in the body or an `Authorization: Basic` header.
 - PKCE is supported with both `S256` and `plain` code challenge methods. A challenge sent without a method is treated as `plain`. A code whose challenge fails verification returns `400 invalid_grant`.
 - A confidential application, including the default one, requires the matching `client_secret`. An unregistered `client_id`, or a wrong `client_secret` on a confidential application, returns `401 invalid_client`. The token exchange does not compare the `client_id` it receives with the one that issued the code.
 - The token response contains `token_type`, `expires_in` (3600), `access_token`, `id_token`, and `scope`. Send the `access_token` to `/oauth/userinfo`. The `id_token` carries `sub`, `sid`, `email`, `email_verified`, and `name`.
-- The `iss` value in the discovery document and in issued tokens is the emulator's advertised base URL. It is `http://localhost:4000` when the CLI runs Clerk alone on the default port. Pass `--base-url` when clients reach the emulator on another origin.
+- The `issuer` field in the discovery document and the `iss` claim in issued tokens match the emulator's advertised base URL. It is `http://localhost:4000` when the CLI runs Clerk alone on the default port. Pass `--base-url` when clients reach the emulator on another origin.
 
 ## Common Patterns
 
@@ -457,7 +457,7 @@ BASE="http://localhost:4000"
 REDIRECT="http://localhost:3000/api/auth/callback/clerk"
 
 # 1. Build a PKCE verifier and challenge
-CODE_VERIFIER=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=' | head -c 43)
+CODE_VERIFIER=$(openssl rand -base64 32 | tr '/+' '_-' | tr -d '=' | head -c 43)
 CODE_CHALLENGE=$(printf '%s' "$CODE_VERIFIER" | openssl dgst -sha256 -binary | base64 | tr -d '=' | tr '/+' '_-')
 
 # 2. Open the authorize URL, then pick the seeded Test User
@@ -512,25 +512,37 @@ try {
 ### Inspect a Session Token in a Test
 
 ```typescript
-const sessionRes = await fetch(`${emu.url}/v1/sessions`, {
-  method: 'POST',
-  headers: { Authorization: 'Bearer sk_test_emulate', 'Content-Type': 'application/json' },
-  body: JSON.stringify({ user_id: user.id }),
-})
+import { createEmulator } from 'emulate'
 
-const session = (await sessionRes.json()) as { id: string }
+const emu = await createEmulator({ service: 'clerk', port: 4000 })
+const headers = {
+  Authorization: 'Bearer sk_test_emulate',
+  'Content-Type': 'application/json',
+}
 
-const tokenRes = await fetch(`${emu.url}/v1/sessions/${session.id}/tokens`, {
-  method: 'POST',
-  headers: { Authorization: 'Bearer sk_test_emulate' },
-})
+try {
+  const usersRes = await fetch(`${emu.url}/v1/users`, { headers })
+  const { data: users } = (await usersRes.json()) as { data: Array<{ id: string }> }
+  const userId = users[0].id
 
-const { jwt } = (await tokenRes.json()) as { object: string; jwt: string }
-const claims = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString())
+  const sessionRes = await fetch(`${emu.url}/v1/sessions`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ user_id: userId }),
+  })
+  const session = (await sessionRes.json()) as { id: string }
 
-claims.sub
-claims.sid
-claims.org_id
+  const tokenRes = await fetch(`${emu.url}/v1/sessions/${session.id}/tokens`, {
+    method: 'POST',
+    headers,
+  })
+  const { jwt } = (await tokenRes.json()) as { object: string; jwt: string }
+  const claims = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString())
+
+  console.log(claims.sub, claims.sid, claims.org_id)
+} finally {
+  await emu.close()
+}
 ```
 
 ## Custom emulators alongside built-ins
