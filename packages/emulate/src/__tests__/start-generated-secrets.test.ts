@@ -223,6 +223,12 @@ describe("CLI generated secrets", () => {
     const stdout = vi.spyOn(console, "log").mockImplementation(() => undefined);
     const stderr = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const loadService = vi.spyOn(SERVICE_REGISTRY.github, "load");
+    const tools = await temporaryDirectory();
+    const portlessPath = join(tools, "portless");
+    await writeFile(portlessPath, "#!/bin/sh\nexit 0\n");
+    await chmod(portlessPath, 0o700);
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${tools}:${originalPath}`;
     let sawProbe = false;
     const racer = (async () => {
       while (true) {
@@ -237,16 +243,20 @@ describe("CLI generated secrets", () => {
       }
     })();
 
-    await expect(
-      startCommand({
-        port: 0,
-        service: "github",
-        seed: seedPath,
-        generatedSecretsFile: destination,
-        portless: true,
-      }),
-    ).rejects.toThrow("already exists");
-    await racer;
+    try {
+      await expect(
+        startCommand({
+          port: 0,
+          service: "github",
+          seed: seedPath,
+          generatedSecretsFile: destination,
+          portless: true,
+        }),
+      ).rejects.toThrow("already exists");
+      await racer;
+    } finally {
+      process.env.PATH = originalPath;
+    }
 
     expect(loadService).toHaveBeenCalledOnce();
     expect(await readFile(destination, "utf8")).toBe("winner");
@@ -304,6 +314,16 @@ describe("CLI generated secrets", () => {
       "https://github.emulate.localhost",
       "https://vercel.emulate.localhost",
     ]);
+
+    const slugged = await prepareStartServices(
+      ["github"],
+      { github: {} },
+      { port: 15052, portless: true, slug: "myapp" },
+      true,
+    );
+
+    expect(slugged.portlessAliases).toEqual([{ name: "github.myapp.emulate", port: 15052 }]);
+    expect(slugged.prepared.map(({ baseUrl }) => baseUrl)).toEqual(["https://github.myapp.emulate.localhost"]);
   });
 
   it("removes a published artifact when Portless fails and permits immediate retry", async () => {
@@ -387,6 +407,7 @@ describe("CLI generated secrets", () => {
       ["alias vercel.emulate 15065 --force", "alias --remove vercel.emulate", ""].join("\n"),
     );
     await expect(access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(listeners.map((server) => server.listening)).toEqual([false, false]);
   });
 
   it("preserves the startup error and continues cleanup when alias removal fails", async () => {
@@ -499,5 +520,128 @@ describe("CLI generated secrets", () => {
     });
     expect(listeners.slice(1).map((server) => server.listening)).toEqual([true, true]);
     expectShutdown();
+  });
+
+  it("closes bound listeners and removes registered aliases when an alias cannot be registered", async () => {
+    const directory = await temporaryDirectory();
+    const seedPath = join(directory, "seed.yaml");
+    const portlessPath = join(directory, "portless");
+    const logPath = join(directory, "portless.log");
+    await writeFile(seedPath, "vercel: {}\nresend: {}\n");
+    await writeFile(
+      portlessPath,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ] || [ "$1" = "list" ]; then exit 0; fi',
+        'if [ "$1" = "alias" ] && [ "$2" = "resend.emulate" ]; then exit 1; fi',
+        'printf "%s\\n" "$*" >> "$PORTLESS_TEST_LOG"',
+      ].join("\n"),
+    );
+    await chmod(portlessPath, 0o700);
+    const originalPath = process.env.PATH;
+    const originalLog = process.env.PORTLESS_TEST_LOG;
+    process.env.PATH = `${directory}:${originalPath}`;
+    process.env.PORTLESS_TEST_LOG = logPath;
+    try {
+      await expect(
+        startCommand({ port: 15110, service: "vercel,resend", seed: seedPath, portless: true }),
+      ).rejects.toThrow("Failed to register portless alias: resend.emulate");
+    } finally {
+      process.env.PATH = originalPath;
+      if (originalLog === undefined) delete process.env.PORTLESS_TEST_LOG;
+      else process.env.PORTLESS_TEST_LOG = originalLog;
+    }
+
+    expect(await readFile(logPath, "utf8")).toBe(
+      ["alias vercel.emulate 15110 --force", "alias --remove vercel.emulate", ""].join("\n"),
+    );
+    expect(listeners.map((server) => server.listening)).toEqual([false, false]);
+  });
+
+  it("registers no portless aliases when a listener cannot bind", async () => {
+    const directory = await temporaryDirectory();
+    const seedPath = join(directory, "seed.yaml");
+    const portlessPath = join(directory, "portless");
+    const logPath = join(directory, "portless.log");
+    const blocker = createNodeServer();
+    await new Promise<void>((resolve, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(0, "127.0.0.1", resolve);
+    });
+    const { port: blockedPort } = blocker.address() as AddressInfo;
+    await writeFile(seedPath, `vercel: {}\nresend:\n  port: ${blockedPort}\n`);
+    await writeFile(
+      portlessPath,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ] || [ "$1" = "list" ]; then exit 0; fi',
+        'printf "%s\\n" "$*" >> "$PORTLESS_TEST_LOG"',
+      ].join("\n"),
+    );
+    await chmod(portlessPath, 0o700);
+    const originalPath = process.env.PATH;
+    const originalLog = process.env.PORTLESS_TEST_LOG;
+    process.env.PATH = `${directory}:${originalPath}`;
+    process.env.PORTLESS_TEST_LOG = logPath;
+    try {
+      await expect(
+        startCommand({ port: 0, service: "vercel,resend", seed: seedPath, portless: true }),
+      ).rejects.toMatchObject({ code: "EADDRINUSE", port: blockedPort });
+    } finally {
+      process.env.PATH = originalPath;
+      if (originalLog === undefined) delete process.env.PORTLESS_TEST_LOG;
+      else process.env.PORTLESS_TEST_LOG = originalLog;
+      await new Promise<void>((resolve, reject) => {
+        blocker.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    }
+
+    await expect(access(logPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(listeners.map((server) => server.listening)).toEqual([false]);
+  });
+
+  it("namespaces portless aliases and advertised URLs with the slug", async () => {
+    const directory = await temporaryDirectory();
+    const seedPath = join(directory, "seed.yaml");
+    const portlessPath = join(directory, "portless");
+    const logPath = join(directory, "portless.log");
+    await writeFile(seedPath, "vercel: {}\n");
+    await writeFile(
+      portlessPath,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ] || [ "$1" = "list" ]; then exit 0; fi',
+        'printf "%s\\n" "$*" >> "$PORTLESS_TEST_LOG"',
+      ].join("\n"),
+    );
+    await chmod(portlessPath, 0o700);
+    const stdout = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const originalPath = process.env.PATH;
+    const originalLog = process.env.PORTLESS_TEST_LOG;
+    process.env.PATH = `${directory}:${originalPath}`;
+    process.env.PORTLESS_TEST_LOG = logPath;
+    try {
+      await startCommand({ port: 15100, service: "vercel", seed: seedPath, portless: true, slug: "myapp" });
+      expect(await readFile(logPath, "utf8")).toBe("alias vercel.myapp.emulate 15100 --force\n");
+      expect(stdout.mock.calls.flat().join("\n")).toContain("https://vercel.myapp.emulate.localhost");
+      expectShutdown();
+    } finally {
+      process.env.PATH = originalPath;
+      if (originalLog === undefined) delete process.env.PORTLESS_TEST_LOG;
+      else process.env.PORTLESS_TEST_LOG = originalLog;
+    }
+  });
+
+  it("rejects a slug without portless and an invalid DNS label", async () => {
+    await expect(startCommand({ port: 0, service: "vercel", slug: "myapp" })).rejects.toThrow(
+      "--slug requires --portless",
+    );
+    await expect(startCommand({ port: 0, service: "vercel", portless: true, slug: "My App" })).rejects.toThrow(
+      "Invalid slug",
+    );
+    expect(listeners).toHaveLength(0);
   });
 });
