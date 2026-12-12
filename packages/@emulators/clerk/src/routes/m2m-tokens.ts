@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { JWTPayload } from "jose";
 import type { Context } from "@emulators/core";
-import type { AppEnv, RouteContext } from "@emulators/core";
+import type { AppEnv, RouteContext, TokenMap } from "@emulators/core";
 import type { ClerkM2MToken } from "../entities.js";
 import { clerkError } from "../route-helpers.js";
 import { getClerkStore } from "../store.js";
@@ -95,21 +95,29 @@ function bearerToken(c: Context<AppEnv>): string {
   return header.replace(/^Bearer\s+/i, "").trim();
 }
 
-/**
- * Authenticates an M2M request from the Authorization header alone. Machine secret keys act
- * for the machine derived from the key, secret keys act for the instance.
- */
-function m2mAuth(c: Context<AppEnv>): M2MAuth | Response {
-  const token = bearerToken(c);
+/** Key kind implied by the credential prefix, or null when the bearer cannot be a Clerk key. */
+function credentialKind(token: string): M2MAuth["kind"] | null {
+  if (token.startsWith(MACHINE_SECRET_PREFIX) && token.length > MACHINE_SECRET_PREFIX.length) return "machine";
+  if (SECRET_KEY_PREFIXES.some((prefix) => token.startsWith(prefix) && token.length > prefix.length)) {
+    return "instance";
+  }
+  return null;
+}
 
-  if (token.startsWith(MACHINE_SECRET_PREFIX) && token.length > MACHINE_SECRET_PREFIX.length) {
-    return { kind: "machine", machineSubject: machineSubject(token) };
+/**
+ * Authenticates an M2M request from the Authorization header. The prefix decides whether the
+ * request acts for a machine or for the instance, and a key the emulator never issued is only
+ * accepted when the caller enabled permissive fallback auth.
+ */
+function m2mAuth(c: Context<AppEnv>, tokenMap?: TokenMap): M2MAuth | Response {
+  const token = bearerToken(c);
+  const kind = credentialKind(token);
+
+  if (kind === null || (!tokenMap?.has(token) && !c.get("authUser"))) {
+    return clerkError(c, 401, "UNAUTHORIZED", "Authentication failed", "Invalid or missing secret key");
   }
 
-  const isSecretKey = SECRET_KEY_PREFIXES.some((prefix) => token.startsWith(prefix) && token.length > prefix.length);
-  if (isSecretKey) return { kind: "instance", machineSubject: null };
-
-  return clerkError(c, 401, "UNAUTHORIZED", "Authentication failed", "Invalid or missing secret key");
+  return kind === "machine" ? { kind, machineSubject: machineSubject(token) } : { kind, machineSubject: null };
 }
 
 function isAuthResponse(result: M2MAuth | Response): result is Response {
@@ -242,7 +250,7 @@ function parseIntegerQuery(
 }
 
 async function createToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Response> {
-  const auth = m2mAuth(c);
+  const auth = m2mAuth(c, ctx.tokenMap);
   if (isAuthResponse(auth)) return auth;
   if (auth.machineSubject === null) {
     return clerkError(
@@ -303,17 +311,17 @@ async function createToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Respo
   const nowMs = Date.now();
   const nowSeconds = Math.floor(nowMs / 1000);
   const tokenId = opaqueToken();
-  const expiration = lifetime.ttlMs === null ? null : nowMs + lifetime.ttlMs;
 
   if (tokenFormat === "jwt") {
-    const exp = lifetime.ttlMs === null ? null : Math.ceil((nowMs + lifetime.ttlMs) / 1000);
+    const expSec = lifetime.ttlMs === null ? null : Math.ceil((nowMs + lifetime.ttlMs) / 1000);
+    const expiration = expSec === null ? null : expSec * 1000;
     const payload: Record<string, unknown> = {
       iss: ctx.baseUrl,
       sub: subject,
       jti: tokenId,
       iat: nowSeconds,
       nbf: nowSeconds,
-      ...(exp === null ? {} : { exp }),
+      ...(expSec === null ? {} : { exp: expSec }),
       ...(claims ?? {}),
     };
 
@@ -333,6 +341,7 @@ async function createToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Respo
     return c.json(m2mTokenResponse(token, true), 201);
   }
 
+  const expiration = lifetime.ttlMs === null ? null : nowMs + lifetime.ttlMs;
   const record = cs.m2mTokens.insert({
     token_id: tokenId,
     token: opaqueToken(),
@@ -351,7 +360,7 @@ async function createToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Respo
 }
 
 function listTokens(c: Context<AppEnv>, ctx: RouteContext): Response {
-  const auth = m2mAuth(c);
+  const auth = m2mAuth(c, ctx.tokenMap);
   if (isAuthResponse(auth)) return auth;
 
   const subject = c.req.query("subject");
@@ -396,13 +405,6 @@ function listTokens(c: Context<AppEnv>, ctx: RouteContext): Response {
   });
 }
 
-function scopesFromPayload(payload: JWTPayload): string[] {
-  const scopes = payload.scopes;
-  if (typeof scopes === "string") return scopes.split(" ").filter(Boolean);
-  if (Array.isArray(scopes)) return scopes.filter((scope): scope is string => typeof scope === "string");
-  return [];
-}
-
 function customClaimsFromPayload(payload: JWTPayload): Record<string, unknown> | null {
   const claims: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(payload)) {
@@ -441,8 +443,7 @@ async function verifyJwtToken(c: Context<AppEnv>, ctx: RouteContext, token: stri
     );
   }
 
-  const scopes = scopesFromPayload(payload);
-  if (auth.machineSubject !== null && auth.machineSubject !== subject && !scopes.includes(auth.machineSubject)) {
+  if (auth.machineSubject !== null && auth.machineSubject !== subject) {
     return clerkError(c, 404, "RESOURCE_NOT_FOUND", "M2M token not found");
   }
 
@@ -451,7 +452,7 @@ async function verifyJwtToken(c: Context<AppEnv>, ctx: RouteContext, token: stri
     token_id: tokenId,
     token,
     subject,
-    scopes,
+    scopes: [],
     claims: customClaimsFromPayload(payload),
     revoked: false,
     revocation_reason: null,
@@ -464,7 +465,7 @@ async function verifyJwtToken(c: Context<AppEnv>, ctx: RouteContext, token: stri
 }
 
 async function verifyToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Response> {
-  const auth = m2mAuth(c);
+  const auth = m2mAuth(c, ctx.tokenMap);
   if (isAuthResponse(auth)) return auth;
 
   const body = await readStrictJsonObject(c);
@@ -497,7 +498,7 @@ async function verifyToken(c: Context<AppEnv>, ctx: RouteContext): Promise<Respo
 }
 
 async function revokeToken(c: Context<AppEnv>, ctx: RouteContext, tokenId: string): Promise<Response> {
-  const auth = m2mAuth(c);
+  const auth = m2mAuth(c, ctx.tokenMap);
   if (isAuthResponse(auth)) return auth;
 
   if (!TOKEN_ID_PATTERN.test(tokenId)) {
