@@ -11,6 +11,7 @@ const HOP_BY_HOP_HEADERS = [
   "trailer",
   "upgrade",
   "proxy-connection",
+  "proxy-authorization",
   "content-length",
 ];
 
@@ -25,6 +26,8 @@ const DECODED_BODY_HEADERS = [
 ];
 
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+const URL_PATTERN = /https?:\/\/[^\s"'<>]+/g;
 
 type StreamingRequestInit = RequestInit & { duplex?: "half" };
 
@@ -63,7 +66,7 @@ export interface RecordingProxy {
   fetch(request: Request): Promise<Response>;
   recordings(): readonly RecordedExchange[];
   clear(): void;
-  /** Resolves once every in-flight body capture has finished. */
+  /** Resolves once every in-flight upstream request and body capture has finished. */
   flush(): Promise<void>;
 }
 
@@ -82,19 +85,40 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
   const upstream = `${target.protocol}//${auth}${target.host}${basePath}`;
   const redactedUpstream = redactor.redactUrl(upstream).replace(/\/$/, "");
   const targetBase = `${target.origin}${basePath}`;
-  const credentials =
+  const upstreamBasic =
     target.username || target.password
-      ? `Basic ${Buffer.from(`${decode(target.username)}:${decode(target.password)}`).toString("base64")}`
+      ? Buffer.from(`${decode(target.username)}:${decode(target.password)}`).toString("base64")
       : undefined;
-  const secrets = [options.upstream, target.username, target.password, decode(target.username), decode(target.password)]
-    .filter((secret) => secret.length > 0)
+  const credentials = upstreamBasic ? `Basic ${upstreamBasic}` : undefined;
+  const secrets = [
+    options.upstream,
+    target.username,
+    target.password,
+    decode(target.username),
+    decode(target.password),
+    upstreamBasic,
+  ]
+    .filter((secret): secret is string => Boolean(secret && secret.length > 0))
     .sort((a, b) => b.length - a.length);
   const exchanges: RecordedExchange[] = [];
   const pending = new Set<Promise<void>>();
 
-  function failureResponse(error: unknown): Response {
+  function redactUrls(text: string): string {
+    return text.replace(URL_PATTERN, (match) => {
+      try {
+        return redactor.redactUrl(match);
+      } catch {
+        return "[redacted-url]";
+      }
+    });
+  }
+
+  function failureResponse(error: unknown, requestAuthorization?: string | null): Response {
     const raw = error instanceof Error && error.message ? error.message : "unknown error";
-    const message = secrets.reduce((text, secret) => text.split(secret).join("[redacted]"), raw);
+    const sensitive = [requestAuthorization, credentials, ...secrets]
+      .filter((secret): secret is string => Boolean(secret))
+      .sort((a, b) => b.length - a.length);
+    const message = sensitive.reduce((text, secret) => text.split(secret).join("[redacted]"), redactUrls(raw));
     return new Response(`Upstream request failed: ${message}`, {
       status: 502,
       headers: { "content-type": "text/plain; charset=utf-8" },
@@ -106,28 +130,40 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
     if (exchanges.length > maxRequests) exchanges.splice(0, exchanges.length - maxRequests);
   }
 
-  function capture(stream: ReadableStream<Uint8Array>, exchange: RecordedExchange, contentType: string): void {
-    const task = (async () => {
-      try {
-        const captured = await readBounded(stream, maxBodyBytes);
-        exchange.truncated = captured.truncated;
-        exchange.responseBody = decodeBody(captured, contentType, redactor);
-      } catch {
-        exchange.responseBody = undefined;
-      }
-    })();
-    pending.add(task);
-    void task.finally(() => pending.delete(task));
+  function track(task: Promise<unknown>): void {
+    const settled = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    pending.add(settled);
+    void settled.then(() => pending.delete(settled));
+  }
+
+  function capture(
+    stream: ReadableStream<Uint8Array>,
+    exchange: RecordedExchange,
+    contentType: string,
+    signal: AbortSignal,
+  ): void {
+    track(
+      (async () => {
+        try {
+          const captured = await readBounded(stream, maxBodyBytes, signal);
+          exchange.truncated = captured.truncated;
+          exchange.responseBody = decodeBody(captured, contentType, redactor);
+        } catch {
+          exchange.responseBody = undefined;
+        }
+      })(),
+    );
   }
 
   async function forward(request: Request): Promise<Response> {
     const requestUrl = new URL(request.url);
-    const requestHeaders = new Headers(request.headers);
-    for (const name of HOP_BY_HOP_HEADERS) requestHeaders.delete(name);
-    requestHeaders.delete("accept-encoding");
+    const requestHeaders = forwardRequestHeaders(request.headers);
     if (credentials && !requestHeaders.has("authorization")) requestHeaders.set("authorization", credentials);
-    const init: StreamingRequestInit = { method: request.method, headers: requestHeaders };
-    if (timeoutMs > 0) init.signal = AbortSignal.timeout(timeoutMs);
+    const signal = timeoutMs > 0 ? AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]) : request.signal;
+    const init: StreamingRequestInit = { method: request.method, headers: requestHeaders, redirect: "manual", signal };
     if (request.body && request.method !== "GET" && request.method !== "HEAD") {
       init.body = request.body;
       init.duplex = "half";
@@ -137,11 +173,10 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
     try {
       upstreamResponse = await fetchUpstream(`${targetBase}${requestUrl.pathname}${requestUrl.search}`, init);
     } catch (error) {
-      return failureResponse(error);
+      return failureResponse(error, request.headers.get("authorization"));
     }
 
-    const responseHeaders = new Headers(upstreamResponse.headers);
-    for (const name of DECODED_BODY_HEADERS) responseHeaders.delete(name);
+    const responseHeaders = forwardedResponseHeaders(upstreamResponse, request.method);
     const exchange: RecordedExchange = {
       method: request.method,
       path: redactor.redactPath(requestUrl),
@@ -159,14 +194,18 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
     }
 
     const [clientBody, recordedBody] = upstreamResponse.body.tee();
-    capture(recordedBody, exchange, upstreamResponse.headers.get("content-type") ?? "");
+    capture(recordedBody, exchange, upstreamResponse.headers.get("content-type") ?? "", signal);
     return new Response(clientBody, { status: upstreamResponse.status, headers: responseHeaders });
   }
 
   return {
     upstream,
     redactedUpstream,
-    fetch: forward,
+    fetch: (request: Request) => {
+      const response = forward(request);
+      track(response);
+      return response;
+    },
     recordings: () => exchanges.slice(),
     clear: () => {
       exchanges.length = 0;
@@ -198,8 +237,40 @@ function decode(value: string): string {
   }
 }
 
-async function readBounded(stream: ReadableStream<Uint8Array>, limit: number): Promise<CapturedBody> {
+/** Copies request headers without connection-scoped fields or headers named in `Connection`. */
+function forwardRequestHeaders(source: Headers): Headers {
+  const headers = new Headers(source);
+  const connection = headers.get("connection");
+  for (const name of HOP_BY_HOP_HEADERS) headers.delete(name);
+  for (const name of connection ? connection.split(",") : []) headers.delete(name.trim().toLowerCase());
+  headers.delete("accept-encoding");
+  return headers;
+}
+
+/** Copies upstream headers and drops `Content-Length` whenever the forwarded body may differ in length. */
+function forwardedResponseHeaders(source: Response, method: string): Headers {
+  const headers = new Headers(source.headers);
+  const encoded = headers.has("content-encoding");
+  const hasBody = !(method === "HEAD" || NULL_BODY_STATUSES.has(source.status));
+  for (const name of DECODED_BODY_HEADERS) {
+    if (name === "content-length" && !encoded && !hasBody) continue;
+    headers.delete(name);
+  }
+  return headers;
+}
+
+/** Reads at most `limit` bytes, stopping when `signal` aborts so a closed client stream is released. */
+async function readBounded(
+  stream: ReadableStream<Uint8Array>,
+  limit: number,
+  signal: AbortSignal,
+): Promise<CapturedBody> {
   const reader = stream.getReader();
+  const cancel = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal.aborted) cancel();
+  else signal.addEventListener("abort", cancel, { once: true });
   const parts: Uint8Array[] = [];
   let size = 0;
   try {
@@ -216,7 +287,8 @@ async function readBounded(stream: ReadableStream<Uint8Array>, limit: number): P
       size += chunk.value.byteLength;
     }
   } finally {
-    void reader.cancel().catch(() => {});
+    signal.removeEventListener("abort", cancel);
+    cancel();
   }
 }
 
@@ -230,32 +302,24 @@ function concat(parts: Uint8Array[], size: number): Uint8Array {
   return bytes;
 }
 
+/** Parses a redacted preview of JSON and form bodies; every other content type is streamed but not retained. */
 function decodeBody(captured: CapturedBody, contentType: string, redactor: Redactor): unknown {
-  if (captured.bytes.byteLength === 0) return undefined;
+  if (captured.truncated || captured.bytes.byteLength === 0) return undefined;
   const type = contentType.split(";")[0]!.trim().toLowerCase();
-  if (!isTextual(type)) return undefined;
   const text = new TextDecoder().decode(captured.bytes);
-  if (captured.truncated) return type.includes("json") || type.includes("x-www-form-urlencoded") ? undefined : text;
-  if (type.includes("json")) {
+  if (isJsonType(type)) {
     try {
       return redactor.redactValue(JSON.parse(text));
     } catch {
       return undefined;
     }
   }
-  if (type.includes("x-www-form-urlencoded"))
+  if (type === "application/x-www-form-urlencoded")
     return redactor.redactValue(Object.fromEntries(new URLSearchParams(text)));
-  return text;
+  return undefined;
 }
 
-function isTextual(type: string): boolean {
-  return (
-    type.startsWith("text/") ||
-    type.includes("json") ||
-    type.includes("xml") ||
-    type.includes("javascript") ||
-    type.includes("x-www-form-urlencoded") ||
-    type === "application/graphql" ||
-    type === "application/csv"
-  );
+/** True for `application/json` and any `+json` media type. */
+function isJsonType(type: string): boolean {
+  return type === "application/json" || type.endsWith("+json");
 }

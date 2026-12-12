@@ -15,12 +15,18 @@ const SENSITIVE_KEYS = [
   "password",
   "secret",
   "token",
+  "credential",
+  "signature",
   "api_key",
   "apikey",
   "private_key",
 ];
 
-const SENSITIVE_SUFFIX = /(?:^|_)(?:token|secret|password|api_key|private_key|cookie)$/;
+const SENSITIVE_SUFFIX = /(?:^|_)(?:token|secret|password|api_key|private_key|cookie|credential|signature)$/;
+
+const URL_HEADERS = new Set(["location", "link", "referer"]);
+
+const URL_PATTERN = /https?:\/\/[^\s"'<>]+/g;
 
 /** Masks secret field names and values in headers, query strings, and parsed bodies. */
 export interface Redactor {
@@ -30,7 +36,7 @@ export interface Redactor {
   isSensitiveKey(key: string): boolean;
   /** Returns a copy of a parsed JSON value with every sensitive field replaced by `[redacted]`. */
   redactValue(value: unknown): unknown;
-  /** Returns a copy of headers with sensitive values replaced by `[redacted]`. */
+  /** Returns a copy of headers with sensitive values replaced by `[redacted]` and URLs in location, link, and referer values scrubbed. */
   redactHeaders(headers: Headers): Record<string, string>;
   /** Returns the path and query of a URL with sensitive query values replaced by `[redacted]`. */
   redactPath(url: URL): string;
@@ -78,8 +84,22 @@ export function createRedactor(extraKeys: readonly string[] = [], maxBodyBytes =
 
   function redactHeaders(headers: Headers): Record<string, string> {
     return Object.fromEntries(
-      [...headers].map(([key, value]) => [key, isSensitiveKey(key) ? "[redacted]" : value.slice(0, limit)]),
+      [...headers].map(([key, value]): [string, string] => {
+        if (isSensitiveKey(key)) return [key, "[redacted]"];
+        const safe = URL_HEADERS.has(key.toLowerCase()) ? redactUrls(value) : value;
+        return [key, safe.slice(0, limit)];
+      }),
     );
+  }
+
+  function redactUrls(text: string): string {
+    return text.replace(URL_PATTERN, (match) => {
+      try {
+        return redactUrl(match);
+      } catch {
+        return "[redacted-url]";
+      }
+    });
   }
 
   function redactPath(url: URL): string {
