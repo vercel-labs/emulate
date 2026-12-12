@@ -1,7 +1,7 @@
 import type { AppEnv, Context, RouteContext, Store } from "@emulators/core";
 import type { ClerkSession, ClerkUser } from "../entities.js";
 import { generateClerkId, nowUnix } from "../helpers.js";
-import { clerkError, resolveOrgClaims, resolvePrimaryOrgClaims } from "../route-helpers.js";
+import { clerkError, resolveOrgClaims } from "../route-helpers.js";
 import { getClerkStore } from "../store.js";
 import type { ClerkStore } from "../store.js";
 import { buildEnvironmentJson } from "./fapi-environment.js";
@@ -660,6 +660,30 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
     return session?.client_id === clientId ? session : undefined;
   };
 
+  /** Applies the organization a token endpoint asked for to the session, refusing organizations the user cannot use. */
+  const selectSessionOrganization = (
+    session: ClerkSession,
+    user: ClerkUser,
+    requested: string | undefined,
+  ): TransitionFailure | null => {
+    if (requested === undefined) return null;
+    if (requested === "") {
+      setSessionActiveOrganization(store, session.clerk_id, null);
+      return null;
+    }
+    const selected = resolveOrgClaims(store, user.clerk_id, requested);
+    if (!selected) {
+      return failure(
+        403,
+        "organization_not_found_or_unauthorized",
+        "not found or unauthorized",
+        "Given organization not found, or you don't have permission to access the organization",
+      );
+    }
+    setSessionActiveOrganization(store, session.clerk_id, selected.orgId ?? null);
+    return null;
+  };
+
   app.post("/v1/dev_browser", (c) => {
     const token = generateClerkId("db_");
     const clientId = generateClerkId("client_");
@@ -696,6 +720,9 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
     if (body.strategy === "password" && (!body.identifier || !body.password)) {
       return clerkError(c, 422, "form_param_missing", "identifier and password are required", MISSING_CREDENTIALS);
     }
+    if (body.strategy === "email_code" && !body.identifier) {
+      return clerkError(c, 422, "form_param_missing", "identifier is required", "identifier must be included.");
+    }
 
     const clientId = resolveOrCreateClientId(c, store);
     let signIn = startSignIn(store, clientId);
@@ -707,7 +734,20 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
         return respondWithFailure(c, identified);
       }
       signIn = identified.value;
-      if (body.strategy !== "email_code" && body.password !== undefined) {
+      if (body.strategy === "email_code") {
+        const prepared = transitionSignIn(store, signIn, { kind: "prepare_first_factor", strategy: "email_code" });
+        if (!prepared.ok) return respondWithFailure(c, prepared);
+        signIn = prepared.value;
+        if (body.code !== undefined) {
+          const verified = transitionSignIn(store, signIn, {
+            kind: "verify_first_factor",
+            strategy: "email_code",
+            credential: body.code,
+          });
+          if (!verified.ok) return respondWithFailure(c, verified);
+          signIn = verified.value;
+        }
+      } else if (body.password !== undefined) {
         const verified = transitionSignIn(store, signIn, {
           kind: "verify_first_factor",
           strategy: "password",
@@ -867,21 +907,8 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
     const user = cs.users.findOneBy("clerk_id", session.user_id);
     if (!user) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "User not found");
 
-    if (body.organization_id === "") {
-      setSessionActiveOrganization(store, session.clerk_id, null);
-    } else if (body.organization_id !== undefined) {
-      const selected = resolveOrgClaims(store, user.clerk_id, body.organization_id);
-      if (!selected) {
-        return clerkError(
-          c,
-          403,
-          "organization_not_found_or_unauthorized",
-          "not found or unauthorized",
-          "Given organization not found, or you don't have permission to access the organization",
-        );
-      }
-      setSessionActiveOrganization(store, session.clerk_id, selected.orgId ?? null);
-    }
+    const selection = selectSessionOrganization(session, user, body.organization_id);
+    if (selection) return respondWithFailure(c, selection);
 
     const jwt = await createSessionToken(
       store,
@@ -895,6 +922,7 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   });
 
   app.post("/v1/client/sessions/:sessionId/tokens/:templateName", async (c) => {
+    const body = await readFapiBody(c);
     const clientId = resolveRequestClientId(c, store);
     const session = ownedSession(clientId, c.req.param("sessionId"));
     if (!session) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Session not found");
@@ -903,12 +931,15 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
     const user = cs.users.findOneBy("clerk_id", session.user_id);
     if (!user) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "User not found");
 
+    const selection = selectSessionOrganization(session, user, body.organization_id);
+    if (selection) return respondWithFailure(c, selection);
+
     const jwt = await createSessionToken(
       store,
       user,
       session.clerk_id,
       baseUrl,
-      resolvePrimaryOrgClaims(store, user.clerk_id),
+      sessionOrgClaims(store, user, session),
     );
     cs.sessions.update(session.id, { last_active_at: nowUnix() });
     return c.json({ object: "token", jwt });

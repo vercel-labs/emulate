@@ -286,6 +286,24 @@ describe("Clerk plugin - Frontend API", () => {
       expect(client.sessions).toEqual([]);
     });
 
+    it("keeps backend-only private metadata off the Frontend API user", async () => {
+      const alice = userByEmail(store, "alice@example.com")!;
+      getClerkStore(store).users.update(alice.id, { private_metadata: { plan: "internal" } });
+
+      const { client: afterSignIn } = await signInWithPassword(app, browser, "alice@example.com", "alice123");
+      expect(afterSignIn.sessions[0].user.public_metadata).toEqual({});
+      expect(afterSignIn.sessions[0].user).not.toHaveProperty("private_metadata");
+
+      const listed = await readClient(app, browser);
+      expect(listed.sessions[0].user).not.toHaveProperty("private_metadata");
+
+      const { response, client: whileSigningIn } = await readEnvelope(
+        await post(app, browser, "/v1/client/sign_ins", { identifier: "alice@example.com" }),
+      );
+      expect(response.user_data).not.toHaveProperty("private_metadata");
+      expect(whileSigningIn.sessions[0].user).not.toHaveProperty("private_metadata");
+    });
+
     it("lists the newest session first, even when both were created in the same second", async () => {
       await signInWithPassword(app, browser, "alice@example.com", "alice123");
       const second = await signInWithPassword(app, browser, "bob@example.com", "bob12345");
@@ -493,6 +511,44 @@ describe("Clerk plugin - Frontend API", () => {
       const { response: completed } = await readEnvelope(attempted);
       expect(completed.status).toBe("complete");
       expect(completed.created_session_id).toMatch(/^sess_/);
+    });
+
+    it("prepares the email code when the create call asks for that strategy", async () => {
+      const created = await post(app, browser, "/v1/client/sign_ins", {
+        strategy: "email_code",
+        identifier: "alice@example.com",
+      });
+      const { response: signIn } = await readEnvelope(created);
+      expect(signIn.status).toBe("needs_first_factor");
+      expect(signIn.first_factor_verification).toMatchObject({ status: "unverified", strategy: "email_code" });
+
+      const attempted = await post(app, browser, `/v1/client/sign_ins/${signIn.id}/attempt_first_factor`, {
+        strategy: "email_code",
+        code: "424242",
+      });
+      const { response: completed, client } = await readEnvelope(attempted);
+      expect(completed.status).toBe("complete");
+      expect(completed.created_session_id).toMatch(/^sess_/);
+      expect(client.last_authentication_strategy).toBe("email_code");
+    });
+
+    it("completes the email code sign in when the create call carries the code", async () => {
+      const { response } = await readEnvelope(
+        await post(app, browser, "/v1/client/sign_ins", {
+          strategy: "email_code",
+          identifier: "alice@example.com",
+          code: "424242",
+        }),
+      );
+      expect(response.status).toBe("complete");
+      expect(response.created_session_id).toMatch(/^sess_/);
+    });
+
+    it("requires an identifier when the create call asks for an email code", async () => {
+      const res = await post(app, browser, "/v1/client/sign_ins", { strategy: "email_code" });
+      expect(res.status).toBe(422);
+      const body = (await res.json()) as { errors: Array<{ code: string; message: string }> };
+      expect(body.errors[0]).toMatchObject({ code: "form_param_missing", message: "identifier is required" });
     });
 
     it("refuses an email code that was never prepared", async () => {
@@ -1049,6 +1105,37 @@ describe("Clerk plugin - Frontend API", () => {
       const body = (await res.json()) as { object: string; jwt: string };
       expect(body.object).toBe("token");
       expect(body.jwt.split(".")).toHaveLength(3);
+    });
+
+    it("signs a JWT template token from the organization the session selected", async () => {
+      const { response } = await signInWithPassword(app, browser, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+
+      await post(app, browser, `/v1/client/sessions/${sessionId}/tokens`, { organization_id: "" });
+      const personal = await post(app, browser, `/v1/client/sessions/${sessionId}/tokens/supabase`);
+      expect(decodeJwt(((await personal.json()) as { jwt: string }).jwt).org_id).toBeUndefined();
+
+      await post(app, browser, `/v1/client/sessions/${sessionId}/touch`, { active_organization_id: "acme" });
+      const organization = await post(app, browser, `/v1/client/sessions/${sessionId}/tokens/supabase`);
+      expect(decodeJwt(((await organization.json()) as { jwt: string }).jwt).org_slug).toBe("acme");
+    });
+
+    it("honours the organization_id a JWT template request carries", async () => {
+      const { response } = await signInWithPassword(app, browser, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+
+      const personal = await post(app, browser, `/v1/client/sessions/${sessionId}/tokens/supabase`, {
+        organization_id: "",
+      });
+      expect(decodeJwt(((await personal.json()) as { jwt: string }).jwt).org_id).toBeUndefined();
+
+      const afterPersonal = await post(app, browser, `/v1/client/sessions/${sessionId}/tokens`);
+      expect(decodeJwt(((await afterPersonal.json()) as { jwt: string }).jwt).org_id).toBeUndefined();
+
+      const organization = await post(app, browser, `/v1/client/sessions/${sessionId}/tokens/supabase`, {
+        organization_id: "acme",
+      });
+      expect(decodeJwt(((await organization.json()) as { jwt: string }).jwt).org_slug).toBe("acme");
     });
 
     it("excludes an expired session from the client and refuses to mint its token", async () => {
