@@ -44,6 +44,7 @@ export interface StripeSeedConfig {
   }>;
   prices?: Array<{
     id?: string;
+    product_id?: string;
     product_name: string;
     currency: string;
     unit_amount: number;
@@ -126,7 +127,10 @@ export function seedFromConfig(
         metadata: {},
       });
 
-      const matchingPrices = config.prices?.filter((pr) => pr.product_name === p.name) ?? [];
+      const matchingPrices =
+        config.prices?.filter((pr) =>
+          pr.product_id !== undefined ? pr.product_id === product.stripe_id : pr.product_name === p.name,
+        ) ?? [];
       for (const pr of matchingPrices) {
         ss.prices.insert({
           stripe_id: pr.id ?? stripeId("price"),
@@ -157,7 +161,7 @@ export function seedFromConfig(
 
 type SeedCustomer = { id?: string; email?: string; name?: string; description?: string };
 type SeedProduct = { id?: string; name: string; description?: string };
-type SeedPrice = { id?: string; product_name: string; currency: string; unit_amount: number };
+type SeedPrice = { id?: string; product_id?: string; product_name: string; currency: string; unit_amount: number };
 type PriceCandidate = {
   id?: string;
   currency: string;
@@ -242,7 +246,8 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
     const productName = resolved ?? candidate.productName;
     if (productName === undefined) continue;
     const key =
-      candidate.id ?? `${productName.toLowerCase()}|${candidate.currency.toLowerCase()}|${candidate.unitAmount}`;
+      candidate.id ??
+      `${candidate.productId ?? productName.toLowerCase()}|${candidate.currency.toLowerCase()}|${candidate.unitAmount}`;
     if (prices.has(key)) continue;
     const price: SeedPrice = {
       product_name: productName,
@@ -250,6 +255,7 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
       unit_amount: candidate.unitAmount,
     };
     if (candidate.id !== undefined) price.id = candidate.id;
+    if (candidate.productId !== undefined) price.product_id = candidate.productId;
     prices.set(key, price);
   }
 

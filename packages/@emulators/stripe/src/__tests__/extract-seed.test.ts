@@ -72,7 +72,7 @@ describe("stripePlugin.extractSeed", () => {
     expect(seed).toEqual({
       customers: [{ id: "cus_1", email: "ada@example.com", name: "Ada" }],
       products: [{ name: "Pro plan", id: "prod_1", description: "Pro" }],
-      prices: [{ product_name: "Pro plan", currency: "usd", unit_amount: 1500, id: "price_1" }],
+      prices: [{ product_name: "Pro plan", currency: "usd", unit_amount: 1500, id: "price_1", product_id: "prod_1" }],
     });
   });
 
@@ -102,7 +102,7 @@ describe("stripePlugin.extractSeed", () => {
         { id: "cus_2", name: "Grace" },
       ],
       products: [{ name: "Pro plan", id: "prod_1" }],
-      prices: [{ product_name: "Pro plan", currency: "eur", unit_amount: 900, id: "price_1" }],
+      prices: [{ product_name: "Pro plan", currency: "eur", unit_amount: 900, id: "price_1", product_id: "prod_1" }],
     });
   });
 
@@ -119,7 +119,7 @@ describe("stripePlugin.extractSeed", () => {
 
     expect(seed).toEqual({
       products: [{ name: "Scale plan", id: "prod_9", description: "Scale" }],
-      prices: [{ product_name: "Scale plan", currency: "usd", unit_amount: 2500, id: "price_9" }],
+      prices: [{ product_name: "Scale plan", currency: "usd", unit_amount: 2500, id: "price_9", product_id: "prod_9" }],
     });
   });
 
@@ -193,8 +193,8 @@ describe("stripePlugin.extractSeed", () => {
         { name: "pro", id: "prod_b" },
       ],
       prices: [
-        { product_name: "Pro", currency: "usd", unit_amount: 100, id: "price_a" },
-        { product_name: "pro", currency: "usd", unit_amount: 200, id: "price_b" },
+        { product_name: "Pro", currency: "usd", unit_amount: 100, id: "price_a", product_id: "prod_a" },
+        { product_name: "pro", currency: "usd", unit_amount: 200, id: "price_b", product_id: "prod_b" },
       ],
     });
 
@@ -206,6 +206,44 @@ describe("stripePlugin.extractSeed", () => {
     const prices = await list(app, "/v1/prices");
     expect(prices.find((price) => price.id === "price_a")).toMatchObject({ product: "prod_a", unit_amount: 100 });
     expect(prices.find((price) => price.id === "price_b")).toMatchObject({ product: "prod_b", unit_amount: 200 });
+  });
+
+  it("binds each price to its own product when products share a name", async () => {
+    const seed = extract([
+      exchange("/v1/products/prod_pro_1", { id: "prod_pro_1", object: "product", name: "Pro" }),
+      exchange("/v1/products/prod_pro_2", { id: "prod_pro_2", object: "product", name: "Pro" }),
+      exchange("/v1/prices/price_1", {
+        id: "price_1",
+        object: "price",
+        currency: "usd",
+        unit_amount: 1000,
+        product: "prod_pro_1",
+      }),
+      exchange("/v1/prices/price_2", {
+        id: "price_2",
+        object: "price",
+        currency: "usd",
+        unit_amount: 1000,
+        product: "prod_pro_2",
+      }),
+    ]);
+
+    expect(seed).toEqual({
+      products: [
+        { name: "Pro", id: "prod_pro_1" },
+        { name: "Pro", id: "prod_pro_2" },
+      ],
+      prices: [
+        { product_name: "Pro", currency: "usd", unit_amount: 1000, id: "price_1", product_id: "prod_pro_1" },
+        { product_name: "Pro", currency: "usd", unit_amount: 1000, id: "price_2", product_id: "prod_pro_2" },
+      ],
+    });
+
+    const app = createTestApp(seed);
+    const prices = await list(app, "/v1/prices");
+    expect(prices).toHaveLength(2);
+    expect(prices.find((price) => price.id === "price_1")).toMatchObject({ product: "prod_pro_1" });
+    expect(prices.find((price) => price.id === "price_2")).toMatchObject({ product: "prod_pro_2" });
   });
 
   it("keys customers by id so shared emails stay separate and email updates do not duplicate", async () => {
