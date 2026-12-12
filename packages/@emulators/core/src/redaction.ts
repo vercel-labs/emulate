@@ -119,6 +119,9 @@ export function createRedactor(extraKeys: readonly string[] = [], maxBodyBytes =
           return "[redacted-url]";
         }
       }
+      if (value.startsWith("/") && !value.startsWith("//") && (value.includes("?") || value.includes("#"))) {
+        return redactUrlOrRelative(value);
+      }
       return value;
     }
     if (!value || typeof value !== "object") return value;
