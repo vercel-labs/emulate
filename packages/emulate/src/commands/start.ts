@@ -320,6 +320,8 @@ export async function startCommand(options: StartOptions): Promise<void> {
   const httpServers: HttpServer[] = [];
   const registeredAliases: PortlessAlias[] = [];
   let publishedSecretsFile: PublishedGeneratedSecretsFile | undefined;
+  let publishing: Promise<PublishedGeneratedSecretsFile> | undefined;
+  let interrupting = false;
 
   async function rollbackToCleanState(): Promise<void> {
     if (state === "running" || state === "rolled_back" || state === "stopped") return;
@@ -346,6 +348,7 @@ export async function startCommand(options: StartOptions): Promise<void> {
       }
     }
     try {
+      publishedSecretsFile = (await publishing?.catch(() => undefined)) ?? publishedSecretsFile;
       await publishedSecretsFile?.rollback();
     } catch (error) {
       reportCleanupError("generated secrets file", error);
@@ -355,8 +358,6 @@ export async function startCommand(options: StartOptions): Promise<void> {
   function stop(): void {
     if (state !== "running") return;
     state = advanceStartup(state, "stopped");
-    process.off("SIGINT", stop);
-    process.off("SIGTERM", stop);
     console.log(`\n${pc.dim("Shutting down...")}`);
     removeAliases(registeredAliases);
     for (const store of stores) store.reset();
@@ -364,14 +365,33 @@ export async function startCommand(options: StartOptions): Promise<void> {
     process.exit(0);
   }
 
+  function onSignal(): void {
+    if (interrupting) return;
+    interrupting = true;
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    if (state === "running") {
+      stop();
+      return;
+    }
+    void rollbackToCleanState()
+      .then(() => process.exit(0))
+      .catch((error) => {
+        console.error(error);
+        process.exit(1);
+      });
+  }
+
   try {
     const plan = await planStartup(options);
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
 
     if (plan.generatedSecretsTarget) {
-      publishedSecretsFile = await publishGeneratedSecretsFile(plan.generatedSecretsTarget, {
+      publishedSecretsFile = await (publishing = publishGeneratedSecretsFile(plan.generatedSecretsTarget, {
         schemaVersion: 1,
         generatedSecrets: plan.generatedSecrets,
-      });
+      }));
     }
 
     for (const preparedService of plan.prepared) {
@@ -400,9 +420,9 @@ export async function startCommand(options: StartOptions): Promise<void> {
 
     printBanner(serviceUrls, plan.tokens, plan.configSource, options.host);
     state = advanceStartup(state, "running");
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
   } catch (error) {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
     await rollbackToCleanState();
     throw error;
   }

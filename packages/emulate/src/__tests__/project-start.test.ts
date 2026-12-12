@@ -62,7 +62,9 @@ class Worker extends EventEmitter {
   exitCode: number | null = null;
   signalCode = null;
   connected = true;
+  readonly sent: string[] = [];
   send = vi.fn((message: { type: string }, callback?: (error: null) => void) => {
+    this.sent.push(message.type);
     queueMicrotask(() => {
       if (message.type === "close") {
         this.connected = false;
@@ -74,7 +76,9 @@ class Worker extends EventEmitter {
           this.emit("message", { type: "dependencies", dependencies: ["/tmp/emulate-watch/missing.ts"] });
           this.emit("message", { type: "error", error: this.error });
         } else this.emit("message", { type: "prepared", metadata: this.metadata });
-      } else if (message.type === "start") this.emit("message", { type: "started" });
+      } else if (message.type === "bind") this.emit("message", { type: "bound" });
+      else if (message.type === "activate") this.emit("message", { type: "started" });
+      else if (message.type === "start") this.emit("message", { type: "started" });
       callback?.(null);
     });
     return true;
@@ -247,20 +251,34 @@ describe("portless aliases", () => {
     await expect(fetch(`http://127.0.0.1:${port}/`)).rejects.toThrow();
   });
 
-  it("registers watch aliases only after the candidate starts", async () => {
+  it("binds a watch candidate before registering aliases and activating it", async () => {
     const worker = new Worker({ ...metadata(), aliases: [{ name: "mail.emulate", port: 4000 }] });
     mocks.fork.mockReturnValue(worker);
-    let startedBeforeRegistration = false;
+    let sentAtRegistration: string[] = [];
     mocks.registerAliases.mockImplementationOnce(() => {
-      startedBeforeRegistration = worker.send.mock.calls.some(([message]) => message?.type === "start");
+      sentAtRegistration = [...worker.sent];
     });
     const run = await projectStartCommand({ port: 4000, watch: true, portless: true });
     runs.push(run);
     expect(mocks.ensurePortless).toHaveBeenCalledOnce();
     expect(mocks.registerAliases).toHaveBeenCalledWith([{ name: "mail.emulate", port: 4000 }]);
-    expect(startedBeforeRegistration).toBe(true);
+    expect(sentAtRegistration).toEqual(["prepare", "bind"]);
+    expect(worker.sent).toEqual(["prepare", "bind", "activate"]);
     await run.close();
     expect(mocks.removeAliases).toHaveBeenCalledWith([{ name: "mail.emulate", port: 4000 }]);
+  });
+
+  it("never activates a watch candidate when alias registration fails", async () => {
+    const worker = new Worker({ ...metadata(), aliases: [{ name: "mail.emulate", port: 4000 }] });
+    mocks.fork.mockReturnValue(worker);
+    mocks.registerAliases.mockImplementationOnce(() => {
+      throw new Error("alias failed");
+    });
+    const run = await projectStartCommand({ port: 4000, watch: true, portless: true });
+    runs.push(run);
+    expect(worker.sent).toEqual(["prepare", "bind", "close"]);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("alias failed"));
+    await run.close();
   });
 
   it("rejects a slug without portless before starting", async () => {

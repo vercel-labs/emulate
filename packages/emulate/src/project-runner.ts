@@ -181,6 +181,46 @@ export async function prepareProject(
         });
       }
     }
+    async function bind() {
+      try {
+        for (const item of prepared) {
+          if (closed) throw new Error("Project closed during startup");
+          try {
+            await assertPortFree(options.host, item.port);
+            const server = serve({
+              ...item,
+              hostname: options.host,
+              fetch: (request) =>
+                accepting ? item.fetch(request) : Response.json({ error: "Starting" }, { status: 503 }),
+            });
+            servers.push(server);
+            await waitForListening(server);
+          } catch (error) {
+            const service = metadata.services.find((service) => service.port === item.port)!;
+            throw new Error(
+              `Cannot listen for ${service.name} on port ${item.port}: ${error instanceof Error ? error.message : error}`,
+              { cause: error },
+            );
+          }
+        }
+      } catch (error) {
+        await close().catch((cleanup) => console.error(cleanup));
+        throw error;
+      }
+    }
+    async function activate() {
+      try {
+        for (const activation of activations) {
+          if (closed) throw new Error("Project closed during startup");
+          await activation();
+        }
+        if (closed) throw new Error("Project closed during startup");
+        accepting = true;
+      } catch (error) {
+        await close().catch((cleanup) => console.error(cleanup));
+        throw error;
+      }
+    }
     signal?.throwIfAborted();
     metadata.dependencies = [...config.loader.dependencies];
     return {
@@ -189,38 +229,18 @@ export async function prepareProject(
       watchDependencies(listener: (files: string[]) => void) {
         config.loader.onDependenciesChange = listener;
       },
+      /**
+       * Listens on every service port while still answering 503. Does not commit buffered persistence yet.
+       * Closes the project and rethrows when a listener cannot bind.
+       */
+      bind,
+      /**
+       * Commits buffered persistence and starts serving real responses. Closes the project and rethrows on failure.
+       */
+      activate,
       async start() {
-        try {
-          for (const item of prepared) {
-            if (closed) throw new Error("Project closed during startup");
-            try {
-              await assertPortFree(options.host, item.port);
-              const server = serve({
-                ...item,
-                hostname: options.host,
-                fetch: (request) =>
-                  accepting ? item.fetch(request) : Response.json({ error: "Starting" }, { status: 503 }),
-              });
-              servers.push(server);
-              await waitForListening(server);
-            } catch (error) {
-              const service = metadata.services.find((service) => service.port === item.port)!;
-              throw new Error(
-                `Cannot listen for ${service.name} on port ${item.port}: ${error instanceof Error ? error.message : error}`,
-                { cause: error },
-              );
-            }
-          }
-          for (const activate of activations) {
-            if (closed) throw new Error("Project closed during startup");
-            await activate();
-          }
-          if (closed) throw new Error("Project closed during startup");
-          accepting = true;
-        } catch (error) {
-          await close().catch((cleanup) => console.error(cleanup));
-          throw error;
-        }
+        await bind();
+        await activate();
       },
     };
   } catch (error) {
