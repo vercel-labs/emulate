@@ -84,12 +84,37 @@ export function createRedactor(extraKeys: readonly string[] = [], maxBodyBytes =
     return isSensitiveKey(key) || SENSITIVE_QUERY_KEYS.has(key.toLowerCase());
   }
 
+  function redactFragment(hash: string): string {
+    if (!hash || hash === "#") return hash;
+    const raw = hash.slice(1);
+    if (!raw.includes("=")) return hash;
+    const params = new URLSearchParams(raw);
+    let changed = false;
+    for (const key of [...params.keys()]) {
+      if (isSensitiveQueryKey(key)) {
+        params.set(key, "[redacted]");
+        changed = true;
+      }
+    }
+    return changed ? `#${params.toString()}` : hash;
+  }
+
   function redactValue(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(redactValue);
     if (typeof value === "string") {
-      if (ABSOLUTE_URL_PREFIX.test(value) && value.includes("?")) {
+      if (ABSOLUTE_URL_PREFIX.test(value) && (value.includes("?") || value.includes("@") || value.includes("#"))) {
         try {
           return redactUrl(value);
+        } catch {
+          return "[redacted-url]";
+        }
+      }
+      if (value.startsWith("//") && (value.includes("?") || value.includes("@") || value.includes("#"))) {
+        try {
+          const parsed = new URL(`https:${value}`);
+          parsed.username = "";
+          parsed.password = "";
+          return `//${parsed.host}${redactPath(parsed)}${redactFragment(parsed.hash)}`;
         } catch {
           return "[redacted-url]";
         }
@@ -111,10 +136,21 @@ export function createRedactor(extraKeys: readonly string[] = [], maxBodyBytes =
         return "[redacted-url]";
       }
     }
-    if (trimmed.startsWith("/") || trimmed.includes("?")) {
+    if (trimmed.startsWith("//")) {
+      try {
+        const parsed = new URL(`https:${trimmed}`);
+        parsed.username = "";
+        parsed.password = "";
+        return `//${parsed.host}${redactPath(parsed)}${redactFragment(parsed.hash)}`;
+      } catch {
+        return "[redacted-url]";
+      }
+    }
+    if (trimmed.startsWith("#")) return redactFragment(trimmed);
+    if (trimmed.startsWith("/") || trimmed.includes("?") || trimmed.includes("#")) {
       try {
         const parsed = new URL(trimmed, "http://placeholder.invalid");
-        return redactPath(parsed);
+        return `${redactPath(parsed)}${redactFragment(parsed.hash)}`;
       } catch {
         return "[redacted-url]";
       }
@@ -127,7 +163,13 @@ export function createRedactor(extraKeys: readonly string[] = [], maxBodyBytes =
       return value.replace(LINK_TARGET_PATTERN, (_, target: string) => `<${redactUrlOrRelative(target)}>`);
     }
     const trimmed = value.trim();
-    if (ABSOLUTE_URL_PREFIX.test(trimmed) || trimmed.startsWith("/") || trimmed.includes("?")) {
+    if (
+      ABSOLUTE_URL_PREFIX.test(trimmed) ||
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("#") ||
+      trimmed.includes("?") ||
+      trimmed.includes("#")
+    ) {
       return redactUrlOrRelative(trimmed);
     }
     return value.replace(URL_PATTERN, (match) => redactUrlOrRelative(match));
@@ -156,7 +198,7 @@ export function createRedactor(extraKeys: readonly string[] = [], maxBodyBytes =
     const parsed = new URL(url);
     parsed.username = "";
     parsed.password = "";
-    return `${parsed.origin}${redactPath(parsed)}`;
+    return `${parsed.origin}${redactPath(parsed)}${redactFragment(parsed.hash)}`;
   }
 
   return { maxBodyBytes: limit, isSensitiveKey, redactValue, redactHeaders, redactPath, redactUrl };

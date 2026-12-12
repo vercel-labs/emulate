@@ -27,8 +27,6 @@ const DECODED_BODY_HEADERS = [
 
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
-const SAFE_ERROR_CODE = /^[A-Za-z][A-Za-z0-9_]{0,31}$/;
-
 type StreamingRequestInit = RequestInit & { duplex?: "half" };
 
 interface CapturedBody {
@@ -93,10 +91,8 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
   const exchanges: RecordedExchange[] = [];
   const pending = new Set<Promise<void>>();
 
-  function failureResponse(error: unknown): Response {
-    const code = safeErrorCode(error);
-    const body = code ? `Upstream request failed (${code})` : "Upstream request failed";
-    return new Response(body, {
+  function failureResponse(): Response {
+    return new Response("Upstream request failed", {
       status: 502,
       headers: { "content-type": "text/plain; charset=utf-8" },
     });
@@ -149,8 +145,8 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
     let upstreamResponse: Response;
     try {
       upstreamResponse = await fetchUpstream(`${targetBase}${requestUrl.pathname}${requestUrl.search}`, init);
-    } catch (error) {
-      return failureResponse(error);
+    } catch {
+      return failureResponse();
     }
 
     const responseHeaders = forwardedResponseHeaders(upstreamResponse, request.method);
@@ -225,15 +221,6 @@ function forwardRequestHeaders(source: Headers): Headers {
   }
   headers.delete("accept-encoding");
   return headers;
-}
-
-function safeErrorCode(error: unknown): string | undefined {
-  if (!error || typeof error !== "object") return undefined;
-  const candidate = error as { code?: unknown; cause?: { code?: unknown }; name?: unknown };
-  for (const value of [candidate.code, candidate.cause?.code, candidate.name]) {
-    if (typeof value === "string" && value !== "Error" && SAFE_ERROR_CODE.test(value)) return value;
-  }
-  return undefined;
 }
 
 /** Copies upstream headers and drops `Content-Length` whenever the forwarded body may differ in length. */
