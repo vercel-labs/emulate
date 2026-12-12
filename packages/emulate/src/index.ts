@@ -18,8 +18,10 @@ program
   .option("-o, --output <file>", "Seed config file to write", "emulate.config.yaml")
   .option("-f, --force", "Overwrite the output file when it already exists")
   .action(async (opts) => {
-    const port = parseInt(opts.port, 10);
-    if (Number.isNaN(port) || port < 1 || port > 65535) throw new Error(`Invalid port: ${opts.port}`);
+    const portText = String(opts.port);
+    if (!/^\d+$/.test(portText)) throw new Error(`Invalid port: ${opts.port}`);
+    const port = Number(portText);
+    if (port < 1 || port > 65535) throw new Error(`Invalid port: ${opts.port}`);
     const { recordCommand } = await import("./commands/record.js");
     await recordCommand({
       service: opts.service,

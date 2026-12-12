@@ -1,8 +1,10 @@
 import { existsSync, writeFileSync } from "fs";
+import { isIPv6 } from "node:net";
 import { resolve } from "path";
 import { stringify as yamlStringify } from "yaml";
 import pc from "picocolors";
 import { assertPortFree, createRecordingProxy, serve, type ListeningServer } from "@emulators/core";
+import { isLoopbackHost } from "../ai-network.js";
 import { closeHttpServer, waitForListening } from "../api.js";
 import { SERVICE_NAMES, SERVICE_REGISTRY, type ServiceName } from "../registry.js";
 
@@ -18,15 +20,17 @@ export interface RecordOptions {
 /** Runs a recording proxy for one service until interrupted, then writes the extracted seed config. */
 export async function recordCommand(options: RecordOptions): Promise<void> {
   const service = validateService(options.service);
+  const host = options.host ?? "127.0.0.1";
   const proxy = createRecordingProxy({ upstream: options.upstream });
+  assertCredentialsStayLoopback(proxy.upstream, host);
   const outputPath = validateOutput(options.output, options.force);
   const loadedSvc = await SERVICE_REGISTRY[service].load();
 
-  await assertPortFree(options.host, options.port);
+  await assertPortFree(host, options.port);
   const httpServer = serve({
     fetch: (request) => proxy.fetch(request),
     port: options.port,
-    hostname: options.host,
+    hostname: host,
   });
   try {
     await waitForListening(httpServer);
@@ -38,22 +42,22 @@ export async function recordCommand(options: RecordOptions): Promise<void> {
   const hasExtractor = loadedSvc.plugin.extractSeed !== undefined;
   printBanner(
     service,
-    listeningUrl(httpServer, options.host, options.port),
+    listeningUrl(httpServer, host, options.port),
     proxy.redactedUpstream,
     options.output,
     hasExtractor,
   );
 
-  let stopping: Promise<void> | undefined;
+  let stopping = false;
   const onSignal = (): void => {
-    stopping ??= finish();
+    if (stopping) return;
+    stopping = true;
+    void finish();
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 
   async function finish(): Promise<void> {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
     let exitCode = 0;
     try {
       await closeHttpServer(httpServer);
@@ -92,6 +96,16 @@ function validateOutput(output: string, force: boolean): string {
   return path;
 }
 
+/** Refuses a credentialed upstream URL when the proxy would be reachable beyond loopback. */
+function assertCredentialsStayLoopback(upstream: string, host: string): void {
+  const target = new URL(upstream);
+  if (!target.username && !target.password) return;
+  if (isLoopbackHost(host)) return;
+  throw new Error(
+    `Refusing to expose an upstream URL containing credentials on non-loopback host "${host}". Bind to a loopback address or send credentials on each client request instead.`,
+  );
+}
+
 function listeningUrl(httpServer: ListeningServer, host: string, port: number): string {
   const address = httpServer.address();
   const bound = address && typeof address === "object" ? address.port : port;
@@ -99,7 +113,8 @@ function listeningUrl(httpServer: ListeningServer, host: string, port: number): 
 }
 
 function displayHost(host: string): string {
-  return host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  if (host === "0.0.0.0" || host === "::") return "127.0.0.1";
+  return isIPv6(host) ? `[${host}]` : host;
 }
 
 function printBanner(service: ServiceName, url: string, upstream: string, output: string, hasExtractor: boolean): void {

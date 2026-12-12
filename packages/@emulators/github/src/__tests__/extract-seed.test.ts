@@ -152,6 +152,49 @@ describe("githubPlugin.extractSeed", () => {
     ]);
   });
 
+  it("skips a truncated response even when a body was captured", () => {
+    const seed = extract([
+      { ...exchange("/user", { login: "octocat", name: "The Octocat" }), truncated: true },
+      {
+        ...exchange("/user/repos", [{ full_name: "octocat/hello-world", owner: { login: "octocat" } }]),
+        truncated: true,
+      },
+    ]);
+
+    expect(seed).toEqual({});
+  });
+
+  it("skips a repo whose full_name is not exactly owner/name", () => {
+    const seed = extract([
+      exchange("/user/repos", [
+        { full_name: "acme/widgets/extra", owner: { login: "acme", type: "Organization" } },
+        { full_name: "solo/project", owner: { login: "solo" } },
+      ]),
+    ]);
+
+    expect(seed).toEqual({
+      users: [{ login: "solo" }],
+      repos: [{ owner: "solo", name: "project" }],
+    });
+  });
+
+  it("uses the recorded owner casing so seedFromConfig finds the owner", async () => {
+    const org = exchange("/orgs/Acme", { login: "Acme", type: "Organization" });
+    const repo = exchange("/repos/acme/widgets", {
+      full_name: "acme/widgets",
+      owner: { login: "acme", type: "Organization" },
+    });
+
+    const seed = extract([org, repo]);
+    expect(seed).toEqual({ orgs: [{ login: "Acme" }], repos: [{ owner: "Acme", name: "widgets" }] });
+    expect(extract([repo, org])).toEqual(seed);
+
+    const app = createTestApp(seed);
+    const response = await app.request(`${base}/repos/Acme/widgets`, { headers: auth() });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ full_name: "Acme/widgets", owner: { login: "Acme" } });
+  });
+
   it("merges repeats and skips failed, empty, and non-object bodies", () => {
     const seed = extract([
       exchange("/user", { login: "octocat", name: "The Octocat" }),

@@ -234,6 +234,98 @@ describe("emulate record", () => {
     expect(await rejectsPort(port)).toBe(true);
   });
 
+  it("refuses to expose upstream credentials on a non-loopback host", { timeout: 30_000 }, async () => {
+    const directory = tempDirectory();
+    const output = join(directory, "emulate.config.yaml");
+    const port = await availablePort();
+
+    const result = await runCli(
+      [
+        "record",
+        "--service",
+        "github",
+        "--upstream",
+        "http://deploy:upstream-secret@127.0.0.1:1/",
+        "--port",
+        String(port),
+        "--host",
+        "0.0.0.0",
+        "--output",
+        output,
+      ],
+      directory,
+    );
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(
+      'Refusing to expose an upstream URL containing credentials on non-loopback host "0.0.0.0"',
+    );
+    expect(result.stderr).not.toContain("upstream-secret");
+    expect(result.stdout).not.toContain("press Ctrl+C");
+    expect(existsSync(output)).toBe(false);
+    expect(await rejectsPort(port)).toBe(true);
+  });
+
+  it.each(["junk", ".5"])("rejects malformed port suffix %s before binding", { timeout: 30_000 }, async (suffix) => {
+    const directory = tempDirectory();
+    const output = join(directory, "emulate.config.yaml");
+    const port = await availablePort();
+
+    const result = await runCli(
+      [
+        "record",
+        "--service",
+        "github",
+        "--upstream",
+        "http://127.0.0.1:1",
+        "--port",
+        `${port}${suffix}`,
+        "--output",
+        output,
+      ],
+      directory,
+    );
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Invalid port");
+    expect(result.stdout).not.toContain("press Ctrl+C");
+    expect(existsSync(output)).toBe(false);
+    expect(await rejectsPort(port)).toBe(true);
+  });
+
+  it("brackets an IPv6 listen address in the banner", { timeout: 30_000 }, async () => {
+    const upstreamPort = await upstream((_request, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ login: "octocat" }));
+    });
+    const directory = tempDirectory();
+    const output = join(directory, "emulate.config.yaml");
+    const port = await availablePort();
+
+    const run = spawnCli(
+      [
+        "record",
+        "--service",
+        "github",
+        "--upstream",
+        `http://127.0.0.1:${upstreamPort}`,
+        "--port",
+        String(port),
+        "--host",
+        "::1",
+        "--output",
+        output,
+      ],
+      directory,
+    );
+    await waitForReady(run);
+
+    expect(run.stdout()).toContain(`http://[::1]:${port}`);
+
+    run.child.kill("SIGINT");
+    expect(await run.exited).toBe(0);
+  });
+
   it("documents the command without adding it to the MCP tool surface", async () => {
     const help = await runCli(["record", "--help"], tempDirectory());
     expect(help.code).toBe(0);
