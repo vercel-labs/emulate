@@ -155,6 +155,84 @@ describe("stripePlugin.extractSeed", () => {
     expect(seed).toEqual({});
   });
 
+  it("skips a truncated response even when a body was captured", () => {
+    const seed = extract([
+      {
+        ...exchange("/v1/customers/cus_1", { id: "cus_1", object: "customer", email: "ada@example.com" }),
+        truncated: true,
+      },
+      { ...exchange("/v1/products/prod_1", { id: "prod_1", object: "product", name: "Pro" }), truncated: true },
+    ]);
+
+    expect(seed).toEqual({});
+  });
+
+  it("keys products by id so names differing only by case stay separate", async () => {
+    const seed = extract([
+      exchange("/v1/products/prod_a", { id: "prod_a", object: "product", name: "Pro" }),
+      exchange("/v1/products/prod_b", { id: "prod_b", object: "product", name: "pro" }),
+      exchange("/v1/prices/price_a", {
+        id: "price_a",
+        object: "price",
+        currency: "usd",
+        unit_amount: 100,
+        product: "prod_a",
+      }),
+      exchange("/v1/prices/price_b", {
+        id: "price_b",
+        object: "price",
+        currency: "usd",
+        unit_amount: 200,
+        product: { id: "prod_b", object: "product", name: "PRO" },
+      }),
+    ]);
+
+    expect(seed).toEqual({
+      products: [
+        { name: "Pro", id: "prod_a" },
+        { name: "pro", id: "prod_b" },
+      ],
+      prices: [
+        { product_name: "Pro", currency: "usd", unit_amount: 100, id: "price_a" },
+        { product_name: "pro", currency: "usd", unit_amount: 200, id: "price_b" },
+      ],
+    });
+
+    const app = createTestApp(seed);
+    const products = await list(app, "/v1/products");
+    expect(products.find((product) => product.id === "prod_a")).toMatchObject({ name: "Pro" });
+    expect(products.find((product) => product.id === "prod_b")).toMatchObject({ name: "pro" });
+
+    const prices = await list(app, "/v1/prices");
+    expect(prices.find((price) => price.id === "price_a")).toMatchObject({ product: "prod_a", unit_amount: 100 });
+    expect(prices.find((price) => price.id === "price_b")).toMatchObject({ product: "prod_b", unit_amount: 200 });
+  });
+
+  it("keys customers by id so shared emails stay separate and email updates do not duplicate", async () => {
+    const seed = extract([
+      exchange("/v1/customers/cus_1", { id: "cus_1", object: "customer", email: "ada@example.com", name: "Ada" }),
+      exchange("/v1/customers/cus_2", {
+        id: "cus_2",
+        object: "customer",
+        email: "ada@example.com",
+        name: "Ada Two",
+      }),
+      exchange("/v1/customers/cus_1", { id: "cus_1", object: "customer", email: "ada@new.example" }),
+    ]);
+
+    expect(seed).toEqual({
+      customers: [
+        { id: "cus_1", email: "ada@example.com", name: "Ada" },
+        { id: "cus_2", email: "ada@example.com", name: "Ada Two" },
+      ],
+    });
+
+    const app = createTestApp(seed);
+    const customers = await list(app, "/v1/customers");
+    expect(customers.filter((customer) => customer.email === "ada@example.com")).toHaveLength(2);
+    expect(customers.find((customer) => customer.id === "cus_2")).toMatchObject({ name: "Ada Two" });
+  });
+
   it("seeds the extracted records so Stripe serves them", async () => {
     const seed = extract([
       exchange("/v1/customers/cus_1", {

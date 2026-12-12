@@ -683,7 +683,8 @@ const REPO_TEXT_FIELDS = ["description", "language", "default_branch"] as const;
 
 /**
  * Builds a GitHub seed config from recorded response bodies. Every repo owner also lands in users or orgs,
- * because seedFromConfig skips a repo whose owner is absent.
+ * because seedFromConfig skips a repo whose owner is absent, and each repo uses the owner casing recorded for
+ * that user or org so the exact seed lookup finds it.
  */
 function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Record<string, unknown> {
   const users = new Map<string, SeedUser>();
@@ -718,18 +719,26 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
   function addRepo(value: Record<string, unknown>): void {
     const fullName = value.full_name;
     if (typeof fullName !== "string") return;
-    const [owner, name] = fullName.split("/");
-    if (!owner || !name) return;
+    const parts = fullName.split("/");
+    const owner = parts[0];
+    const name = parts[1];
+    if (parts.length !== 2 || !owner || !name) return;
     recordOwner(owner, isRecord(value.owner) ? value.owner.type : undefined);
     const key = fullName.toLowerCase();
     const repo = repos.get(key) ?? { owner, name };
     repos.set(key, repo);
+    repo.owner = canonicalOwner(owner);
     copyText(repo, value, REPO_TEXT_FIELDS);
     if (repo.private === undefined && typeof value.private === "boolean") repo.private = value.private;
     const topics = value.topics;
     if (repo.topics === undefined && Array.isArray(topics) && topics.every((topic) => typeof topic === "string")) {
       if (topics.length > 0) repo.topics = topics as string[];
     }
+  }
+
+  function canonicalOwner(owner: string): string {
+    const key = owner.toLowerCase();
+    return orgs.get(key)?.login ?? users.get(key)?.login ?? owner;
   }
 
   function addListItem(path: string, item: unknown): void {
@@ -742,7 +751,7 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
   }
 
   for (const exchange of recordings) {
-    if (exchange.responseStatus >= 400) continue;
+    if (exchange.truncated || exchange.responseStatus >= 400) continue;
     const body = exchange.responseBody;
     const path = exchange.path.split("?")[0] ?? exchange.path;
     if (Array.isArray(body)) {
@@ -764,6 +773,8 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
     if (owner.type === "Organization") orgs.set(key, { login: owner.login });
     else users.set(key, { login: owner.login });
   }
+
+  for (const repo of repos.values()) repo.owner = canonicalOwner(repo.owner);
 
   const seed: Record<string, unknown> = {};
   if (users.size > 0) seed.users = [...users.values()];
