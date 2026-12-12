@@ -19,14 +19,15 @@ export interface RecordOptions {
 /** Runs a recording proxy for one service until interrupted, then writes the extracted seed config. */
 export async function recordCommand(options: RecordOptions): Promise<void> {
   const service = validateService(options.service);
+  const host = options.host ?? "127.0.0.1";
   const proxy = createRecordingProxy({ upstream: options.upstream });
-  const host = resolveListenHost(proxy.upstream, options.host ?? "127.0.0.1");
   const outputPath = validateOutput(options.output, options.force);
   const loadedSvc = await SERVICE_REGISTRY[service].load();
+  const loopbackOnly = isLoopbackBindHost(host);
 
   await assertPortFree(host, options.port);
   const httpServer = serve({
-    fetch: (request) => proxy.fetch(request),
+    fetch: (request) => rejectCrossSiteRequest(request, loopbackOnly) ?? proxy.fetch(request),
     port: options.port,
     hostname: host,
   });
@@ -94,16 +95,26 @@ function validateOutput(output: string, force: boolean): string {
   return path;
 }
 
-/** Returns a literal loopback address when the upstream carries credentials, rejecting non-loopback hosts. */
-function resolveListenHost(upstream: string, host: string): string {
-  const target = new URL(upstream);
-  if (!target.username && !target.password) return host;
+function isLoopbackBindHost(host: string): boolean {
   const bare = host.replace(/^\[|\]$/g, "").toLowerCase();
-  if (bare === "localhost") return "127.0.0.1";
-  if ((isIPv4(bare) && bare.startsWith("127.")) || bare === "::1") return bare;
-  throw new Error(
-    `Refusing to expose an upstream URL containing credentials on non-loopback host "${host}". Bind to a loopback address or send credentials on each client request instead.`,
-  );
+  return bare === "localhost" || bare === "::1" || (isIPv4(bare) && bare.startsWith("127."));
+}
+
+/** Rejects cross-site browser requests and DNS-rebinding Host headers before forwarding upstream. */
+function rejectCrossSiteRequest(request: Request, loopbackOnly: boolean): Response | undefined {
+  const fetchSite = request.headers.get("sec-fetch-site")?.toLowerCase();
+  if (fetchSite === "cross-site" || fetchSite === "same-site") {
+    return new Response("Cross-site requests to the recording proxy are forbidden", { status: 403 });
+  }
+  const url = new URL(request.url);
+  if (loopbackOnly && !isLoopbackBindHost(url.hostname)) {
+    return new Response("Forbidden Host header", { status: 403 });
+  }
+  const origin = request.headers.get("origin");
+  if (origin && origin !== url.origin) {
+    return new Response("Cross-origin requests to the recording proxy are forbidden", { status: 403 });
+  }
+  return undefined;
 }
 
 function listeningUrl(httpServer: ListeningServer, host: string, port: number): string {
