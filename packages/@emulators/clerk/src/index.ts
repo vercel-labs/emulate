@@ -9,6 +9,7 @@ import { membershipRoutes } from "./routes/memberships.js";
 import { invitationRoutes } from "./routes/invitations.js";
 import { sessionRoutes } from "./routes/sessions.js";
 import { fapiRoutes } from "./routes/fapi.js";
+import { m2mTokenRoutes } from "./routes/m2m-tokens.js";
 import { getClerkStore } from "./store.js";
 
 export { getClerkStore, type ClerkStore } from "./store.js";
@@ -230,6 +231,7 @@ export const clerkPlugin: ServicePlugin = {
     invitationRoutes(ctx);
     sessionRoutes(ctx);
     fapiRoutes(ctx);
+    m2mTokenRoutes(ctx);
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);
