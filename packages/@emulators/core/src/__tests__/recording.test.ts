@@ -1,4 +1,4 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
@@ -23,6 +23,15 @@ async function upstream(handler: Handler): Promise<string> {
       }),
   });
   return `http://127.0.0.1:${port}`;
+}
+
+/** A promise paired with its resolver, for gating an in-flight request. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = () => done();
+  });
+  return { promise, resolve };
 }
 
 afterEach(async () => {
@@ -92,6 +101,7 @@ describe("createRecordingProxy", () => {
     const head = await proxy.fetch(new Request("http://proxy.test/head", { method: "HEAD" }));
     expect(head.status).toBe(200);
     expect(head.body).toBeNull();
+    expect(head.headers.get("content-length")).toBe("5");
 
     await proxy.flush();
     expect(proxy.recordings().map((exchange) => exchange.responseStatus)).toEqual([204, 205, 304, 200]);
@@ -139,9 +149,9 @@ describe("createRecordingProxy", () => {
   });
 
   it("caps recorded bodies while streaming the full response to the client", async () => {
-    const body = "x".repeat(20_000);
+    const body = JSON.stringify({ items: Array.from({ length: 2000 }, (_, index) => `item-${index}`) });
     const url = await upstream((_request, response) => {
-      response.writeHead(200, { "content-type": "text/plain" });
+      response.writeHead(200, { "content-type": "application/json" });
       response.end(body);
     });
     const proxy = createRecordingProxy({ upstream: url });
@@ -152,7 +162,7 @@ describe("createRecordingProxy", () => {
     await proxy.flush();
     const [exchange] = proxy.recordings();
     expect(exchange.truncated).toBe(true);
-    expect(exchange.responseBody).toBe("x".repeat(8192));
+    expect(exchange.responseBody).toBeUndefined();
   });
 
   it("keeps only the newest exchanges", async () => {
@@ -224,6 +234,207 @@ describe("createRecordingProxy", () => {
       "upstream-password",
     ])
       expect(recorded).not.toContain(secret);
+  });
+
+  it("returns upstream redirects verbatim without following them", async () => {
+    let upstreamUrl = "";
+    let followed = 0;
+    const url = await upstream((request, response) => {
+      if (request.url === "/start") {
+        response.writeHead(302, {
+          location: `${upstreamUrl}/next?X-Amz-Signature=redirect-signature&state=ok`,
+        });
+        response.end();
+        return;
+      }
+      followed++;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ ok: true }));
+    });
+    upstreamUrl = url;
+    const proxy = createRecordingProxy({ upstream: url });
+
+    const response = await proxy.fetch(new Request("http://proxy.test/start"));
+    expect(response.status).toBe(302);
+    expect(await response.text()).toBe("");
+    expect(response.headers.get("location")).toBe(`${url}/next?X-Amz-Signature=redirect-signature&state=ok`);
+
+    await proxy.flush();
+    expect(followed).toBe(0);
+    const [exchange] = proxy.recordings();
+    expect(exchange.responseStatus).toBe(302);
+    expect(exchange.responseHeaders.location).toContain("/next?X-Amz-Signature=%5Bredacted%5D&state=ok");
+    expect(JSON.stringify(exchange)).not.toContain("redirect-signature");
+  });
+
+  it("forwards XML and HTML bodies untouched while omitting them from recordings", async () => {
+    const xml = [
+      "<AssumeRoleResponse><Credentials>",
+      "<SecretAccessKey>aws-secret-key</SecretAccessKey>",
+      "<SessionToken>aws-session-token</SessionToken>",
+      "</Credentials></AssumeRoleResponse>",
+    ].join("");
+    const html = '<form method="post"><input type="hidden" name="_token" value="html-form-token"></form>';
+    const url = await upstream((request, response) => {
+      if (request.url === "/sts") {
+        response.writeHead(200, { "content-type": "application/xml" });
+        response.end(xml);
+        return;
+      }
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(html);
+    });
+    const proxy = createRecordingProxy({ upstream: url });
+
+    for (const [path, body] of [
+      ["/sts", xml],
+      ["/login", html],
+    ] as const)
+      expect(await (await proxy.fetch(new Request(`http://proxy.test${path}`))).text()).toBe(body);
+
+    await proxy.flush();
+    const recorded = proxy.recordings();
+    expect(recorded.map((exchange) => exchange.responseBody)).toEqual([undefined, undefined]);
+    const serialized = JSON.stringify(recorded);
+    for (const secret of ["aws-secret-key", "aws-session-token", "html-form-token"])
+      expect(serialized).not.toContain(secret);
+  });
+
+  it("redacts signature and credential values in paths and URL headers", async () => {
+    const url = await upstream((_request, response) => {
+      response.writeHead(200, {
+        "content-type": "application/json",
+        link: '<https://cdn.test/object?X-Amz-Signature=link-signature&size=1>; rel="next"',
+        location: "https://elsewhere.test/callback?X-Amz-Security-Token=header-session-token",
+      });
+      response.end(JSON.stringify({ ok: true }));
+    });
+    const proxy = createRecordingProxy({ upstream: url });
+
+    const response = await proxy.fetch(
+      new Request(
+        "http://proxy.test/signed?X-Amz-Signature=query-signature&X-Amz-Security-Token=query-session-token" +
+          "&X-Amz-Credential=query-credential&X-Amz-Date=20260101T000000Z&keep=1",
+        {
+          headers: {
+            "x-amz-security-token": "header-security-token",
+            referer: "https://app.test/page?X-Amz-Signature=referer-signature",
+          },
+        },
+      ),
+    );
+    expect(await response.json()).toEqual({ ok: true });
+
+    await proxy.flush();
+    const [exchange] = proxy.recordings();
+    expect(exchange.path).toContain("X-Amz-Signature=%5Bredacted%5D");
+    expect(exchange.path).toContain("X-Amz-Security-Token=%5Bredacted%5D");
+    expect(exchange.path).toContain("X-Amz-Credential=%5Bredacted%5D");
+    expect(exchange.path).toContain("X-Amz-Date=20260101T000000Z");
+    expect(exchange.path).toContain("keep=1");
+    expect(exchange.requestHeaders["x-amz-security-token"]).toBe("[redacted]");
+    expect(exchange.requestHeaders.referer).toContain("app.test");
+    expect(exchange.responseHeaders.link).toContain('rel="next"');
+    expect(exchange.responseHeaders.link).toContain("X-Amz-Signature=%5Bredacted%5D");
+    expect(exchange.responseHeaders.location).toContain("elsewhere.test");
+    const recorded = JSON.stringify(exchange);
+    for (const secret of [
+      "query-signature",
+      "query-session-token",
+      "query-credential",
+      "header-security-token",
+      "referer-signature",
+      "link-signature",
+      "header-session-token",
+    ])
+      expect(recorded).not.toContain(secret);
+  });
+
+  it("strips proxy authorization and connection-listed headers before forwarding", async () => {
+    let received: IncomingHttpHeaders = {};
+    const url = await upstream((request, response) => {
+      received = request.headers;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ ok: true }));
+    });
+    const proxy = createRecordingProxy({ upstream: url });
+
+    const response = await proxy.fetch(
+      new Request("http://proxy.test/headers", {
+        headers: {
+          "proxy-authorization": "Basic proxy-secret",
+          connection: "x-drop-me, x-also-drop",
+          "x-drop-me": "drop",
+          "x-also-drop": "drop-too",
+          "x-keep": "keep",
+        },
+      }),
+    );
+    expect(await response.json()).toEqual({ ok: true });
+    expect(received["proxy-authorization"]).toBeUndefined();
+    expect(received["x-drop-me"]).toBeUndefined();
+    expect(received["x-also-drop"]).toBeUndefined();
+    expect(received["x-keep"]).toBe("keep");
+
+    await proxy.flush();
+    expect(proxy.recordings()[0]?.requestHeaders["proxy-authorization"]).toBe("[redacted]");
+  });
+
+  it("scrubs URLs and credentials echoed by upstream failures", async () => {
+    const authorization = `Basic ${Buffer.from("client:credential").toString("base64")}`;
+    const proxy = createRecordingProxy({
+      upstream: "http://user:upstream-password@127.0.0.1:9",
+      fetch: async (input, init) => {
+        const target = new URL(String(input));
+        throw new Error(`request ${target.href} failed with ${new Headers(init?.headers).get("authorization")}`);
+      },
+    });
+
+    const response = await proxy.fetch(
+      new Request("http://proxy.test/data?token=query-secret&X-Amz-Signature=signature-secret", {
+        headers: { authorization },
+      }),
+    );
+    expect(response.status).toBe(502);
+    const body = await response.text();
+    expect(body).toContain("127.0.0.1:9/data");
+    expect(body).toContain("[redacted]");
+    for (const secret of [
+      "query-secret",
+      "signature-secret",
+      "upstream-password",
+      authorization,
+      authorization.slice("Basic ".length),
+    ])
+      expect(body).not.toContain(secret);
+  });
+
+  it("waits for in-flight upstream requests when flushed", async () => {
+    const started = deferred();
+    const gate = deferred();
+    const proxy = createRecordingProxy({
+      upstream: "http://127.0.0.1:9",
+      fetch: async () => {
+        started.resolve();
+        await gate.promise;
+        return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
+      },
+    });
+
+    const response = proxy.fetch(new Request("http://proxy.test/slow"));
+    await started.promise;
+    let flushed = false;
+    const flushing = proxy.flush().then(() => {
+      flushed = true;
+    });
+    await new Promise<void>((resolve) => setTimeout(() => resolve(), 20));
+    expect(flushed).toBe(false);
+
+    gate.resolve();
+    await flushing;
+    expect(flushed).toBe(true);
+    expect((await response).status).toBe(200);
+    expect(proxy.recordings()[0]?.responseBody).toEqual({ ok: true });
   });
 
   it("rejects invalid upstreams and reports failures without leaking credentials", async () => {
