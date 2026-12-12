@@ -8,8 +8,9 @@ import type {
   TokenMap,
   AppEnv,
   RouteContext,
+  RecordedExchange,
 } from "@emulators/core";
-import { getStripeStore } from "./store.js";
+import { getStripeStore, type StripeStore } from "./store.js";
 import { MISSING_API_KEY_MESSAGE, maskStripeKey, stripeError, stripeId, stripeRequestKey } from "./helpers.js";
 import { customerRoutes } from "./routes/customers.js";
 import { paymentIntentRoutes } from "./routes/payment-intents.js";
@@ -43,6 +44,7 @@ export interface StripeSeedConfig {
   }>;
   prices?: Array<{
     id?: string;
+    product_id?: string;
     product_name: string;
     currency: string;
     unit_amount: number;
@@ -80,6 +82,12 @@ function seedDefaults(store: Store, _baseUrl: string): void {
   });
 }
 
+function isCustomerSeeded(ss: StripeStore, customer: { id?: string; email?: string }): boolean {
+  if (customer.id !== undefined) return ss.customers.findOneBy("stripe_id", customer.id) !== undefined;
+  if (customer.email === undefined) return false;
+  return ss.customers.findOneBy("email", customer.email) !== undefined;
+}
+
 export function seedFromConfig(
   store: Store,
   _baseUrl: string,
@@ -98,10 +106,7 @@ export function seedFromConfig(
 
   if (config.customers) {
     for (const c of config.customers) {
-      if (c.email) {
-        const existing = ss.customers.findOneBy("email", c.email);
-        if (existing) continue;
-      }
+      if (isCustomerSeeded(ss, c)) continue;
       ss.customers.insert({
         stripe_id: c.id ?? stripeId("cus"),
         email: c.email ?? null,
@@ -122,7 +127,10 @@ export function seedFromConfig(
         metadata: {},
       });
 
-      const matchingPrices = config.prices?.filter((pr) => pr.product_name === p.name) ?? [];
+      const matchingPrices =
+        config.prices?.filter((pr) =>
+          pr.product_id !== undefined ? pr.product_id === product.stripe_id : pr.product_name === p.name,
+        ) ?? [];
       for (const pr of matchingPrices) {
         ss.prices.insert({
           stripe_id: pr.id ?? stripeId("price"),
@@ -148,6 +156,134 @@ export function seedFromConfig(
         owner: "stripe",
       });
     }
+  }
+}
+
+type SeedCustomer = { id?: string; email?: string; name?: string; description?: string };
+type SeedProduct = { id?: string; name: string; description?: string };
+type SeedPrice = { id?: string; product_id?: string; product_name: string; currency: string; unit_amount: number };
+type PriceCandidate = {
+  id?: string;
+  currency: string;
+  unitAmount: number;
+  productId?: string;
+  productName?: string;
+};
+const CUSTOMER_TEXT_FIELDS = ["name", "description"] as const;
+
+/**
+ * Builds a Stripe seed config from recorded response bodies. A price is kept only when its product name
+ * resolves, because seedFromConfig creates prices from the products it seeds.
+ */
+function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Record<string, unknown> {
+  const customers = new Map<string, SeedCustomer>();
+  const products = new Map<string, SeedProduct>();
+  const productNames = new Map<string, string>();
+  const candidates: PriceCandidate[] = [];
+
+  function addProduct(id: unknown, name: unknown, description: unknown): void {
+    const productName = text(name);
+    if (productName === undefined) return;
+    const productId = text(id);
+    const key = productId ?? productName;
+    const product = products.get(key) ?? { name: productName };
+    products.set(key, product);
+    if (product.id === undefined && productId !== undefined) product.id = productId;
+    if (productId !== undefined) productNames.set(productId, product.name);
+    if (typeof description === "string" && description.length > 0 && product.description === undefined) {
+      product.description = description;
+    }
+  }
+
+  function addCustomer(value: Record<string, unknown>): void {
+    const id = text(value.id);
+    const email = text(value.email);
+    const key = id !== undefined ? `id:${id}` : email === undefined ? undefined : `email:${email.toLowerCase()}`;
+    if (key === undefined) return;
+    const customer = customers.get(key) ?? {};
+    customers.set(key, customer);
+    if (customer.id === undefined && id !== undefined) customer.id = id;
+    if (customer.email === undefined && email !== undefined) customer.email = email;
+    copyText(customer, value, CUSTOMER_TEXT_FIELDS);
+  }
+
+  function addPrice(value: Record<string, unknown>): void {
+    const currency = text(value.currency);
+    const unitAmount = typeof value.unit_amount === "number" ? value.unit_amount : undefined;
+    if (currency === undefined || unitAmount === undefined) return;
+    const candidate: PriceCandidate = { currency, unitAmount };
+    const id = text(value.id);
+    if (id !== undefined) candidate.id = id;
+    const product = value.product;
+    if (typeof product === "string" && product.length > 0) candidate.productId = product;
+    else if (isRecord(product)) {
+      const productId = text(product.id);
+      if (productId !== undefined) candidate.productId = productId;
+      const productName = text(product.name);
+      if (productName !== undefined) {
+        candidate.productName = productName;
+        addProduct(productId, productName, product.description);
+      }
+    }
+    candidates.push(candidate);
+  }
+
+  for (const exchange of recordings) {
+    if (exchange.truncated || exchange.responseStatus >= 400) continue;
+    const body = exchange.responseBody;
+    if (!isRecord(body)) continue;
+    for (const item of stripeObjects(body)) {
+      if (item.deleted === true) continue;
+      if (item.object === "customer") addCustomer(item);
+      else if (item.object === "product") addProduct(item.id, item.name, item.description);
+      else if (item.object === "price") addPrice(item);
+    }
+  }
+
+  const prices = new Map<string, SeedPrice>();
+  for (const candidate of candidates) {
+    const resolved = candidate.productId === undefined ? undefined : productNames.get(candidate.productId);
+    const productName = resolved ?? candidate.productName;
+    if (productName === undefined) continue;
+    const key =
+      candidate.id ??
+      `${candidate.productId ?? productName.toLowerCase()}|${candidate.currency.toLowerCase()}|${candidate.unitAmount}`;
+    if (prices.has(key)) continue;
+    const price: SeedPrice = {
+      product_name: productName,
+      currency: candidate.currency,
+      unit_amount: candidate.unitAmount,
+    };
+    if (candidate.id !== undefined) price.id = candidate.id;
+    if (candidate.productId !== undefined) price.product_id = candidate.productId;
+    prices.set(key, price);
+  }
+
+  const seed: Record<string, unknown> = {};
+  if (customers.size > 0) seed.customers = [...customers.values()];
+  if (products.size > 0) seed.products = [...products.values()];
+  if (prices.size > 0) seed.prices = [...prices.values()];
+  return seed;
+}
+
+function stripeObjects(body: Record<string, unknown>): Record<string, unknown>[] {
+  const data = body.data;
+  if (Array.isArray(data)) return data.filter(isRecord);
+  return [body];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function copyText(target: Record<string, unknown>, source: Record<string, unknown>, fields: readonly string[]): void {
+  for (const field of fields) {
+    const value = text(source[field]);
+    if (value !== undefined && target[field] === undefined) target[field] = value;
   }
 }
 
@@ -188,6 +324,7 @@ export const stripePlugin: ServicePlugin = {
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);
   },
+  extractSeed: extractSeedFromRecordings,
 };
 
 export default stripePlugin;

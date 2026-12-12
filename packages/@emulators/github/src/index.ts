@@ -9,6 +9,7 @@ import type {
   AppEnv,
   RouteContext,
   AppKeyResolver,
+  RecordedExchange,
 } from "@emulators/core";
 import { getGitHubStore } from "./store.js";
 import type { GitHubStore } from "./store.js";
@@ -642,6 +643,157 @@ async function deliverToAppWebhookUrls(
   }
 }
 
+type SeedUser = {
+  login: string;
+  name?: string;
+  email?: string;
+  bio?: string;
+  company?: string;
+  location?: string;
+  blog?: string;
+  twitter_username?: string;
+  site_admin?: boolean;
+};
+
+type SeedOrganization = {
+  login: string;
+  name?: string;
+  description?: string;
+  email?: string;
+};
+
+type SeedRepo = {
+  owner: string;
+  name: string;
+  description?: string;
+  private?: boolean;
+  language?: string;
+  topics?: string[];
+  default_branch?: string;
+};
+
+type RepoOwner = { login: string; type?: string };
+
+const USER_PATH = /^\/users\/[^/]+$/;
+const ORG_PATH = /^\/orgs\/[^/]+$/;
+const REPO_PATH = /^\/repos\/[^/]+\/[^/]+$/;
+const USER_TEXT_FIELDS = ["name", "email", "bio", "company", "location", "blog", "twitter_username"] as const;
+const ORG_TEXT_FIELDS = ["name", "description", "email"] as const;
+const REPO_TEXT_FIELDS = ["description", "language", "default_branch"] as const;
+
+/**
+ * Builds a GitHub seed config from recorded response bodies. Every repo owner also lands in users or orgs,
+ * because seedFromConfig skips a repo whose owner is absent, and each repo uses the owner casing recorded for
+ * that user or org so the exact seed lookup finds it.
+ */
+function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Record<string, unknown> {
+  const users = new Map<string, SeedUser>();
+  const orgs = new Map<string, SeedOrganization>();
+  const repos = new Map<string, SeedRepo>();
+  const owners = new Map<string, RepoOwner>();
+
+  function addUser(login: string, source: Record<string, unknown> = {}): void {
+    const key = login.toLowerCase();
+    if (orgs.has(key)) return;
+    const user = users.get(key) ?? { login };
+    users.set(key, user);
+    copyText(user, source, USER_TEXT_FIELDS);
+    if (user.site_admin === undefined && typeof source.site_admin === "boolean") user.site_admin = source.site_admin;
+  }
+
+  function addOrg(login: string, source: Record<string, unknown> = {}): void {
+    const key = login.toLowerCase();
+    if (users.has(key)) return;
+    const org = orgs.get(key) ?? { login };
+    orgs.set(key, org);
+    copyText(org, source, ORG_TEXT_FIELDS);
+  }
+
+  function recordOwner(login: string, type: unknown): void {
+    const key = login.toLowerCase();
+    const owner = owners.get(key) ?? { login };
+    if (typeof type === "string" && (owner.type === undefined || type === "Organization")) owner.type = type;
+    owners.set(key, owner);
+  }
+
+  function addRepo(value: Record<string, unknown>): void {
+    const fullName = value.full_name;
+    if (typeof fullName !== "string") return;
+    const parts = fullName.split("/");
+    const owner = parts[0];
+    const name = parts[1];
+    if (parts.length !== 2 || !owner || !name) return;
+    recordOwner(owner, isRecord(value.owner) ? value.owner.type : undefined);
+    const key = fullName.toLowerCase();
+    const repo = repos.get(key) ?? { owner, name };
+    repos.set(key, repo);
+    repo.owner = canonicalOwner(owner);
+    copyText(repo, value, REPO_TEXT_FIELDS);
+    if (repo.private === undefined && typeof value.private === "boolean") repo.private = value.private;
+    const topics = value.topics;
+    if (repo.topics === undefined && Array.isArray(topics) && topics.every((topic) => typeof topic === "string")) {
+      if (topics.length > 0) repo.topics = topics as string[];
+    }
+  }
+
+  function canonicalOwner(owner: string): string {
+    const key = owner.toLowerCase();
+    return orgs.get(key)?.login ?? users.get(key)?.login ?? owner;
+  }
+
+  function addListItem(path: string, item: unknown): void {
+    if (!isRecord(item)) return;
+    if (typeof item.full_name === "string") {
+      addRepo(item);
+      return;
+    }
+    if (path === "/user/orgs" && typeof item.login === "string") addOrg(item.login, item);
+  }
+
+  for (const exchange of recordings) {
+    if (exchange.truncated || exchange.responseStatus >= 400) continue;
+    const body = exchange.responseBody;
+    const path = exchange.path.split("?")[0] ?? exchange.path;
+    if (Array.isArray(body)) {
+      for (const item of body) addListItem(path, item);
+      continue;
+    }
+    if (!isRecord(body)) continue;
+    const login = typeof body.login === "string" ? body.login : undefined;
+    if (login !== undefined && path === "/user") addUser(login, body);
+    else if (login !== undefined && USER_PATH.test(path)) {
+      if (body.type === "Organization") addOrg(login, body);
+      else addUser(login, body);
+    } else if (login !== undefined && ORG_PATH.test(path)) addOrg(login, body);
+    else if (REPO_PATH.test(path)) addRepo(body);
+  }
+
+  for (const [key, owner] of owners) {
+    if (users.has(key) || orgs.has(key)) continue;
+    if (owner.type === "Organization") orgs.set(key, { login: owner.login });
+    else users.set(key, { login: owner.login });
+  }
+
+  for (const repo of repos.values()) repo.owner = canonicalOwner(repo.owner);
+
+  const seed: Record<string, unknown> = {};
+  if (users.size > 0) seed.users = [...users.values()];
+  if (orgs.size > 0) seed.orgs = [...orgs.values()];
+  if (repos.size > 0) seed.repos = [...repos.values()];
+  return seed;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function copyText(target: Record<string, unknown>, source: Record<string, unknown>, fields: readonly string[]): void {
+  for (const field of fields) {
+    const value = source[field];
+    if (target[field] === undefined && typeof value === "string" && value.length > 0) target[field] = value;
+  }
+}
+
 export const githubPlugin: ServicePlugin = {
   name: "github",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
@@ -731,6 +883,7 @@ export const githubPlugin: ServicePlugin = {
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);
   },
+  extractSeed: extractSeedFromRecordings,
 };
 
 export default githubPlugin;

@@ -130,6 +130,9 @@ npx emulate init --service vercel
 
 # List available services
 npx emulate list
+
+# Record real API traffic into a seed config
+npx emulate record --service github --upstream https://api.github.com
 ```
 
 ### Options
@@ -152,6 +155,36 @@ The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
 For access from a container or another machine, use `npx emulate start --host 0.0.0.0`. Set `--base-url` to a URL reachable by those clients when using OAuth redirects or other advertised URLs.
 
 To control a local emulator from an MCP client, run `npx emulate mcp`. The server supports protocol `2026-07-28` and legacy versions, runs `list` calls alongside a pending start, queues other commands, and answers `notifications/cancelled`. Results remove terminal escapes and redact URL credentials and sensitive query values while preserving clean URLs. See the [MCP server guide](https://emulate.dev/docs/mcp) for client setup and tool behavior.
+
+### Recording a seed config
+
+`npx emulate record` serves a proxy in front of a real API, passes the traffic it receives to that API, and writes the entities it saw into a seed config when you stop it.
+
+```bash
+# Record GitHub traffic into emulate.config.yaml
+npx emulate record --service github --upstream https://api.github.com
+
+# Record Stripe traffic into another file, then start the emulator with it
+npx emulate record --service stripe --upstream https://api.stripe.com --port 4001 --output stripe.seed.yaml
+
+# Replace a seed config that already exists
+npx emulate record --service github --upstream https://api.github.com --force
+```
+
+Point your app at the proxy URL the command prints instead of the real host, exercise the flows you want covered, then press Ctrl+C. Each request reaches the upstream API with its method, path, query, and body intact, apart from hop-by-hop headers. The proxy streams every response to the client with the body decoded, so it drops the upstream `content-encoding`, `content-length`, and `transfer-encoding` headers, and a gzip response still reaches the client as JSON. The command keeps the newest 100 exchanges.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-s, --service` | required | Service whose seed config to write |
+| `-u, --upstream` | required | Upstream API base URL to forward requests to |
+| `-p, --port` | `4000` | Proxy port |
+| `--host` | `127.0.0.1` | Proxy listening address |
+| `-o, --output` | `emulate.config.yaml` | Seed config file to write |
+| `-f, --force` | off | Overwrite the output file when it already exists |
+
+GitHub extraction reads successful `/user`, `/users/:login`, `/orgs/:org`, and `/user/orgs` responses, plus repo payloads from `/repos/:owner/:name` and repo lists. Every extracted repo owner is also written to `users` or `orgs`, so the emulator seeds the repos instead of skipping them. Stripe extraction reads `customer`, `product`, and `price` objects from single responses, list responses, and expanded `product` objects, and keeps a price only when it can resolve the product name it needs.
+
+Recorded bodies keep the first 8 KB, and a JSON body past that cap is skipped for extraction even though the client receives all of it. Fields that hold credentials in headers and JSON bodies are stored as `[redacted]`, and the printed upstream URL never includes credentials. An existing output file is never overwritten without `--force`.
 
 ## HTTPS with portless
 
