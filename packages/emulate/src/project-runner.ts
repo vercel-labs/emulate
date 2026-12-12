@@ -16,7 +16,7 @@ import {
 } from "./commands/start.js";
 import { closeHttpServer, waitForListening } from "./api.js";
 import { resolveBaseUrl } from "./base-url.js";
-import { portlessBaseUrl, type PortlessAlias } from "./portless.js";
+import { portlessAliasName, portlessBaseUrl, validatePortlessOptions, type PortlessAlias } from "./portless.js";
 import type { GeneratedSecretRecord } from "./generated-secrets-file.js";
 
 export interface ProjectOptions extends StartOptions {
@@ -46,7 +46,7 @@ export async function prepareProject(
   onDependenciesChange?: (files: string[]) => void,
   signal?: AbortSignal,
 ) {
-  if (options.portless && options.baseUrl) throw new Error("--portless and --base-url are mutually exclusive");
+  validatePortlessOptions(options);
   signal?.throwIfAborted();
   const config = await abortable(loadConfig(options, onDependenciesChange), signal, (config) => config.loader.close());
   const servers: Server[] = [];
@@ -103,11 +103,11 @@ export async function prepareProject(
       const baseUrl = resolveBaseUrl({
         service: service.name,
         port,
-        baseUrl: options.portless ? portlessBaseUrl(service.name) : options.baseUrl,
+        baseUrl: options.portless ? portlessBaseUrl(service.name, options.slug) : options.baseUrl,
         seedBaseUrl: service.baseUrl,
         hostname: options.host,
       });
-      if (options.portless) metadata.aliases.push({ name: `${service.name}.emulate`, port });
+      if (options.portless) metadata.aliases.push({ name: portlessAliasName(service.name, options.slug), port });
       if (typeof service.emulator === "string") {
         const input = JSON.stringify(service.seed ?? {});
         const existing = retained[service.name];
