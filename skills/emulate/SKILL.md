@@ -75,6 +75,7 @@ npx emulate list
 | `--seed` | auto-detect | Path to seed config (YAML or JSON) |
 | `--base-url` | none | Override advertised base URL (supports `{service}` template) |
 | `--portless` | off | Serve over HTTPS via portless (auto-registers aliases) |
+| `--slug` | none | Namespace slug for portless URLs: `<service>.<slug>.emulate.localhost` (requires `--portless`) |
 | `--generated-secrets-file` | none | Generate omitted service secrets and write them to a new owner-only JSON file |
 
 The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
@@ -478,6 +479,15 @@ npx emulate start --portless
 This requires the portless proxy to be running (`portless proxy start`). If portless is not installed, emulate will prompt to install it.
 
 The `--portless` flag overwrites any existing portless aliases matching `*.emulate`. Aliases are removed automatically when emulate shuts down.
+
+To run several instances at the same time, pass `--slug` to namespace each one:
+
+```bash
+npx emulate start --portless --slug project-a
+# github  https://github.project-a.emulate.localhost
+```
+
+Each service is served at `<service>.<slug>.emulate.localhost`, so instances with different slugs keep separate aliases.
 
 For a single service behind portless:
 

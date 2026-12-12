@@ -1,7 +1,10 @@
 import { EventEmitter } from "node:events";
+import { Server } from "node:http";
+import { createServer } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { projectStartCommand } from "../commands/project-start.js";
 import type { RunMetadata } from "../project-runner.js";
+import type { PortlessAlias } from "../portless.js";
 import * as secretsFile from "../generated-secrets-file.js";
 
 const mocks = vi.hoisted(() => ({
@@ -10,6 +13,9 @@ const mocks = vi.hoisted(() => ({
   start: vi.fn(async () => {}),
   update: vi.fn(async (_files: Iterable<string>, _patterns: string[], _recovery: boolean) => {}),
   close: vi.fn(async () => {}),
+  ensurePortless: vi.fn(async () => {}),
+  registerAliases: vi.fn(),
+  removeAliases: vi.fn(),
 }));
 
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -26,6 +32,12 @@ vi.mock("../project-watcher.js", () => ({
     close = mocks.close;
   },
 }));
+vi.mock("../portless.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../portless.js")>()),
+  ensurePortless: mocks.ensurePortless,
+  registerAliases: mocks.registerAliases,
+  removeAliases: mocks.removeAliases,
+}));
 function metadata(): RunMetadata {
   return {
     services: [{ name: "mail", url: "http://localhost:4000", port: 4000, source: "resend" }],
@@ -36,6 +48,14 @@ function metadata(): RunMetadata {
     secrets: [{ service: "github", kind: "key", id: "1", label: "App", value: "private-value" }],
     retained: { mail: { emulator: "resend", input: "{}", config: { token: "private-value" }, secrets: [] } },
   };
+}
+
+async function availablePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  return port;
 }
 
 class Worker extends EventEmitter {
@@ -176,6 +196,85 @@ it.each([false, true])("keeps published secrets after a ready run closes: watch=
   );
   await run.close();
   expect(artifactExists).toBe(true);
+});
+
+describe("portless aliases", () => {
+  it("registers aliases only after listeners bind", async () => {
+    const port = await availablePort();
+    const listen = vi.spyOn(Server.prototype, "listen");
+    const listening: boolean[] = [];
+    mocks.registerAliases.mockImplementationOnce(() => {
+      listening.push(...(listen.mock.contexts as Server[]).map((server) => server.listening));
+    });
+    const run = await projectStartCommand({ port, service: "resend", portless: true, slug: "myapp" });
+    expect(mocks.ensurePortless).toHaveBeenCalledOnce();
+    expect(mocks.registerAliases).toHaveBeenCalledWith([{ name: "resend.myapp.emulate", port }]);
+    expect(listening).toEqual([true]);
+    const ready = (process.send as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0];
+    expect(ready.text).toContain("https://resend.myapp.emulate.localhost");
+    await run.close();
+    expect(mocks.removeAliases).toHaveBeenCalledWith([{ name: "resend.myapp.emulate", port }]);
+  });
+
+  it("closes listeners and rolls back published secrets when alias registration fails", async () => {
+    const port = await availablePort();
+    let artifactExists = true;
+    vi.spyOn(secretsFile, "preflightGeneratedSecretsFile").mockResolvedValue({
+      path: "/tmp/alias-failure-secrets.json",
+      parent: "/tmp",
+      platform: "linux",
+    });
+    vi.spyOn(secretsFile, "publishGeneratedSecretsFile").mockResolvedValue({
+      path: "/tmp/alias-failure-secrets.json",
+      identity: { dev: 1n, ino: 1n },
+      rollback: async () => {
+        artifactExists = false;
+      },
+    });
+    mocks.registerAliases.mockImplementationOnce((aliases: PortlessAlias[]) => {
+      expect(aliases).toEqual([{ name: "resend.emulate", port }]);
+      throw new Error("alias failed");
+    });
+    await expect(
+      projectStartCommand({
+        port,
+        service: "resend",
+        portless: true,
+        generatedSecretsFile: "/tmp/alias-failure-secrets.json",
+      }),
+    ).rejects.toThrow("alias failed");
+    expect(artifactExists).toBe(false);
+    await expect(fetch(`http://127.0.0.1:${port}/`)).rejects.toThrow();
+  });
+
+  it("registers watch aliases only after the candidate starts", async () => {
+    const worker = new Worker({ ...metadata(), aliases: [{ name: "mail.emulate", port: 4000 }] });
+    mocks.fork.mockReturnValue(worker);
+    let startedBeforeRegistration = false;
+    mocks.registerAliases.mockImplementationOnce(() => {
+      startedBeforeRegistration = worker.send.mock.calls.some(([message]) => message?.type === "start");
+    });
+    const run = await projectStartCommand({ port: 4000, watch: true, portless: true });
+    runs.push(run);
+    expect(mocks.ensurePortless).toHaveBeenCalledOnce();
+    expect(mocks.registerAliases).toHaveBeenCalledWith([{ name: "mail.emulate", port: 4000 }]);
+    expect(startedBeforeRegistration).toBe(true);
+    await run.close();
+    expect(mocks.removeAliases).toHaveBeenCalledWith([{ name: "mail.emulate", port: 4000 }]);
+  });
+
+  it("rejects a slug without portless before starting", async () => {
+    await expect(projectStartCommand({ port: 4000, watch: true, slug: "myapp" })).rejects.toThrow(
+      "--slug requires --portless",
+    );
+    expect(mocks.fork).not.toHaveBeenCalled();
+    expect(mocks.ensurePortless).not.toHaveBeenCalled();
+  });
+
+  it("rejects an invalid portless slug", async () => {
+    await expect(projectStartCommand({ port: 4000, portless: true, slug: "My_App" })).rejects.toThrow("Invalid slug");
+    expect(mocks.ensurePortless).not.toHaveBeenCalled();
+  });
 });
 
 it("prints AI setup lines and the host warning for the ai emulator under another name", async () => {
