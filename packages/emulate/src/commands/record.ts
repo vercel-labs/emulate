@@ -1,10 +1,9 @@
 import { existsSync, writeFileSync } from "fs";
-import { isIPv6 } from "node:net";
+import { isIPv4, isIPv6 } from "node:net";
 import { resolve } from "path";
 import { stringify as yamlStringify } from "yaml";
 import pc from "picocolors";
 import { assertPortFree, createRecordingProxy, serve, type ListeningServer } from "@emulators/core";
-import { isLoopbackHost } from "../ai-network.js";
 import { closeHttpServer, waitForListening } from "../api.js";
 import { SERVICE_NAMES, SERVICE_REGISTRY, type ServiceName } from "../registry.js";
 
@@ -20,9 +19,8 @@ export interface RecordOptions {
 /** Runs a recording proxy for one service until interrupted, then writes the extracted seed config. */
 export async function recordCommand(options: RecordOptions): Promise<void> {
   const service = validateService(options.service);
-  const host = options.host ?? "127.0.0.1";
   const proxy = createRecordingProxy({ upstream: options.upstream });
-  assertCredentialsStayLoopback(proxy.upstream, host);
+  const host = resolveListenHost(proxy.upstream, options.host ?? "127.0.0.1");
   const outputPath = validateOutput(options.output, options.force);
   const loadedSvc = await SERVICE_REGISTRY[service].load();
 
@@ -96,11 +94,13 @@ function validateOutput(output: string, force: boolean): string {
   return path;
 }
 
-/** Refuses a credentialed upstream URL when the proxy would be reachable beyond loopback. */
-function assertCredentialsStayLoopback(upstream: string, host: string): void {
+/** Returns a literal loopback address when the upstream carries credentials, rejecting non-loopback hosts. */
+function resolveListenHost(upstream: string, host: string): string {
   const target = new URL(upstream);
-  if (!target.username && !target.password) return;
-  if (isLoopbackHost(host)) return;
+  if (!target.username && !target.password) return host;
+  const bare = host.replace(/^\[|\]$/g, "").toLowerCase();
+  if (bare === "localhost") return "127.0.0.1";
+  if ((isIPv4(bare) && bare.startsWith("127.")) || bare === "::1") return bare;
   throw new Error(
     `Refusing to expose an upstream URL containing credentials on non-loopback host "${host}". Bind to a loopback address or send credentials on each client request instead.`,
   );

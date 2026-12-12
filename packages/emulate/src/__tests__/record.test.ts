@@ -234,37 +234,41 @@ describe("emulate record", () => {
     expect(await rejectsPort(port)).toBe(true);
   });
 
-  it("refuses to expose upstream credentials on a non-loopback host", { timeout: 30_000 }, async () => {
-    const directory = tempDirectory();
-    const output = join(directory, "emulate.config.yaml");
-    const port = await availablePort();
+  it.each(["0.0.0.0", "127.evil.example"])(
+    "refuses to expose upstream credentials on non-loopback host %s",
+    { timeout: 30_000 },
+    async (host) => {
+      const directory = tempDirectory();
+      const output = join(directory, "emulate.config.yaml");
+      const port = await availablePort();
 
-    const result = await runCli(
-      [
-        "record",
-        "--service",
-        "github",
-        "--upstream",
-        "http://deploy:upstream-secret@127.0.0.1:1/",
-        "--port",
-        String(port),
-        "--host",
-        "0.0.0.0",
-        "--output",
-        output,
-      ],
-      directory,
-    );
+      const result = await runCli(
+        [
+          "record",
+          "--service",
+          "github",
+          "--upstream",
+          "http://deploy:upstream-secret@127.0.0.1:1/",
+          "--port",
+          String(port),
+          "--host",
+          host,
+          "--output",
+          output,
+        ],
+        directory,
+      );
 
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain(
-      'Refusing to expose an upstream URL containing credentials on non-loopback host "0.0.0.0"',
-    );
-    expect(result.stderr).not.toContain("upstream-secret");
-    expect(result.stdout).not.toContain("press Ctrl+C");
-    expect(existsSync(output)).toBe(false);
-    expect(await rejectsPort(port)).toBe(true);
-  });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(
+        `Refusing to expose an upstream URL containing credentials on non-loopback host "${host}"`,
+      );
+      expect(result.stderr).not.toContain("upstream-secret");
+      expect(result.stdout).not.toContain("press Ctrl+C");
+      expect(existsSync(output)).toBe(false);
+      expect(await rejectsPort(port)).toBe(true);
+    },
+  );
 
   it.each(["junk", ".5"])("rejects malformed port suffix %s before binding", { timeout: 30_000 }, async (suffix) => {
     const directory = tempDirectory();
