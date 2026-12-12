@@ -142,7 +142,7 @@ describe("emulate record", () => {
         "--service",
         "github",
         "--upstream",
-        `http://deploy:upstream-secret@127.0.0.1:${upstreamPort}/`,
+        `http://127.0.0.1:${upstreamPort}/`,
         "--port",
         String(port),
         "--output",
@@ -152,13 +152,14 @@ describe("emulate record", () => {
     );
     await waitForReady(run);
 
-    const response = await fetch(`http://127.0.0.1:${port}/user`);
+    const response = await fetch(`http://127.0.0.1:${port}/user`, {
+      headers: { authorization: "Bearer request-secret-token" },
+    });
     expect(response.status).toBe(200);
     expect(response.headers.get("content-encoding")).toBeNull();
     expect(response.headers.get("content-length")).toBeNull();
     expect(await response.json()).toEqual(payload);
 
-    expect(run.stdout()).not.toContain("upstream-secret");
     expect(run.stdout()).toContain(`http://127.0.0.1:${upstreamPort}`);
 
     run.child.kill("SIGINT");
@@ -168,7 +169,7 @@ describe("emulate record", () => {
     expect(parseYaml(written)).toEqual({
       github: { users: [{ login: "octocat", name: "Octo Cat", email: "octocat@example.com" }] },
     });
-    expect(written).not.toContain("upstream-secret");
+    expect(written).not.toContain("request-secret-token");
   });
 
   it("refuses to overwrite the output file without --force", { timeout: 30_000 }, async () => {
@@ -234,8 +235,8 @@ describe("emulate record", () => {
     expect(await rejectsPort(port)).toBe(true);
   });
 
-  it.each(["0.0.0.0", "127.evil.example"])(
-    "refuses to expose upstream credentials on non-loopback host %s",
+  it.each(["127.0.0.1", "0.0.0.0"])(
+    "rejects credentialed upstream URLs on %s before binding",
     { timeout: 30_000 },
     async (host) => {
       const directory = tempDirectory();
@@ -260,15 +261,42 @@ describe("emulate record", () => {
       );
 
       expect(result.code).toBe(1);
-      expect(result.stderr).toContain(
-        `Refusing to expose an upstream URL containing credentials on non-loopback host "${host}"`,
-      );
+      expect(result.stderr).toContain("embedded credentials");
       expect(result.stderr).not.toContain("upstream-secret");
       expect(result.stdout).not.toContain("press Ctrl+C");
       expect(existsSync(output)).toBe(false);
       expect(await rejectsPort(port)).toBe(true);
     },
   );
+
+  it("blocks cross-site browser requests before forwarding upstream", { timeout: 30_000 }, async () => {
+    let upstreamHits = 0;
+    const upstreamPort = await upstream((_req, res) => {
+      upstreamHits++;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const directory = tempDirectory();
+    const output = join(directory, "emulate.config.yaml");
+    const port = await availablePort();
+
+    const run = spawnCli(recordArgs("github", upstreamPort, port, output), directory);
+    await waitForReady(run);
+    const crossSite = await fetch(`http://127.0.0.1:${port}/user`, {
+      method: "POST",
+      headers: { "sec-fetch-site": "cross-site", origin: "https://evil.example" },
+    });
+    expect(crossSite.status).toBe(403);
+    const foreignOrigin = await fetch(`http://127.0.0.1:${port}/user`, {
+      method: "POST",
+      headers: { origin: "https://evil.example" },
+    });
+    expect(foreignOrigin.status).toBe(403);
+    expect(upstreamHits).toBe(0);
+
+    run.child.kill("SIGINT");
+    expect(await run.exited).toBe(0);
+  });
 
   it.each(["junk", ".5"])("rejects malformed port suffix %s before binding", { timeout: 30_000 }, async (suffix) => {
     const directory = tempDirectory();
