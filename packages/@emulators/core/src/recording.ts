@@ -78,16 +78,9 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error("timeoutMs must be a nonnegative number");
   const fetchUpstream = options.fetch ?? globalThis.fetch;
   const basePath = target.pathname.replace(/\/+$/, "");
-  const auth =
-    target.username || target.password ? `${target.username}${target.password ? `:${target.password}` : ""}@` : "";
-  const upstream = `${target.protocol}//${auth}${target.host}${basePath}`;
+  const upstream = `${target.origin}${basePath}`;
   const redactedUpstream = redactor.redactUrl(upstream).replace(/\/$/, "");
-  const targetBase = `${target.origin}${basePath}`;
-  const upstreamBasic =
-    target.username || target.password
-      ? Buffer.from(`${decode(target.username)}:${decode(target.password)}`).toString("base64")
-      : undefined;
-  const credentials = upstreamBasic ? `Basic ${upstreamBasic}` : undefined;
+  const targetBase = upstream;
   const exchanges: RecordedExchange[] = [];
   const pending = new Set<Promise<void>>();
 
@@ -134,7 +127,6 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
   async function forward(request: Request): Promise<Response> {
     const requestUrl = new URL(request.url);
     const requestHeaders = forwardRequestHeaders(request.headers);
-    if (credentials && !requestHeaders.has("authorization")) requestHeaders.set("authorization", credentials);
     const signal = timeoutMs > 0 ? AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]) : request.signal;
     const init: StreamingRequestInit = { method: request.method, headers: requestHeaders, redirect: "manual", signal };
     if (request.body && request.method !== "GET" && request.method !== "HEAD") {
@@ -199,15 +191,12 @@ function parseUpstream(value: string): URL {
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("Recording proxy upstream must be an absolute http or https URL");
   }
-  return url;
-}
-
-function decode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
+  if (url.username || url.password) {
+    throw new Error(
+      "Recording proxy upstream URL must not contain embedded credentials; send credentials per request instead",
+    );
   }
+  return url;
 }
 
 /** Copies request headers without connection-scoped fields or headers named in `Connection`. */

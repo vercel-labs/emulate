@@ -192,9 +192,7 @@ describe("createRecordingProxy", () => {
       response.writeHead(200, { "content-type": "application/json", "set-cookie": "session=upstream-cookie" });
       response.end(JSON.stringify(payload));
     });
-    const proxy = createRecordingProxy({
-      upstream: url.replace("http://", "http://user:upstream-password@"),
-    });
+    const proxy = createRecordingProxy({ upstream: url });
 
     const response = await proxy.fetch(
       new Request("http://proxy.test/items?token=query-token&client_id=public", {
@@ -383,7 +381,7 @@ describe("createRecordingProxy", () => {
   it("scrubs URLs and credentials echoed by upstream failures", async () => {
     const authorization = `Basic ${Buffer.from("client:credential").toString("base64")}`;
     const proxy = createRecordingProxy({
-      upstream: "http://user:upstream-password@127.0.0.1:9",
+      upstream: "http://127.0.0.1:9",
       fetch: async (input, init) => {
         const target = new URL(String(input));
         throw new Error(
@@ -403,7 +401,6 @@ describe("createRecordingProxy", () => {
     for (const secret of [
       "query-secret",
       "signature-secret",
-      "upstream-password",
       "custom-api-key-secret",
       authorization,
       authorization.slice("Basic ".length),
@@ -476,15 +473,18 @@ describe("createRecordingProxy", () => {
     expect(proxy.recordings()[0]?.responseBody).toEqual({ ok: true });
   });
 
-  it("rejects invalid upstreams and reports failures without leaking credentials", async () => {
+  it("rejects invalid and credentialed upstreams and reports failures cleanly", async () => {
     expect(() => createRecordingProxy({ upstream: "ftp://example.test" })).toThrow(/http or https/);
     expect(() => createRecordingProxy({ upstream: "not a url" })).toThrow(/http or https/);
+    expect(() => createRecordingProxy({ upstream: "http://user:upstream-password@127.0.0.1:1" })).toThrow(
+      /embedded credentials/,
+    );
     expect(createRecordingProxy({ upstream: "http://example.test/v1///" }).upstream).toBe("http://example.test/v1");
 
-    const proxy = createRecordingProxy({ upstream: "http://user:upstream-password@127.0.0.1:1" });
+    const proxy = createRecordingProxy({ upstream: "http://127.0.0.1:1" });
     const response = await proxy.fetch(new Request("http://proxy.test/ping"));
     expect(response.status).toBe(502);
-    expect(await response.text()).not.toContain("upstream-password");
+    expect(await response.text()).toBe("Upstream request failed");
     expect(proxy.redactedUpstream).toBe("http://127.0.0.1:1");
   });
 });
