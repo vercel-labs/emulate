@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { importJWK, jwtVerify } from "jose";
 import type { Store } from "@emulators/core";
 import { getMicrosoftStore } from "../index.js";
+import { SIMULATOR_ADMIN_ROLE } from "../auth.js";
 import {
   BASE,
   DEFAULT_TEAM_ID,
@@ -130,6 +131,7 @@ afterEach(async () => {
 describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
   it("serves incoming webhooks and drops them with their channel", async () => {
     const { app } = makeApp({
+      incoming_webhooks: [{ id: "wh_deploy", channel: GENERAL, name: "Deploy Hook" }],
       teams: [
         {
           id: "custom-team-id",
@@ -150,7 +152,9 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       "testuser@outlook.com",
       "openid User.Read Team.ReadBasic.All ChannelMember.ReadWrite.All Channel.Delete.All Chat.ReadWrite",
     );
-    const hook = await api(app, "POST", "/webhooks/teams/wh_default", {
+    const missing = await api(app, "POST", "/webhooks/teams/wh_default", { body: { text: "No default hook" } });
+    expect(missing.status).toBe(404);
+    const hook = await api(app, "POST", "/webhooks/teams/wh_deploy", {
       body: { title: "Deploy", text: "Build succeeded" },
     });
     expect([hook.status, await hook.text()]).toEqual([200, "1"]);
@@ -166,12 +170,50 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect([live.status, await live.text()]).toEqual([200, "1"]);
     await expectNullJsonBodyRejected(app, token, [
       { method: "POST", path: "/v3/conversations" },
-      { method: "POST", path: "/webhooks/teams/wh_default" },
+      { method: "POST", path: "/webhooks/teams/wh_deploy" },
     ]);
     await expectStatuses(app, [[token, "GET", "/v3/conversations/%25/members", 404]]);
     await expectStatuses(app, [
       [token, "DELETE", channelPath("custom-team-id", "19:ephemeral@thread.tacv2"), 204],
       [token, "POST", "/webhooks/teams/wh_ephemeral", 404, { text: "should fail" }],
+    ]);
+  });
+  it("keeps incoming webhooks opt-in with high-entropy capability ids", async () => {
+    const strict = createMicrosoftTestApp({ strict_scopes: true });
+    const strictMs = getMicrosoftStore(strict.store);
+    expect(strictMs.incomingWebhooks.all()).toEqual([]);
+    const before = strictMs.teamsMessages.all().length;
+    const strictRejected = await api(strict.app, "POST", "/webhooks/teams/wh_default", { body: { text: "No hook" } });
+    expect(strictRejected.status).toBe(404);
+    expect(strictMs.teamsMessages.all()).toHaveLength(before);
+
+    const permissive = makeApp();
+    const permissiveMs = getMicrosoftStore(permissive.store);
+    const permissiveRejected = await api(permissive.app, "POST", "/webhooks/teams/wh_default", {
+      body: { text: "No hook" },
+    });
+    expect(permissiveRejected.status).toBe(404);
+    expect(permissiveMs.teamsMessages.all()).toHaveLength(0);
+
+    const configured = createMicrosoftTestApp({
+      strict_scopes: true,
+      incoming_webhooks: [{ channel: GENERAL, name: "Bound Hook" }],
+    });
+    const configuredMs = getMicrosoftStore(configured.store);
+    const hooks = configuredMs.incomingWebhooks.all();
+    expect(hooks).toHaveLength(1);
+    const webhookId = hooks[0]!.webhook_id;
+    expect(webhookId).toMatch(/^wh_[0-9a-f]{32}$/);
+    expect(hooks[0]!.channel_id).toBe(GENERAL);
+    const configuredRejected = await api(configured.app, "POST", "/webhooks/teams/wh_default", {
+      body: { text: "No hook" },
+    });
+    expect(configuredRejected.status).toBe(404);
+    expect(configuredMs.teamsMessages.all()).toHaveLength(0);
+    const accepted = await api(configured.app, "POST", `/webhooks/teams/${webhookId}`, { body: { text: "Bound" } });
+    expect([accepted.status, await accepted.text()]).toEqual([200, "1"]);
+    expect(configuredMs.teamsMessages.all().map((message) => [message.channel_id, message.from_bot_id])).toEqual([
+      [GENERAL, `webhook:${webhookId}`],
     ]);
   });
   it("delivers signed bot activities, adaptive card invokes, reactions, and proactive DMs", async () => {
@@ -514,7 +556,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       strict_scopes: true,
       allowed_callback_hosts: ["127.0.0.1"],
       users: [ALICE, { email: "tenant-b-user@example.com", name: "Tenant B User", tenant_id: "tenant-b" }],
-      oauth_clients: [{ ...seedClient("tenant-b-app"), tenant_id: "tenant-b" }],
+      oauth_clients: [{ ...seedClient("tenant-b-app"), tenant_id: "tenant-b", app_roles: [SIMULATOR_ADMIN_ROLE] }],
       teams: [
         {
           id: "tenant-a-team",
@@ -733,6 +775,94 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       ["fabricated-token", "POST", "/_microsoft/simulate/message", 401, { text: "spoofed" }],
     ]);
   });
+  it("requires an explicit simulator admin role for client and delegated tokens", async () => {
+    const receiverA = await startReceiver();
+    const receiverB = await startReceiver();
+    const { app, store } = makeApp({
+      strict_scopes: true,
+      allowed_callback_hosts: ["127.0.0.1"],
+      bots: twoBots(`${receiverA.url}/api/messages`, `${receiverB.url}/api/messages`),
+      oauth_clients: [
+        seedClient("roleless-app"),
+        { ...seedClient("mail-chat-app"), app_roles: ["Mail.Read", "Chat.ReadWrite.All"] },
+        { ...seedClient("sim-admin-app"), app_roles: [SIMULATOR_ADMIN_ROLE] },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const rolelessGraph = await clientToken(app, "roleless-app", GRAPH_SCOPE);
+    const rolelessBot = await clientToken(app, "roleless-app", BOT_SCOPE);
+    const mailChatGraph = await clientToken(app, "mail-chat-app", GRAPH_SCOPE);
+    const messagesBefore = ms.teamsMessages.all().length;
+    const bodies = {
+      message: { bot: "bot-a", channel: GENERAL, text: "Simulated by an unauthorized client" },
+      invoke: { bot: "bot-a", name: "adaptiveCard/action", value: {} },
+      reaction: { bot: "bot-a", message_id: "missing", reaction_type: "like", action: "add" },
+    };
+    for (const token of [rolelessGraph, rolelessBot, mailChatGraph]) {
+      for (const kind of ["message", "invoke", "reaction"] as const) {
+        const res = await simulate(app, token, kind, bodies[kind]);
+        expect(res.status, kind).toBe(403);
+        expect(((await res.json()) as { error: { code: string } }).error.code, kind).toBe(
+          "Authorization_RequestDenied",
+        );
+      }
+    }
+    expect(ms.teamsMessages.all()).toHaveLength(messagesBefore);
+    expect(receiverA.received).toHaveLength(0);
+    expect(receiverB.received).toHaveLength(0);
+
+    const delegated = await issueUserToken(
+      app,
+      "alice@contoso.com",
+      GRAPH_SCOPE,
+      "sim-admin-app",
+      "sim-admin-app-secret",
+    );
+    const delegatedInvoke = await simulate(app, delegated, "invoke", bodies.invoke);
+    expect(delegatedInvoke.status).toBe(403);
+    expect(((await delegatedInvoke.json()) as { error: { code: string } }).error.code).toBe(
+      "Authorization_RequestDenied",
+    );
+    expect(receiverA.received).toHaveLength(0);
+
+    const adminToken = await clientToken(app, "sim-admin-app", GRAPH_SCOPE);
+    const adminSimulation = await post<{ delivery: { success: boolean } }>(
+      app,
+      adminToken,
+      "/_microsoft/simulate/message",
+      { bot: "bot-a", user: "alice@contoso.com", channel: GENERAL, text: "Simulated by an admin client" },
+    );
+    expect([adminSimulation.status, adminSimulation.data.delivery.success]).toEqual([200, true]);
+    expect(receiverA.received).toHaveLength(1);
+    expect(receiverB.received).toHaveLength(0);
+
+    const botA = await botToken(app, "bot-a");
+    const ownSimulation = await post<{ delivery: { success: boolean } }>(app, botA, "/_microsoft/simulate/message", {
+      bot: "bot-a",
+      user: "alice@contoso.com",
+      channel: GENERAL,
+      text: "Simulated by its own bot",
+    });
+    expect([ownSimulation.status, ownSimulation.data.delivery.success]).toEqual([200, true]);
+    const foreignBot = await simulate(app, botA, "message", { bot: "bot-b", channel: GENERAL, text: "Foreign bot" });
+    expect(foreignBot.status).toBe(403);
+    expect(receiverB.received).toHaveLength(0);
+
+    const permissive = makeApp({
+      oauth_clients: [seedClient("permissive-app")],
+      bots: [botRecord("permissive-bot")],
+    });
+    const permissiveToken = await clientToken(permissive.app, "permissive-app", GRAPH_SCOPE);
+    const permissiveAttempt = await simulate(permissive.app, permissiveToken, "invoke", {
+      bot: "permissive-bot",
+      name: "adaptiveCard/action",
+      value: {},
+    });
+    expect(permissiveAttempt.status).toBe(403);
+    const permissiveError = (await permissiveAttempt.json()) as { error: { code: string; message: string } };
+    expect(permissiveError.error.code).toBe("Authorization_RequestDenied");
+    expect(permissiveError.error.message).toContain(SIMULATOR_ADMIN_ROLE);
+  });
   it("restricts Bot Connector updates to the sending bot", async () => {
     const receiver = await startReceiver();
     const { app, store } = makeApp({ allowed_callback_hosts: ["127.0.0.1"], bots: twoBots() });
@@ -949,7 +1079,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     const receiver = await startReceiver();
     const { app, store } = makeApp({
       allowed_callback_hosts: ["127.0.0.1"],
-      oauth_clients: [seedClient("plain-app")],
+      oauth_clients: [{ ...seedClient("plain-app"), app_roles: [SIMULATOR_ADMIN_ROLE] }],
       bots: [botRecord("bot-a", `${receiver.url}/api/messages`)],
     });
     const bot = await botToken(app, "bot-a");
@@ -1253,7 +1383,13 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     });
     const ms = getMicrosoftStore(store);
     const seeded = ms.teamsMessages.all()[0]!;
-    const token = await issueUserToken(app, "alice@tenant-a.example", GRAPH_SCOPE, "client-a", "client-a-secret");
+    const token = await issueUserToken(
+      app,
+      "alice@tenant-a.example",
+      SIMULATOR_ADMIN_ROLE,
+      "client-a",
+      "client-a-secret",
+    );
     const chatCountBefore = ms.chats.all().length;
     const attempts = [
       ["message", { bot: "bot-b", text: "Foreign bot" }],
@@ -1301,7 +1437,7 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     const simulateToken = await issueUserToken(
       humanApp.app,
       "alice@tenant-a.example",
-      GRAPH_SCOPE,
+      SIMULATOR_ADMIN_ROLE,
       "client-a",
       "client-a-secret",
     );
@@ -1711,12 +1847,15 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
   });
 
   it("denies Connector mutation of webhook messages when no bot is configured", async () => {
-    const { app, store } = makeApp({}, FALLBACK);
+    const { app, store } = makeApp(
+      { incoming_webhooks: [{ id: "wh_test_hook", channel: GENERAL, name: "Test Hook" }] },
+      FALLBACK,
+    );
     const ms = getMicrosoftStore(store);
-    const posted = await api(app, "POST", "/webhooks/teams/wh_default", { body: { text: "Webhook message" } });
+    const posted = await api(app, "POST", "/webhooks/teams/wh_test_hook", { body: { text: "Webhook message" } });
     expect(posted.status).toBe(200);
     const message = ms.teamsMessages.all().find((entry) => entry.body.content === "Webhook message")!;
-    expect(message.from_bot_id).toBe("webhook:wh_default");
+    expect(message.from_bot_id).toBe("webhook:wh_test_hook");
     const activityPath = `${GENERAL_CONVERSATION}/activities/${message.message_id}`;
 
     const put = await apiJson<{ error: { code: string } }>(app, "PUT", activityPath, {

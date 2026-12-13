@@ -1,4 +1,4 @@
-import { randomUUID } from "crypto";
+import { randomBytes, randomUUID } from "crypto";
 import type { Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getMicrosoftStore, type MicrosoftStore } from "./store.js";
@@ -122,6 +122,11 @@ const DEFAULT_RANDOM_CHANNEL_ID = "19:random@thread.tacv2";
 
 type SeedChannel = NonNullable<MicrosoftSeedTeam["channels"]>[number];
 
+/** Returns a high-entropy capability id for a seeded incoming webhook. */
+function generateIncomingWebhookId(): string {
+  return `wh_${randomBytes(16).toString("hex")}`;
+}
+
 function seedChannelMembers(ms: MicrosoftStore, channel: MicrosoftChannel, specs: SeedChannel["members"]): void {
   if (channel.membership_type === "standard") return;
   const explicit = (specs ?? []).flatMap((spec) => {
@@ -220,14 +225,6 @@ function seedDefaults(store: Store, _baseUrl: string): void {
     description: "Random discussions",
     membership_type: "standard",
     is_archived: false,
-  });
-
-  ms.incomingWebhooks.insert({
-    webhook_id: "wh_default",
-    team_id: DEFAULT_TEAM_ID,
-    channel_id: DEFAULT_GENERAL_CHANNEL_ID,
-    name: "Default Incoming Webhook",
-    url: "/webhooks/teams/wh_default",
   });
 }
 
@@ -403,7 +400,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         seedChannelMembers(ms, channel, ch.members);
         if (ch.incoming_webhooks) {
           for (const wh of ch.incoming_webhooks) {
-            const webhookId = wh.id ?? `wh_${randomUUID().slice(0, 8)}`;
+            const webhookId = wh.id ?? generateIncomingWebhookId();
             if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) continue;
             ms.incomingWebhooks.insert({
               webhook_id: webhookId,
@@ -453,7 +450,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
       const team = wh.team ? resolveTeamRef(ms, wh.team) : defaultTeam;
       const channel = resolveChannelRef(ms, wh.channel, team?.team_id);
       if (!channel) continue;
-      const webhookId = wh.id ?? `wh_${randomUUID().slice(0, 8)}`;
+      const webhookId = wh.id ?? generateIncomingWebhookId();
       if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) continue;
       ms.incomingWebhooks.insert({
         webhook_id: webhookId,

@@ -81,7 +81,11 @@ export async function createBotFrameworkToken(appId: string, serviceUrl: string)
 }
 
 const BOT_APP_SCOPES = [BOT_DEFAULT_SCOPE];
-const SIMULATOR_SCOPES = [BOT_DEFAULT_SCOPE, GRAPH_DEFAULT_SCOPE];
+
+/** App role or delegated scope that authorizes simulator requests. */
+export const SIMULATOR_ADMIN_ROLE = "Emulate.Simulator.Write";
+
+const SIMULATOR_SCOPES = [SIMULATOR_ADMIN_ROLE];
 
 function graphScopes(...scopes: string[]): string[] {
   return [...scopes, GRAPH_DEFAULT_SCOPE];
@@ -300,9 +304,18 @@ export function microsoftAuthMiddleware(app: Hono<AppEnv>, store: Store): Middle
         );
       }
       const grantedScopes = new Set(issued.scopes.map(canonicalScope));
+      const isSimulatorRoute = route.path.startsWith("/_microsoft/simulate/");
       const isGraphApplicationToken = issued.tokenType === "application" && route.path.startsWith("/v1.0/");
       let hasScope: boolean;
-      if (isGraphApplicationToken) {
+      if (isSimulatorRoute) {
+        if (issued.tokenType === "application") {
+          hasScope = issued.botAppId
+            ? issued.audience === "botframework" && grantedScopes.has(canonicalScope(BOT_DEFAULT_SCOPE))
+            : issued.audience === "graph" && allowsAny(issued.roles, required);
+        } else {
+          hasScope = allowsAny(issued.scopes, required);
+        }
+      } else if (isGraphApplicationToken) {
         if (route.path.startsWith("/v1.0/me") || APPLICATION_DELEGATED_ONLY_ROUTES.has(routeKey)) {
           return graphError(
             c,

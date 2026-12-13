@@ -7,7 +7,7 @@ import type {
   MicrosoftTeamsMessage,
   MicrosoftUser,
 } from "../entities.js";
-import { authed, resolveActingUser } from "../auth.js";
+import { SIMULATOR_ADMIN_ROLE, authed, resolveActingUser } from "../auth.js";
 import {
   bearerToken,
   DEFAULT_TENANT_ID,
@@ -26,7 +26,7 @@ import {
 } from "../helpers.js";
 import { dispatchBotActivity, dispatchGraphChangeNotifications } from "../notifications.js";
 import { getMicrosoftStore, isMicrosoftStrictScopes, type MicrosoftStore } from "../store.js";
-import { findAccessToken } from "../tokens.js";
+import { canonicalScope, findAccessToken } from "../tokens.js";
 
 type Store = RouteContext["store"];
 type Handler = (c: Context) => Response | Promise<Response>;
@@ -310,6 +310,15 @@ function resolveSimulatorContext(
 ): SimulatorContext | Response {
   const token = bearerToken(c);
   const issued = token ? findAccessToken(store, token) : undefined;
+  if (issued?.tokenType === "application" && !issued.botAppId) {
+    const isSimulatorAdmin = issued.roles.some((role) => canonicalScope(role) === canonicalScope(SIMULATOR_ADMIN_ROLE));
+    if (!isSimulatorAdmin) {
+      return denied(c, `A registered bot token or an application token with ${SIMULATOR_ADMIN_ROLE} is required.`);
+    }
+  }
+  if (issued?.tokenType === "application" && issued.botAppId && issued.audience !== "botframework") {
+    return denied(c, "A Bot Framework token is required for bot simulator requests.");
+  }
   const callerTenantId = issued ? issued.tenantId : undefined;
   const requestedUser = text(body.user);
   let user: MicrosoftUser | undefined;
