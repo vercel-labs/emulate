@@ -52,6 +52,13 @@ describe("Microsoft Teams inspector", () => {
           messaging_endpoint: `${botReceiver.url}/api/messages`,
         },
       ],
+      incoming_webhooks: [
+        {
+          id: "wh_inspector_secret",
+          channel: GENERAL_CHANNEL_ID,
+          name: "Inspector Incoming Webhook",
+        },
+      ],
     });
     const ms = getMicrosoftStore(store);
     const alice = ms.users.findOneBy("email", "alice@contoso.com")!;
@@ -111,12 +118,12 @@ describe("Microsoft Teams inspector", () => {
       teams: ["Teams", "Channels", "Engineering", "General", "Random"],
       chats: ["Chats", "Inspector Chat"],
       users: ["Users", "OAuth Clients", "alice@contoso.com", "Inspector App"],
-      bots: ["Bots", "Incoming Webhooks", "InspectorBot", "Default Incoming Webhook", "/webhooks/teams/:webhookId"],
+      bots: ["Bots", "Incoming Webhooks", "InspectorBot", "Inspector Incoming Webhook", "/webhooks/teams/:webhookId"],
       deliveries: ["Outbound Deliveries", "bot_activity", `${botReceiver.url}/api/messages`],
     });
 
     const botsHtml = await (await api(app, "GET", "/?tab=bots")).text();
-    expect(botsHtml).not.toContain("wh_default");
+    expect(botsHtml).not.toContain("wh_inspector_secret");
   });
 
   it("enforces strict_scopes when enabled and renders inspector tabs", async () => {
@@ -161,7 +168,7 @@ describe("Microsoft Teams inspector", () => {
       teams: "Engineering",
       chats: "Chats",
       users: "OAuth Clients",
-      bots: "/webhooks/teams/:webhookId",
+      bots: "No incoming webhooks seeded.",
       deliveries: "Outbound Deliveries",
     });
   });

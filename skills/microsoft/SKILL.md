@@ -392,7 +392,7 @@ curl "http://localhost:4005/v1.0/me/messages/<message-id>/\$value" \
 
 ### Microsoft Teams Graph API
 
-Default seed creates the `Engineering` team (`00000000-0000-4000-8000-000000000001`), `General` (`19:general@thread.tacv2`) and `Random` (`19:random@thread.tacv2`) channels, and incoming webhook `/webhooks/teams/wh_default`.
+Default seed creates the `Engineering` team (`00000000-0000-4000-8000-000000000001`) with `General` (`19:general@thread.tacv2`) and `Random` (`19:random@thread.tacv2`) channels. Incoming webhooks are opt-in via `microsoft.incoming_webhooks` or `teams[].channels[].incoming_webhooks`; omitting `id` generates a random `wh_<32 hex>` capability ID.
 
 ```bash
 # List joined teams
@@ -433,8 +433,8 @@ Message `POST` and `softDelete` are delegated-only on channel messages, channel 
 ### Bot Framework v3, Incoming Webhooks, and Simulators
 
 ```bash
-# Post to a channel incoming webhook (returns "1")
-curl -X POST http://localhost:4005/webhooks/teams/wh_default \
+# Post to a configured channel incoming webhook (returns "1")
+curl -X POST http://localhost:4005/webhooks/teams/<webhookId> \
   -H "Content-Type: application/json" \
   -d '{"title": "Deploy", "text": "Production deploy finished"}'
 
@@ -463,7 +463,7 @@ curl -X POST http://localhost:4005/_microsoft/simulate/reaction \
   -d '{"bot": "bot-app-id", "message_id": "<messageId>", "reaction_type": "like", "action": "add"}'
 ```
 
-`POST /v3/conversations` creates a 1:1 bot DM, or targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). Proactive group chat creation returns `400 BadRequest`; seed `bot_app_id` on an existing group chat to emulate a bot installed there. The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`. Set `microsoft.allowed_callback_hosts` for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks (responses capped at 64 KiB).
+`POST /v3/conversations` creates a 1:1 bot DM, or targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). Proactive group chat creation returns `400 BadRequest`; seed `bot_app_id` on an existing group chat to emulate a bot installed there. The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`. Registered bot tokens can simulate activities for their own bot; non-bot OAuth client application tokens require `Emulate.Simulator.Write` in `app_roles`, and delegated tokens under `strict_scopes: true` require the `Emulate.Simulator.Write` scope. Set `microsoft.allowed_callback_hosts` for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks (responses capped at 64 KiB).
 
 ### Inspector
 

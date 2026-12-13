@@ -140,7 +140,7 @@ curl "http://localhost:4005/v1.0/me/messages/<message-id>/\$value" \
 
 ## Microsoft Teams Graph API
 
-By default, the emulator seeds an `Engineering` team (`00000000-0000-4000-8000-000000000001`) with `General` (`19:general@thread.tacv2`) and `Random` (`19:random@thread.tacv2`) channels, plus a default incoming webhook at `/webhooks/teams/wh_default`.
+By default, the emulator seeds an `Engineering` team (`00000000-0000-4000-8000-000000000001`) with `General` (`19:general@thread.tacv2`) and `Random` (`19:random@thread.tacv2`) channels. Incoming webhooks are opt-in via `microsoft.incoming_webhooks` or `teams[].channels[].incoming_webhooks`; omitting `id` generates a random `wh_<32 hex>` capability ID.
 
 - Teams and members: `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST /v1.0/teams` (`POST` returns `202 Accepted` with a pollable `Location` operation URL), `GET /v1.0/teams/:teamId/operations/:operationId`, `GET/PATCH /v1.0/teams/:teamId`, `GET/POST /v1.0/teams/:teamId/members`, `DELETE /v1.0/teams/:teamId/members/:membershipId`
 - Channels and members: `GET/POST /v1.0/teams/:teamId/channels`, `GET/PATCH/DELETE /v1.0/teams/:teamId/channels/:channelId`, `GET/POST /v1.0/teams/:teamId/channels/:channelId/members`, `DELETE /v1.0/teams/:teamId/channels/:channelId/members/:membershipId` (private/shared channels)
@@ -163,7 +163,7 @@ Seed bots under `microsoft.bots` with `app_id`, `app_secret`, `name`, and `messa
 - `POST /_microsoft/simulate/invoke`: trigger an Adaptive Card `Action.Submit` or `Action.Execute` `invoke` activity and return the bot response
 - `POST /_microsoft/simulate/reaction`: add or remove a message reaction and dispatch a `messageReaction` activity
 
-The `POST /_microsoft/simulate/*` routes always resolve or create a persisted conversation, so the returned `conversation_id` works with the `/v3/conversations/...` routes. Unknown explicit teams, channels, chats, or messages return `404`.
+The `POST /_microsoft/simulate/*` routes always resolve or create a persisted conversation, so the returned `conversation_id` works with the `/v3/conversations/...` routes. Unknown explicit teams, channels, chats, or messages return `404`. Registered bot tokens can simulate activities for their own bot; non-bot OAuth client application tokens require the `Emulate.Simulator.Write` role in `app_roles`, and delegated tokens under `strict_scopes: true` require the `Emulate.Simulator.Write` scope.
 
 ## Inspector
 
