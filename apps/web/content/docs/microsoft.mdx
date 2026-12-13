@@ -24,6 +24,7 @@ Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with a
 - `GET /v1.0/me/messages/:messageId` - message with `changeKey` and `@odata.etag`
 - `GET /v1.0/me/messages/:messageId/$value` - raw MIME message
 - `POST /v1.0/me/messages` - create a draft
+- `POST /v1.0/me/messages/:messageId/createReply` - create a reply draft
 - `POST /v1.0/me/messages/:messageId/send` - send a draft
 - `POST /v1.0/me/sendMail` - send mail
 - `PATCH /v1.0/me/messages/:messageId` - update a message
@@ -142,6 +143,19 @@ curl -X POST http://localhost:4005/v1.0/me/sendMail \
     }
   }'
 ```
+
+### Replies
+
+`POST /v1.0/me/messages/{messageId}/createReply` creates a reply draft in Drafts and returns it with `201`. The draft is addressed to the original's `replyTo`, or to its sender when `replyTo` is empty, gets an `RE:` subject, and has an HTML body with the `comment` above the quoted original. Properties in the optional `message` object, such as `toRecipients`, `ccRecipients`, or `subject`, replace the derived ones. Sending both `comment` and `message.body` returns `400`, and the route also works as `/mailFolders/{folderId}/messages/{messageId}/createReply`. Send the draft with `POST /v1.0/me/messages/{draftId}/send`. The emulator accepts only JSON bodies here, not base64 MIME.
+
+```bash
+curl -X POST "http://localhost:4005/v1.0/me/messages/<message-id>/createReply" \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{ "comment": "<p>Thanks, see you then.</p>" }'
+```
+
+A reply draft keeps the original's `conversationId`, and when sent it carries `In-Reply-To` and `References`. Delivered copies keep the sender's `internetMessageId` and join the conversation of any message in the recipient's mailbox with a matching Message-ID, so both sides of a thread share one `conversationId` per mailbox.
 
 ### Message Detail and Raw MIME
 

@@ -865,6 +865,174 @@ describe("Microsoft Graph mail", () => {
     expect(byUser.body.value).toHaveLength(7);
   });
 
+  it("creates a reply draft that quotes the original and threads with it after sending", async () => {
+    const senderToken = await accessTokenFor(app, "testuser@example.com");
+    const replierToken = await accessTokenFor(app, "other@example.com");
+    const otherRecipient = [{ emailAddress: { name: "Other User", address: "other@example.com" } }];
+
+    const created = await app.request(`${base}/v1.0/me/messages`, {
+      method: "POST",
+      headers: authHeaders(senderToken, true),
+      body: JSON.stringify({
+        subject: "Hello",
+        body: { contentType: "text", content: "First line\nSecond <line>" },
+        toRecipients: otherRecipient,
+      }),
+    });
+    const original = (await created.json()) as Record<string, any>;
+    const send = await app.request(`${base}/v1.0/me/messages/${original.id}/send`, {
+      method: "POST",
+      headers: authHeaders(senderToken),
+    });
+    expect(send.status).toBe(202);
+
+    const received = (await getJson(app, "/v1.0/me/mailFolders/inbox/messages", replierToken)).body.value[0];
+    expect(received.internetMessageId).toBe(original.internetMessageId);
+
+    const reply = await app.request(`${base}/v1.0/me/messages/${received.id}/createReply`, {
+      method: "POST",
+      headers: authHeaders(replierToken, true),
+      body: JSON.stringify({ comment: "<p>Thanks</p>" }),
+    });
+    expect(reply.status).toBe(201);
+    const draft = (await reply.json()) as Record<string, any>;
+    const drafts = (await getJson(app, "/v1.0/me/mailFolders/drafts", replierToken)).body;
+    expect(draft["@odata.context"]).toBe(`${base}/v1.0/$metadata#users('other@example.com')/messages/$entity`);
+    expect(draft.isDraft).toBe(true);
+    expect(draft.parentFolderId).toBe(drafts.id);
+    expect(draft.subject).toBe("RE: Hello");
+    expect(draft.conversationId).toBe(received.conversationId);
+    expect(draft.toRecipients).toEqual([{ emailAddress: { name: "Test User", address: "testuser@example.com" } }]);
+    expect(draft.body.contentType).toBe("html");
+    expect(draft.body.content).toMatch(/^<html><body><p>Thanks<\/p><hr/);
+    expect(draft.body.content).toContain("<b>From:</b> Test User &lt;testuser@example.com&gt;");
+    expect(draft.body.content).toContain("<b>Subject:</b> Hello");
+    expect(draft.body.content).toContain("First line<br>Second &lt;line&gt;");
+
+    const sendReply = await app.request(`${base}/v1.0/me/messages/${draft.id}/send`, {
+      method: "POST",
+      headers: authHeaders(replierToken),
+    });
+    expect(sendReply.status).toBe(202);
+
+    const answer = (await getJson(app, "/v1.0/me/mailFolders/inbox/messages", senderToken)).body.value[0];
+    expect(answer.subject).toBe("RE: Hello");
+    expect(answer.conversationId).toBe(original.conversationId);
+    const headers = await getJson(app, `/v1.0/me/messages/${answer.id}?$select=internetMessageHeaders`, senderToken);
+    const fields = new Map(
+      (headers.body.internetMessageHeaders as Array<{ name: string; value: string }>).map((header) => [
+        header.name,
+        header.value,
+      ]),
+    );
+    expect(fields.get("In-Reply-To")).toBe(original.internetMessageId);
+    expect(fields.get("References")).toBe(original.internetMessageId);
+
+    // A follow-up from the sender's own Sent Items copy, the way a sequence tool answers its own thread.
+    const followUp = await app.request(`${base}/v1.0/me/messages/${original.id}/createReply`, {
+      method: "POST",
+      headers: authHeaders(senderToken, true),
+      body: JSON.stringify({ message: { toRecipients: otherRecipient }, comment: "Checking in." }),
+    });
+    const followUpDraft = (await followUp.json()) as Record<string, any>;
+    expect(followUpDraft.toRecipients).toEqual(otherRecipient);
+    expect(followUpDraft.conversationId).toBe(original.conversationId);
+    await app.request(`${base}/v1.0/me/messages/${followUpDraft.id}/send`, {
+      method: "POST",
+      headers: authHeaders(senderToken),
+    });
+
+    const replierInbox = (await getJson(app, "/v1.0/me/mailFolders/inbox/messages", replierToken)).body.value as Array<
+      Record<string, any>
+    >;
+    expect(replierInbox).toHaveLength(2);
+    expect(new Set(replierInbox.map((message) => message.conversationId))).toEqual(new Set([received.conversationId]));
+
+    const again = await app.request(`${base}/v1.0/me/messages/${answer.id}/createReply`, {
+      method: "POST",
+      headers: authHeaders(senderToken),
+    });
+    expect(((await again.json()) as Record<string, any>).subject).toBe("RE: Hello");
+  });
+
+  it("honors replyTo and message overrides and rejects invalid createReply requests", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const readOnly = await accessTokenFor(app, "testuser@example.com", "openid Mail.Read");
+
+    await sendMail(app, token, {
+      subject: "Invoice",
+      body: {
+        contentType: "html",
+        content: "<html><head><style>p{}</style></head><body><p>Due Friday</p></body></html>",
+      },
+      toRecipients: selfRecipient(),
+      replyTo: [{ emailAddress: { name: "Billing", address: "billing@example.com" } }],
+    });
+    const inbox = (await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token)).body.value[0];
+    const path = `${base}/v1.0/me/messages/${inbox.id}/createReply`;
+
+    const toReplyTo = await app.request(path, { method: "POST", headers: authHeaders(token) });
+    expect(toReplyTo.status).toBe(201);
+    const toReplyToDraft = (await toReplyTo.json()) as Record<string, any>;
+    expect(toReplyToDraft.toRecipients).toEqual([
+      { emailAddress: { name: "Billing", address: "billing@example.com" } },
+    ]);
+    expect(toReplyToDraft.body.content).toContain("<p>Due Friday</p>");
+    expect(toReplyToDraft.body.content).not.toContain("<style>");
+
+    const overridden = await app.request(path, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({
+        message: {
+          subject: "Custom subject",
+          body: { contentType: "text", content: "Paid <today>" },
+          ccRecipients: [{ emailAddress: { address: "cc@example.com" } }],
+        },
+      }),
+    });
+    const overriddenDraft = (await overridden.json()) as Record<string, any>;
+    expect(overriddenDraft.subject).toBe("Custom subject");
+    expect(overriddenDraft.ccRecipients).toEqual([{ emailAddress: { name: "", address: "cc@example.com" } }]);
+    expect(overriddenDraft.body.content).toMatch(/^<html><body>Paid &lt;today&gt;<hr/);
+
+    const folderScoped = await app.request(`${base}/v1.0/me/mailFolders/inbox/messages/${inbox.id}/createReply`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    expect(folderScoped.status).toBe(201);
+
+    const wrongFolder = await app.request(`${base}/v1.0/me/mailFolders/archive/messages/${inbox.id}/createReply`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    expect(wrongFolder.status).toBe(404);
+
+    const both = await app.request(path, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ comment: "Hi", message: { body: { contentType: "text", content: "Hi" } } }),
+    });
+    expect(both.status).toBe(400);
+
+    const mime = await app.request(path, {
+      method: "POST",
+      headers: { ...authHeaders(token), "Content-Type": "text/plain" },
+      body: Buffer.from("Subject: hi\r\n\r\nhi").toString("base64"),
+    });
+    expect(mime.status).toBe(400);
+
+    const missing = await app.request(`${base}/v1.0/me/messages/AAMkADmissing/createReply`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    expect(missing.status).toBe(404);
+    expect(((await missing.json()) as Record<string, any>).error.code).toBe("ErrorItemNotFound");
+
+    const denied = await app.request(path, { method: "POST", headers: authHeaders(readOnly) });
+    expect(denied.status).toBe(403);
+  });
+
   it("keeps custom internet message headers and returns headers only on $select", async () => {
     const token = await accessTokenFor(app, "testuser@example.com");
 

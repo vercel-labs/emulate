@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "crypto";
-import type { Store } from "@emulators/core";
+import { escapeHtml, type Store } from "@emulators/core";
 import type {
   MicrosoftAttachment,
   MicrosoftInternetMessageHeader,
@@ -1392,6 +1392,98 @@ export function cloneAttachments(attachments: MicrosoftAttachment[]): MicrosoftA
   return attachments.map((attachment) => ({ ...attachment, attachment_id: newAttachmentId() }));
 }
 
+export interface MessageThread {
+  conversationId: string;
+  inReplyTo: string | null;
+  references: string[];
+}
+
+export function newThread(): MessageThread {
+  return { conversationId: randomUUID(), inReplyTo: null, references: [] };
+}
+
+export function replyThread(original: MicrosoftMessage): MessageThread {
+  return {
+    conversationId: original.conversation_id,
+    inReplyTo: original.internet_message_id,
+    references: [...original.references, original.internet_message_id],
+  };
+}
+
+// A delivered copy joins the conversation of any message in that mailbox it shares a Message-ID with.
+function deliveredThread(ms: MicrosoftStore, target: MicrosoftUser, message: MicrosoftMessage): MessageThread {
+  const related = new Set([message.internet_message_id, ...message.references]);
+  const match = messagesFor(ms, target).find((candidate) => related.has(candidate.internet_message_id));
+  return {
+    conversationId: match ? match.conversation_id : randomUUID(),
+    inReplyTo: message.in_reply_to,
+    references: message.references,
+  };
+}
+
+export function replySubject(subject: string): string {
+  return /^re:/i.test(subject.trim()) ? subject : `RE: ${subject}`;
+}
+
+function textToHtml(text: string): string {
+  return escapeHtml(text).replace(/\r\n|\r|\n/g, "<br>");
+}
+
+function htmlBodyInner(html: string): string {
+  const lower = html.toLowerCase();
+  const open = lower.indexOf("<body");
+  const close = lower.lastIndexOf("</body>");
+  const start = open === -1 ? -1 : lower.indexOf(">", open);
+  if (start === -1 || close === -1 || start > close) return html;
+  return html.slice(start + 1, close);
+}
+
+function quotedAddress(recipient: MicrosoftRecipient): string {
+  return recipient.name ? `${recipient.name} <${recipient.address}>` : recipient.address;
+}
+
+// Outlook's reply layout: the new text, a rule, then the original under a From/Sent/To/Subject block.
+export function replyBody(original: MicrosoftMessage, reply: string): string {
+  const lines = [
+    `<b>From:</b> ${escapeHtml(quotedAddress({ name: original.from_name, address: original.from_address }))}`,
+    `<b>Sent:</b> ${escapeHtml(formatDate(original.sent_at))}`,
+    `<b>To:</b> ${escapeHtml(original.to_recipients.map(quotedAddress).join("; "))}`,
+  ];
+  if (original.cc_recipients.length > 0) {
+    lines.push(`<b>Cc:</b> ${escapeHtml(original.cc_recipients.map(quotedAddress).join("; "))}`);
+  }
+  lines.push(`<b>Subject:</b> ${escapeHtml(original.subject)}`);
+  const quoted =
+    original.body_content_type === "html" ? htmlBodyInner(original.body_content) : textToHtml(original.body_content);
+  return (
+    `<html><body>${reply}<hr style="display:inline-block;width:98%" tabindex="-1">` +
+    `<div id="divRplyFwdMsg" dir="ltr"><font face="Calibri, sans-serif" style="font-size:11pt" color="#000000">` +
+    `${lines.join("<br>")}</font><div>&nbsp;</div></div>${quoted}</body></html>`
+  );
+}
+
+// Properties the caller sets in `message` win over the ones derived from the original.
+export function replyInput(
+  original: MicrosoftMessage,
+  comment: string | undefined,
+  overrides: Record<string, unknown>,
+): MessageInput {
+  const input = parseMessageInput(overrides);
+  let reply = comment === undefined ? "" : comment;
+  if (overrides.body !== undefined) {
+    reply = input.bodyContentType === "html" ? htmlBodyInner(input.bodyContent) : textToHtml(input.bodyContent);
+  }
+  const sender = { name: original.from_name, address: original.from_address };
+  return {
+    ...input,
+    subject: overrides.subject === undefined ? replySubject(original.subject) : input.subject,
+    bodyContentType: "html",
+    bodyContent: replyBody(original, reply),
+    to: overrides.toRecipients !== undefined ? input.to : original.reply_to.length > 0 ? original.reply_to : [sender],
+    isRead: true,
+  };
+}
+
 export function insertMessage(
   ms: MicrosoftStore,
   store: Store,
@@ -1403,6 +1495,7 @@ export function insertMessage(
     sentAt?: string;
     /** Internal envelope sender for delivered copies; the mailbox always owns `from`. */
     envelopeFrom?: MicrosoftRecipient;
+    thread: MessageThread;
   },
 ): MicrosoftMessage {
   const now = new Date().toISOString();
@@ -1414,7 +1507,7 @@ export function insertMessage(
     change_key: newChangeKey(),
     delta_seq: allocateDeltaSeq(store),
     internet_message_id: input.internetMessageId ?? `<${randomUUID()}@emulate.local>`,
-    conversation_id: randomUUID(),
+    conversation_id: input.thread.conversationId,
     subject: input.subject,
     body_content_type: input.bodyContentType,
     body_content: input.bodyContent,
@@ -1433,8 +1526,8 @@ export function insertMessage(
     attachments: input.attachments,
     reply_to: input.replyTo,
     internet_message_headers: input.headers,
-    in_reply_to: null,
-    references: [],
+    in_reply_to: input.thread.inReplyTo,
+    references: input.thread.references,
   });
 }
 
@@ -1535,7 +1628,9 @@ export function deliverMessage(ms: MicrosoftStore, store: Store, message: Micros
       importance: message.importance,
       replyTo: message.reply_to,
       headers: message.internet_message_headers,
+      internetMessageId: message.internet_message_id,
       envelopeFrom,
+      thread: deliveredThread(ms, target, message),
     });
   }
 }

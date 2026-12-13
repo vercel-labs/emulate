@@ -30,6 +30,7 @@ npm install @emulators/microsoft
 - `GET /v1.0/me/messages/:messageId` - message with `changeKey` and `@odata.etag`
 - `GET /v1.0/me/messages/:messageId/$value` - raw `message/rfc822` message
 - `POST /v1.0/me/messages` - create a draft
+- `POST /v1.0/me/messages/:messageId/createReply` - create a reply draft
 - `POST /v1.0/me/messages/:messageId/send` - send a draft
 - `POST /v1.0/me/sendMail` - send mail
 - `PATCH /v1.0/me/messages/:messageId` - update a message
@@ -48,6 +49,8 @@ Each seeded user gets a mailbox with `inbox`, `drafts`, `sentitems`, `deletedite
 `GET /v1.0/me/mailFolders/:folderId/messages/delta` returns the folder contents plus an `@odata.deltaLink`. Poll that link to receive only the messages added, updated, or removed since the cursor. Pages read from a frozen snapshot, so deleting a message from an earlier page does not shift the rest, and a cursor that predates evicted change history returns `410 SyncStateNotFound`. `GET /v1.0/me/messages/:messageId/$value` returns the raw MIME message, including base64 attachment parts in a `multipart/mixed` body.
 
 Message lists accept `$filter`, `$orderby`, `$select`, `$top`, and `$skip`. As in Graph, a query with both `$filter` and `$orderby` must filter on the sorted property first or it returns `400 InefficientFilter`. Drafts and `sendMail` accept up to five custom `x-` headers in `internetMessageHeaders`, and `internetMessageHeaders` is returned only when `$select` names it.
+
+`POST /v1.0/me/messages/:messageId/createReply` creates a reply draft addressed to the original's `replyTo` or sender, with an `RE:` subject and the `comment` above the quoted original. Sent replies carry `In-Reply-To` and `References`, delivered copies keep the sender's `internetMessageId`, and a reply joins the recipient's existing conversation.
 
 ## Refresh Tokens
 

@@ -29,6 +29,7 @@ import {
   messagesFor,
   messagesInFolder,
   moveMessage,
+  newThread,
   parseMessageFilter,
   parseMessageInput,
   parseOrderBy,
@@ -37,6 +38,8 @@ import {
   parseTop,
   previewBody,
   removeMessage,
+  replyInput,
+  replyThread,
   sendDraft,
   sortMessages,
   updateMessage,
@@ -325,6 +328,70 @@ function hasRecipients(message: MicrosoftMessage): boolean {
  */
 export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
   const ms = getMicrosoftStore(store);
+
+  const createReply = async (c: Context): Promise<Response> => {
+    const auth = authorize(c, ms, store, "write");
+    if (auth instanceof Response) return auth;
+    const user = auth.user;
+    ensureMailbox(ms, user);
+
+    const original = findMessage(ms, user, c.req.param("messageId"));
+    if (!original) {
+      return graphError(c, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
+    }
+    if (c.req.param("folderId")) {
+      const folder = resolveFolder(c, ms, user);
+      if (folder instanceof Response) return folder;
+      if (original.folder_id !== folder.folder_id) {
+        return graphError(c, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
+      }
+    }
+
+    const contentType = c.req.header("Content-Type");
+    if (contentType && contentType.toLowerCase().startsWith("text/plain")) {
+      return graphError(c, 400, "BadRequest", "The emulator only accepts a JSON body for createReply, not MIME.");
+    }
+
+    const body = await readJsonBody(c);
+    if (body instanceof Response) return body;
+    if (body.comment !== undefined && body.comment !== null && typeof body.comment !== "string") {
+      return graphError(c, 400, "BadRequest", "The comment parameter must be a string.");
+    }
+    const comment = typeof body.comment === "string" ? body.comment : undefined;
+    const overrides = body.message === undefined || body.message === null ? {} : asRecord(body.message);
+    if (!overrides) {
+      return graphError(c, 400, "BadRequest", "The message parameter must be an object.");
+    }
+    if (comment !== undefined && overrides.body !== undefined) {
+      return graphError(
+        c,
+        400,
+        "BadRequest",
+        "Specify either a comment or the body property of the message parameter, not both.",
+      );
+    }
+
+    const drafts = findMailFolder(ms, user, "drafts");
+    if (!drafts) {
+      return graphError(c, 404, "ErrorItemNotFound", "The Drafts folder was not found in the store.");
+    }
+
+    let input;
+    try {
+      input = replyInput(original, comment, overrides);
+    } catch (error) {
+      return payloadFailure(c, error);
+    }
+
+    const draft = insertMessage(ms, store, user, drafts, { ...input, isDraft: true, thread: replyThread(original) });
+    return c.json(
+      {
+        "@odata.context": `${baseUrl}/v1.0/$metadata#users('${user.email}')/messages/$entity`,
+        ...formatMessage(draft, { includeAttachments: true }),
+      },
+      201,
+    );
+  };
 
   for (const prefix of ["/v1.0/me", "/v1.0/users/:userId"]) {
     // ---------- Mail folders ----------
@@ -632,6 +699,9 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
 
     // ---------- Message mutations ----------
 
+    app.post(`${prefix}/messages/:messageId/createReply`, createReply);
+    app.post(`${prefix}/mailFolders/:folderId/messages/:messageId/createReply`, createReply);
+
     app.post(`${prefix}/messages`, async (c) => {
       const auth = authorize(c, ms, store, "write");
       if (auth instanceof Response) return auth;
@@ -653,7 +723,7 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
         return payloadFailure(c, error);
       }
 
-      const message = insertMessage(ms, store, user, drafts, { ...input, isDraft: true });
+      const message = insertMessage(ms, store, user, drafts, { ...input, isDraft: true, thread: newThread() });
 
       return c.json(
         {
@@ -724,6 +794,7 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
         isDraft: false,
         sentAt,
         receivedAt: sentAt,
+        thread: newThread(),
       });
       deliverMessage(ms, store, message);
 

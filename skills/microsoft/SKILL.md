@@ -356,6 +356,19 @@ curl -X POST http://localhost:4005/v1.0/me/sendMail \
   }'
 ```
 
+To answer a message, create a reply draft and send it. The draft goes to the original's `replyTo` or sender, keeps its `conversationId`, and quotes it below the `comment`. Set `message.toRecipients` or other `message` properties to replace the derived ones; `comment` and `message.body` together return `400`.
+
+```bash
+curl -X POST "http://localhost:4005/v1.0/me/messages/<message-id>/createReply" \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{ "comment": "<p>Thanks</p>" }'
+curl -X POST "http://localhost:4005/v1.0/me/messages/<draft-id>/send" \
+  -H "Authorization: Bearer microsoft_..."
+```
+
+Sent replies carry `In-Reply-To` and `References`. Delivered copies keep the sender's `internetMessageId` and join the recipient's conversation for that thread.
+
 `GET /v1.0/me/messages/{messageId}` returns `changeKey` and `@odata.etag`, and the `changeKey` rotates on every update. `GET /v1.0/me/messages/{messageId}/$value` returns the raw `message/rfc822` message with `From`, `To`, `Subject`, `Date`, `Message-ID`, the body, and base64 attachment parts.
 
 ```bash
