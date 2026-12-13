@@ -47,8 +47,8 @@ export function canonicalMailRole(value: string): string | null {
 }
 
 export function bearerToken(c: Context): string {
-  const header = c.req.header("Authorization");
-  const match = header ? /^(?:Bearer|token)\s+(.+)$/i.exec(header.trim()) : null;
+  const header = (c.req.header("Authorization") ?? "").trim();
+  const match = /^(?:Bearer|token)\s+(.+)$/i.exec(header);
   return match ? match[1].trim() : "";
 }
 

@@ -288,7 +288,7 @@ function listMessages(c: Context, messages: MicrosoftMessage[], context: string)
     return queryFailure(c, "$orderby", error);
   }
 
-  if (filterRaw && filterRaw.trim() && orderByRaw && orderByRaw.trim() && isInefficientFilter(filterRaw, orderByRaw)) {
+  if (filterRaw?.trim() && orderByRaw?.trim() && isInefficientFilter(filterRaw, orderByRaw)) {
     return graphError(c, 400, "InefficientFilter", "The restriction or sort order is too complex for this operation.");
   }
 
@@ -341,8 +341,8 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       }
     }
 
-    const contentType = c.req.header("Content-Type");
-    if (contentType && contentType.toLowerCase().startsWith("text/plain")) {
+    const contentType = c.req.header("Content-Type") ?? "";
+    if (contentType.toLowerCase().startsWith("text/plain")) {
       return graphError(c, 400, "BadRequest", "The emulator only accepts a JSON body for createReply, not MIME.");
     }
 
@@ -352,7 +352,7 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       return graphError(c, 400, "BadRequest", "The comment parameter must be a string.");
     }
     const comment = typeof body.comment === "string" ? body.comment : undefined;
-    const overrides = body.message === undefined || body.message === null ? {} : asRecord(body.message);
+    const overrides = asRecord(body.message ?? {});
     if (!overrides) {
       return graphError(c, 400, "BadRequest", "The message parameter must be an object.");
     }

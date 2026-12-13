@@ -28,8 +28,10 @@ export interface MicrosoftOAuthClient extends Entity {
 }
 
 export interface MicrosoftOrganization extends Entity {
+  /** Tenant ID, which Graph also returns as the organization `id` */
   tenant_id: string;
   display_name: string;
+  /** Verified domain names, default domain first; empty means the users' email domains */
   verified_domains: string[];
 }
 
@@ -98,7 +100,10 @@ export interface MicrosoftMessage extends Entity {
   importance: string;
   attachments: MicrosoftAttachment[];
   reply_to: MicrosoftRecipient[];
+  /** Custom `x-` headers set when the message was created */
   internet_message_headers: MicrosoftInternetMessageHeader[];
+  /** Message-ID this message answers, set on replies */
   in_reply_to: string | null;
+  /** Message-IDs of the earlier messages in the thread, oldest first */
   references: string[];
 }

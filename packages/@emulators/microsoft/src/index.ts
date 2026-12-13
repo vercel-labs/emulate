@@ -31,6 +31,7 @@ export interface MicrosoftSeedConfig {
   organizations?: Array<{
     tenant_id?: string;
     display_name: string;
+    /** Verified domain names; the first one is the tenant's default domain */
     verified_domains?: string[];
   }>;
 }
@@ -94,12 +95,12 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
 
   if (config.organizations) {
     for (const organization of config.organizations) {
-      const tenantId = organization.tenant_id === undefined ? DEFAULT_TENANT_ID : organization.tenant_id;
+      const tenantId = organization.tenant_id ?? DEFAULT_TENANT_ID;
       if (ms.organizations.findOneBy("tenant_id", tenantId)) continue;
       ms.organizations.insert({
         tenant_id: tenantId,
         display_name: organization.display_name,
-        verified_domains: organization.verified_domains === undefined ? [] : organization.verified_domains,
+        verified_domains: organization.verified_domains ?? [],
       });
     }
   }

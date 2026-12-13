@@ -245,7 +245,7 @@ export function formatMessage(
     replyTo: message.reply_to.map(formatRecipient),
   };
   // Graph only returns internetMessageHeaders when $select names it, and a draft has only its custom headers.
-  if (options.select && options.select.includes("internetMessageHeaders")) {
+  if (options.select?.includes("internetMessageHeaders")) {
     resource.internetMessageHeaders = message.is_draft
       ? message.internet_message_headers
       : messageHeaderFields(message);
@@ -459,14 +459,17 @@ export function parseOrderBy(raw: string | null | undefined): MailOrderBy {
   const field = ORDER_BY_FIELDS[parts[0].toLowerCase()];
   if (!field) throw new MailQueryError(`Unsupported $orderby field '${parts[0]}'.`);
   // OData sorts ascending when the direction is left out.
-  const rawDirection = parts.length > 1 ? parts[1].toLowerCase() : "asc";
+  const rawDirection = (parts[1] ?? "asc").toLowerCase();
   if (rawDirection !== "asc" && rawDirection !== "desc") {
     throw new MailQueryError(`Unsupported $orderby direction '${parts[1]}'.`);
   }
   return { field, direction: rawDirection === "asc" ? 1 : -1 };
 }
 
-// Graph answers InefficientFilter unless the $orderby property also leads the $filter.
+/**
+ * Graph answers `InefficientFilter` when `$filter` and `$orderby` are combined and
+ * the sorted property is not the first one the filter names.
+ */
 export function isInefficientFilter(filter: string, orderBy: string): boolean {
   const sorted = orderBy.trim().split(/\s+/)[0].toLowerCase();
   const first = CLAUSE_PATTERN.exec(splitFilterClauses(filter.trim())[0].trim());
@@ -1035,7 +1038,7 @@ export function parseInternetMessageHeaders(value: unknown): MicrosoftInternetMe
   return value.map((raw) => {
     const record = asRecord(raw);
     if (!record) throw new MailPayloadError("Each internet message header must be an object.");
-    const name = typeof record.name === "string" ? record.name.trim() : "";
+    const name = stringValue(record.name)?.trim() ?? "";
     if (!/^x-/i.test(name)) {
       throw new MailPayloadError(
         `The internet message header name '${name}' should start with 'x-' or 'X-'.`,
@@ -1410,7 +1413,10 @@ export function replyThread(original: MicrosoftMessage): MessageThread {
   };
 }
 
-// A delivered copy joins the conversation of any message in that mailbox it shares a Message-ID with.
+/**
+ * Threads a delivered copy: it joins the conversation of any message in the
+ * recipient's mailbox that shares a Message-ID with it, or starts a new one.
+ */
 function deliveredThread(ms: MicrosoftStore, target: MicrosoftUser, message: MicrosoftMessage): MessageThread {
   const related = new Set([message.internet_message_id, ...message.references]);
   const match = messagesFor(ms, target).find((candidate) => related.has(candidate.internet_message_id));
@@ -1442,7 +1448,7 @@ function quotedAddress(recipient: MicrosoftRecipient): string {
   return recipient.name ? `${recipient.name} <${recipient.address}>` : recipient.address;
 }
 
-// Outlook's reply layout: the new text, a rule, then the original under a From/Sent/To/Subject block.
+/** Builds Outlook's reply layout: the new text, a rule, then the original under a From/Sent/To/Subject block. */
 export function replyBody(original: MicrosoftMessage, reply: string): string {
   const lines = [
     `<b>From:</b> ${escapeHtml(quotedAddress({ name: original.from_name, address: original.from_address }))}`,
@@ -1462,14 +1468,17 @@ export function replyBody(original: MicrosoftMessage, reply: string): string {
   );
 }
 
-// Properties the caller sets in `message` win over the ones derived from the original.
+/**
+ * Builds the draft for `createReply`. Properties the caller sets in `message` win over
+ * the ones derived from the original, and `message.body` takes the place of `comment`.
+ */
 export function replyInput(
   original: MicrosoftMessage,
   comment: string | undefined,
   overrides: Record<string, unknown>,
 ): MessageInput {
   const input = parseMessageInput(overrides);
-  let reply = comment === undefined ? "" : comment;
+  let reply = comment ?? "";
   if (overrides.body !== undefined) {
     reply = input.bodyContentType === "html" ? htmlBodyInner(input.bodyContent) : textToHtml(input.bodyContent);
   }
