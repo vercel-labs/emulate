@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import type { Store } from "@emulators/core";
 import type {
   MicrosoftAttachment,
+  MicrosoftInternetMessageHeader,
   MicrosoftMailFolder,
   MicrosoftMessage,
   MicrosoftRecipient,
@@ -51,7 +52,14 @@ const MAX_SUBJECT_LENGTH = 4000;
 export class MailQueryError extends Error {}
 
 /** Thrown for malformed message payloads, including attachment validation failures. */
-export class MailPayloadError extends Error {}
+export class MailPayloadError extends Error {
+  constructor(
+    message: string,
+    readonly code = "BadRequest",
+  ) {
+    super(message);
+  }
+}
 
 interface WellKnownFolderDefinition {
   wellKnownName: string;
@@ -234,7 +242,14 @@ export function formatMessage(
     toRecipients: message.to_recipients.map(formatRecipient),
     ccRecipients: message.cc_recipients.map(formatRecipient),
     bccRecipients: message.bcc_recipients.map(formatRecipient),
+    replyTo: message.reply_to.map(formatRecipient),
   };
+  // Graph only returns internetMessageHeaders when $select names it, and a draft has only its custom headers.
+  if (options.select && options.select.includes("internetMessageHeaders")) {
+    resource.internetMessageHeaders = message.is_draft
+      ? message.internet_message_headers
+      : messageHeaderFields(message);
+  }
   if (options.includeAttachments) {
     resource.attachments = message.attachments.map(formatAttachment);
   }
@@ -443,11 +458,19 @@ export function parseOrderBy(raw: string | null | undefined): MailOrderBy {
   if (parts.length > 2) throw new MailQueryError(`Unsupported $orderby expression '${value}'.`);
   const field = ORDER_BY_FIELDS[parts[0].toLowerCase()];
   if (!field) throw new MailQueryError(`Unsupported $orderby field '${parts[0]}'.`);
-  const rawDirection = (parts[1] ?? "desc").toLowerCase();
+  // OData sorts ascending when the direction is left out.
+  const rawDirection = parts.length > 1 ? parts[1].toLowerCase() : "asc";
   if (rawDirection !== "asc" && rawDirection !== "desc") {
     throw new MailQueryError(`Unsupported $orderby direction '${parts[1]}'.`);
   }
   return { field, direction: rawDirection === "asc" ? 1 : -1 };
+}
+
+// Graph answers InefficientFilter unless the $orderby property also leads the $filter.
+export function isInefficientFilter(filter: string, orderBy: string): boolean {
+  const sorted = orderBy.trim().split(/\s+/)[0].toLowerCase();
+  const first = CLAUSE_PATTERN.exec(splitFilterClauses(filter.trim())[0].trim());
+  return !first || first[1].toLowerCase() !== sorted;
 }
 
 export function sortMessages(messages: MicrosoftMessage[], orderBy: MailOrderBy): MicrosoftMessage[] {
@@ -993,6 +1016,43 @@ export interface MessageInput {
   isRead: boolean;
   importance: string;
   internetMessageId?: string;
+  replyTo: MicrosoftRecipient[];
+  headers: MicrosoftInternetMessageHeader[];
+}
+
+const MAX_CUSTOM_HEADERS = 5;
+const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+export function parseInternetMessageHeaders(value: unknown): MicrosoftInternetMessageHeader[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new MailPayloadError("The internetMessageHeaders property must be an array.");
+  if (value.length > MAX_CUSTOM_HEADERS) {
+    throw new MailPayloadError(
+      `Maximum number of headers in one message should be less than or equal to ${MAX_CUSTOM_HEADERS}.`,
+      "InvalidInternetMessageHeaderCollection",
+    );
+  }
+  return value.map((raw) => {
+    const record = asRecord(raw);
+    if (!record) throw new MailPayloadError("Each internet message header must be an object.");
+    const name = typeof record.name === "string" ? record.name.trim() : "";
+    if (!/^x-/i.test(name)) {
+      throw new MailPayloadError(
+        `The internet message header name '${name}' should start with 'x-' or 'X-'.`,
+        "InvalidInternetMessageHeader",
+      );
+    }
+    if (!HEADER_NAME_PATTERN.test(name)) {
+      throw new MailPayloadError(
+        `The internet message header name '${name}' is not valid.`,
+        "InvalidInternetMessageHeader",
+      );
+    }
+    if (typeof record.value !== "string") {
+      throw new MailPayloadError(`The internet message header '${name}' must have a string value.`);
+    }
+    return { name, value: sanitizeHeaderValue(record.value) };
+  });
 }
 
 const ADDRESS_PATTERN = /^[^\s@<>()[\],;:"]+@[^\s@<>()[\],;:"]+$/;
@@ -1132,6 +1192,8 @@ export function parseMessageInput(body: Record<string, unknown>): MessageInput {
     isRead: body.isRead === true,
     importance: normalizeImportance(stringValue(body.importance)),
     internetMessageId: stringValue(body.internetMessageId),
+    replyTo: parseRecipients(body.replyTo),
+    headers: parseInternetMessageHeaders(body.internetMessageHeaders),
   };
 }
 
@@ -1369,6 +1431,10 @@ export function insertMessage(
     has_attachments: input.attachments.length > 0,
     importance: input.importance,
     attachments: input.attachments,
+    reply_to: input.replyTo,
+    internet_message_headers: input.headers,
+    in_reply_to: null,
+    references: [],
   });
 }
 
@@ -1467,6 +1533,8 @@ export function deliverMessage(ms: MicrosoftStore, store: Store, message: Micros
       receivedAt: new Date().toISOString(),
       sentAt: message.sent_at,
       importance: message.importance,
+      replyTo: message.reply_to,
+      headers: message.internet_message_headers,
       envelopeFrom,
     });
   }
@@ -1592,20 +1660,32 @@ function formatDate(value: string): string {
 }
 
 /** Builds the RFC 5322 / MIME bytes that Microsoft Graph returns from `/$value`. */
-export function buildRawMimeMessage(message: MicrosoftMessage): Buffer {
-  const contentType = message.body_content_type === "html" ? "text/html" : "text/plain";
+export function messageHeaderFields(message: MicrosoftMessage): MicrosoftInternetMessageHeader[] {
   const to = formatAddressList(message.to_recipients) || "undisclosed-recipients:;";
   const cc = formatAddressList(message.cc_recipients);
+  const replyTo = formatAddressList(message.reply_to);
   const from = formatAddress(message.from_name, message.from_address);
-  const headers = [
-    `Date: ${formatDate(message.sent_at)}`,
-    ...(from ? [`From: ${from}`] : []),
-    `To: ${to}`,
-    ...(cc ? [`Cc: ${cc}`] : []),
-    `Subject: ${encodeHeaderText(message.subject)}`,
-    `Message-ID: ${sanitizeHeaderValue(message.internet_message_id)}`,
-    "MIME-Version: 1.0",
-  ];
+  const fields: MicrosoftInternetMessageHeader[] = [{ name: "Date", value: formatDate(message.sent_at) }];
+  if (from) fields.push({ name: "From", value: from });
+  fields.push({ name: "To", value: to });
+  if (cc) fields.push({ name: "Cc", value: cc });
+  if (replyTo) fields.push({ name: "Reply-To", value: replyTo });
+  fields.push({ name: "Subject", value: encodeHeaderText(message.subject) });
+  fields.push({ name: "Message-ID", value: sanitizeHeaderValue(message.internet_message_id) });
+  if (message.in_reply_to) fields.push({ name: "In-Reply-To", value: sanitizeHeaderValue(message.in_reply_to) });
+  if (message.references.length > 0) {
+    fields.push({ name: "References", value: message.references.map(sanitizeHeaderValue).join(" ") });
+  }
+  for (const header of message.internet_message_headers) {
+    fields.push({ name: header.name, value: sanitizeHeaderValue(header.value) });
+  }
+  fields.push({ name: "MIME-Version", value: "1.0" });
+  return fields;
+}
+
+export function buildRawMimeMessage(message: MicrosoftMessage): Buffer {
+  const contentType = message.body_content_type === "html" ? "text/html" : "text/plain";
+  const headers = messageHeaderFields(message).map((field) => `${field.name}: ${field.value}`);
 
   const body = normalizeBody(message.body_content);
 

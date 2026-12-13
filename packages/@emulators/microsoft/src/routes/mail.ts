@@ -25,6 +25,8 @@ import {
   formatMessage,
   formatSnapshotEntry,
   insertMessage,
+  isInefficientFilter,
+  messagesFor,
   messagesInFolder,
   moveMessage,
   parseMessageFilter,
@@ -199,7 +201,7 @@ function queryFailure(c: Context, parameter: string, error: unknown): Response {
 
 function payloadFailure(c: Context, error: unknown): Response {
   if (error instanceof MailPayloadError) {
-    return graphError(c, 400, "BadRequest", error.message);
+    return graphError(c, 400, error.code, error.message);
   }
   throw error;
 }
@@ -264,6 +266,53 @@ function withCursorParameter(rawUrl: string, name: "$deltatoken" | "$skiptoken",
   url.searchParams.delete("$skip");
   url.searchParams.set(name, value);
   return literalDollar(url.toString());
+}
+
+function listMessages(c: Context, messages: MicrosoftMessage[], context: string): Response {
+  const url = new URL(c.req.url);
+  const top = parseTop(url.searchParams.get("$top"), 10);
+  const skip = parseSkip(url.searchParams.get("$skip"));
+  const select = parseSelect(url.searchParams.get("$select"));
+  const filterRaw = url.searchParams.get("$filter");
+  const orderByRaw = url.searchParams.get("$orderby");
+  const includeAttachments = expandAttachments(c);
+
+  let filter: MailFilter | null;
+  try {
+    filter = parseMessageFilter(filterRaw);
+  } catch (error) {
+    return queryFailure(c, "$filter", error);
+  }
+
+  let orderBy: MailOrderBy;
+  try {
+    orderBy = parseOrderBy(orderByRaw);
+  } catch (error) {
+    return queryFailure(c, "$orderby", error);
+  }
+
+  if (filterRaw && filterRaw.trim() && orderByRaw && orderByRaw.trim() && isInefficientFilter(filterRaw, orderByRaw)) {
+    return graphError(c, 400, "InefficientFilter", "The restriction or sort order is too complex for this operation.");
+  }
+
+  const matching = sortMessages(
+    messages.filter((message) => !filter || filter(message)),
+    orderBy,
+  );
+  const page = matching.slice(skip, skip + top);
+
+  const envelope: Record<string, unknown> = {
+    "@odata.context": context,
+    value: page.map((message) => formatMessage(message, { select, includeAttachments })),
+  };
+
+  if (skip + top < matching.length) {
+    const next = new URL(c.req.url);
+    next.searchParams.set("$skip", String(skip + top));
+    envelope["@odata.nextLink"] = literalDollar(next.toString());
+  }
+
+  return c.json(envelope);
 }
 
 function hasRecipients(message: MicrosoftMessage): boolean {
@@ -380,45 +429,20 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       const folder = resolveFolder(c, ms, user);
       if (folder instanceof Response) return folder;
 
-      const url = new URL(c.req.url);
-      const top = parseTop(url.searchParams.get("$top"), 10);
-      const skip = parseSkip(url.searchParams.get("$skip"));
-      const select = parseSelect(url.searchParams.get("$select"));
-      const filterRaw = url.searchParams.get("$filter");
-      const includeAttachments = expandAttachments(c);
-
-      let filter: MailFilter | null;
-      try {
-        filter = parseMessageFilter(filterRaw);
-      } catch (error) {
-        return queryFailure(c, "$filter", error);
-      }
-
-      let orderBy: MailOrderBy;
-      try {
-        orderBy = parseOrderBy(url.searchParams.get("$orderby"));
-      } catch (error) {
-        return queryFailure(c, "$orderby", error);
-      }
-
-      const matching = sortMessages(
-        messagesInFolder(ms, folder).filter((message) => !filter || filter(message)),
-        orderBy,
+      return listMessages(
+        c,
+        messagesInFolder(ms, folder),
+        `${baseUrl}/v1.0/$metadata#users('${user.email}')/mailFolders('${folder.folder_id}')/messages`,
       );
-      const page = matching.slice(skip, skip + top);
+    });
 
-      const envelope: Record<string, unknown> = {
-        "@odata.context": `${baseUrl}/v1.0/$metadata#users('${user.email}')/mailFolders('${folder.folder_id}')/messages`,
-        value: page.map((message) => formatMessage(message, { select, includeAttachments })),
-      };
+    app.get(`${prefix}/messages`, (c) => {
+      const auth = authorize(c, ms, store, "read");
+      if (auth instanceof Response) return auth;
+      const user = auth.user;
+      ensureMailbox(ms, user);
 
-      if (skip + top < matching.length) {
-        const next = new URL(c.req.url);
-        next.searchParams.set("$skip", String(skip + top));
-        envelope["@odata.nextLink"] = literalDollar(next.toString());
-      }
-
-      return c.json(envelope);
+      return listMessages(c, messagesFor(ms, user), `${baseUrl}/v1.0/$metadata#users('${user.email}')/messages`);
     });
 
     // ---------- Delta sync ----------

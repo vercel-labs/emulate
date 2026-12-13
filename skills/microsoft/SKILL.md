@@ -49,6 +49,7 @@ MICROSOFT_EMULATOR_URL=http://localhost:4005
 | `https://graph.microsoft.com/oidc/userinfo` | `$MICROSOFT_EMULATOR_URL/oidc/userinfo` |
 | `https://graph.microsoft.com/v1.0/me` | `$MICROSOFT_EMULATOR_URL/v1.0/me` |
 | `https://graph.microsoft.com/v1.0/me/mailFolders` | `$MICROSOFT_EMULATOR_URL/v1.0/me/mailFolders` |
+| `https://graph.microsoft.com/v1.0/me/messages` | `$MICROSOFT_EMULATOR_URL/v1.0/me/messages` |
 | `https://graph.microsoft.com/v1.0/users/{id}/mailFolders/{folderId}/messages/delta` | `$MICROSOFT_EMULATOR_URL/v1.0/users/{id}/mailFolders/{folderId}/messages/delta` |
 | `https://graph.microsoft.com/v1.0/me/messages/{messageId}/$value` | `$MICROSOFT_EMULATOR_URL/v1.0/me/messages/{messageId}/$value` |
 
@@ -321,7 +322,16 @@ Polling the delta link returns added and updated messages, an empty `value` arra
 
 Delta links are signed and bound to one mailbox, folder, and query: malformed, empty, or tampered tokens return `400 InvalidDeltaToken`, and a token used against another mailbox or folder returns `410 SyncStateNotFound`, as does a cursor that predates evicted change history.
 
-`$filter` supports `subject eq '...'`, `receivedDateTime` comparisons, and `isRead`, `isDraft`, or `hasAttachments` against `true` or `false`. `$orderby` supports `receivedDateTime`, `sentDateTime`, `subject`, and `isRead` with `asc` or `desc`. Unsupported or malformed expressions return `400 BadRequest`.
+`$filter` supports `subject eq '...'`, `receivedDateTime` comparisons, and `isRead`, `isDraft`, or `hasAttachments` against `true` or `false`. `$orderby` supports `receivedDateTime`, `sentDateTime`, `subject`, and `isRead` with `asc` or `desc`, and sorts ascending when the direction is left out. Unsupported or malformed expressions return `400 BadRequest`. With both `$filter` and `$orderby`, the sorted property must come first in `$filter`, otherwise the request returns `400 InefficientFilter` as Graph does.
+
+`GET /v1.0/me/messages` lists messages from every folder with the same query options, 10 per page by default, and an `@odata.nextLink` while more remain:
+
+```bash
+curl "http://localhost:4005/v1.0/me/messages?\$filter=receivedDateTime%20ge%202026-01-01T00:00:00Z&\$orderby=receivedDateTime&\$select=subject,from,internetMessageHeaders" \
+  -H "Authorization: Bearer microsoft_..."
+```
+
+`internetMessageHeaders` comes back only when `$select` names it. Drafts and `sendMail` accept up to five custom headers whose names start with `x-`, for example `"internetMessageHeaders": [{ "name": "X-Autoreply", "value": "yes" }]`; other names return `400 InvalidInternetMessageHeader` and a sixth header returns `400 InvalidInternetMessageHeaderCollection`. Messages also return `replyTo`.
 
 To simulate a new email with an attachment, send to the signed-in account. Mail sent to any seeded user is delivered to that mailbox:
 

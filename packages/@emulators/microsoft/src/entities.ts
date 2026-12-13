@@ -45,6 +45,11 @@ export interface MicrosoftAttachment {
   content_id: string | null;
 }
 
+export interface MicrosoftInternetMessageHeader {
+  name: string;
+  value: string;
+}
+
 export interface MicrosoftMailFolder extends Entity {
   /** Mailbox owner email */
   user_email: string;
@@ -86,4 +91,8 @@ export interface MicrosoftMessage extends Entity {
   has_attachments: boolean;
   importance: string;
   attachments: MicrosoftAttachment[];
+  reply_to: MicrosoftRecipient[];
+  internet_message_headers: MicrosoftInternetMessageHeader[];
+  in_reply_to: string | null;
+  references: string[];
 }

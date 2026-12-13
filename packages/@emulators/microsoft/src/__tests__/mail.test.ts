@@ -793,6 +793,145 @@ describe("Microsoft Graph mail", () => {
     expect(beta[0].subject).toBe("Beta");
   });
 
+  it("lists messages across every folder of the mailbox", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const since = new Date(Date.now() - 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+    for (const subject of ["Charlie", "Alpha", "Bravo"]) {
+      expect((await sendMail(app, token, { subject, toRecipients: selfRecipient() })).status).toBe(202);
+    }
+    const draft = await app.request(`${base}/v1.0/me/messages`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ subject: "Draft" }),
+    });
+    expect(draft.status).toBe(201);
+
+    const all = await getJson(app, "/v1.0/me/messages", token);
+    expect(all.res.status).toBe(200);
+    expect(all.body["@odata.context"]).toBe(`${base}/v1.0/$metadata#users('testuser@example.com')/messages`);
+    expect(all.body.value).toHaveLength(7);
+    expect(all.body["@odata.nextLink"]).toBeUndefined();
+
+    const seen = new Set<string>();
+    let next: string | undefined = "/v1.0/me/messages?$top=3";
+    while (next) {
+      const page = await getJson(app, next, token);
+      for (const message of page.body.value as Array<Record<string, any>>) seen.add(message.id);
+      next = page.body["@odata.nextLink"] as string | undefined;
+    }
+    expect(seen.size).toBe(7);
+
+    const query = new URLSearchParams({
+      $filter: `receivedDateTime ge ${since}`,
+      $orderby: "receivedDateTime",
+      $select: "subject,receivedDateTime",
+    });
+    const oldestFirst = await getJson(app, `/v1.0/me/messages?${query}`, token);
+    expect(oldestFirst.res.status).toBe(200);
+    const received = (oldestFirst.body.value as Array<Record<string, any>>).map((message) =>
+      Date.parse(message.receivedDateTime),
+    );
+    expect(received).toEqual([...received].sort((left, right) => left - right));
+
+    const bySubject = await getJson(app, "/v1.0/me/messages?$orderby=subject", token);
+    expect((bySubject.body.value as Array<Record<string, any>>).map((message) => message.subject)).toEqual([
+      "Alpha",
+      "Alpha",
+      "Bravo",
+      "Bravo",
+      "Charlie",
+      "Charlie",
+      "Draft",
+    ]);
+
+    const inefficient = await getJson(
+      app,
+      `/v1.0/me/messages?$filter=${encodeURIComponent("isRead eq false")}&$orderby=receivedDateTime`,
+      token,
+    );
+    expect(inefficient.res.status).toBe(400);
+    expect(inefficient.body.error.code).toBe("InefficientFilter");
+    expect(inefficient.body.error.message).toBe("The restriction or sort order is too complex for this operation.");
+
+    const inFolder = await getJson(
+      app,
+      `/v1.0/me/mailFolders/inbox/messages?$filter=${encodeURIComponent("isRead eq false")}&$orderby=subject`,
+      token,
+    );
+    expect(inFolder.body.error.code).toBe("InefficientFilter");
+
+    const byUser = await getJson(app, "/v1.0/users/testuser@example.com/messages", token);
+    expect(byUser.body.value).toHaveLength(7);
+  });
+
+  it("keeps custom internet message headers and returns headers only on $select", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+
+    const sent = await sendMail(app, token, {
+      subject: "Out of office",
+      body: { contentType: "text", content: "Away until Monday." },
+      toRecipients: selfRecipient(),
+      replyTo: [{ emailAddress: { name: "Desk", address: "desk@example.com" } }],
+      internetMessageHeaders: [{ name: "X-Autoreply", value: "yes" }],
+    });
+    expect(sent.status).toBe(202);
+
+    const inbox = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token);
+    const message = (inbox.body.value as Array<Record<string, any>>)[0];
+    expect(message.internetMessageHeaders).toBeUndefined();
+    expect(message.replyTo).toEqual([{ emailAddress: { name: "Desk", address: "desk@example.com" } }]);
+
+    const selected = await getJson(
+      app,
+      `/v1.0/me/messages/${message.id}?$select=subject,internetMessageHeaders`,
+      token,
+    );
+    const headers = new Map(
+      (selected.body.internetMessageHeaders as Array<{ name: string; value: string }>).map((header) => [
+        header.name,
+        header.value,
+      ]),
+    );
+    expect(headers.get("X-Autoreply")).toBe("yes");
+    expect(headers.get("Reply-To")).toBe("Desk <desk@example.com>");
+    expect(headers.get("Message-ID")).toBe(message.internetMessageId);
+    expect(headers.get("Subject")).toBe("Out of office");
+
+    const raw = await app.request(`${base}/v1.0/me/messages/${message.id}/$value`, { headers: authHeaders(token) });
+    const mime = parseMime(await raw.text());
+    expect(mime.headers.get("x-autoreply")).toBe("yes");
+    expect(mime.headers.get("reply-to")).toBe("Desk <desk@example.com>");
+
+    const draft = await app.request(`${base}/v1.0/me/messages`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ subject: "Draft", internetMessageHeaders: [{ name: "x-campaign", value: "42" }] }),
+    });
+    const draftBody = (await draft.json()) as Record<string, any>;
+    const draftHeaders = await getJson(app, `/v1.0/me/messages/${draftBody.id}?$select=internetMessageHeaders`, token);
+    expect(draftHeaders.body.internetMessageHeaders).toEqual([{ name: "x-campaign", value: "42" }]);
+
+    const standard = await sendMail(app, token, {
+      toRecipients: selfRecipient(),
+      internetMessageHeaders: [{ name: "In-Reply-To", value: "<a@example.com>" }],
+    });
+    expect(standard.status).toBe(400);
+    const standardError = (await standard.json()) as Record<string, any>;
+    expect(standardError.error).toEqual({
+      code: "InvalidInternetMessageHeader",
+      message: "The internet message header name 'In-Reply-To' should start with 'x-' or 'X-'.",
+    });
+
+    const tooMany = await sendMail(app, token, {
+      toRecipients: selfRecipient(),
+      internetMessageHeaders: Array.from({ length: 6 }, (_, index) => ({ name: `X-Custom-${index}`, value: "1" })),
+    });
+    expect(tooMany.status).toBe(400);
+    const tooManyError = (await tooMany.json()) as Record<string, any>;
+    expect(tooManyError.error.code).toBe("InvalidInternetMessageHeaderCollection");
+  });
+
   it("handles malformed, tampered, and cross-mailbox delta tokens without server errors", async () => {
     const token = await accessTokenFor(app, "testuser@example.com");
     const otherToken = await accessTokenFor(app, "other@example.com");

@@ -26,6 +26,7 @@ npm install @emulators/microsoft
 - `POST /v1.0/me/mailFolders` - create a mail folder
 - `GET /v1.0/me/mailFolders/:folderId/messages` - list messages in a folder
 - `GET /v1.0/me/mailFolders/:folderId/messages/delta` - sync messages with a delta cursor
+- `GET /v1.0/me/messages` - list messages in every folder
 - `GET /v1.0/me/messages/:messageId` - message with `changeKey` and `@odata.etag`
 - `GET /v1.0/me/messages/:messageId/$value` - raw `message/rfc822` message
 - `POST /v1.0/me/messages` - create a draft
@@ -45,6 +46,8 @@ OIDC authorization code flow with PKCE support. Also supports client credentials
 Each seeded user gets a mailbox with `inbox`, `drafts`, `sentitems`, `deleteditems`, `archive`, `junkemail`, and `outbox`. Mail routes work under `/v1.0/me/...` and `/v1.0/users/:userId/...` and require a bearer token the emulator issued. A delegated token reaches only its own mailbox and needs `Mail.Read` or `Mail.ReadWrite` to read, `Mail.ReadWrite` to write or delete, and `Mail.Send` to send. A client credentials token reaches any mailbox by user ID once its client is registered with mail app roles (`app_roles: [Mail.ReadWrite, Mail.Send]`). Delivered copies drop `bccRecipients`, and `from` always comes from the signed-in mailbox.
 
 `GET /v1.0/me/mailFolders/:folderId/messages/delta` returns the folder contents plus an `@odata.deltaLink`. Poll that link to receive only the messages added, updated, or removed since the cursor. Pages read from a frozen snapshot, so deleting a message from an earlier page does not shift the rest, and a cursor that predates evicted change history returns `410 SyncStateNotFound`. `GET /v1.0/me/messages/:messageId/$value` returns the raw MIME message, including base64 attachment parts in a `multipart/mixed` body.
+
+Message lists accept `$filter`, `$orderby`, `$select`, `$top`, and `$skip`. As in Graph, a query with both `$filter` and `$orderby` must filter on the sorted property first or it returns `400 InefficientFilter`. Drafts and `sendMail` accept up to five custom `x-` headers in `internetMessageHeaders`, and `internetMessageHeaders` is returned only when `$select` names it.
 
 ## Refresh Tokens
 
