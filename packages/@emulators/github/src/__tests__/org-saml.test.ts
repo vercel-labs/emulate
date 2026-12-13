@@ -119,7 +119,7 @@ Nlm3tq2nJsQj/QlWl7YJE4jcYXBWYJblx5XAC90CgYEA7kElPPYerpNlUVzIYp6N
 -----END PRIVATE KEY-----`,
 };
 
-function createTestApp(saml?: { issuer?: string }) {
+function createTestApp(saml?: { issuer?: string }, options: { oauthApps?: boolean } = {}) {
   // Built the way the CLI builds it: an App key resolver over the store, and a fallback user.
   const keys: { resolve?: AppKeyResolver } = {};
   const { app, store } = createServer(githubPlugin, {
@@ -139,6 +139,18 @@ function createTestApp(saml?: { issuer?: string }) {
       },
       { login: "plain" },
     ],
+    ...(options.oauthApps
+      ? {
+          oauth_apps: [
+            {
+              client_id: "Iv1.portal",
+              client_secret: "portal-secret",
+              name: "Portal",
+              redirect_uris: ["http://localhost:3000/callback"],
+            },
+          ],
+        }
+      : {}),
   });
   return { app, store };
 }
@@ -153,6 +165,29 @@ async function signIn(app: Hono, login: string): Promise<string> {
   const match = /_emu_session=([^;]+)/.exec(cookie);
   expect(match).not.toBeNull();
   return match![1];
+}
+
+/** Submits the account picker's form for `login` as the browser would, and returns the browser session it opens. */
+async function pickAccount(
+  app: Hono,
+  html: string,
+  login: string,
+): Promise<{ res: Response; sessionId: string | null }> {
+  const form = [...html.matchAll(/<form[^>]*action="([^"]*)"[^>]*>([\s\S]*?)<\/form>/g)].find(
+    (match) => hiddenField(match[2], "login") === login,
+  );
+  expect(form).toBeDefined();
+  const fields = new URLSearchParams();
+  for (const input of form![2].matchAll(/name="([^"]*)" value="([^"]*)"/g)) {
+    fields.set(input[1], hiddenField(input[0], input[1])!);
+  }
+  const res = await app.request(`${base}${form![1]}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: fields,
+  });
+  const match = /_emu_session=([^;]+)/.exec(res.headers.get("Set-Cookie") ?? "");
+  return { res, sessionId: match ? match[1] : null };
 }
 
 function hiddenField(html: string, name: string): string | null {
@@ -299,10 +334,27 @@ describe("GitHub organization SAML sign-in request", () => {
     expect(res.status).toBe(200);
     const html = await res.text();
     expect(html).toContain("Sign in to GitHub");
-    expect(html).toContain('action="/login/oauth/callback"');
-    expect(hiddenField(html, "redirect_uri")).toBe(`${base}/orgs/acme/sso`);
+    expect(html).toContain('action="/orgs/acme/sso"');
+    expect(hiddenField(html, "client_id")).toBeNull();
     expect(hiddenField(html, "SAMLRequest")).toBeNull();
   });
+
+  for (const oauthApps of [false, true]) {
+    it(`signs the browser in from the account picker and continues to the identity provider${oauthApps ? " when OAuth apps are registered" : ""}`, async () => {
+      const { app } = createTestApp(undefined, { oauthApps });
+      const picker = await app.request(`${base}/orgs/acme/sso?return_to=%2Facme%2Frepo`);
+      const { res, sessionId } = await pickAccount(app, await picker.text(), "hubot");
+      expect(res.status).toBe(302);
+      expect(sessionId).not.toBeNull();
+      const location = new URL(res.headers.get("Location")!, base);
+      expect(`${location.origin}${location.pathname}${location.search}`).toBe(
+        `${base}/orgs/acme/sso?return_to=%2Facme%2Frepo`,
+      );
+      const { html } = await startSso(app, sessionId!, location.search);
+      expect(html).toContain(`action="${idpUrl}"`);
+      expect(hiddenField(html, "RelayState")).toBe("/acme/repo");
+    });
+  }
 
   it("does not take the API fallback user as a browser session", async () => {
     const { app } = createTestApp();

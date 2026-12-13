@@ -1,7 +1,7 @@
 import type { RouteContext } from "@emulators/core";
 import { escapeHtml, renderCardPage, renderErrorPage, renderFormPostPage, renderUserButton } from "@emulators/core";
 import { getGitHubStore } from "../store.js";
-import { getBrowserSession, getBrowserSessionLogin, renderSignInPicker } from "./oauth.js";
+import { getBrowserSession, getBrowserSessionLogin, openBrowserSession, renderSignInPicker } from "./oauth.js";
 import {
   SamlResponseError,
   createAuthnRequest,
@@ -70,14 +70,14 @@ export function samlRoutes({ app, store, baseUrl }: RouteContext): void {
 
     const session = getBrowserSession(store, c);
     if (!session || !gh.users.findOneBy("login", session.login)) {
-      const ssoUrl = `${baseUrl}/orgs/${org.login}/sso${returnTo ? `?return_to=${encodeURIComponent(returnTo)}` : ""}`;
       return c.html(
-        renderSignInPicker(store, baseUrl, `Sign in to your personal account to continue to ${org.login}.`, {
-          redirect_uri: ssoUrl,
-          scope: "",
-          state: "",
-          client_id: "",
-        }),
+        renderSignInPicker(
+          store,
+          baseUrl,
+          `Sign in to your personal account to continue to ${org.login}.`,
+          `/orgs/${org.login}/sso`,
+          returnTo ? { return_to: returnTo } : {},
+        ),
       );
     }
 
@@ -85,6 +85,24 @@ export function samlRoutes({ app, store, baseUrl }: RouteContext): void {
     const fields: Record<string, string> = { SAMLRequest: Buffer.from(request.xml, "utf8").toString("base64") };
     if (returnTo) fields.RelayState = returnTo;
     return c.html(renderFormPostPage(config.sign_on_url, fields, SERVICE_LABEL));
+  });
+
+  // SAML SSO does not replace GitHub's normal sign-in: the picker signs the browser in to a personal
+  // account, not an OAuth app, and the browser then starts single sign-on again.
+  app.post("/orgs/:org/sso", async (c) => {
+    const found = findSamlOrg(c.req.param("org"));
+    if (!found) return c.html(notConfigured(), 404);
+    const { org } = found;
+
+    const body = (await c.req.parseBody()) as Record<string, string>;
+    const user = typeof body.login === "string" ? gh.users.findOneBy("login", body.login) : undefined;
+    if (!user) {
+      return c.html(renderErrorPage("Bad Request", "Choose an account to sign in with.", SERVICE_LABEL), 400);
+    }
+    openBrowserSession(store, c, user.login);
+
+    const returnTo = typeof body.return_to === "string" ? localPath(body.return_to, baseUrl) : null;
+    return c.redirect(`/orgs/${org.login}/sso${returnTo ? `?return_to=${encodeURIComponent(returnTo)}` : ""}`, 302);
   });
 
   app.post("/orgs/:org/saml/consume", async (c) => {
