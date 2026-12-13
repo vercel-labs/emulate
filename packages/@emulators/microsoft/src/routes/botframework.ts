@@ -48,7 +48,13 @@ type SimulatorContextOptions = {
   missingDmMessage?: string;
   requireBot?: boolean;
 };
-type ActivityBody = { content: string; contentType: "text" | "html"; attachments: Array<Record<string, unknown>> };
+type ActivityTextFormat = "plain" | "markdown" | "xml";
+type ActivityBody = {
+  content: string;
+  contentType: "text" | "html";
+  textFormat: ActivityTextFormat;
+  attachments: Array<Record<string, unknown>>;
+};
 
 const denied = (c: Context, message: string) => graphError(c, 403, "Authorization_RequestDenied", message);
 
@@ -136,7 +142,12 @@ function resolveConnectorBot(c: Context, store: Store, ms: MicrosoftStore): Conn
 }
 
 function botOwnsChat(c: Context, chat: MicrosoftChat | undefined, bot: MicrosoftBot | undefined): Response | null {
-  if (!chat || !bot) return null;
+  if (!chat) return null;
+  if (!bot) {
+    return chat.bot_app_id === "__default_bot__"
+      ? null
+      : denied(c, "This bot is not a participant in this conversation.");
+  }
   if (chat.tenant_id !== bot.tenant_id || chat.bot_app_id !== bot.app_id) {
     return denied(c, "This bot is not a participant in this conversation.");
   }
@@ -162,10 +173,7 @@ function requireActivityOwnership(
   caller: ConnectorCaller,
   message: MicrosoftTeamsMessage,
 ): Response | null {
-  if (!message.from_bot_id) {
-    return graphError(c, 403, "Authorization_RequestDenied", "Bots can only modify or delete their own messages.");
-  }
-  if (caller.bot && message.from_bot_id !== caller.bot.bot_id) {
+  if (!caller.bot || !message.from_bot_id || message.from_bot_id !== caller.bot.bot_id) {
     return graphError(c, 403, "Authorization_RequestDenied", "Bots can only modify or delete their own messages.");
   }
   return null;
@@ -451,13 +459,24 @@ function simulatorActivity(options: {
   };
 }
 
+function parseActivityTextFormat(value: unknown): ActivityTextFormat {
+  if (typeof value !== "string") return "plain";
+  const normalized = value.toLowerCase();
+  if (normalized === "xml" || normalized === "markdown" || normalized === "plain") {
+    return normalized;
+  }
+  return "plain";
+}
+
 function activityBodyPayload(body: Record<string, unknown>): ActivityBody {
   const attachments = Array.isArray(body.attachments)
     ? (body.attachments.filter((entry) => entry && typeof entry === "object") as Array<Record<string, unknown>>)
     : [];
+  const textFormat = parseActivityTextFormat(body.textFormat);
   return {
     content: typeof body.text === "string" ? body.text : "",
-    contentType: body.textFormat === "xml" ? "html" : "text",
+    contentType: textFormat === "xml" ? "html" : "text",
+    textFormat,
     attachments,
   };
 }
@@ -758,7 +777,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       ? { team_id: conversation.channel.team_id, channel_id: conversation.channel.channel_id }
       : { chat_id: conversation.chat!.chat_id };
     if (conversation.chat) ms().chats.update(conversation.chat.id, { last_updated_at: now });
-    const messageId = insertMessage(store, ms(), scope, user, { ...parsed, contentType: "text" }, replyToId, mentions);
+    const messageId = insertMessage(store, ms(), scope, user, parsed, replyToId, mentions);
     const threadRootId = replyToId ?? messageId;
     const activity = simulatorActivity({
       baseUrl,
@@ -771,6 +790,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         id: messageId,
         timestamp: now,
         text: parsed.content,
+        textFormat: parsed.textFormat,
         attachments: parsed.attachments,
         entities,
         ...(replyToId ? { replyToId } : {}),

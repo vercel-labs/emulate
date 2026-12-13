@@ -1709,4 +1709,102 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect(receiver.received).toHaveLength(deliveredBefore);
     expect(ms.teamsMessages.findOneBy("message_id", messageId)?.deleted).toBe(true);
   });
+
+  it("denies Connector mutation of webhook messages when no bot is configured", async () => {
+    const { app, store } = makeApp({}, FALLBACK);
+    const ms = getMicrosoftStore(store);
+    const posted = await api(app, "POST", "/webhooks/teams/wh_default", { body: { text: "Webhook message" } });
+    expect(posted.status).toBe(200);
+    const message = ms.teamsMessages.all().find((entry) => entry.body.content === "Webhook message")!;
+    expect(message.from_bot_id).toBe("webhook:wh_default");
+    const activityPath = `${GENERAL_CONVERSATION}/activities/${message.message_id}`;
+
+    const put = await apiJson<{ error: { code: string } }>(app, "PUT", activityPath, {
+      token: "dev-fallback",
+      body: { text: "Hijacked by Connector" },
+    });
+    expect([put.status, put.data.error.code]).toEqual([403, "Authorization_RequestDenied"]);
+    const deleted = await apiJson<{ error: { code: string } }>(app, "DELETE", activityPath, {
+      token: "dev-fallback",
+    });
+    expect([deleted.status, deleted.data.error.code]).toEqual([403, "Authorization_RequestDenied"]);
+    const stored = ms.teamsMessages.findOneBy("message_id", message.message_id)!;
+    expect(stored.body).toEqual({ contentType: "text", content: "Webhook message" });
+    expect(stored.deleted).toBe(false);
+
+    const graphEdit = await apiJson<{ error: { code: string } }>(
+      app,
+      "PATCH",
+      `${GENERAL_MESSAGES}/${message.message_id}`,
+      { token: "dev-fallback", body: { body: { contentType: "text", content: "Hijacked by Graph" } } },
+    );
+    expect([graphEdit.status, graphEdit.data.error.code]).toEqual([403, "ErrorAccessDenied"]);
+
+    const chat = await post<{ id: string }>(app, "dev-fallback", "/v1.0/chats", {
+      chatType: "group",
+      topic: "Regular chat",
+      members: [{ email: "alice@contoso.com" }, { email: "testuser@outlook.com" }],
+    });
+    expect(chat.status).toBe(201);
+    const members = await apiJson<{ error: { code: string } }>(
+      app,
+      "GET",
+      `${conversationPath(chat.data.id)}/members`,
+      {
+        token: "dev-fallback",
+      },
+    );
+    expect([members.status, members.data.error.code]).toEqual([403, "Authorization_RequestDenied"]);
+  });
+
+  it("keeps textFormat on stored messages and delivered activities", async () => {
+    const receiver = await startReceiver();
+    const { app, store } = makeApp(
+      {
+        allowed_callback_hosts: ["127.0.0.1"],
+        bots: [botRecord("format-bot", `${receiver.url}/api/messages`)],
+      },
+      FALLBACK,
+    );
+    const ms = getMicrosoftStore(store);
+    const cases: Array<{ textFormat?: string; stored: "text" | "html"; delivered: string; text: string }> = [
+      { textFormat: "xml", stored: "html", delivered: "xml", text: "<b>bold</b>" },
+      { textFormat: "markdown", stored: "text", delivered: "markdown", text: "**bold**" },
+      { textFormat: "plain", stored: "text", delivered: "plain", text: "plain text" },
+      { stored: "text", delivered: "plain", text: "default text" },
+    ];
+
+    for (const entry of cases) {
+      const receivedBefore = receiver.received.length;
+      const simulated = await post<{ message_id: string; delivery: { success: boolean } }>(
+        app,
+        "dev-fallback",
+        "/_microsoft/simulate/message",
+        {
+          bot: "format-bot",
+          user: "alice@contoso.com",
+          channel: GENERAL,
+          text: entry.text,
+          ...(entry.textFormat === undefined ? {} : { textFormat: entry.textFormat }),
+        },
+      );
+      expect(simulated.status, JSON.stringify(entry)).toBe(200);
+      expect(simulated.data.delivery.success, JSON.stringify(entry)).toBe(true);
+      const stored = ms.teamsMessages.findOneBy("message_id", simulated.data.message_id)!;
+      expect(stored.body, JSON.stringify(entry)).toEqual({ contentType: entry.stored, content: entry.text });
+      const graph = await apiJson<{ body: { contentType: string; content: string } }>(
+        app,
+        "GET",
+        `${GENERAL_MESSAGES}/${simulated.data.message_id}`,
+        { token: "dev-fallback" },
+      );
+      expect(graph.data.body, JSON.stringify(entry)).toEqual({ contentType: entry.stored, content: entry.text });
+      expect(receiver.received, JSON.stringify(entry)).toHaveLength(receivedBefore + 1);
+      const activity = JSON.parse(receiver.received[receiver.received.length - 1]!.body) as {
+        text: string;
+        textFormat: string;
+      };
+      expect([activity.text, activity.textFormat], JSON.stringify(entry)).toEqual([entry.text, entry.delivered]);
+    }
+  });
 });
