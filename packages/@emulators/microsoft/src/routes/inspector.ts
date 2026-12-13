@@ -44,23 +44,37 @@ function code(value: string): string {
   return `<code>${escapeHtml(value)}</code>`;
 }
 
+const REDACTED = "[redacted]";
+
 function stripUrlSecrets(value: string): string {
-  const withoutQuery = value.trim().split(/[?#]/, 1)[0] ?? "";
-  const prefixMatch = withoutQuery.match(/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?[/\\]+/);
+  const cleaned = value.trim().replace(/[\t\n\r]/g, "");
+  const prefixMatch = cleaned.match(/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?[/\\]+/);
   const prefix = prefixMatch ? prefixMatch[0] : "";
-  const rest = withoutQuery.slice(prefix.length);
-  const authorityEnd = rest.search(/[/\\]/);
+  const rest = cleaned.slice(prefix.length);
+  const queryIndex = rest.search(/[?#]/);
+  const pathIndex = rest.search(/[/\\]/);
+  const authorityEnd = queryIndex === -1 ? pathIndex : pathIndex === -1 ? queryIndex : Math.min(queryIndex, pathIndex);
   const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
-  const pathPart = authorityEnd === -1 ? "" : rest.slice(authorityEnd);
+  const withoutQuery = queryIndex === -1 ? rest : rest.slice(0, queryIndex);
+  const pathPart = authorityEnd === -1 ? "" : withoutQuery.slice(authorityEnd);
+  if (queryIndex !== -1 && (pathIndex === -1 || queryIndex < pathIndex) && rest.indexOf("@", queryIndex + 1) !== -1) {
+    return REDACTED;
+  }
   const at = authority.lastIndexOf("@");
+  if (at === -1 && authority.includes(":") && pathPart.includes("@")) {
+    return REDACTED;
+  }
   const host = at === -1 ? authority : authority.slice(at + 1);
+  if (prefix && !host.startsWith("[") && host.indexOf(":") !== host.lastIndexOf(":")) {
+    return REDACTED;
+  }
   return `${prefix}${host}${pathPart}`;
 }
 
 function sanitizeUrlForDisplay(value: string): string {
   try {
     const url = new URL(value);
-    if (!url.host && url.pathname.includes("@")) return stripUrlSecrets(value);
+    if (!url.host) return stripUrlSecrets(value);
     url.username = "";
     url.password = "";
     url.search = "";
@@ -78,7 +92,7 @@ function redactDeliveryPayload(value: unknown): unknown {
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(
     Object.entries(value).map(([key, item]) =>
-      DELIVERY_SECRET_KEY.test(key) ? [key, "[redacted]"] : [key, redactDeliveryPayload(item)],
+      DELIVERY_SECRET_KEY.test(key) ? [key, REDACTED] : [key, redactDeliveryPayload(item)],
     ),
   );
 }
@@ -212,7 +226,7 @@ export function inspectorRoutes(ctx: RouteContext): void {
       const webhookRows = ms.incomingWebhooks
         .all()
         .map((webhook) => [
-          code("[redacted]"),
+          code(REDACTED),
           escapeHtml(webhook.name),
           escapeHtml(channelsById.get(webhook.channel_id) ?? webhook.channel_id),
           code("/webhooks/teams/:webhookId"),

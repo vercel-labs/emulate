@@ -312,4 +312,61 @@ describe("Microsoft Teams inspector", () => {
     expect(pages.users).toContain("http://host/cb");
     expect(pages.bots).toContain("http://host:bad/api/messages");
   });
+
+  it("fails closed on ambiguous URL delimiters and query secrets", async () => {
+    const { app } = createMicrosoftTestApp({
+      oauth_clients: [
+        {
+          client_id: "ambiguous-client",
+          client_secret: "ambiguous-secret",
+          name: "Ambiguous App",
+          redirect_uris: [
+            "http://alice:hunter2?@callback.example/cb",
+            "http://alice:hunter2#@callback.example/cb",
+            "//alice:hunter2?@callback.example/cb",
+            "myapp://user:pass?@callback.example/cb",
+            "alice:hunter2?@callback.example/cb",
+            "http://alice:hunter2/@callback.example/cb",
+            "http://alice:hunter2\\@callback.example/cb",
+            "http://host:bad?email=alice@example.com&token=querysecret",
+            "http://host:bad/cb?email=alice@example.com&token=pathquerysecret",
+          ],
+        },
+      ],
+      bots: [
+        {
+          app_id: "ambiguous-bot",
+          app_secret: "ambiguous-bot-secret",
+          name: "AmbiguousBot",
+          messaging_endpoint: "http://alice:hunter2?@callback.example/api/messages",
+        },
+      ],
+    });
+
+    const pages: Record<string, string> = {};
+    for (const tab of ["users", "bots", "deliveries"]) {
+      const res = await api(app, "GET", `/?tab=${tab}`);
+      expect(res.status, tab).toBe(200);
+      pages[tab] = await res.text();
+    }
+
+    for (const [tab, html] of Object.entries(pages)) {
+      for (const secret of [
+        "hunter2",
+        "alice:hunter2",
+        "user:pass",
+        "querysecret",
+        "pathquerysecret",
+        "ambiguous-secret",
+        "ambiguous-bot-secret",
+      ]) {
+        expect(html, `${tab} leaked ${secret}`).not.toContain(secret);
+      }
+      expect(html, tab).not.toContain("callback.example");
+    }
+
+    expect(pages.users).toContain("[redacted]");
+    expect(pages.users).toContain("http://host:bad/cb");
+    expect(pages.bots).toContain("[redacted]");
+  });
 });
