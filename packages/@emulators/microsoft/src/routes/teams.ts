@@ -548,6 +548,8 @@ type MemberTarget =
   | { kind: "channel"; teamId: string; channelId: string; tenantId: string }
   | { kind: "chat"; chatId: string; tenantId: string };
 
+const ALLOWED_NON_OWNER_CHAT_ROLES = new Set(["guest"]);
+
 function addConversationMember(
   c: Context,
   caller: GraphCaller,
@@ -567,13 +569,23 @@ function addConversationMember(
       return graphError(c, 400, "BadRequest", "Private channel members must be members of the parent team.");
     }
   }
-  const roles = Array.isArray(body.roles) ? body.roles.filter((role): role is string => typeof role === "string") : [];
+  let roles = Array.isArray(body.roles) ? body.roles.filter((role): role is string => typeof role === "string") : [];
   const rows: AnyMember[] =
     target.kind === "team"
       ? ms.teamMembers.findBy("team_id", target.teamId)
       : target.kind === "channel"
         ? ms.channelMembers.findBy("channel_id", target.channelId)
         : ms.chatMembers.findBy("chat_id", target.chatId);
+  if (target.kind === "chat" && caller.tokenType !== "application") {
+    const callerMember = rows.find((member) => member.user_oid === caller.user.oid);
+    const callerIsOwner = callerMember?.roles.includes("owner") ?? false;
+    if (!callerIsOwner) {
+      if (roles.some((role) => !ALLOWED_NON_OWNER_CHAT_ROLES.has(role.toLowerCase()))) {
+        return graphError(c, 403, "ErrorAccessDenied", "Only chat owners can assign owner or privileged roles.");
+      }
+      roles = roles.map((role) => role.toLowerCase());
+    }
+  }
   const existing = rows.find((member) => member.user_oid === user.oid);
   if (existing) return c.json(formatGraphMember(existing, target.tenantId), 201);
   const inserted =
@@ -985,22 +997,25 @@ export function teamsRoutes(ctx: RouteContext): void {
     if (!member) return graphError(c, 404, "NotFound", "Team member not found.");
     const denied = ensureNotLastOwner(c, members, member);
     if (denied) return denied;
+    const channelMembershipsToDelete: number[] = [];
     for (const channel of ms().channels.findBy("team_id", team.team_id)) {
-      if (channel.membership_type !== "private") continue;
+      if (channel.membership_type === "standard") continue;
       const channelMembers = ms().channelMembers.findBy("channel_id", channel.channel_id);
       const targetChannelMember = channelMembers.find((entry) => entry.user_oid === member.user_oid);
-      if (targetChannelMember && ensureNotLastOwner(c, channelMembers, targetChannelMember)) {
+      if (!targetChannelMember) continue;
+      if (ensureNotLastOwner(c, channelMembers, targetChannelMember)) {
         return graphError(
           c,
           400,
           "BadRequest",
-          "Cannot remove a team member who is the last owner of a private channel.",
+          `Cannot remove a team member who is the last owner of a ${channel.membership_type} channel.`,
         );
       }
+      channelMembershipsToDelete.push(targetChannelMember.id);
     }
     ms().teamMembers.delete(member.id);
-    for (const channelMember of ms().channelMembers.findBy("user_oid", member.user_oid)) {
-      if (channelMember.team_id === member.team_id) ms().channelMembers.delete(channelMember.id);
+    for (const channelMemberId of channelMembershipsToDelete) {
+      ms().channelMembers.delete(channelMemberId);
     }
     return c.body(null, 204);
   });
@@ -1075,9 +1090,9 @@ export function teamsRoutes(ctx: RouteContext): void {
       const isTeamOwner = ms()
         .teamMembers.findBy("team_id", team.team_id)
         .some((member) => member.user_oid === caller.user.oid && member.roles.includes("owner"));
-      const isPrivateChannelOwner =
-        channel.membership_type === "private" && channelMemberIsOwner(ms(), channel, caller.user.oid);
-      if (!isTeamOwner && !isPrivateChannelOwner) {
+      const isChannelOwner =
+        channel.membership_type !== "standard" && channelMemberIsOwner(ms(), channel, caller.user.oid);
+      if (!isTeamOwner && !isChannelOwner) {
         return graphError(c, 403, "ErrorAccessDenied", "Only owners can delete a channel.");
       }
     }

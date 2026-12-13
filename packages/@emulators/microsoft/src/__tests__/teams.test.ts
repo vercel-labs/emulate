@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getMicrosoftStore, type MicrosoftSeedTeam } from "../index.js";
+import { getMicrosoftStore, seedFromConfig, type MicrosoftSeedTeam } from "../index.js";
 import { MAX_REQUEST_BODY_BYTES } from "../mail.js";
 import { MAX_VALIDATION_RESPONSE_BYTES } from "../notifications.js";
 import {
@@ -2325,5 +2325,267 @@ describe("Microsoft Teams emulation", () => {
     const appToken = await clientToken(app, "chat-guard-app");
     expect((await api(app, "DELETE", `${membersPath}/${membershipId(alice)}`, { token: appToken })).status).toBe(400);
     expect(chatMembers().some((member) => member.user_oid === alice)).toBe(true);
+  });
+
+  it("rejects duplicate seeded channel and user ids", async () => {
+    const privateId = "19:cross-team-private@thread.tacv2";
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB],
+      teams: [
+        teamSeed(
+          "dup-team-a",
+          ["alice@contoso.com"],
+          [
+            channelSeed(privateId, "Secret", {
+              membership_type: "private",
+              members: [{ user: "alice@contoso.com", roles: ["owner"] }],
+            }),
+          ],
+        ),
+      ],
+      messages: [{ team: "dup-team-a", channel: "Secret", from: "alice@contoso.com", content: "alpha only" }],
+    });
+    const ms = getMicrosoftStore(store);
+    const channelMembers = () => ms.channelMembers.findBy("channel_id", privateId);
+    const channelMessages = () => ms.teamsMessages.findBy("channel_id", privateId);
+    expect(channelMembers().map((member) => member.email)).toEqual(["alice@contoso.com"]);
+    expect(channelMessages()).toHaveLength(1);
+
+    expect(() =>
+      seedFromConfig(store, BASE, {
+        teams: [
+          teamSeed(
+            "dup-team-b",
+            ["bob@contoso.com"],
+            [
+              channelSeed(privateId, "Secret", {
+                membership_type: "private",
+                members: [{ user: "bob@contoso.com", roles: ["owner"] }],
+              }),
+            ],
+          ),
+        ],
+      }),
+    ).toThrow(
+      `Duplicate Microsoft channel id "${privateId}" cannot be seeded in team "dup-team-b"; it already belongs to team "dup-team-a".`,
+    );
+    expect(ms.teams.findOneBy("team_id", "dup-team-b")).toBeUndefined();
+    expect(channelMembers().map((member) => member.email)).toEqual(["alice@contoso.com"]);
+    expect(channelMessages()).toHaveLength(1);
+
+    const bobToken = await issueUserToken(app, "bob@contoso.com", "ChannelMessage.Read.All");
+    expect(
+      (await api(app, "GET", `${channelPath("dup-team-a", privateId)}/messages`, { token: bobToken })).status,
+    ).toBe(403);
+
+    expect(() =>
+      createMicrosoftTestApp({
+        users: [ALICE, BOB],
+        teams: [
+          teamSeed(
+            "dup-team-x",
+            ["alice@contoso.com"],
+            [
+              channelSeed(privateId, "Secret", {
+                membership_type: "private",
+                members: [{ user: "alice@contoso.com", roles: ["owner"] }],
+              }),
+            ],
+          ),
+          teamSeed(
+            "dup-team-y",
+            ["bob@contoso.com"],
+            [
+              channelSeed(privateId, "Secret", {
+                membership_type: "private",
+                members: [{ user: "bob@contoso.com", roles: ["owner"] }],
+              }),
+            ],
+          ),
+        ],
+      }),
+    ).toThrow(
+      `Duplicate Microsoft channel id "${privateId}" cannot be seeded in team "dup-team-y"; it already belongs to team "dup-team-x".`,
+    );
+
+    const reseed = () =>
+      seedFromConfig(store, BASE, {
+        teams: [
+          teamSeed(
+            "dup-team-a",
+            ["alice@contoso.com"],
+            [
+              channelSeed(privateId, "Secret", {
+                membership_type: "private",
+                members: [{ user: "alice@contoso.com", roles: ["owner"] }],
+              }),
+            ],
+          ),
+        ],
+      });
+    expect(reseed).not.toThrow();
+    expect(reseed).not.toThrow();
+    expect(ms.channels.findBy("team_id", "dup-team-a")).toHaveLength(1);
+    expect(channelMembers().map((member) => member.email)).toEqual(["alice@contoso.com"]);
+    expect(channelMessages()).toHaveLength(1);
+
+    expect(() =>
+      seedFromConfig(store, BASE, {
+        users: [
+          { oid: "00000000-0000-4000-8000-0000000000aa", email: "bob@contoso.com" },
+          { oid: "00000000-0000-4000-8000-0000000000aa", email: "carol@contoso.com" },
+        ],
+      }),
+    ).toThrow(
+      'Duplicate Microsoft user oid "00000000-0000-4000-8000-0000000000aa" for "carol@contoso.com"; it already belongs to "bob@contoso.com".',
+    );
+    expect(ms.users.findOneBy("email", "carol@contoso.com")).toBeUndefined();
+  });
+
+  it("guards the last owner of a shared channel when a team member is removed", async () => {
+    const sharedId = "19:guard-shared@thread.tacv2";
+    const deletableId = "19:owner-delete-shared@thread.tacv2";
+    const carolSeed = { email: "carol@contoso.com", name: "Carol" };
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB, carolSeed],
+      oauth_clients: [seedClient("shared-guard-app")],
+      teams: [
+        teamSeed(
+          "shared-guard-team",
+          [{ email: "alice@contoso.com", roles: ["owner"] }, "bob@contoso.com", "carol@contoso.com"],
+          [
+            channelSeed(sharedId, "Shared", {
+              membership_type: "shared",
+              members: [{ user: "bob@contoso.com", roles: ["owner"] }],
+            }),
+            channelSeed(deletableId, "Deletable", {
+              membership_type: "shared",
+              members: [{ user: "carol@contoso.com", roles: ["owner"] }],
+            }),
+          ],
+        ),
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const scopes = "TeamMember.ReadWrite.All ChannelMember.ReadWrite.All Channel.Delete.All";
+    const aliceToken = await delegatedToken(app, "alice@contoso.com", scopes, "shared-guard-app");
+    const bobToken = await delegatedToken(app, "bob@contoso.com", scopes, "shared-guard-app");
+    const carolToken = await delegatedToken(app, "carol@contoso.com", scopes, "shared-guard-app");
+    const teamMembers = () => ms.teamMembers.findBy("team_id", "shared-guard-team");
+    const bobMembership = teamMembers().find((member) => member.email === "bob@contoso.com")!;
+    const sharedMembers = () => ms.channelMembers.findBy("channel_id", sharedId);
+    const bobChannelMember = () => sharedMembers().find((member) => member.email === "bob@contoso.com");
+    const removeBob = () =>
+      api(app, "DELETE", `/v1.0/teams/shared-guard-team/members/${bobMembership.member_id}`, {
+        token: aliceToken,
+      });
+
+    const denied = await removeBob();
+    expect(denied.status).toBe(400);
+    const deniedBody = (await denied.json()) as { error: { code: string; message: string } };
+    expect(deniedBody.error.code).toBe("BadRequest");
+    expect(deniedBody.error.message).toBe("Cannot remove a team member who is the last owner of a shared channel.");
+    expect(teamMembers().some((member) => member.member_id === bobMembership.member_id)).toBe(true);
+    expect(bobChannelMember()?.roles).toEqual(["owner"]);
+
+    const alice = userOid(ms, "alice@contoso.com");
+    expect(
+      (
+        await api(app, "POST", `${channelPath("shared-guard-team", sharedId)}/members`, {
+          token: bobToken,
+          body: memberBody(alice, ["owner"]),
+        })
+      ).status,
+    ).toBe(201);
+
+    expect((await removeBob()).status).toBe(204);
+    expect(teamMembers().some((member) => member.member_id === bobMembership.member_id)).toBe(false);
+    expect(bobChannelMember()).toBeUndefined();
+    expect(
+      sharedMembers()
+        .filter((member) => member.roles.includes("owner"))
+        .map((member) => member.email),
+    ).toEqual(["alice@contoso.com"]);
+
+    expect(
+      (await api(app, "DELETE", channelPath("shared-guard-team", deletableId), { token: carolToken })).status,
+    ).toBe(204);
+    expect(ms.channels.findOneBy("channel_id", deletableId)).toBeUndefined();
+  });
+
+  it("restricts privileged chat role assignment to chat owners", async () => {
+    const carolSeed = { email: "carol@contoso.com", name: "Carol" };
+    const daveSeed = { email: "dave@contoso.com", name: "Dave" };
+    const { app, store } = createMicrosoftTestApp({
+      users: [ALICE, BOB, carolSeed, daveSeed],
+      oauth_clients: [seedClient("chat-role-app")],
+    });
+    const ms = getMicrosoftStore(store);
+    const alice = userOid(ms, "alice@contoso.com");
+    const bob = userOid(ms, "bob@contoso.com");
+    const carol = userOid(ms, "carol@contoso.com");
+    const dave = userOid(ms, "dave@contoso.com");
+    const testuser = userOid(ms, "testuser@outlook.com");
+    const aliceToken = await delegatedToken(app, "alice@contoso.com", "Chat.ReadWrite", "chat-role-app");
+    const created = await apiJson<{ id: string }>(app, "POST", "/v1.0/chats", {
+      token: aliceToken,
+      body: { chatType: "group", members: [memberBody(alice, ["owner"]), memberBody(bob, [])] },
+    });
+    expect(created.status).toBe(201);
+    const membersPath = `${chatPath(created.data.id)}/members`;
+    const chatMembers = () => ms.chatMembers.findBy("chat_id", created.data.id);
+    const bobToken = await delegatedToken(app, "bob@contoso.com", "Chat.ReadWrite", "chat-role-app");
+
+    for (const roles of [["owner"], ["Owner"], ["admin"]]) {
+      const denied = await apiJson<{ error: { code: string; message: string } }>(app, "POST", membersPath, {
+        token: bobToken,
+        body: { userId: carol, roles },
+      });
+      expect(denied.status).toBe(403);
+      expect(denied.data.error.code).toBe("ErrorAccessDenied");
+      expect(denied.data.error.message).toBe("Only chat owners can assign owner or privileged roles.");
+      expect(chatMembers().some((member) => member.user_oid === carol)).toBe(false);
+    }
+
+    const guest = await apiJson<{ roles: string[] }>(app, "POST", membersPath, {
+      token: bobToken,
+      body: { userId: carol, roles: ["Guest"] },
+    });
+    expect(guest.status).toBe(201);
+    expect(guest.data.roles).toEqual(["guest"]);
+
+    const plain = await apiJson<{ roles: string[] }>(app, "POST", membersPath, {
+      token: bobToken,
+      body: { userId: testuser, roles: [] },
+    });
+    expect(plain.status).toBe(201);
+    expect(plain.data.roles).toEqual([]);
+
+    const carolToken = await delegatedToken(app, "carol@contoso.com", "Chat.ReadWrite", "chat-role-app");
+    const aliceMembership = chatMembers().find((member) => member.user_oid === alice)!;
+    const deniedRemoval = await apiJson<{ error: { code: string; message: string } }>(
+      app,
+      "DELETE",
+      `${membersPath}/${aliceMembership.member_id}`,
+      { token: carolToken },
+    );
+    expect(deniedRemoval.status).toBe(403);
+    expect(deniedRemoval.data.error.code).toBe("ErrorAccessDenied");
+    expect(deniedRemoval.data.error.message).toBe("Only chat owners can remove other chat members.");
+
+    const ownerAdded = await apiJson<{ roles: string[]; userId: string }>(app, "POST", membersPath, {
+      token: aliceToken,
+      body: { userId: dave, roles: ["owner"] },
+    });
+    expect(ownerAdded.status).toBe(201);
+    expect(ownerAdded.data.roles).toEqual(["owner"]);
+    expect(ownerAdded.data.userId).toBe(dave);
+    expect(
+      chatMembers()
+        .filter((member) => member.roles.includes("owner"))
+        .map((member) => member.user_oid)
+        .sort(),
+    ).toEqual([alice, dave].sort());
+    expect(chatMembers().some((member) => member.user_oid === bob)).toBe(true);
   });
 });

@@ -121,19 +121,14 @@ const DEFAULT_RANDOM_CHANNEL_ID = "19:random@thread.tacv2";
 
 type SeedChannel = NonNullable<MicrosoftSeedTeam["channels"]>[number];
 
-function seedChannelMembers(
-  ms: MicrosoftStore,
-  teamId: string,
-  channel: MicrosoftChannel,
-  specs: SeedChannel["members"],
-): void {
+function seedChannelMembers(ms: MicrosoftStore, channel: MicrosoftChannel, specs: SeedChannel["members"]): void {
   if (channel.membership_type === "standard") return;
   const explicit = (specs ?? []).flatMap((spec) => {
     const user = resolveUserRef(ms, typeof spec === "string" ? spec : spec.user);
     if (!user) return [];
     return [{ user, roles: typeof spec === "string" ? [] : (spec.roles ?? []) }];
   });
-  const teamMembers = ms.teamMembers.findBy("team_id", teamId);
+  const teamMembers = ms.teamMembers.findBy("team_id", channel.team_id);
   const owners = teamMembers.filter((member) => member.roles.includes("owner"));
   const fallback = owners.length > 0 ? owners : teamMembers.slice(0, 1);
   const seeds =
@@ -156,7 +151,7 @@ function seedChannelMembers(
   for (const { user, roles } of seeds) {
     if (seen.has(user.oid)) continue;
     seen.add(user.oid);
-    insertChannelMember(ms, { teamId, channelId: channel.channel_id }, user, roles);
+    insertChannelMember(ms, { teamId: channel.team_id, channelId: channel.channel_id }, user, roles);
   }
 }
 
@@ -227,9 +222,62 @@ function seedDefaults(store: Store, _baseUrl: string): void {
   });
 }
 
+function validateSeedConfig(ms: MicrosoftStore, config: MicrosoftSeedConfig): void {
+  if (config.users) {
+    const oidOwners = new Map(ms.users.all().map((user) => [user.oid, user.email]));
+    for (const u of config.users) {
+      if (u.xms_edov !== undefined && typeof u.xms_edov !== "boolean") {
+        throw new Error(`Microsoft user "${u.email}" xms_edov must be a boolean`);
+      }
+      if (!u.oid) continue;
+      const existingEmail = oidOwners.get(u.oid);
+      if (existingEmail !== undefined && existingEmail !== u.email) {
+        throw new Error(
+          `Duplicate Microsoft user oid "${u.oid}" for "${u.email}"; it already belongs to "${existingEmail}".`,
+        );
+      }
+      oidOwners.set(u.oid, u.email);
+    }
+  }
+
+  if (config.teams) {
+    const channelOwners = new Map(
+      ms.channels
+        .all()
+        .map((channel) => [channel.channel_id, { key: `id:${channel.team_id}`, label: channel.team_id }]),
+    );
+    const teamKeyByName = new Map<string, { key: string; label: string }>();
+    for (const t of config.teams) {
+      const existingTeamId = t.id
+        ? (ms.teams.findOneBy("team_id", t.id)?.team_id ?? t.id)
+        : resolveTeamRef(ms, t.display_name)?.team_id;
+      const teamRef = existingTeamId
+        ? { key: `id:${existingTeamId}`, label: existingTeamId }
+        : (teamKeyByName.get(t.display_name.toLowerCase()) ?? {
+            key: `display:${t.display_name.toLowerCase()}`,
+            label: t.display_name,
+          });
+      if (!teamKeyByName.has(t.display_name.toLowerCase())) {
+        teamKeyByName.set(t.display_name.toLowerCase(), teamRef);
+      }
+      for (const ch of t.channels ?? []) {
+        if (!ch.id) continue;
+        const owner = channelOwners.get(ch.id);
+        if (owner && owner.key !== teamRef.key) {
+          throw new Error(
+            `Duplicate Microsoft channel id "${ch.id}" cannot be seeded in team "${t.id ?? t.display_name}"; it already belongs to team "${owner.label}".`,
+          );
+        }
+        channelOwners.set(ch.id, teamRef);
+      }
+    }
+  }
+}
+
 /** Seeds Microsoft users, OAuth clients, Teams, channels, chats, messages, and channel webhooks from config. */
 export function seedFromConfig(store: Store, _baseUrl: string, config: MicrosoftSeedConfig): void {
   const ms = getMicrosoftStore(store);
+  validateSeedConfig(ms, config);
   const now = new Date().toISOString();
 
   if (config.strict_scopes !== undefined) {
@@ -245,10 +293,6 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
 
   if (config.users) {
     for (const u of config.users) {
-      if (u.xms_edov !== undefined && typeof u.xms_edov !== "boolean") {
-        throw new Error(`Microsoft user "${u.email}" xms_edov must be a boolean`);
-      }
-
       const existing = ms.users.findOneBy("email", u.email);
       if (existing) continue;
 
@@ -317,6 +361,11 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         let channel = ch.id
           ? ms.channels.findOneBy("channel_id", ch.id)
           : resolveChannelRef(ms, ch.display_name, team.team_id);
+        if (channel && channel.team_id !== team.team_id) {
+          throw new Error(
+            `Duplicate Microsoft channel id "${channel.channel_id}" cannot be seeded in team "${team.team_id}"; it already belongs to team "${channel.team_id}".`,
+          );
+        }
         if (!channel) {
           channel = ms.channels.insert({
             channel_id: ch.id ?? generateTeamsChannelId(),
@@ -328,14 +377,14 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
             is_general: configuredChannels === null || ch.id === DEFAULT_GENERAL_CHANNEL_ID,
           });
         }
-        seedChannelMembers(ms, team.team_id, channel, ch.members);
+        seedChannelMembers(ms, channel, ch.members);
         if (ch.incoming_webhooks) {
           for (const wh of ch.incoming_webhooks) {
             const webhookId = wh.id ?? `wh_${randomUUID().slice(0, 8)}`;
             if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) continue;
             ms.incomingWebhooks.insert({
               webhook_id: webhookId,
-              team_id: team.team_id,
+              team_id: channel.team_id,
               channel_id: channel.channel_id,
               name: wh.name ?? `${channel.display_name} Webhook`,
               url: `/webhooks/teams/${webhookId}`,
