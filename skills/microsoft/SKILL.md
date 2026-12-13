@@ -50,6 +50,7 @@ MICROSOFT_EMULATOR_URL=http://localhost:4005
 | `https://graph.microsoft.com/v1.0/me` | `$MICROSOFT_EMULATOR_URL/v1.0/me` |
 | `https://graph.microsoft.com/v1.0/me/mailFolders` | `$MICROSOFT_EMULATOR_URL/v1.0/me/mailFolders` |
 | `https://graph.microsoft.com/v1.0/me/messages` | `$MICROSOFT_EMULATOR_URL/v1.0/me/messages` |
+| `https://graph.microsoft.com/v1.0/organization` | `$MICROSOFT_EMULATOR_URL/v1.0/organization` |
 | `https://graph.microsoft.com/v1.0/users/{id}/mailFolders/{folderId}/messages/delta` | `$MICROSOFT_EMULATOR_URL/v1.0/users/{id}/mailFolders/{folderId}/messages/delta` |
 | `https://graph.microsoft.com/v1.0/me/messages/{messageId}/$value` | `$MICROSOFT_EMULATOR_URL/v1.0/me/messages/{messageId}/$value` |
 
@@ -295,6 +296,15 @@ Returns an OData-style response:
   "id": "<oid>"
 }
 ```
+
+### Microsoft Graph /organization
+
+```bash
+curl "http://localhost:4005/v1.0/organization?\$select=displayName,verifiedDomains" \
+  -H "Authorization: Bearer microsoft_..."
+```
+
+Returns `{ "value": [ ... ] }` with the one organization of the token's tenant. Delegated tokens need `User.Read`, `Organization.Read.All`, or `Directory.Read.All`, and with only `User.Read` every property except `id`, `displayName`, and `verifiedDomains` is `null`. Client credentials tokens need `Organization.Read.All` or `Directory.Read.All` in `app_roles`. Seed the name and domains with `organizations: [{ tenant_id, display_name, verified_domains }]`; an unseeded tenant is `Default Directory` with its users' email domains.
 
 ### Microsoft Graph mail
 

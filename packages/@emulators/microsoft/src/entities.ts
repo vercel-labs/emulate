@@ -27,6 +27,12 @@ export interface MicrosoftOAuthClient extends Entity {
   app_roles?: string[];
 }
 
+export interface MicrosoftOrganization extends Entity {
+  tenant_id: string;
+  display_name: string;
+  verified_domains: string[];
+}
+
 export interface MicrosoftRecipient {
   name: string;
   address: string;

@@ -773,3 +773,156 @@ describe("Microsoft plugin integration", () => {
     expect(body.error.code).toBe("Request_ResourceNotFound");
   });
 });
+
+describe("Microsoft Graph organization", () => {
+  const contoso = "0b5c2a6e-31d4-4c86-9d34-6f5c0f9d2a11";
+  let app: Hono;
+
+  beforeEach(() => {
+    const store = new Store();
+    const tokenMap: TokenMap = new Map();
+    app = new Hono();
+    app.use("*", authMiddleware(tokenMap));
+    microsoftPlugin.register(app as any, store, new WebhookDispatcher(), base, tokenMap);
+    microsoftPlugin.seed?.(store, base);
+    seedFromConfig(store, base, {
+      users: [
+        { email: "sam@contoso.com", name: "Sam Lee", tenant_id: contoso },
+        { email: "alex@fabrikam.com", name: "Alex Kim", tenant_id: "5d6c7e8f-0000-4000-8000-000000000001" },
+        { email: "pat@fabrikam.com", name: "Pat Ray", tenant_id: "5d6c7e8f-0000-4000-8000-000000000001" },
+      ],
+      oauth_clients: [
+        {
+          client_id: "test-client",
+          client_secret: "test-secret",
+          name: "Test App",
+          redirect_uris: ["http://localhost:3000/callback"],
+          tenant_id: contoso,
+          app_roles: ["Organization.Read.All"],
+        },
+        {
+          client_id: "mail-client",
+          client_secret: "mail-secret",
+          name: "Mail App",
+          redirect_uris: ["http://localhost:3000/callback"],
+          tenant_id: contoso,
+          app_roles: ["Mail.Read"],
+        },
+      ],
+      organizations: [
+        { tenant_id: contoso, display_name: "Contoso", verified_domains: ["contoso.com", "contoso.onmicrosoft.com"] },
+      ],
+    });
+  });
+
+  async function delegatedToken(email: string, scope: string): Promise<string> {
+    const { code } = await getAuthCode(app, { email, scope });
+    const res = await exchangeCode(app, code);
+    return ((await res.json()) as { access_token: string }).access_token;
+  }
+
+  async function appToken(clientId: string, clientSecret: string): Promise<string> {
+    const res = await app.request(`${base}/oauth2/v2.0/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: clientId,
+        client_secret: clientSecret,
+        scope: "https://graph.microsoft.com/.default",
+      }).toString(),
+    });
+    return ((await res.json()) as { access_token: string }).access_token;
+  }
+
+  async function getOrganization(token: string, query = "") {
+    const res = await app.request(`${base}/v1.0/organization${query}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    return { res, body: (await res.json()) as Record<string, any> };
+  }
+
+  it("returns the signed-in user's organization with $select", async () => {
+    const token = await delegatedToken("sam@contoso.com", "openid https://graph.microsoft.com/User.Read");
+    const { res, body } = await getOrganization(token, "?$select=displayName,verifiedDomains");
+
+    expect(res.status).toBe(200);
+    expect(body).toEqual({
+      "@odata.context": `${base}/v1.0/$metadata#organization(displayName,verifiedDomains)`,
+      value: [
+        {
+          displayName: "Contoso",
+          verifiedDomains: [
+            {
+              capabilities: "Email, OfficeCommunicationsOnline",
+              isDefault: true,
+              isInitial: false,
+              name: "contoso.com",
+              type: "Managed",
+            },
+            {
+              capabilities: "Email, OfficeCommunicationsOnline",
+              isDefault: false,
+              isInitial: true,
+              name: "contoso.onmicrosoft.com",
+              type: "Managed",
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("limits User.Read to id, displayName, and verifiedDomains", async () => {
+    const basic = await getOrganization(await delegatedToken("sam@contoso.com", "openid User.Read"));
+    const organization = basic.body.value[0];
+    expect(basic.body["@odata.context"]).toBe(`${base}/v1.0/$metadata#organization`);
+    expect(basic.body.value).toHaveLength(1);
+    expect(organization.id).toBe(contoso);
+    expect(organization.displayName).toBe("Contoso");
+    expect(organization.tenantType).toBeNull();
+    expect(organization.createdDateTime).toBeNull();
+
+    const full = await getOrganization(await delegatedToken("sam@contoso.com", "openid Organization.Read.All"));
+    expect(full.body.value[0].tenantType).toBe("AAD");
+    expect(typeof full.body.value[0].createdDateTime).toBe("string");
+  });
+
+  it("derives an unseeded tenant's organization from its users", async () => {
+    const { body } = await getOrganization(await delegatedToken("alex@fabrikam.com", "openid User.Read"));
+    expect(body.value[0].id).toBe("5d6c7e8f-0000-4000-8000-000000000001");
+    expect(body.value[0].displayName).toBe("Default Directory");
+    expect(body.value[0].verifiedDomains.map((domain: { name: string }) => domain.name)).toEqual(["fabrikam.com"]);
+  });
+
+  it("accepts application tokens with an organization role", async () => {
+    const allowed = await getOrganization(await appToken("test-client", "test-secret"));
+    expect(allowed.res.status).toBe(200);
+    expect(allowed.body.value[0].displayName).toBe("Contoso");
+
+    const denied = await getOrganization(await appToken("mail-client", "mail-secret"));
+    expect(denied.res.status).toBe(403);
+    expect(denied.body.error.code).toBe("Authorization_RequestDenied");
+  });
+
+  it("rejects missing tokens, missing scopes, and unknown properties", async () => {
+    const anonymous = await app.request(`${base}/v1.0/organization`);
+    expect(anonymous.status).toBe(401);
+    expect(((await anonymous.json()) as Record<string, any>).error.code).toBe("InvalidAuthenticationToken");
+
+    const noScope = await getOrganization(await delegatedToken("sam@contoso.com", "openid email profile"));
+    expect(noScope.res.status).toBe(403);
+    expect(noScope.body.error).toEqual({
+      code: "Authorization_RequestDenied",
+      message: "Insufficient privileges to complete the operation.",
+    });
+
+    const token = await delegatedToken("sam@contoso.com", "openid User.Read");
+    const unknown = await getOrganization(token, "?$select=displayName,shoeSize");
+    expect(unknown.res.status).toBe(400);
+    expect(unknown.body.error.code).toBe("Request_BadRequest");
+    expect(unknown.body.error.message).toBe(
+      "Could not find a property named 'shoeSize' on type 'microsoft.graph.organization'.",
+    );
+  });
+});

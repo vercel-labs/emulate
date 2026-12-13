@@ -48,7 +48,7 @@ import {
   type MailFilter,
   type MailOrderBy,
 } from "../mail.js";
-import { canonicalScope, findAccessToken, type MicrosoftAccessToken } from "../tokens.js";
+import { bearerToken, canonicalScope, findAccessToken, type MicrosoftAccessToken } from "../tokens.js";
 
 type MicrosoftMs = ReturnType<typeof getMicrosoftStore>;
 type GraphErrorStatus = 400 | 401 | 403 | 404 | 410 | 413 | 422;
@@ -102,12 +102,6 @@ function deltaRoundTooLarge(c: Context, message: string) {
 }
 
 class RequestBodyTooLargeError extends Error {}
-
-function bearerToken(c: Context): string {
-  const header = (c.req.header("Authorization") ?? "").trim();
-  const match = /^(?:Bearer|token)\s+(.+)$/i.exec(header);
-  return match ? match[1].trim() : "";
-}
 
 /**
  * A delegated token reaches a mailbox only when it carries the mail scope the operation

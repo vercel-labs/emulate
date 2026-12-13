@@ -4,6 +4,7 @@ import { getMicrosoftStore } from "./store.js";
 import { generateOid, DEFAULT_TENANT_ID } from "./helpers.js";
 import { oauthRoutes } from "./routes/oauth.js";
 import { mailRoutes } from "./routes/mail.js";
+import { organizationRoutes } from "./routes/organization.js";
 
 export { getMicrosoftStore, type MicrosoftStore } from "./store.js";
 export * from "./entities.js";
@@ -26,6 +27,11 @@ export interface MicrosoftSeedConfig {
     tenant_id?: string;
     /** App roles granted to client credentials tokens, for example `Mail.ReadWrite` */
     app_roles?: string[];
+  }>;
+  organizations?: Array<{
+    tenant_id?: string;
+    display_name: string;
+    verified_domains?: string[];
   }>;
 }
 
@@ -85,6 +91,18 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
       });
     }
   }
+
+  if (config.organizations) {
+    for (const organization of config.organizations) {
+      const tenantId = organization.tenant_id === undefined ? DEFAULT_TENANT_ID : organization.tenant_id;
+      if (ms.organizations.findOneBy("tenant_id", tenantId)) continue;
+      ms.organizations.insert({
+        tenant_id: tenantId,
+        display_name: organization.display_name,
+        verified_domains: organization.verified_domains === undefined ? [] : organization.verified_domains,
+      });
+    }
+  }
 }
 
 export const microsoftPlugin: ServicePlugin = {
@@ -93,6 +111,7 @@ export const microsoftPlugin: ServicePlugin = {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
     oauthRoutes(ctx);
     mailRoutes(ctx);
+    organizationRoutes(ctx);
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);

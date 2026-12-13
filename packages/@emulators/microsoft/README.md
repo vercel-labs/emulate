@@ -20,6 +20,7 @@ npm install @emulators/microsoft
 - `GET /oidc/userinfo` — OpenID Connect user info
 - `GET /v1.0/me` — Microsoft Graph user profile
 - `GET /v1.0/users/:id` — Microsoft Graph user by ID
+- `GET /v1.0/organization` - the caller's tenant, with `verifiedDomains`
 - `GET /v1.0/me/mailFolders` - list mail folders
 - `GET /v1.0/me/mailFolders/:folderId` - mail folder by ID or well-known name
 - `GET /v1.0/me/mailFolders/:folderId/childFolders` - list child folders
@@ -81,7 +82,13 @@ microsoft:
       app_roles:
         - Mail.ReadWrite
         - Mail.Send
+  organizations:
+    - display_name: Contoso
+      verified_domains:
+        - contoso.com
 ```
+
+`organizations` sets the tenant returned by `GET /v1.0/organization`, keyed by `tenant_id` (the default tenant when left out). A tenant without one is named `Default Directory`, and its verified domains are its users' email domains.
 
 ## Links
 

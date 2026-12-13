@@ -14,6 +14,7 @@ Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with a
 - `GET /oidc/userinfo` - OpenID Connect user info
 - `GET /v1.0/me` - Microsoft Graph user profile
 - `GET /v1.0/users/:userId` - Microsoft Graph user by object ID
+- `GET /v1.0/organization` - the caller's tenant, with `verifiedDomains`
 - `GET /v1.0/me/mailFolders` - list mail folders
 - `GET /v1.0/me/mailFolders/:folderId` - mail folder by ID or well-known name
 - `GET /v1.0/me/mailFolders/:folderId/childFolders` - list child folders
@@ -69,6 +70,27 @@ A user seeded with `xms_edov: true` or `xms_edov: false` also gets the `xms_edov
 ## Microsoft Graph
 
 The `/v1.0/me` endpoint returns an OData-style response with `displayName`, `mail`, `userPrincipalName`, and `id`.
+
+### Organization
+
+`GET /v1.0/organization` returns a collection holding the one organization of the token's tenant, with `id` (the tenant ID), `displayName`, `verifiedDomains`, `tenantType`, and `createdDateTime`. Delegated tokens need `User.Read`, `Organization.Read.All`, or `Directory.Read.All`. As in Graph, a token with only `User.Read` gets `null` for every property except `id`, `displayName`, and `verifiedDomains`. Client credentials tokens need `Organization.Read.All` or `Directory.Read.All` in the client's `app_roles`. Other tokens get `403 Authorization_RequestDenied`. `$select` narrows the properties, and an unknown property returns `400 Request_BadRequest`.
+
+Seed an organization per tenant with `organizations`. The first verified domain is the default, and a domain ending in `.onmicrosoft.com` is marked as the initial domain. A tenant without a seeded organization is named `Default Directory`, and its verified domains are the email domains of its users.
+
+```yaml
+microsoft:
+  organizations:
+    - tenant_id: 0b5c2a6e-31d4-4c86-9d34-6f5c0f9d2a11
+      display_name: Contoso
+      verified_domains:
+        - contoso.com
+        - contoso.onmicrosoft.com
+```
+
+```bash
+curl "http://localhost:4005/v1.0/organization?\$select=displayName,verifiedDomains" \
+  -H "Authorization: Bearer microsoft_..."
+```
 
 ### Mail
 
