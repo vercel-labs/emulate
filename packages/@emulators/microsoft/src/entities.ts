@@ -99,11 +99,12 @@ export interface MicrosoftMessage extends Entity {
   has_attachments: boolean;
   importance: string;
   attachments: MicrosoftAttachment[];
-  reply_to: MicrosoftRecipient[];
+  // Optional so mailbox state saved before these fields existed still restores.
+  reply_to?: MicrosoftRecipient[];
   /** Custom `x-` headers set when the message was created */
-  internet_message_headers: MicrosoftInternetMessageHeader[];
+  internet_message_headers?: MicrosoftInternetMessageHeader[];
   /** Message-ID this message answers, set on replies */
-  in_reply_to: string | null;
+  in_reply_to?: string | null;
   /** Message-IDs of the earlier messages in the thread, oldest first */
-  references: string[];
+  references?: string[];
 }

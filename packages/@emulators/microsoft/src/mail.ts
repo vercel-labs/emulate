@@ -242,12 +242,12 @@ export function formatMessage(
     toRecipients: message.to_recipients.map(formatRecipient),
     ccRecipients: message.cc_recipients.map(formatRecipient),
     bccRecipients: message.bcc_recipients.map(formatRecipient),
-    replyTo: message.reply_to.map(formatRecipient),
+    replyTo: (message.reply_to ?? []).map(formatRecipient),
   };
   // Graph only returns internetMessageHeaders when $select names it, and a draft has only its custom headers.
   if (options.select?.includes("internetMessageHeaders")) {
     resource.internetMessageHeaders = message.is_draft
-      ? message.internet_message_headers
+      ? (message.internet_message_headers ?? [])
       : messageHeaderFields(message);
   }
   if (options.includeAttachments) {
@@ -1409,7 +1409,7 @@ export function replyThread(original: MicrosoftMessage): MessageThread {
   return {
     conversationId: original.conversation_id,
     inReplyTo: original.internet_message_id,
-    references: [...original.references, original.internet_message_id],
+    references: [...(original.references ?? []), original.internet_message_id],
   };
 }
 
@@ -1418,12 +1418,12 @@ export function replyThread(original: MicrosoftMessage): MessageThread {
  * recipient's mailbox that shares a Message-ID with it, or starts a new one.
  */
 function deliveredThread(ms: MicrosoftStore, target: MicrosoftUser, message: MicrosoftMessage): MessageThread {
-  const related = new Set([message.internet_message_id, ...message.references]);
+  const related = new Set([message.internet_message_id, ...(message.references ?? [])]);
   const match = messagesFor(ms, target).find((candidate) => related.has(candidate.internet_message_id));
   return {
     conversationId: match ? match.conversation_id : randomUUID(),
-    inReplyTo: message.in_reply_to,
-    references: message.references,
+    inReplyTo: message.in_reply_to ?? null,
+    references: message.references ?? [],
   };
 }
 
@@ -1488,7 +1488,7 @@ export function replyInput(
     subject: overrides.subject === undefined ? replySubject(original.subject) : input.subject,
     bodyContentType: "html",
     bodyContent: replyBody(original, reply),
-    to: overrides.toRecipients !== undefined ? input.to : original.reply_to.length > 0 ? original.reply_to : [sender],
+    to: overrides.toRecipients !== undefined ? input.to : original.reply_to?.length ? original.reply_to : [sender],
     isRead: true,
   };
 }
@@ -1635,8 +1635,8 @@ export function deliverMessage(ms: MicrosoftStore, store: Store, message: Micros
       receivedAt: new Date().toISOString(),
       sentAt: message.sent_at,
       importance: message.importance,
-      replyTo: message.reply_to,
-      headers: message.internet_message_headers,
+      replyTo: message.reply_to ?? [],
+      headers: message.internet_message_headers ?? [],
       internetMessageId: message.internet_message_id,
       envelopeFrom,
       thread: deliveredThread(ms, target, message),
@@ -1767,7 +1767,7 @@ function formatDate(value: string): string {
 export function messageHeaderFields(message: MicrosoftMessage): MicrosoftInternetMessageHeader[] {
   const to = formatAddressList(message.to_recipients) || "undisclosed-recipients:;";
   const cc = formatAddressList(message.cc_recipients);
-  const replyTo = formatAddressList(message.reply_to);
+  const replyTo = formatAddressList(message.reply_to ?? []);
   const from = formatAddress(message.from_name, message.from_address);
   const fields: MicrosoftInternetMessageHeader[] = [{ name: "Date", value: formatDate(message.sent_at) }];
   if (from) fields.push({ name: "From", value: from });
@@ -1777,10 +1777,10 @@ export function messageHeaderFields(message: MicrosoftMessage): MicrosoftInterne
   fields.push({ name: "Subject", value: encodeHeaderText(message.subject) });
   fields.push({ name: "Message-ID", value: sanitizeHeaderValue(message.internet_message_id) });
   if (message.in_reply_to) fields.push({ name: "In-Reply-To", value: sanitizeHeaderValue(message.in_reply_to) });
-  if (message.references.length > 0) {
+  if (message.references?.length) {
     fields.push({ name: "References", value: message.references.map(sanitizeHeaderValue).join(" ") });
   }
-  for (const header of message.internet_message_headers) {
+  for (const header of message.internet_message_headers ?? []) {
     fields.push({ name: header.name, value: sanitizeHeaderValue(header.value) });
   }
   fields.push({ name: "MIME-Version", value: "1.0" });

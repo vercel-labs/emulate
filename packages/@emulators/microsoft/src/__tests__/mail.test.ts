@@ -1100,6 +1100,52 @@ describe("Microsoft Graph mail", () => {
     expect(tooManyError.error.code).toBe("InvalidInternetMessageHeaderCollection");
   });
 
+  it("reads and replies to messages restored from state saved before reply and header fields existed", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    await sendMail(app, token, {
+      subject: "Saved earlier",
+      body: { contentType: "text", content: "Old state." },
+      toRecipients: selfRecipient(),
+    });
+
+    const snapshot = JSON.parse(JSON.stringify(store.snapshot()));
+    for (const message of snapshot.collections["microsoft.messages"].items) {
+      delete message.reply_to;
+      delete message.internet_message_headers;
+      delete message.in_reply_to;
+      delete message.references;
+    }
+    store.restore(snapshot);
+
+    const inbox = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token);
+    expect(inbox.res.status).toBe(200);
+    const message = (inbox.body.value as Array<Record<string, any>>)[0];
+    expect(message.replyTo).toEqual([]);
+
+    const selected = await getJson(app, `/v1.0/me/messages/${message.id}?$select=internetMessageHeaders`, token);
+    expect(selected.res.status).toBe(200);
+    const names = (selected.body.internetMessageHeaders as Array<{ name: string }>).map((header) => header.name);
+    expect(names).not.toContain("References");
+
+    const raw = await app.request(`${base}/v1.0/me/messages/${message.id}/$value`, { headers: authHeaders(token) });
+    expect(raw.status).toBe(200);
+
+    const reply = await app.request(`${base}/v1.0/me/messages/${message.id}/createReply`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    expect(reply.status).toBe(201);
+    const draft = (await reply.json()) as Record<string, any>;
+    expect(draft.toRecipients).toEqual(selfRecipient());
+    expect(draft.conversationId).toBe(message.conversationId);
+
+    const sendReply = await app.request(`${base}/v1.0/me/messages/${draft.id}/send`, {
+      method: "POST",
+      headers: authHeaders(token),
+    });
+    expect(sendReply.status).toBe(202);
+  });
+
   it("handles malformed, tampered, and cross-mailbox delta tokens without server errors", async () => {
     const token = await accessTokenFor(app, "testuser@example.com");
     const otherToken = await accessTokenFor(app, "other@example.com");
