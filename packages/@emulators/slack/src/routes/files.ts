@@ -11,6 +11,7 @@ import type {
 } from "../entities.js";
 import { getSlackStore } from "../store.js";
 import {
+  findSlackThreadParent,
   formatSlackFile,
   formatSlackMessage,
   generateSlackId,
@@ -148,7 +149,7 @@ export function filesRoutes(ctx: RouteContext): void {
     const body = await parseSlackBody(c);
     const filename = typeof body.filename === "string" ? body.filename.trim() : "";
     const length = Number(body.length);
-    const altTxt = typeof body.alt_text === "string" ? body.alt_text : undefined;
+    const altTxt = typeof body.alt_txt === "string" ? body.alt_txt : undefined;
     const snippetType = typeof body.snippet_type === "string" ? body.snippet_type : undefined;
 
     if (!filename || !Number.isFinite(length) || length < 0) return slackError(c, "invalid_arguments");
@@ -268,14 +269,17 @@ export function filesRoutes(ctx: RouteContext): void {
     async function shareFiles(channels: SlackChannel[], files: SlackFile[]) {
       const updatedFiles = [...files];
       for (const channel of channels) {
+        const ts = generateTs();
+        const parent = findSlackThreadParent(store, channel.channel_id, threadTs, ts);
         const msg = ss().messages.insert({
-          ts: generateTs(),
+          ts,
           channel_id: channel.channel_id,
           user: authUserId,
           text: initialComment,
           type: "message" as const,
           subtype: "file_share",
           thread_ts: threadTs,
+          ...(parent?.user ? { parent_user_id: parent.user } : {}),
           blocks,
           files: updatedFiles,
           upload: true,

@@ -1,9 +1,9 @@
-import type { RouteContext, AuthUser, WebhookDelivery } from "@emulators/core";
+import type { RouteContext, AuthUser, WebhookDelivery, WebhookDispatcher } from "@emulators/core";
 import { ApiError, forbidden, parseJsonBody, parsePagination, setLinkHeader, unauthorized } from "@emulators/core";
 import { getGitHubStore } from "../store.js";
 import type { GitHubStore } from "../store.js";
 import type { GitHubOrg, GitHubRepo, GitHubUser, GitHubWebhook } from "../entities.js";
-import { formatRepo, formatUser, formatWebhook, lookupRepo } from "../helpers.js";
+import { formatRepo, formatUser, formatWebhook, lookupRepo, webhookDeliveryGuid } from "../helpers.js";
 import {
   assertAuthenticatedActor,
   assertRepoAdmin,
@@ -110,10 +110,16 @@ function parseHookConfig(raw: unknown, existing?: GitHubWebhook["config"]): GitH
   return { url, content_type, secret, insecure_ssl };
 }
 
-function formatHookDelivery(d: WebhookDelivery, baseUrl: string, pathPrefix: string, hookId: number) {
+function formatHookDelivery(
+  webhooks: WebhookDispatcher,
+  d: WebhookDelivery,
+  baseUrl: string,
+  pathPrefix: string,
+  hookId: number,
+) {
   return {
     id: d.id,
-    guid: `${d.hook_id}-${d.id}-${d.delivered_at}`,
+    guid: webhookDeliveryGuid(webhooks, d.id),
     delivered_at: d.delivered_at,
     redelivery: false,
     duration: d.duration,
@@ -327,7 +333,7 @@ export function webhooksRoutes({ app, store, webhooks, baseUrl }: RouteContext):
     list = list.slice(start, start + per_page);
 
     const pp = pathPrefixForWebhook(wh, `${owner}/${repoName}`);
-    return c.json(list.map((d) => formatHookDelivery(d, baseUrl, pp, wh.id)));
+    return c.json(list.map((d) => formatHookDelivery(webhooks, d, baseUrl, pp, wh.id)));
   });
 
   app.get("/repos/:owner/:repo/hooks/:hook_id/deliveries/:delivery_id", (c) => {
@@ -347,7 +353,7 @@ export function webhooksRoutes({ app, store, webhooks, baseUrl }: RouteContext):
     if (!d) throw notFoundResponse();
 
     const pp = pathPrefixForWebhook(wh, `${owner}/${repoName}`);
-    return c.json(formatHookDelivery(d, baseUrl, pp, wh.id));
+    return c.json(formatHookDelivery(webhooks, d, baseUrl, pp, wh.id));
   });
 
   // --- Organization webhooks ---

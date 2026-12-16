@@ -469,21 +469,52 @@ export interface CheckoutPageOptions {
   subtotal: number;
   total: number;
   currency: string;
+  /** Decimal precision for minor units (defaults to 2 for cents-based providers such as Stripe). */
+  minorDigits?: number;
   sessionId: string;
   cancelUrl?: string | null;
+  /** Values submitted with the checkout form, for state a cookie cannot carry across a mounted prefix. */
+  hiddenFields?: Record<string, string>;
+}
+
+const CHECKOUT_SYMBOLS: Record<string, string> = {
+  USD: "$",
+  CAD: "$",
+  AUD: "$",
+  MXN: "$",
+  EUR: "€",
+  GBP: "£",
+  JPY: "¥",
+  KRW: "₩",
+};
+
+function formatCheckoutMoney(minorUnits: number, currency: string, minorDigits: number, includeCode: boolean): string {
+  const code = currency.trim().toUpperCase();
+  const digits = Number.isInteger(minorDigits) && minorDigits >= 0 && minorDigits <= 6 ? minorDigits : 2;
+  const amount = (minorUnits / 10 ** digits).toFixed(digits);
+  const symbol = CHECKOUT_SYMBOLS[code];
+  const safeCode = escapeHtml(code);
+  if (symbol) {
+    return includeCode ? `${symbol}${amount} ${safeCode}` : `${symbol}${amount}`;
+  }
+  return `${amount} ${safeCode}`;
 }
 
 export function renderCheckoutPage(opts: CheckoutPageOptions, service?: string): string {
-  const fmt = (cents: number, cur: string) => `$${(cents / 100).toFixed(2)} ${cur.toUpperCase()}`;
-  const fmtShort = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+  const digits = opts.minorDigits ?? 2;
+  const fmt = (minor: number, cur: string) => formatCheckoutMoney(minor, cur, digits, true);
+  const fmtShort = (minor: number, cur = opts.currency) => formatCheckoutMoney(minor, cur, digits, false);
 
   const itemsHtml =
     opts.lineItems.length > 0
       ? opts.lineItems
           .map((li) => {
             const initial = li.name.charAt(0).toUpperCase();
+            const itemCurrency = li.currency || opts.currency;
             const unitNote =
-              li.quantity > 1 ? `<div class="checkout-item-unit">${fmtShort(li.unitPrice)} each</div>` : "";
+              li.quantity > 1
+                ? `<div class="checkout-item-unit">${fmtShort(li.unitPrice, itemCurrency)} each</div>`
+                : "";
             return `<div class="checkout-line-item">
   <div class="checkout-item-icon">${escapeHtml(initial)}</div>
   <div class="checkout-item-details">
@@ -491,7 +522,7 @@ export function renderCheckoutPage(opts: CheckoutPageOptions, service?: string):
     <div class="checkout-item-qty">Qty ${li.quantity}</div>
   </div>
   <div>
-    <div class="checkout-item-price">${fmtShort(li.totalPrice)}</div>
+    <div class="checkout-item-price">${fmtShort(li.totalPrice, itemCurrency)}</div>
     ${unitNote}
   </div>
 </div>`;
@@ -515,6 +546,10 @@ export function renderCheckoutPage(opts: CheckoutPageOptions, service?: string):
 
   const merchant = opts.merchantName ? escapeHtml(opts.merchantName) : "Checkout";
 
+  const hiddenFieldsHtml = Object.entries(opts.hiddenFields ?? {})
+    .map(([name, value]) => `\n      <input type="hidden" name="${escapeAttr(name)}" value="${escapeAttr(value)}"/>`)
+    .join("");
+
   return `${head("Checkout")}
 <body>
 ${emuBar(service)}
@@ -529,7 +564,7 @@ ${emuBar(service)}
     ${totalsHtml}
   </div>
   <div class="checkout-form-side">
-    <form method="post" action="/checkout/${escapeAttr(opts.sessionId)}/complete">
+    <form method="post" action="/checkout/${escapeAttr(opts.sessionId)}/complete">${hiddenFieldsHtml}
       <div class="checkout-form-section">
         <label class="checkout-form-label">Email</label>
         <input type="email" name="email" class="checkout-input" placeholder="you@example.com"/>

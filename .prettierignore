@@ -4,3 +4,4 @@ dist
 node_modules
 pnpm-lock.yaml
 .source
+packages/@emulators/shopify/src/storefront/schema.generated.ts

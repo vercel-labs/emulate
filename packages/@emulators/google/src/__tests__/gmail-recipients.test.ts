@@ -77,7 +77,9 @@ describe("Gmail recipient parsing and limits", () => {
     const huge = Array.from({ length: 600 }, (_, i) => `user${i}@example.com`).join(", ");
     const res = await post("alice", "/messages/send", { ...plain, to: huge });
     expect(res.status).toBe(400);
-    const body = (await res.json()) as { error: { message: string; status: string; errors: Array<{ reason: string }> } };
+    const body = (await res.json()) as {
+      error: { message: string; status: string; errors: Array<{ reason: string }> };
+    };
     expect(body.error.status).toBe("INVALID_ARGUMENT");
     expect(body.error.errors[0]?.reason).toBe("invalidArgument");
     expect(body.error.message).toContain("8192 characters");

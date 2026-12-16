@@ -251,6 +251,33 @@ describe("Microsoft plugin integration", () => {
     expect(claims.nonce).toBe("test-nonce");
   });
 
+  it("adds xms_edov to the id_token only for users seeded with a boolean", async () => {
+    seedFromConfig(store, base, {
+      users: [
+        { email: "verified@contoso.com", name: "Verified User", xms_edov: true },
+        { email: "unverified@contoso.com", name: "Unverified User", xms_edov: false },
+      ],
+    });
+
+    const claimsFor = async (email: string) => {
+      const { code } = await getAuthCode(app, { email });
+      const body = (await (await exchangeCode(app, code)).json()) as Record<string, unknown>;
+      return decodeJwt(body.id_token as string);
+    };
+
+    expect((await claimsFor("verified@contoso.com")).xms_edov).toBe(true);
+    expect((await claimsFor("unverified@contoso.com")).xms_edov).toBe(false);
+    expect(await claimsFor("testuser@example.com")).not.toHaveProperty("xms_edov");
+  });
+
+  it("rejects a non-boolean xms_edov seed value", () => {
+    expect(() =>
+      seedFromConfig(store, base, {
+        users: [{ email: "stringy@contoso.com", xms_edov: "true" as unknown as boolean }],
+      }),
+    ).toThrow('Microsoft user "stringy@contoso.com" xms_edov must be a boolean');
+  });
+
   // --- Refresh token flow ---
 
   it("exchanges refresh_token for new access_token with rotated refresh_token", async () => {

@@ -1,11 +1,10 @@
-import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type { Command, Option } from "commander";
 import { createProgram } from "./program.js";
-
-declare const PKG_VERSION: string;
+import { isObject, McpSession } from "./mcp-session.js";
+import { CANCELLED, serveStdio, type ToolCallContext } from "./mcp-transport.js";
 
 type Tool = {
   name: string;
@@ -25,9 +24,9 @@ type CallToolResult = {
 type Binding = { option: Option; type: "string" | "boolean" };
 type CommandTool = { tool: Tool; path: string[]; bindings: Map<string, Binding> };
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+const INSTRUCTIONS =
+  "Tools run the emulate CLI. Start owns one emulator process until stop or this MCP connection closes.";
+const PARALLEL_COMMANDS = new Set(["list"]);
 
 function discover(program: Command): CommandTool[] {
   const tools: CommandTool[] = [];
@@ -89,9 +88,9 @@ function discover(program: Command): CommandTool[] {
   return tools;
 }
 
-function result(stdout: string, stderr = "", exitCode: number | null = 0): CallToolResult {
+export function result(stdout: string, stderr = "", exitCode: number | null = 0): CallToolResult {
   const redact = (text: string) =>
-    stripVTControlCharacters(text).replace(/https?:\/\/[^\s]+/g, (value) => {
+    stripVTControlCharacters(text).replace(/https?:\/\/[^\s]+/gi, (value) => {
       try {
         const url = new URL(value);
         const original = url.href;
@@ -127,14 +126,44 @@ export async function startMcpServer(): Promise<void> {
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   };
   type Run = { close(): Promise<CallToolResult>; response: Promise<CallToolResult> };
+  const session = new McpSession();
   const children = new Set<Run>();
   let active: Run | undefined;
+  let pendingStop: Promise<void> | undefined;
   let calls = 0;
   let lastStop = 0;
-  let pending = Promise.resolve();
+  let exclusiveBusy = false;
+  const exclusiveQueue: Array<() => void> = [];
   let closing = false;
 
-  function launch(argv: string[], starting: boolean): Run {
+  function acquireExclusive(signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (!exclusiveBusy) {
+      exclusiveBusy = true;
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      const wake = () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(true);
+      };
+      const onAbort = () => {
+        const index = exclusiveQueue.indexOf(wake);
+        if (index >= 0) exclusiveQueue.splice(index, 1);
+        resolve(false);
+      };
+      exclusiveQueue.push(wake);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  function releaseExclusive(): void {
+    const next = exclusiveQueue.shift();
+    if (next) next();
+    else exclusiveBusy = false;
+  }
+
+  function launch(argv: string[], starting: boolean, context: ToolCallContext): Run {
     const env: NodeJS.ProcessEnv = { ...process.env, CI: "1", NO_COLOR: "1" };
     delete env.FORCE_COLOR;
     const child = spawn(process.execPath, [fileURLToPath(new URL("./index.js", import.meta.url)), ...argv], {
@@ -148,6 +177,7 @@ export async function startMcpServer(): Promise<void> {
     let failure: string | undefined;
     let ready = false;
     let stopping: Promise<CallToolResult> | undefined;
+    let detach = () => {};
     let resolveResponse!: (value: CallToolResult) => void;
     let resolveExit!: (value: CallToolResult) => void;
     const response = new Promise<CallToolResult>((resolve) => {
@@ -161,6 +191,7 @@ export async function startMcpServer(): Promise<void> {
       void run.close();
     }, 30000);
     const finish = (code: number | null, signal?: NodeJS.Signals | null) => {
+      detach();
       clearTimeout(timer);
       const exitCode = stopping && signal === "SIGTERM" ? 0 : (code ?? 1);
       const value = result(stdout, [stderr, failure].filter(Boolean).join("\n"), failure ? 1 : exitCode);
@@ -233,22 +264,43 @@ export async function startMcpServer(): Promise<void> {
       },
     };
     children.add(run);
+    context.setPhase("running");
+    const abort = () => void run.close();
+    if (context.signal.aborted) abort();
+    else {
+      context.signal.addEventListener("abort", abort, { once: true });
+      detach = () => context.signal.removeEventListener("abort", abort);
+    }
     return run;
   }
 
+  // Stop stays outside the exclusive queue so it can always interrupt a pending start, but the
+  // teardown it begins has to finish before the next start may check for an active run.
   async function stop() {
     const run = active;
-    try {
-      const stopped = await run?.close();
-      return stopped?.isError ? stopped : result("Stopped the owned emulator run.");
-    } finally {
-      if (active === run) active = undefined;
-    }
+    const teardown = (async () => {
+      try {
+        return await run?.close();
+      } finally {
+        if (active === run) active = undefined;
+      }
+    })();
+    pendingStop = teardown.then(
+      () => {},
+      () => {},
+    );
+    const stopped = await teardown;
+    return stopped?.isError ? stopped : result("Stopped the owned emulator run.");
   }
 
-  async function call(name: string, args: Record<string, unknown>, order: number): Promise<CallToolResult> {
+  async function call(
+    name: string,
+    args: Record<string, unknown>,
+    context: ToolCallContext,
+  ): Promise<CallToolResult | typeof CANCELLED> {
     try {
       if (closing) throw new Error("MCP server is closing");
+      const order = ++calls;
       const entry = commands.find((entry) => entry.tool.name === name);
       if (!entry && name !== "stop") throw new Error(`Unknown tool: ${name}`);
       for (const [key, value] of Object.entries(args)) {
@@ -256,159 +308,61 @@ export async function startMcpServer(): Promise<void> {
         if (!binding) throw new Error(`Unknown argument for ${name}: ${key}`);
         if (typeof value !== binding.type) throw new Error(`${key} must be a ${binding.type}`);
       }
+      const argv = entry ? [...entry.path] : [];
+      if (entry)
+        for (const [key, value] of Object.entries(args)) {
+          const { option, type } = entry.bindings.get(key)!;
+          if (type === "string") argv.push(`${option.long}=${value}`);
+          else if (value === !option.negate) argv.push(option.long!);
+          else if (option.defaultValue !== undefined && value !== option.defaultValue)
+            throw new Error(`${key} cannot override its CLI default without an opposing flag`);
+        }
       if (name === "stop") {
         lastStop = order;
+        context.setPhase("running");
         return await stop();
       }
-      if (name === "start" && order < lastStop) throw new Error("Emulator startup stopped");
-      if (name === "start" && active)
-        throw new Error("An emulator run is already active. Call stop before starting again.");
-      const argv = [...entry!.path];
-      for (const [key, value] of Object.entries(args)) {
-        const { option, type } = entry!.bindings.get(key)!;
-        if (type === "string") argv.push(`${option.long}=${value}`);
-        else if (value === !option.negate) argv.push(option.long!);
-        else if (option.defaultValue !== undefined && value !== option.defaultValue)
-          throw new Error(`${key} cannot override its CLI default without an opposing flag`);
+      const execute = async () => {
+        // A stop dispatched just ahead of this start tears the previous run down outside the
+        // exclusive queue, so wait for that teardown before deciding a run is still active.
+        if (name === "start" && pendingStop) await pendingStop;
+        if (name === "start" && order < lastStop) throw new Error("Emulator startup stopped");
+        if (name === "start" && active)
+          throw new Error("An emulator run is already active. Call stop before starting again.");
+        if (context.signal.aborted) return CANCELLED;
+        const run = launch(argv, name === "start", context);
+        if (name === "start") active = run;
+        return await run.response;
+      };
+      if (PARALLEL_COMMANDS.has(name)) {
+        context.setPhase("running");
+        return await execute();
       }
-      const run = launch(argv, name === "start");
-      if (name === "start") active = run;
-      return await run.response;
+      context.setPhase("queued");
+      if (!(await acquireExclusive(context.signal))) return CANCELLED;
+      try {
+        context.setPhase("running");
+        return await execute();
+      } finally {
+        releaseExclusive();
+      }
     } catch (error) {
+      if (context.signal.aborted) return CANCELLED;
       return result("", error instanceof Error ? error.message : String(error), 1);
     }
   }
-  const stdout = process.stdout;
-  const stdin = process.stdin;
-  const write = stdout.write;
-  let input: ReturnType<typeof createInterface> | undefined;
-  let shutdown!: () => void;
-  try {
-    await new Promise<void>((resolve, reject) => {
-      shutdown = () => {
-        if (closing) return;
-        closing = true;
-        void Promise.all([...children].map((run) => run.close())).then(() => resolve(), reject);
-      };
-      function send(
-        id: string | number | null,
-        response: { result: unknown } | { error: { code: number; message: string } },
-      ) {
-        if (closing) return;
-        try {
-          write.call(stdout, `${JSON.stringify({ jsonrpc: "2.0", id, ...response })}\n`);
-        } catch {
-          shutdown();
-        }
-      }
-      function error(id: string | number | null, code: number, message: string) {
-        send(id, { error: { code, message } });
-      }
-      function handleLine(line: string) {
-        if (closing) return;
-        let message: unknown;
-        try {
-          message = JSON.parse(line);
-        } catch {
-          error(null, -32700, "Parse error");
-          return;
-        }
-        if (!isObject(message)) {
-          error(null, -32600, "Invalid request");
-          return;
-        }
-        const { id, method, params } = message;
-        const validId = typeof id === "string" || (typeof id === "number" && Number.isInteger(id));
-        if (message.jsonrpc !== "2.0" || typeof method !== "string" || ("id" in message && !validId)) {
-          error(validId ? id : null, -32600, "Invalid request");
-          return;
-        }
-        if (!validId) return;
-        if (params !== undefined && (!isObject(params) || (params._meta !== undefined && !isObject(params._meta)))) {
-          error(id, -32602, "params must be an object with object metadata");
-          return;
-        }
-        switch (method) {
-          case "initialize": {
-            if (
-              !params ||
-              typeof params.protocolVersion !== "string" ||
-              !isObject(params.capabilities) ||
-              !isObject(params.clientInfo) ||
-              typeof params.clientInfo.name !== "string" ||
-              typeof params.clientInfo.version !== "string"
-            ) {
-              error(id, -32602, "initialize requires protocolVersion, capabilities, and clientInfo");
-              return;
-            }
-            const versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-            send(id, {
-              result: {
-                protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
-                capabilities: { tools: {} },
-                serverInfo: { name: "emulate", version: typeof PKG_VERSION === "string" ? PKG_VERSION : "0.0.0" },
-                instructions:
-                  "Tools run the emulate CLI. Start owns one emulator process until stop or this MCP connection closes.",
-              },
-            });
-            return;
-          }
-          case "ping":
-            send(id, { result: {} });
-            return;
-          case "tools/list":
-            if (params?.cursor !== undefined && typeof params.cursor !== "string") {
-              error(id, -32602, "cursor must be a string");
-              return;
-            }
-            send(id, { result: { tools: [...commands.map((entry) => entry.tool), stopTool] } });
-            return;
-          case "tools/call": {
-            if (
-              !params ||
-              typeof params.name !== "string" ||
-              (params.arguments !== undefined && !isObject(params.arguments))
-            ) {
-              error(id, -32602, "tools/call requires a name and optional object arguments");
-              return;
-            }
-            const name = params.name;
-            const args = params.arguments ?? {};
-            const order = ++calls;
-            const response = (name === "stop" ? Promise.resolve() : pending)
-              .then(() => call(name, args, order))
-              .then(
-                (result) => send(id, { result }),
-                () => error(id, -32603, "Internal error"),
-              );
-            pending = Promise.all([pending, response]).then(() => {});
-            return;
-          }
-          default:
-            error(id, -32601, `Method not found: ${method}`);
-        }
-      }
-      input = createInterface({ input: stdin, terminal: false, crlfDelay: Infinity });
-      input.on("line", handleLine);
-      input.once("close", shutdown);
-      input.once("error", shutdown);
-      stdin.once("close", shutdown);
-      stdin.once("error", shutdown);
-      process.once("SIGINT", shutdown);
-      process.once("SIGTERM", shutdown);
-      stdout.once("error", shutdown);
-      if (stdin.readableEnded || stdin.destroyed) shutdown();
-    });
-  } finally {
-    input?.removeAllListeners("line");
-    input?.off("close", shutdown);
-    input?.off("error", shutdown);
-    input?.close();
-    stdin.off("close", shutdown);
-    stdin.off("error", shutdown);
-    process.off("SIGINT", shutdown);
-    process.off("SIGTERM", shutdown);
-    stdout.off("error", shutdown);
-    stdin.pause();
-  }
+
+  await serveStdio({
+    stdin: process.stdin,
+    stdout: process.stdout,
+    session,
+    instructions: INSTRUCTIONS,
+    tools: () => [...commands.map((entry) => entry.tool), stopTool],
+    isExemptFromLimit: (name) => name === "stop",
+    callTool: (name, args, context) => call(name, args, context),
+    onShutdown: () => {
+      closing = true;
+      return Promise.allSettled([...children].map((run) => run.close()));
+    },
+  });
 }

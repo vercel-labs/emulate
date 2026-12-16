@@ -173,6 +173,7 @@ export class Context<E = unknown, P extends string = string> {
     params: Record<string, string>,
     private readonly notFoundHandler: (c: Context<E>) => Response | Promise<Response>,
     strictJson = false,
+    private readonly stripHeadBody = true,
   ) {
     this.req = new HonoRequest<P>(request, params, strictJson);
   }
@@ -233,10 +234,13 @@ export class Context<E = unknown, P extends string = string> {
 
   finalize(response: Response): Response {
     const applied = this.appliedHeaders.get(response) ?? 0;
-    if (applied === this.headerOperations.length) return response;
+    const merge = applied !== this.headerOperations.length;
+    const drop = this.stripHeadBody && this.req.method === "HEAD" && response.body !== null;
+    if (!merge && !drop) return response;
     const headers = new Headers(response.headers);
-    mergeHeaders(headers, this.headerOperations.slice(applied));
-    return new Response(response.body, {
+    if (merge) mergeHeaders(headers, this.headerOperations.slice(applied));
+    if (drop) void response.body!.cancel().catch(() => {});
+    return new Response(drop ? null : response.body, {
       status: response.status,
       statusText: response.statusText,
       headers,
@@ -282,6 +286,13 @@ export function renderApiError(err: unknown, c: Context<any>): Response {
     { message, documentation_url: (c.get("docsUrl") as string | undefined) ?? "https://emulate.dev" },
     errorStatus(err) as ContentfulStatusCode,
   );
+}
+
+const rawHeadApps = new WeakSet<Hono<any>>();
+
+/** Marks an app whose runtime strips HEAD bodies itself after tracking the discarded stream. */
+export function preserveHeadBody(app: Hono<any>): void {
+  rawHeadApps.add(app);
 }
 
 export class Hono<E = unknown> {
@@ -377,7 +388,13 @@ export class Hono<E = unknown> {
     const path = url.pathname;
     const method = request.method.toUpperCase();
     const matched = this.match(method, path);
-    const context = new Context<E>(request, matched.params, this.notFoundHandler, this.options.strictJson);
+    const context = new Context<E>(
+      request,
+      matched.params,
+      this.notFoundHandler,
+      this.options.strictJson,
+      !rawHeadApps.has(this),
+    );
 
     try {
       const response = await this.dispatch(context, matched.handlers);
@@ -484,7 +501,7 @@ export function serve(options: ServeOptions): Server {
         return;
       }
       const message = err instanceof Error ? err.message : "Internal Server Error";
-      res.statusCode = err instanceof InvalidHostError ? 400 : 500;
+      res.statusCode = err instanceof BadRequestError ? 400 : 500;
       res.setHeader("Content-Type", "text/plain; charset=UTF-8");
       res.end(message);
     } finally {
@@ -629,7 +646,9 @@ function appendBodyValue<T>(target: Record<string, T | T[]>, key: string, value:
   }
 }
 
-class InvalidHostError extends Error {
+class BadRequestError extends Error {}
+
+class InvalidHostError extends BadRequestError {
   constructor() {
     super("Invalid Host header");
   }
@@ -645,9 +664,26 @@ function hostAuthority(host: string): string {
   return host;
 }
 
+function requestUrl(rawTarget: string, host: string): URL {
+  if (!rawTarget.startsWith("/") || rawTarget.startsWith("//") || rawTarget.startsWith("/\\")) {
+    throw new BadRequestError("Invalid request target");
+  }
+  const base = new URL(`http://${host}`);
+  let url: URL;
+  try {
+    url = new URL(rawTarget, base);
+  } catch {
+    throw new BadRequestError("Invalid request target");
+  }
+  if (url.origin !== base.origin) {
+    throw new BadRequestError("Invalid request target");
+  }
+  return url;
+}
+
 function nodeRequestToFetchRequest(req: IncomingMessage, signal?: AbortSignal): Request {
   const host = hostAuthority(req.headers.host ?? "localhost");
-  const url = new URL(req.url ?? "/", `http://${host}`);
+  const url = requestUrl(req.url ?? "/", host);
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (value == null) continue;
@@ -688,6 +724,7 @@ async function writeFetchResponse(
     res.setHeader("Set-Cookie", cookies);
   }
 
+  if (headOnly && response.body) void response.body.cancel().catch(() => {});
   if (headOnly || !response.body) {
     res.end();
     return;

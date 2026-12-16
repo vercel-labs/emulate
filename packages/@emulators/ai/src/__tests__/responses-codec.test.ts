@@ -1,11 +1,12 @@
 import { Store } from "@emulators/core";
 import { describe, expect, it } from "vitest";
 import type { CodecContext, Decoded } from "../codec.js";
-import { deleteStoredResponse, responsesCodec } from "../codecs/openai-responses.js";
+import { deleteStoredResponse, getStoredResponse, responsesCodec } from "../codecs/openai-responses.js";
 import { AiRequestError, defaultErrorType } from "../errors.js";
 import { parseConfig } from "../rules.js";
 import { resetAiState, STORED_RESPONSE_LIMIT } from "../state.js";
 import type { SseFrame } from "../sse.js";
+import { currentTurn } from "../turn.js";
 import type { FinishReason, Reply, ReplyEvent, Usage } from "../types.js";
 
 interface ResponseBody {
@@ -13,15 +14,32 @@ interface ResponseBody {
   object: string;
   status: string;
   model: string;
-  output: { type: string; content?: { type: string; text: string }[] }[];
+  output: { type: string; id?: string; phase?: string | null; content?: { type: string; text: string }[] }[];
   temperature: number | null;
   top_p: number | null;
   truncation: string;
-  reasoning: { effort?: string | null; summary?: string | null };
+  reasoning: { effort?: string | null; summary?: string | null; context?: string; mode?: string };
   previous_response_id: string | null;
-  usage?: { total_tokens: number };
+  usage?: {
+    total_tokens: number;
+    input_tokens_details?: { cached_tokens: number; cache_write_tokens: number; cache_write_tokens_details?: unknown };
+  };
   metadata?: Record<string, string>;
-  text: unknown;
+  text: { format?: { type: string }; verbosity?: string };
+  background?: boolean;
+  store?: boolean;
+  image?: { context_compression: string };
+  input_transformations?: unknown[];
+  max_tool_calls?: number | null;
+  moderation?: unknown;
+  prompt_cache_key?: string | null;
+  prompt_cache_retention?: string | null;
+  safety_identifier?: string | null;
+  service_tier?: string | null;
+  tool_usage?: { image_gen: { total_tokens: number }; web_search: { num_requests: number } };
+  top_logprobs?: number | null;
+  user?: string | null;
+  completed_at?: number | null;
 }
 
 const baseBody = { model: "gpt-x", input: "Hi" };
@@ -138,7 +156,7 @@ describe("responsesCodec.decode validation", () => {
     const upperBody = encode(upper.decoded, upper.ctx, [{ type: "text", text: "hi" }]);
     expect(upperBody.temperature).toBe(2);
     expect(upperBody.top_p).toBe(1);
-    expect(upperBody.reasoning).toEqual({ effort: "max", summary: "auto" });
+    expect(upperBody.reasoning).toEqual({ context: "current_turn", effort: "max", mode: "standard", summary: "auto" });
 
     const lower = decodedOf({ ...baseBody, temperature: 0, top_p: 0 });
     const lowerBody = encode(lower.decoded, lower.ctx, [{ type: "text", text: "hi" }]);
@@ -192,6 +210,7 @@ describe("responsesCodec.decode validation", () => {
     const empty = decodedOf({ ...baseBody, text: {} });
     expect(encode(empty.decoded, empty.ctx, [{ type: "text", text: "ok" }]).text).toEqual({
       format: { type: "text" },
+      verbosity: "medium",
     });
   });
 
@@ -204,6 +223,7 @@ describe("responsesCodec.decode validation", () => {
 
     expect(encode(decoded, ctx, [{ type: "text", text: "{}" }]).text).toEqual({
       format: { type: "json_schema", name: "n", description: "d", schema, strict: true },
+      verbosity: "medium",
     });
   });
 
@@ -248,6 +268,209 @@ describe("responsesCodec.decode validation", () => {
     const error = decodeError({ ...baseBody, background: true });
     expect(error.code).toBe("unsupported_feature");
     expect(error.param).toBe("background");
+  });
+
+  it("accepts a Codex namespace tool and calls its nested function by name", () => {
+    const parameters = {
+      type: "object",
+      properties: { id: { type: "string" } },
+      required: ["id"],
+    };
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-x",
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] }],
+      tools: [
+        {
+          type: "function",
+          name: "lookup",
+          description: "Top-level lookup",
+          parameters: { type: "object", properties: { city: { type: "string" } } },
+          strict: false,
+        },
+        {
+          type: "namespace",
+          name: "mcp__vh",
+          description: "Tools in the mcp__vh namespace.",
+          tools: [
+            {
+              type: "function",
+              name: "lookup_order",
+              description: "Look up an order",
+              strict: false,
+              parameters,
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(decoded.request.tools).toEqual([
+      {
+        name: "lookup",
+        description: "Top-level lookup",
+        parameters: { type: "object", properties: { city: { type: "string" } } },
+      },
+      {
+        name: "lookup_order",
+        description: "Look up an order",
+        parameters,
+      },
+    ]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        { type: "tool_call", id: "call_top", name: "lookup", arguments: '{"city":"Paris"}' },
+        { type: "tool_call", id: "call_order", name: "lookup_order", arguments: '{"id":"ord_1"}' },
+      ],
+      "tool_calls",
+    ) as ResponseBody & { tools: unknown; output: Array<Record<string, unknown>> };
+
+    expect(body.tools).toEqual([
+      {
+        type: "function",
+        name: "lookup",
+        description: "Top-level lookup",
+        parameters: { type: "object", properties: { city: { type: "string" } } },
+        strict: false,
+      },
+      {
+        type: "namespace",
+        name: "mcp__vh",
+        description: "Tools in the mcp__vh namespace.",
+        tools: [
+          {
+            type: "function",
+            name: "lookup_order",
+            description: "Look up an order",
+            parameters,
+            strict: false,
+          },
+        ],
+      },
+    ]);
+    expect(body.output[0]).toMatchObject({
+      type: "function_call",
+      name: "lookup",
+      call_id: "call_top",
+      arguments: '{"city":"Paris"}',
+    });
+    expect(body.output[0]).not.toHaveProperty("namespace");
+    expect(body.output[1]).toMatchObject({
+      type: "function_call",
+      name: "lookup_order",
+      namespace: "mcp__vh",
+      call_id: "call_order",
+      arguments: '{"id":"ord_1"}',
+    });
+  });
+
+  it("keeps a top-level function and a namespace member with the same name apart", () => {
+    const parameters = { type: "object", properties: { id: { type: "string" } } };
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-x",
+      input: "find it",
+      tools: [
+        { type: "function", name: "search", description: "Top-level search", parameters },
+        {
+          type: "namespace",
+          name: "crm",
+          description: "Tools in the crm namespace.",
+          tools: [{ type: "function", name: "search", description: "Search customers", parameters }],
+        },
+      ],
+    });
+
+    expect(decoded.request.tools.map((tool) => tool.name)).toEqual(["search", "crm.search"]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        { type: "tool_call", id: "call_top", name: "search", arguments: '{"id":"top"}' },
+        { type: "tool_call", id: "call_member", name: "crm.search", arguments: '{"id":"member"}' },
+      ],
+      "tool_calls",
+    ) as ResponseBody & { output: Array<Record<string, unknown>> };
+
+    expect(body.output[0]).toMatchObject({ type: "function_call", name: "search", call_id: "call_top" });
+    expect(body.output[0]).not.toHaveProperty("namespace");
+    expect(body.output[1]).toMatchObject({
+      type: "function_call",
+      name: "search",
+      namespace: "crm",
+      call_id: "call_member",
+    });
+  });
+
+  it("keeps members with the same name in two namespaces apart", () => {
+    const parameters = { type: "object", properties: { id: { type: "string" } } };
+    const namespace = (name: string) => ({
+      type: "namespace",
+      name,
+      description: `Tools in the ${name} namespace.`,
+      tools: [{ type: "function", name: "search", description: "Find records", parameters }],
+    });
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-x",
+      input: "find it",
+      tools: [namespace("crm"), namespace("billing")],
+    });
+
+    expect(decoded.request.tools.map((tool) => tool.name)).toEqual(["crm.search", "billing.search"]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        { type: "tool_call", id: "call_crm", name: "crm.search", arguments: "{}" },
+        { type: "tool_call", id: "call_billing", name: "billing.search", arguments: "{}" },
+        { type: "tool_call", id: "call_bare", name: "search", arguments: "{}" },
+      ],
+      "tool_calls",
+    ) as ResponseBody & {
+      tools: Array<{ name: string; tools: Array<{ name: string }> }>;
+      output: Array<Record<string, unknown>>;
+    };
+
+    expect(body.tools.map((tool) => [tool.name, tool.tools.map((member) => member.name)])).toEqual([
+      ["crm", ["search"]],
+      ["billing", ["search"]],
+    ]);
+    expect(body.output[0]).toMatchObject({ name: "search", namespace: "crm", call_id: "call_crm" });
+    expect(body.output[1]).toMatchObject({ name: "search", namespace: "billing", call_id: "call_billing" });
+    expect(body.output[2]).toMatchObject({ name: "search", namespace: "crm", call_id: "call_bare" });
+  });
+
+  it("resolves a qualified tool choice to the namespace member it names", () => {
+    const parameters = { type: "object", properties: { id: { type: "string" } } };
+    const { decoded } = decodedOf({
+      model: "gpt-x",
+      input: "find it",
+      tool_choice: { type: "function", name: "billing.search" },
+      tools: [
+        { type: "namespace", name: "crm", tools: [{ type: "function", name: "search", parameters }] },
+        { type: "namespace", name: "billing", tools: [{ type: "function", name: "search", parameters }] },
+      ],
+    });
+
+    expect(decoded.request.toolChoice).toEqual({ name: "billing.search" });
+    expect(currentTurn(decoded.request).forcedTool?.name).toBe("billing.search");
+  });
+
+  it("keeps the namespace on a replayed function call", () => {
+    const { decoded } = decodedOf({
+      model: "gpt-x",
+      input: [
+        { type: "function_call", call_id: "call_1", name: "search", namespace: "billing", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_1", output: "ok" },
+      ],
+    });
+
+    const parts = decoded.request.messages.flatMap((message) => message.parts);
+    expect(parts.find((part) => part.type === "tool_call")).toMatchObject({ name: "billing.search" });
+    expect(parts.find((part) => part.type === "tool_result")).toMatchObject({ name: "billing.search" });
   });
 
   it("validates text.verbosity", () => {
@@ -359,6 +582,233 @@ describe("responsesCodec.streamFrames", () => {
 
     expect(deltas.join("")).toBe(args);
     expect(deltas.some((delta) => delta.includes('"San Francisco, California"'))).toBe(true);
+  });
+});
+
+describe("responsesCodec response shape", () => {
+  it("returns every field the Responses API documents, at its defaults", () => {
+    const { ctx, decoded } = decodedOf(baseBody);
+    const body = encode(decoded, ctx, [{ type: "text", text: "hi" }]);
+
+    expect(body).toMatchObject({
+      background: false,
+      image: { context_compression: "disabled" },
+      input_transformations: [],
+      max_tool_calls: null,
+      moderation: null,
+      prompt_cache_key: null,
+      prompt_cache_retention: "24h",
+      safety_identifier: null,
+      service_tier: "default",
+      store: true,
+      top_logprobs: 0,
+      user: null,
+      output: [expect.objectContaining({ type: "message", phase: "final_answer" })],
+    });
+    expect(body.reasoning).toEqual({ context: "current_turn", effort: null, mode: "standard", summary: null });
+    expect(body.text).toEqual({ format: { type: "text" }, verbosity: "medium" });
+    expect(body.tool_usage).toEqual({
+      image_gen: {
+        input_tokens: 0,
+        input_tokens_details: { image_tokens: 0, text_tokens: 0 },
+        output_tokens: 0,
+        output_tokens_details: { image_tokens: 0, text_tokens: 0 },
+        total_tokens: 0,
+      },
+      web_search: { num_requests: 0 },
+    });
+    expect(body.usage?.input_tokens_details).toEqual({
+      cached_tokens: 0,
+      cache_write_tokens: 0,
+      cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 },
+    });
+    expect(body.completed_at).toEqual(expect.any(Number));
+    expect(body).not.toHaveProperty("billing");
+    expect(body).not.toHaveProperty("frequency_penalty");
+    expect(body).not.toHaveProperty("presence_penalty");
+  });
+
+  it("opens a stream in progress and completes with the same field set", () => {
+    const events = streamOf([{ type: "text", text: "Hello there" }]).frames.map(
+      (frame) => frame.data as Record<string, unknown>,
+    );
+    const responseOf = (type: string) =>
+      events.find((event) => event.type === type)?.response as Record<string, unknown>;
+    const created = responseOf("response.created");
+    const inProgress = responseOf("response.in_progress");
+    const completed = responseOf("response.completed");
+
+    for (const response of [created, inProgress]) {
+      expect(response).toMatchObject({
+        status: "in_progress",
+        usage: null,
+        completed_at: null,
+        service_tier: "auto",
+        store: true,
+        background: false,
+        image: { context_compression: "disabled" },
+        input_transformations: [],
+        max_tool_calls: null,
+        moderation: null,
+        prompt_cache_key: null,
+        prompt_cache_retention: "24h",
+        safety_identifier: null,
+        top_logprobs: 0,
+        user: null,
+        text: { format: { type: "text" }, verbosity: "medium" },
+        tool_usage: { image_gen: { total_tokens: 0 }, web_search: { num_requests: 0 } },
+      });
+    }
+
+    expect(completed).toMatchObject({ status: "completed", service_tier: "default", store: true, user: null });
+    expect(completed.usage).toEqual({
+      input_tokens: 5,
+      input_tokens_details: {
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 },
+      },
+      output_tokens: 2,
+      output_tokens_details: { reasoning_tokens: 1 },
+      total_tokens: 7,
+    });
+    expect(completed.completed_at).toEqual(expect.any(Number));
+  });
+
+  it("serves phase on messages and deterministic encrypted reasoning items", () => {
+    const { frames } = streamOf([
+      { type: "reasoning", text: "Think." },
+      { type: "text", text: "Hello" },
+    ]);
+    const items = frames
+      .map((frame) => frame.data as Record<string, unknown>)
+      .filter((event) => event.type === "response.output_item.done")
+      .map((event) => event.item as Record<string, unknown>);
+    const reasoningItem = items.find((item) => item.type === "reasoning");
+    const messageItem = items.find((item) => item.type === "message");
+
+    expect(reasoningItem).toMatchObject({ content: [], encrypted_content: expect.any(String) });
+    expect(reasoningItem?.encrypted_content).toBe(
+      Buffer.from(`emulate:${String(reasoningItem?.id)}`).toString("base64"),
+    );
+    expect(messageItem).toMatchObject({ type: "message", phase: "final_answer" });
+
+    const again = streamOf([
+      { type: "reasoning", text: "Think." },
+      { type: "text", text: "Hello" },
+    ]);
+    expect(again.frames).toEqual(frames);
+  });
+
+  it("labels text before a tool call as commentary and trailing text as the final answer", () => {
+    const events = [
+      { type: "text" as const, text: "Checking." },
+      { type: "tool_call" as const, id: "call_1", name: "find", arguments: "{}" },
+      { type: "text" as const, text: "Done." },
+    ];
+    const { ctx, decoded } = decodedOf(baseBody);
+    const body = encode(decoded, ctx, events);
+    expect(body.output.filter((item) => item.type === "message").map((item) => item.phase)).toEqual([
+      "commentary",
+      "final_answer",
+    ]);
+
+    const streamed = streamOf(events)
+      .frames.map((frame) => frame.data as Record<string, unknown>)
+      .filter((event) => event.type === "response.output_item.done")
+      .map((event) => event.item as Record<string, unknown>)
+      .filter((item) => item.type === "message");
+    expect(streamed.map((item) => item.phase)).toEqual(["commentary", "final_answer"]);
+  });
+
+  it("sizes the pad so a delta and its pad fill a 16-code-unit boundary", () => {
+    const cases = [
+      { text: "Hi", codePoints: 2 },
+      { text: "b".repeat(16), codePoints: 16 },
+      { text: "a".repeat(24), codePoints: 24 },
+      { text: "🙂".repeat(9), codePoints: 9 },
+    ];
+
+    for (const entry of cases) {
+      const deltas = streamOf([{ type: "text", text: entry.text }])
+        .frames.map((frame) => frame.data as { type: string; delta?: string; obfuscation?: string })
+        .filter((event) => event.type === "response.output_text.delta");
+
+      expect(deltas).toHaveLength(1);
+      const [delta] = deltas;
+      expect(delta.delta).toBe(entry.text);
+      expect(delta.delta?.length).toBe(entry.text.length);
+      expect([...entry.text]).toHaveLength(entry.codePoints);
+      expect(delta.obfuscation).toMatch(/^[A-Za-z0-9]+$/);
+      expect(delta.obfuscation).toHaveLength(16 - (entry.text.length % 16));
+      expect((entry.text.length + (delta.obfuscation?.length ?? 0)) % 16).toBe(0);
+    }
+  });
+
+  it("pads deltas deterministically and omits the pad on request", () => {
+    const first = streamOf([{ type: "text", text: "Hello there" }]);
+    const second = streamOf([{ type: "text", text: "Hello there" }]);
+    expect(second.frames).toEqual(first.frames);
+
+    const deltas = first.frames
+      .map((frame) => frame.data as { type: string; obfuscation?: string })
+      .filter((event) => event.type === "response.output_text.delta");
+    expect(deltas.length).toBeGreaterThan(1);
+    expect(deltas.every((event) => typeof event.obfuscation === "string" && event.obfuscation !== "")).toBe(true);
+    expect(new Set(deltas.map((event) => event.obfuscation)).size).toBe(deltas.length);
+
+    const toolDeltas = streamOf([{ type: "tool_call", id: "call_1", name: "find", arguments: "{}" }])
+      .frames.map((frame) => frame.data as { type: string; obfuscation?: string })
+      .filter((event) => event.type === "response.function_call_arguments.delta");
+    expect(toolDeltas.length).toBeGreaterThan(0);
+    expect(toolDeltas.every((event) => typeof event.obfuscation === "string" && event.obfuscation !== "")).toBe(true);
+
+    const ctx = makeContext();
+    const optedOut = responsesCodec.decode(
+      { ...baseBody, stream: true, stream_options: { include_obfuscation: false } },
+      ctx,
+    );
+    const plain = responsesCodec
+      .streamFrames(reply([{ type: "text", text: "Hello there" }]), optedOut, ctx)
+      .map((frame) => frame.data as Record<string, unknown>)
+      .filter((event) => event.type === "response.output_text.delta");
+    expect(plain.length).toBeGreaterThan(0);
+    expect(plain.some((event) => "obfuscation" in event)).toBe(false);
+  });
+
+  it("keeps the reasoning the request set and fills the model's context default", () => {
+    const explicit = decodedOf({
+      ...baseBody,
+      reasoning: { context: "all_turns", effort: "high", mode: "pro", summary: "auto" },
+    });
+    expect(encode(explicit.decoded, explicit.ctx, [{ type: "text", text: "hi" }]).reasoning).toEqual({
+      context: "all_turns",
+      effort: "high",
+      mode: "pro",
+      summary: "auto",
+    });
+
+    const auto = decodedOf({ ...baseBody, reasoning: { context: "auto" } });
+    expect(encode(auto.decoded, auto.ctx, [{ type: "text", text: "hi" }]).reasoning?.context).toBe("current_turn");
+
+    for (const model of ["gpt-5.6-luna", "gpt-6-luna"]) {
+      const modern = decodedOf({ model, input: "Hi" });
+      expect(encode(modern.decoded, modern.ctx, [{ type: "text", text: "hi" }]).reasoning?.context).toBe("all_turns");
+    }
+
+    for (const model of ["gpt-4o", "gpt-5.4-nano"]) {
+      const older = decodedOf({ model, input: "Hi" });
+      expect(encode(older.decoded, older.ctx, [{ type: "text", text: "hi" }]).reasoning?.context).toBe("current_turn");
+    }
+  });
+
+  it("stores the same object that the reply returns", async () => {
+    const ctx = makeContext();
+    const stored = storeBody(ctx, baseBody, [{ type: "text", text: "hi" }]);
+    expect(stored).toMatchObject({ background: false, store: true, service_tier: "default", user: null });
+
+    const fetched = await getStoredResponse({ store: ctx.store, state: ctx.state }, stored.id).json();
+    expect(fetched).toEqual(JSON.parse(JSON.stringify(stored)));
   });
 });
 

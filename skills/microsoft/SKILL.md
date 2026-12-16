@@ -1,12 +1,12 @@
 ---
 name: microsoft
-description: Emulated Microsoft Entra ID (Azure AD) OAuth 2.0 / OpenID Connect for local development and testing. Use when the user needs to test Microsoft sign-in locally, emulate Entra ID OIDC discovery, handle Microsoft token exchange, configure Azure AD OAuth clients, work with Microsoft Graph /me, or test PKCE/client credentials flows without hitting real Microsoft APIs. Triggers include "Microsoft OAuth", "Entra ID", "Azure AD", "emulate Microsoft", "mock Microsoft login", "test Microsoft sign-in", "Microsoft OIDC", "local Microsoft auth", or any task requiring a local Microsoft OAuth/OIDC provider.
+description: Emulated Microsoft Entra ID (Azure AD) OAuth 2.0 / OpenID Connect for local development and testing. Use when the user needs to test Microsoft sign-in locally, emulate Entra ID OIDC discovery, handle Microsoft token exchange, configure Azure AD OAuth clients, work with Microsoft Graph /me, mail folders, Outlook inbox polling, message delta sync, or raw MIME download, or test PKCE/client credentials flows without hitting real Microsoft APIs. Triggers include "Microsoft OAuth", "Entra ID", "Azure AD", "emulate Microsoft", "mock Microsoft login", "test Microsoft sign-in", "Microsoft OIDC", "local Microsoft auth", "Outlook emulator", "mail delta", or any task requiring a local Microsoft OAuth/OIDC provider.
 allowed-tools: Bash(npx emulate:*), Bash(curl:*)
 ---
 
 # Microsoft Entra ID Emulator
 
-Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with authorization code flow, PKCE, client credentials, RS256 ID tokens, OIDC discovery, and a Microsoft Graph `/v1.0/me` endpoint.
+Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with authorization code flow, PKCE, client credentials, RS256 ID tokens, OIDC discovery, and Microsoft Graph user, mail folder, message, and delta sync endpoints.
 
 ## Start
 
@@ -48,6 +48,9 @@ MICROSOFT_EMULATOR_URL=http://localhost:4005
 | `https://login.microsoftonline.com/common/discovery/v2.0/keys` | `$MICROSOFT_EMULATOR_URL/discovery/v2.0/keys` |
 | `https://graph.microsoft.com/oidc/userinfo` | `$MICROSOFT_EMULATOR_URL/oidc/userinfo` |
 | `https://graph.microsoft.com/v1.0/me` | `$MICROSOFT_EMULATOR_URL/v1.0/me` |
+| `https://graph.microsoft.com/v1.0/me/mailFolders` | `$MICROSOFT_EMULATOR_URL/v1.0/me/mailFolders` |
+| `https://graph.microsoft.com/v1.0/users/{id}/mailFolders/{folderId}/messages/delta` | `$MICROSOFT_EMULATOR_URL/v1.0/users/{id}/mailFolders/{folderId}/messages/delta` |
+| `https://graph.microsoft.com/v1.0/me/messages/{messageId}/$value` | `$MICROSOFT_EMULATOR_URL/v1.0/me/messages/{messageId}/$value` |
 
 ### Auth.js / NextAuth.js
 
@@ -116,6 +119,9 @@ microsoft:
       given_name: Test
       family_name: User
       tenant_id: 9188040d-6c67-4c5b-b112-36a304b66dad
+    - email: sam@contoso.com
+      name: Sam Lee
+      xms_edov: true
   oauth_clients:
     - client_id: example-client-id
       client_secret: example-client-secret
@@ -124,6 +130,8 @@ microsoft:
         - http://localhost:3000/api/auth/callback/microsoft-entra-id
       tenant_id: 9188040d-6c67-4c5b-b112-36a304b66dad
 ```
+
+Set `xms_edov` on a user to add the `xms_edov` optional claim to their ID tokens. Leave the field out to omit the claim. Seed users whose email already exists, such as the default `testuser@outlook.com`, are skipped, so set the claim on a user of your own.
 
 When no OAuth clients are configured, the emulator accepts any `client_id`. With clients configured, strict validation is enforced for `client_id`, `client_secret`, and `redirect_uri`.
 
@@ -216,7 +224,7 @@ Returns:
 }
 ```
 
-The `id_token` is an RS256 JWT containing `sub`, `oid`, `tid` (tenant ID), `email`, `name`, `preferred_username`, `ver` ("2.0"), and optional `nonce`.
+The `id_token` is an RS256 JWT containing `sub`, `oid`, `tid` (tenant ID), `email`, `name`, `preferred_username`, `ver` ("2.0"), and optional `nonce`. A user seeded with `xms_edov` also gets the `xms_edov` boolean claim.
 
 For PKCE, include `code_verifier` in the token request.
 
@@ -285,6 +293,64 @@ Returns an OData-style response:
   "userPrincipalName": "testuser@outlook.com",
   "id": "<oid>"
 }
+```
+
+### Microsoft Graph mail
+
+Each seeded user gets a mailbox with `inbox`, `drafts`, `sentitems`, `deleteditems`, `archive`, `junkemail`, and `outbox`. Mail routes work under `/v1.0/me/...` and `/v1.0/users/{userId}/...`, where `userId` is an object ID, email address, or user principal name.
+
+Requests need a bearer token the emulator issued; an unknown token returns `401 InvalidAuthenticationToken`, even when the CLI attached a fallback user. A delegated token reaches only its own mailbox and needs `Mail.Read` or `Mail.ReadWrite` to read, `Mail.ReadWrite` to write or delete, and `Mail.Send` to send. A client credentials token reaches any mailbox by user ID when the client is registered with mail app roles, for example `app_roles: [Mail.ReadWrite, Mail.Send]`; app tokens without a registration or role get `403 ErrorAccessDenied`. Delivered copies drop `bccRecipients` (only the sender's Sent Items copy keeps them), and `from` always comes from the signed-in mailbox.
+
+```bash
+# List folders, then resolve the inbox by well-known name or folder ID
+curl http://localhost:4005/v1.0/me/mailFolders \
+  -H "Authorization: Bearer microsoft_..."
+curl http://localhost:4005/v1.0/me/mailFolders/inbox \
+  -H "Authorization: Bearer microsoft_..."
+
+# Start a delta sync for the inbox and keep @odata.deltaLink
+curl http://localhost:4005/v1.0/me/mailFolders/inbox/messages/delta \
+  -H "Authorization: Bearer microsoft_..."
+
+# Poll again; only messages changed since that cursor are returned
+curl "http://localhost:4005/v1.0/me/mailFolders/inbox/messages/delta?\$deltatoken=<token>" \
+  -H "Authorization: Bearer microsoft_..."
+```
+
+Polling the delta link returns added and updated messages, an empty `value` array when nothing changed, and `{ "id": "...", "@removed": { "reason": "deleted" } }` for removed messages. Pages read from a snapshot frozen when the round started, so deleting a message from an earlier page does not shift the rest, and the delta link resumes from that round's high-water mark.
+
+Delta links are signed and bound to one mailbox, folder, and query: malformed, empty, or tampered tokens return `400 InvalidDeltaToken`, and a token used against another mailbox or folder returns `410 SyncStateNotFound`, as does a cursor that predates evicted change history.
+
+`$filter` supports `subject eq '...'`, `receivedDateTime` comparisons, and `isRead`, `isDraft`, or `hasAttachments` against `true` or `false`. `$orderby` supports `receivedDateTime`, `sentDateTime`, `subject`, and `isRead` with `asc` or `desc`. Unsupported or malformed expressions return `400 BadRequest`.
+
+To simulate a new email with an attachment, send to the signed-in account. Mail sent to any seeded user is delivered to that mailbox:
+
+```bash
+curl -X POST http://localhost:4005/v1.0/me/sendMail \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "message": {
+      "subject": "Report",
+      "body": { "contentType": "text", "content": "Attached." },
+      "toRecipients": [{ "emailAddress": { "address": "testuser@outlook.com" } }],
+      "attachments": [
+        {
+          "@odata.type": "#microsoft.graph.fileAttachment",
+          "name": "note.txt",
+          "contentType": "text/plain",
+          "contentBytes": "YXR0YWNobWVudC1ib2R5"
+        }
+      ]
+    }
+  }'
+```
+
+`GET /v1.0/me/messages/{messageId}` returns `changeKey` and `@odata.etag`, and the `changeKey` rotates on every update. `GET /v1.0/me/messages/{messageId}/$value` returns the raw `message/rfc822` message with `From`, `To`, `Subject`, `Date`, `Message-ID`, the body, and base64 attachment parts.
+
+```bash
+curl "http://localhost:4005/v1.0/me/messages/<message-id>/\$value" \
+  -H "Authorization: Bearer microsoft_..."
 ```
 
 ### Logout

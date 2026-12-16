@@ -122,6 +122,7 @@ function entityPayload(
     actor: event.actor
       ? {
           id: event.actor.linear_id,
+          type: "user",
           name: event.actor.name,
           displayName: event.actor.display_name,
           email: event.actor.email,

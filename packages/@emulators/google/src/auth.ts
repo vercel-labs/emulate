@@ -7,6 +7,8 @@ import { getGoogleStore } from "./store.js";
 const googleScopes = (...names: string[]) => names.map((name) => `https://www.googleapis.com/auth/${name}`);
 const mail = "https://mail.google.com/";
 const gmailRead = [mail, ...googleScopes("gmail.readonly", "gmail.modify", "gmail.metadata")];
+// users.getProfile also accepts gmail.compose, unlike the message and thread reads.
+const gmailProfile = [mail, ...googleScopes("gmail.readonly", "gmail.modify", "gmail.metadata", "gmail.compose")];
 const gmailBody = [mail, ...googleScopes("gmail.readonly", "gmail.modify")];
 const gmailModify = [mail, ...googleScopes("gmail.modify")];
 const gmailDraftRead = [mail, ...googleScopes("gmail.readonly", "gmail.modify", "gmail.compose")];
@@ -27,6 +29,7 @@ const calendarRead = googleScopes(
   "calendar.app.created",
 );
 const calendarWrite = googleScopes("calendar", "calendar.events", "calendar.events.owned", "calendar.app.created");
+const calendarWatch = [...calendarRead, ...googleScopes("calendar.events.freebusy")];
 
 // OAuth scope alternatives for the supported methods. Upload aliases share the same requirements.
 const routeScopes: Record<string, string[]> = {
@@ -43,8 +46,14 @@ const routeScopes: Record<string, string[]> = {
     "calendar.calendarlist.readonly",
   ),
   "GET /calendar/v3/calendars/:calendarId/events": calendarRead,
+  "GET /calendar/v3/calendars/:calendarId/events/:eventId": calendarRead,
   "POST /calendar/v3/calendars/:calendarId/events": calendarWrite,
+  "POST /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
+  "PATCH /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
+  "PUT /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
   "DELETE /calendar/v3/calendars/:calendarId/events/:eventId": calendarWrite,
+  "POST /calendar/v3/calendars/:calendarId/events/watch": calendarWatch,
+  "POST /calendar/v3/channels/stop": calendarWatch,
   "POST /calendar/v3/freeBusy": googleScopes(
     "calendar",
     "calendar.readonly",
@@ -52,6 +61,7 @@ const routeScopes: Record<string, string[]> = {
     "calendar.events.freebusy",
   ),
   "GET /gmail/v1/users/:userId/messages": gmailRead,
+  "GET /gmail/v1/users/:userId/profile": gmailProfile,
   "GET /gmail/v1/users/:userId/messages/:id": gmailRead,
   "GET /gmail/v1/users/:userId/messages/:messageId/attachments/:id": gmailBody,
   "POST /gmail/v1/users/:userId/messages": gmailInsert,

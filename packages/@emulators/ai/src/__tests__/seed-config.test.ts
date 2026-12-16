@@ -1,6 +1,7 @@
 import { Store } from "@emulators/core";
 import { describe, expect, it } from "vitest";
 import { seedFromConfig, type AiSeedConfig } from "../index.js";
+import { parseConfig } from "../rules.js";
 import { getAiState } from "../state.js";
 
 const baseUrl = "http://localhost:4000";
@@ -14,7 +15,11 @@ const seed: AiSeedConfig = {
     {
       id: "greeting",
       match: { textContains: "hello" },
-      reply: [{ type: "text", text: "Hello from the seed." }],
+      reasoningField: "reasoning_content",
+      reply: [
+        { type: "reasoning", text: "Greeting the caller." },
+        { type: "text", text: "Hello from the seed." },
+      ],
     },
     {
       id: "fallback",
@@ -38,7 +43,11 @@ describe("AI seed config type", () => {
       {
         id: "greeting",
         match: { textContains: "hello" },
-        reply: [{ type: "text", text: "Hello from the seed." }],
+        reasoningField: "reasoning_content",
+        reply: [
+          { type: "reasoning", text: "Greeting the caller." },
+          { type: "text", text: "Hello from the seed." },
+        ],
       },
       {
         id: "fallback",
@@ -46,5 +55,17 @@ describe("AI seed config type", () => {
         reply: [{ type: "text", text: "Fallback answer." }],
       },
     ]);
+  });
+
+  it("keeps a reasoning field when the seeded config is parsed again", () => {
+    const store = new Store();
+
+    seedFromConfig(store, baseUrl, seed);
+
+    const config = getAiState(store).config;
+    const reparsed = parseConfig({ rules: config.rules });
+
+    expect(reparsed.rules[0]?.reasoningField).toBe("reasoning_content");
+    expect(reparsed.rules[1]?.reasoningField).toBeUndefined();
   });
 });

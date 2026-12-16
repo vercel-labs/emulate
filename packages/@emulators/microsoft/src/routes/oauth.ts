@@ -15,6 +15,7 @@ import {
 } from "@emulators/core";
 import { getMicrosoftStore } from "../store.js";
 import { DEFAULT_TENANT_ID } from "../helpers.js";
+import { mailRolesForClient, registerAccessToken, revokeAccessToken } from "../tokens.js";
 import type { MicrosoftUser } from "../entities.js";
 import type { Store } from "@emulators/core";
 
@@ -85,6 +86,7 @@ async function createIdToken(
     oid: user.oid,
     tid: user.tenant_id,
     ver: "2.0",
+    ...(user.xms_edov !== undefined ? { xms_edov: user.xms_edov } : {}),
     ...(nonce ? { nonce } : {}),
   })
     .setProtectedHeader({ alg: "RS256", kid: KID, typ: "JWT" })
@@ -412,6 +414,17 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         tokenMap.set(accessToken, { login: user.email, id: user.id, scopes });
       }
 
+      registerAccessToken(store, {
+        token: accessToken,
+        tokenType: "delegated",
+        clientId: pending.clientId,
+        tenantId: user.tenant_id,
+        userOid: user.oid,
+        userEmail: user.email,
+        scopes,
+        roles: [],
+      });
+
       // Store refresh token
       getRefreshTokens(store).set(refreshToken, {
         email: user.email,
@@ -460,6 +473,17 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
         tokenMap.set(accessToken, { login: user.email, id: user.id, scopes });
       }
 
+      registerAccessToken(store, {
+        token: accessToken,
+        tokenType: "delegated",
+        clientId: stored.clientId || client_id,
+        tenantId: user.tenant_id,
+        userOid: user.oid,
+        userEmail: user.email,
+        scopes,
+        roles: [],
+      });
+
       // Rotate refresh token
       refreshMap.delete(refresh_token);
       refreshMap.set(newRefreshToken, {
@@ -489,10 +513,20 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
 
       const accessToken = "microsoft_" + randomBytes(20).toString("base64url");
       const scopes = scope ? scope.split(/\s+/).filter(Boolean) : [".default"];
+      const client = ms.oauthClients.findOneBy("client_id", client_id);
 
       if (tokenMap) {
         tokenMap.set(accessToken, { login: client_id, id: 0, scopes });
       }
+
+      registerAccessToken(store, {
+        token: accessToken,
+        tokenType: "application",
+        clientId: client_id,
+        tenantId: client?.tenant_id ?? DEFAULT_TENANT_ID,
+        scopes,
+        roles: mailRolesForClient(client),
+      });
 
       debug("microsoft.oauth", `[Microsoft client_credentials] issued token for ${client_id}`);
 
@@ -680,6 +714,9 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
 
     if (token && tokenMap) {
       tokenMap.delete(token);
+    }
+    if (token) {
+      revokeAccessToken(store, token);
     }
 
     // Also check refresh tokens

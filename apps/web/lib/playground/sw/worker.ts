@@ -1,9 +1,21 @@
 import "@/lib/emulator-browser/buffer";
 import { createAdapterRuntime, type AdapterEmulatorModule, type PersistenceAdapter } from "@emulators/core";
+
+/** Sentinel constructor so CBOR prototype checks succeed in browsers where SharedArrayBuffer is unavailable. */
+class UnavailableSharedArrayBuffer {
+  constructor() {
+    throw new TypeError("SharedArrayBuffer is not available in this context");
+  }
+}
+
+if (typeof globalThis.SharedArrayBuffer === "undefined") {
+  Object.assign(globalThis, { SharedArrayBuffer: UnavailableSharedArrayBuffer });
+}
 import * as ai from "@emulators/ai";
 import * as apple from "@emulators/apple";
 import * as aws from "@emulators/aws";
 import * as clerk from "@emulators/clerk";
+import * as expo from "@emulators/expo";
 import * as github from "@emulators/github";
 import * as google from "@emulators/google";
 import * as linear from "@emulators/linear";
@@ -11,10 +23,12 @@ import * as microsoft from "@emulators/microsoft";
 import * as mongoatlas from "@emulators/mongoatlas";
 import * as okta from "@emulators/okta";
 import * as resend from "@emulators/resend";
+import * as shopify from "@emulators/shopify";
 import * as slack from "@emulators/slack";
 import * as stripe from "@emulators/stripe";
 import * as twilio from "@emulators/twilio";
 import * as vercel from "@emulators/vercel";
+import * as webauthn from "@emulators/webauthn";
 import {
   BUILD_HEADER,
   CLAIM_MESSAGE,
@@ -48,6 +62,7 @@ const emulators: Record<string, AdapterEmulatorModule> = {
   apple,
   aws,
   clerk,
+  expo,
   github,
   google,
   linear,
@@ -55,15 +70,18 @@ const emulators: Record<string, AdapterEmulatorModule> = {
   mongoatlas,
   okta,
   resend,
+  shopify,
   slack,
   stripe,
   twilio,
   vercel,
+  webauthn,
 };
 const DATABASE = "emulate-playground";
 const STORE = "state";
 const BUILD = process.env.NEXT_PUBLIC_PLAYGROUND_BUILD ?? "";
 const runtimes = new Map<string, Runtime>();
+const resets = new Map<string, Promise<void>>();
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -127,12 +145,30 @@ function runtimeFor(name: string): Runtime {
   return runtime;
 }
 
+/**
+ * Waits until any reset in flight for one emulator finishes, so a request never builds a runtime from state that is
+ * being deleted.
+ */
+async function waitForReset(name: string): Promise<void> {
+  while (resets.has(name)) await resets.get(name);
+}
+
 /** Drops one emulator and its saved state, so its next request starts from fresh seed data. */
 async function reset(name: string): Promise<Response> {
-  const runtime = runtimes.get(name);
-  runtimes.delete(name);
-  await runtime?.close();
-  await withStore("readwrite", (store) => store.delete(name));
+  const previous = resets.get(name);
+  const pending = (async () => {
+    await previous;
+    const runtime = runtimes.get(name);
+    runtimes.delete(name);
+    await runtime?.close();
+    await withStore("readwrite", (store) => store.delete(name));
+  })();
+  resets.set(name, pending);
+  try {
+    await pending;
+  } finally {
+    if (resets.get(name) === pending) resets.delete(name);
+  }
   return new Response(null, { status: 204 });
 }
 
@@ -191,6 +227,7 @@ async function answer(request: Request, url: URL): Promise<Response> {
     headers,
     body: hasBody ? await request.arrayBuffer() : undefined,
   });
+  await waitForReset(name);
   const response = await runtimeFor(name).handle(plain, segments, EMULATOR_MOUNT);
   return raw ? describeRedirect(response) : response;
 }
