@@ -884,8 +884,15 @@ interface ReplayedHistory {
   missingParentId?: string;
 }
 
-function replayStoredHistory(state: AiState, id: string): ReplayedHistory | undefined {
-  const head = state.responses.get(id);
+/** A stored response this request may replay: one it stored, or one this connection kept for its own replay. */
+function replayable(state: AiState, id: string, session: string | undefined): StoredResponse | undefined {
+  const stored = state.responses.get(id);
+  if (stored === undefined) return undefined;
+  return stored.session === undefined || stored.session === session ? stored : undefined;
+}
+
+function replayStoredHistory(state: AiState, id: string, session: string | undefined): ReplayedHistory | undefined {
+  const head = replayable(state, id, session);
   if (!head) return undefined;
   const chain: StoredResponse[] = [];
   const seen = new Set<string>();
@@ -900,7 +907,7 @@ function replayStoredHistory(state: AiState, id: string): ReplayedHistory | unde
     chain.push(current);
     const parentId = current.previousResponseId;
     if (parentId === undefined) break;
-    const parent = state.responses.get(parentId);
+    const parent = replayable(state, parentId, session);
     if (!parent) missingParentId = parentId;
     current = parent;
   }
@@ -940,9 +947,10 @@ function removeStoredResponse(state: AiState, id: string): void {
   state.responses.delete(id);
 }
 
-function indexStoredItems(state: AiState): Map<string, Json> {
+function indexStoredItems(state: AiState, session: string | undefined): Map<string, Json> {
   const items = new Map<string, Json>();
   for (const stored of state.responses.values()) {
+    if (stored.session !== undefined && stored.session !== session) continue;
     for (const item of stored.outputItems) {
       if (isRecord(item) && typeof item.id === "string" && !items.has(item.id)) items.set(item.id, item);
     }
@@ -1025,7 +1033,7 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
   let storedItems: Map<string, Json> | undefined;
 
   if (previousResponseId !== undefined) {
-    const replay = replayStoredHistory(ctx.state, previousResponseId);
+    const replay = replayStoredHistory(ctx.state, previousResponseId, ctx.session);
     if (replay) {
       for (const message of replay.messages) history.push(message);
       references.push({ id: previousResponseId, kind: "previous_response", resolved: true });
@@ -1062,7 +1070,7 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
 
     if (type === "item_reference") {
       const id = requireString(entry.id, `${path}.id`, true);
-      storedItems ??= indexStoredItems(ctx.state);
+      storedItems ??= indexStoredItems(ctx.state, ctx.session);
       const referenced = referencedItem(id, knownItemIds, storedItems);
       switch (referenced.state) {
         case "in_history":
@@ -1746,6 +1754,8 @@ function afterReply(reply: Reply, decoded: Decoded, ctx: CodecContext): void {
     model: decoded.request.model,
     ...(extras.instructions === undefined ? {} : { instructions: extras.instructions }),
     ...(parent === undefined ? {} : { previousResponseId: parent.id }),
+    // A response kept only for one connection's replay stays bound to it, while a stored one stays readable.
+    ...(ctx.session === undefined || decoded.request.store ? {} : { session: ctx.session }),
     inputItems: extras.inputItems,
     outputItems: prepared.output as unknown as Json[],
     response: prepared.response as unknown as Json,

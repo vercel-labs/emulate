@@ -57,6 +57,7 @@ ANTHROPIC_BASE_URL=http://localhost:4014 ANTHROPIC_API_KEY=test claude
 - Codex opens a WebSocket at `/v1/responses` first, and the emulator answers it, so a session runs on one connection with no HTTP fallback. Codex ignores `OPENAI_BASE_URL`.
 - The WebSocket carries one `response.create` frame per turn, and each reply arrives as the event objects a streamed HTTP reply carries, ending at `response.completed`. An error arrives as `{"type": "error", "status": ..., "error": {...}}`.
 - A frame with `generate: false` is a warmup: it is validated, answered with an empty response, and it leaves rule budgets for the turns after it, so seed a rule for the first real turn rather than the warmup.
+- WebSocket replies carry opaque ids, the route applies the HTTP routes' Host and Origin rule, and a reply kept for `previous_response_id` stays bound to the connection that made it.
 - fx, pi, and OpenCode take a base URL through their own config files. See [AI Responses](https://emulate.dev/docs/ai).
 
 ## Routes

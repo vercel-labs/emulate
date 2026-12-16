@@ -51,8 +51,8 @@ export const aiPlugin: ServicePlugin = {
   register(app, store, _webhooks, baseUrl, _tokenMap, options) {
     registerAiRoutes({ app, store, baseUrl, baseUrlDerived: options?.baseUrlDerived === true });
   },
-  upgrade(upgrade, store) {
-    registerAiSocket(upgrade, store);
+  upgrade(upgrade, store, baseUrl) {
+    registerAiSocket(upgrade, store, baseUrl);
   },
   seed(store) {
     setAiSeed(store, parseConfig(undefined));

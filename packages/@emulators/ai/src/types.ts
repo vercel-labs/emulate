@@ -303,6 +303,11 @@ export interface StoredResponse {
   id: string;
   createdAt: number;
   model: string;
+  /**
+   * The connection that kept this response for its own replay, set only when the request did not ask to store it, so
+   * no other client can replay it with `previous_response_id`.
+   */
+  session?: string;
   instructions?: string;
   previousResponseId?: string;
   inputItems: Json[];

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { zstdDecompressSync } from "node:zlib";
 import type { AppEnv, Context, Hono, Store, WebSocketConnection, WebSocketUpgrade } from "@emulators/core";
@@ -400,9 +401,9 @@ function runGeneration(
   headers: Headers,
   body: unknown,
   stamp: CallStamp,
-  retain?: boolean,
+  seam: GenerationSeam = {},
 ): GenerationOutcome {
-  const ctx = context(store, state, path, undefined, headers, retain);
+  const ctx = context(store, state, path, undefined, headers, seam);
   let decoded: Decoded;
   try {
     decoded = codec.decode(body, ctx);
@@ -463,6 +464,13 @@ function completeGeneration(state: AiState, stamp: CallStamp, ready: GenerationO
   recordCall(state, ready.call, stamp);
 }
 
+/** What a transport adds to the seam both transports share, such as opaque ids and the connection's replay scope. */
+interface GenerationSeam {
+  retain?: boolean;
+  session?: string;
+  makeId?: (prefix: string) => string;
+}
+
 /** The error frame the Responses WebSocket carries, which is the HTTP error body with its status alongside. */
 function socketError(failure: HttpFailure): Json {
   return {
@@ -479,10 +487,15 @@ function socketError(failure: HttpFailure): Json {
 
 /** The state a Responses WebSocket keeps across the turns it carries. */
 interface SocketSession {
+  /** Names this connection, so the responses it keeps for replay stay bound to it. */
+  id: string;
   /** Ids of the warmup responses it answered, which carry no content for a later turn to replay. */
   warmups: Set<string>;
-  /** Ids of the responses it kept for `previous_response_id`, removed when the connection closes. */
-  retained: Set<string>;
+  /**
+   * The responses it kept for `previous_response_id` although the request did not ask to store them, mapped to the
+   * instance generation that made them so a later reset cannot hand their ids to another connection.
+   */
+  retained: Map<string, number>;
 }
 
 /**
@@ -558,8 +571,13 @@ async function socketTurn(
   let result: GenerationOutcome;
   try {
     // A turn after a tool call sends only the tool output with `previous_response_id`, so the connection keeps every
-    // reply for replay even though Codex asks for `store: false`.
-    result = runGeneration(store, state, responsesCodec, path, headers, body, stamp, true);
+    // reply for replay even though Codex asks for `store: false`. Its ids are opaque, and a kept reply replays for
+    // this connection alone.
+    result = runGeneration(store, state, responsesCodec, path, headers, body, stamp, {
+      retain: true,
+      session: session.id,
+      makeId: (prefix) => `${prefix}_${randomUUID().replaceAll("-", "")}`,
+    });
   } catch (error) {
     scope.dispose();
     throw error;
@@ -580,8 +598,12 @@ async function socketTurn(
     scope.dispose();
     throw error;
   }
+  // Only a reply the request did not ask to store exists for this connection alone. A stored one stays for retrieval
+  // and for a later reconnection to chain to.
   const created = frames[0]?.data as { response?: { id?: unknown } } | undefined;
-  if (typeof created?.response?.id === "string") session.retained.add(created.response.id);
+  if (typeof created?.response?.id === "string" && !ready.decoded.request.store) {
+    session.retained.set(created.response.id, stamp.generation);
+  }
 
   /** Ends a turn the emulator reset or the client left, before a later frame reaches the client. */
   const stop = (): void => {
@@ -628,10 +650,21 @@ async function socketTurn(
   scope.dispose();
 }
 
-/** Serves the Responses WebSocket: one connection carries a session's turns, each frame answered in order. */
-export function registerAiSocket(upgrade: WebSocketUpgrade, store: Store): void {
+/**
+ * Serves the Responses WebSocket: one connection carries a session's turns, each frame answered in order. A browser
+ * sends no preflight for a WebSocket, so the route applies the same origin and host rule as the HTTP data routes.
+ */
+export function registerAiSocket(upgrade: WebSocketUpgrade, store: Store, baseUrl: string): void {
   if (!hasSuffix(upgrade.path, "/responses")) {
     upgrade.refuse(404);
+    return;
+  }
+  const configured = parseUrl(baseUrl);
+  const host = headerOf(upgrade.headers, "host");
+  const origin = headerOf(upgrade.headers, "origin");
+  const caller = callerOf(origin, host === undefined ? undefined : parseUrl(`http://${host}`), configured);
+  if (caller === "untrusted-host" || caller === "foreign") {
+    upgrade.refuse(403);
     return;
   }
   const connection = upgrade.accept();
@@ -641,13 +674,16 @@ export function registerAiSocket(upgrade: WebSocketUpgrade, store: Store): void 
     if (typeof value === "string") headers.set(name, value);
     else if (Array.isArray(value)) headers.set(name, value.join(", "));
   }
-  const session: SocketSession = { warmups: new Set(), retained: new Set() };
+  const session: SocketSession = { id: randomUUID(), warmups: new Set(), retained: new Map() };
   const closing = new AbortController();
   connection.onClose(() => {
     closing.abort();
-    // The retained responses existed for this connection's replay only, so the session removes them when it ends.
+    // The retained responses existed for this connection's replay only, so the session removes them when it ends. A
+    // reset restarts the instance's ids, so an id kept before one may now name a newer connection's response.
     const state = getAiState(store);
-    for (const id of session.retained) deleteStoredResponse({ store, state }, id);
+    for (const [id, generation] of session.retained) {
+      if (isCurrentGeneration(state, { generation })) deleteStoredResponse({ store, state }, id);
+    }
     session.retained.clear();
   });
   let queue = Promise.resolve();
@@ -922,7 +958,7 @@ function context(
   path: string,
   origin?: string,
   headers?: Headers,
-  retain?: boolean,
+  seam: GenerationSeam = {},
 ): CodecContext {
   return {
     store,
@@ -930,9 +966,10 @@ function context(
     path,
     ...(origin === undefined ? {} : { origin }),
     ...(headers === undefined ? {} : { headers }),
-    ...(retain === undefined ? {} : { retain }),
+    ...(seam.retain === undefined ? {} : { retain: seam.retain }),
+    ...(seam.session === undefined ? {} : { session: seam.session }),
     makeId(prefix: string): string {
-      return `${prefix}_${nextId(state)}`;
+      return seam.makeId === undefined ? `${prefix}_${nextId(state)}` : seam.makeId(prefix);
     },
   };
 }
@@ -1128,6 +1165,12 @@ function parseUrl(value: string): URL | undefined {
 function originKey(url: URL): string {
   const host = LOOPBACK_HOSTS.has(url.hostname) ? "localhost" : url.hostname;
   return `${url.protocol}//${host}:${url.port}`;
+}
+
+/** One header from an upgrade request, which carries single and repeated values. */
+function headerOf(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
+  const value = headers[name];
+  return Array.isArray(value) ? value[0] : value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -23,6 +23,12 @@ const CLOSE_TOO_LARGE = 1009;
 /** The largest message the server accepts before closing the connection, in bytes. */
 const MAX_MESSAGE_BYTES = 32 * 1024 * 1024;
 
+/** The most fragments one message may arrive in, so empty fragments cannot cost work beyond the size cap. */
+const MAX_FRAGMENTS = 1024;
+
+/** How many consumed chunks to keep before the queue drops them. */
+const COMPACT_CHUNKS = 64;
+
 /** A WebSocket the server accepted: text messages in, text messages out. */
 export interface WebSocketConnection {
   /** Sends one text message. Messages sent after the connection closes are dropped. */
@@ -107,52 +113,113 @@ interface FrameHandlers {
 /**
  * Reads frames off a socket and reassembles messages. Clients mask their frames and the server never does, which is the
  * whole of the difference RFC 6455 draws between the two directions.
+ *
+ * Chunks are read through a cursor rather than concatenated, and a message is assembled from its fragments once, so a
+ * frame or message split over many chunks costs work in proportion to its bytes.
  */
 function frameReader(handlers: FrameHandlers) {
-  let pending: Buffer = Buffer.alloc(0);
+  /** Unread socket chunks, with the read position inside the first one. */
+  let chunks: Buffer[] = [];
+  let first = 0;
+  let offset = 0;
+  let buffered = 0;
   let partial: Buffer[] = [];
+  let partialBytes = 0;
+  let fragments = 0;
   let inMessage = false;
+  let stopped = false;
+
+  const stop = (code: number): void => {
+    if (stopped) return;
+    stopped = true;
+    handlers.end(code);
+  };
+
+  /** Copies the next `length` bytes without consuming them, for a header this side has to read twice. */
+  const peek = (length: number): Buffer => {
+    const out = Buffer.allocUnsafe(length);
+    let written = 0;
+    let index = first;
+    let at = offset;
+    while (written < length) {
+      const chunk = chunks[index] as Buffer;
+      const take = Math.min(chunk.length - at, length - written);
+      chunk.copy(out, written, at, at + take);
+      written += take;
+      at += take;
+      if (at === chunk.length) {
+        index += 1;
+        at = 0;
+      }
+    }
+    return out;
+  };
+
+  const read = (length: number): Buffer => {
+    const out = Buffer.allocUnsafe(length);
+    let written = 0;
+    while (written < length) {
+      const chunk = chunks[first] as Buffer;
+      const take = Math.min(chunk.length - offset, length - written);
+      chunk.copy(out, written, offset, offset + take);
+      written += take;
+      offset += take;
+      if (offset === chunk.length) {
+        first += 1;
+        offset = 0;
+      }
+    }
+    buffered -= length;
+    if (first >= COMPACT_CHUNKS) {
+      chunks = chunks.slice(first);
+      first = 0;
+    }
+    return out;
+  };
 
   const consume = (): void => {
-    while (pending.length >= 2) {
-      const first = pending[0]!;
-      const second = pending[1]!;
-      const fin = (first & 0x80) !== 0;
-      const opcode = first & 0x0f;
-      let length = second & 0x7f;
-      let offset = 2;
+    while (!stopped && buffered >= 2) {
+      const header = peek(2);
+      const lead = header[0] as number;
+      const flags = header[1] as number;
+      const fin = (lead & 0x80) !== 0;
+      const opcode = lead & 0x0f;
+      let length = flags & 0x7f;
+      let headerLength = 2;
       if (length === 126) {
-        if (pending.length < 4) return;
-        length = pending.readUInt16BE(2);
-        offset = 4;
+        headerLength = 4;
+        if (buffered < headerLength) return;
+        length = peek(4).readUInt16BE(2);
       } else if (length === 127) {
-        if (pending.length < 10) return;
-        const wide = pending.readBigUInt64BE(2);
+        headerLength = 10;
+        if (buffered < headerLength) return;
+        const wide = peek(10).readBigUInt64BE(2);
         if (wide > BigInt(MAX_MESSAGE_BYTES)) {
-          handlers.end(CLOSE_TOO_LARGE);
+          stop(CLOSE_TOO_LARGE);
           return;
         }
         length = Number(wide);
-        offset = 10;
       }
       // A client frame that is not masked breaks the protocol, and a zero-byte message still carries a mask.
-      if ((second & 0x80) === 0) {
-        handlers.end(CLOSE_PROTOCOL_ERROR);
+      if ((flags & 0x80) === 0) {
+        stop(CLOSE_PROTOCOL_ERROR);
         return;
       }
       if (length > MAX_MESSAGE_BYTES) {
-        handlers.end(CLOSE_TOO_LARGE);
+        stop(CLOSE_TOO_LARGE);
         return;
       }
-      if (pending.length < offset + 4 + length) return;
-      const mask = pending.subarray(offset, offset + 4);
-      const payload = Buffer.from(pending.subarray(offset + 4, offset + 4 + length));
-      for (let index = 0; index < payload.length; index += 1) payload[index]! ^= mask[index % 4]!;
-      pending = pending.subarray(offset + 4 + length);
+      if (buffered < headerLength + 4 + length) return;
+
+      read(headerLength);
+      const mask = read(4);
+      const payload = read(length);
+      for (let index = 0; index < payload.length; index += 1)
+        payload[index] = (payload[index] as number) ^ (mask[index % 4] as number);
 
       if (opcode === OPCODE.close) {
         // The server's close frame echoes the code the client sent, or a normal close when it sent none.
-        handlers.end(payload.length >= 2 ? payload.readUInt16BE(0) : CLOSE_NORMAL);
+        stop(payload.length >= 2 ? payload.readUInt16BE(0) : CLOSE_NORMAL);
         return;
       }
       if (opcode === OPCODE.ping) {
@@ -161,48 +228,53 @@ function frameReader(handlers: FrameHandlers) {
       }
       if (opcode === OPCODE.pong) continue;
       if (opcode === OPCODE.binary) {
-        handlers.end(CLOSE_UNSUPPORTED_DATA);
+        stop(CLOSE_UNSUPPORTED_DATA);
         return;
       }
       if (opcode === OPCODE.text) {
         if (inMessage) {
-          handlers.end(CLOSE_PROTOCOL_ERROR);
+          stop(CLOSE_PROTOCOL_ERROR);
           return;
-        }
-        if (fin) {
-          handlers.message(payload.toString("utf8"));
-          continue;
         }
         inMessage = true;
-        partial = [payload];
-        continue;
-      }
-      if (opcode === OPCODE.continuation) {
-        if (!inMessage) {
-          handlers.end(CLOSE_PROTOCOL_ERROR);
-          return;
-        }
-        partial.push(payload);
-        const total = partial.reduce((sum, chunk) => sum + chunk.length, 0);
-        if (total > MAX_MESSAGE_BYTES) {
-          handlers.end(CLOSE_TOO_LARGE);
-          return;
-        }
-        if (!fin) continue;
-        const whole = Buffer.concat(partial);
         partial = [];
-        inMessage = false;
-        handlers.message(whole.toString("utf8"));
-        continue;
+        partialBytes = 0;
+        fragments = 0;
+      } else if (opcode !== OPCODE.continuation) {
+        stop(CLOSE_PROTOCOL_ERROR);
+        return;
+      } else if (!inMessage) {
+        stop(CLOSE_PROTOCOL_ERROR);
+        return;
       }
-      handlers.end(CLOSE_PROTOCOL_ERROR);
-      return;
+
+      fragments += 1;
+      // Empty fragments cost the server work without adding bytes, so a message may not arrive in an unlimited number.
+      if (fragments > MAX_FRAGMENTS) {
+        stop(CLOSE_TOO_LARGE);
+        return;
+      }
+      partial.push(payload);
+      partialBytes += payload.length;
+      if (partialBytes > MAX_MESSAGE_BYTES) {
+        stop(CLOSE_TOO_LARGE);
+        return;
+      }
+      if (!fin) continue;
+
+      const whole = partial.length === 1 ? (partial[0] as Buffer) : Buffer.concat(partial, partialBytes);
+      partial = [];
+      partialBytes = 0;
+      fragments = 0;
+      inMessage = false;
+      handlers.message(whole.toString("utf8"));
     }
   };
 
   return {
     push(chunk: Buffer): void {
-      pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+      chunks.push(chunk);
+      buffered += chunk.length;
       consume();
     },
   };

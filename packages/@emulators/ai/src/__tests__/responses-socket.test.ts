@@ -50,8 +50,11 @@ const tools = [
 
 const patch = "*** Begin Patch\n*** End Patch";
 
-function connected(extraRules: unknown[] = []): { socket: FakeSocket; store: Store; connect: () => void } {
-  const store = new Store();
+function connected(
+  extraRules: unknown[] = [],
+  shared?: Store,
+): { socket: FakeSocket; store: Store; connect: () => void } {
+  const store = shared ?? new Store();
   resetAiState(
     store,
     parseConfig({
@@ -76,7 +79,7 @@ function connected(extraRules: unknown[] = []): { socket: FakeSocket; store: Sto
   let accepted = false;
   const upgrade: WebSocketUpgrade = {
     path: "/v1/responses",
-    headers: { authorization: "Bearer test" },
+    headers: { authorization: "Bearer test", host: "127.0.0.1:4014" },
     accept: () => socket,
     refuse: () => undefined,
   };
@@ -86,7 +89,7 @@ function connected(extraRules: unknown[] = []): { socket: FakeSocket; store: Sto
     connect: () => {
       if (accepted) return;
       accepted = true;
-      registerAiSocket(upgrade, store);
+      registerAiSocket(upgrade, store, "http://127.0.0.1:4014");
     },
   };
 }
@@ -268,16 +271,107 @@ describe("Responses WebSocket", () => {
     expect(types(socket)).not.toContain("response.completed");
   });
 
+  it("keeps a stored response after the connection closes when the request asked to store it", async () => {
+    const { socket, store, connect } = connected();
+    connect();
+
+    socket.deliver(turn({ store: true }));
+    await until(() => types(socket).includes("response.completed"));
+    expect(getAiState(store).responses.size).toBe(1);
+
+    socket.close();
+    expect(getAiState(store).responses.size).toBe(1);
+  });
+
+  it("does not delete a newer connection's response when a pre-reset connection closes", async () => {
+    const store = new Store();
+    const before = connected([], store);
+    before.connect();
+    before.socket.deliver(turn());
+    await until(() => types(before.socket).includes("response.completed"));
+
+    // The reset restarts the instance's ids, so the new connection's response carries the id the old one kept.
+    const after = connected([], store);
+    after.connect();
+    after.socket.deliver(turn());
+    await until(() => types(after.socket).includes("response.completed"));
+    expect(getAiState(store).responses.size).toBe(1);
+
+    before.socket.close();
+    expect(getAiState(store).responses.size).toBe(1);
+  });
+
+  it("refuses an upgrade from another site, which a browser sends without a preflight", () => {
+    const refused: number[] = [];
+    const upgrades = [
+      { headers: { host: "127.0.0.1:4014", origin: "https://evil.example" }, accept: false },
+      { headers: { host: "evil.example" }, accept: false },
+      { headers: { host: "127.0.0.1:4014", origin: "http://localhost:4014" }, accept: true },
+      { headers: { host: "127.0.0.1:4014" }, accept: true },
+    ];
+    for (const candidate of upgrades) {
+      let accepted = false;
+      registerAiSocket(
+        {
+          path: "/v1/responses",
+          headers: candidate.headers,
+          accept: () => {
+            accepted = true;
+            return undefined;
+          },
+          refuse: (status) => refused.push(status),
+        },
+        new Store(),
+        "http://127.0.0.1:4014",
+      );
+      expect(accepted).toBe(candidate.accept);
+    }
+    expect(refused).toEqual([403, 403]);
+  });
+
+  it("answers with response ids another client cannot guess", async () => {
+    const { socket, connect } = connected();
+    connect();
+
+    socket.deliver(turn());
+    await until(() => types(socket).includes("response.completed"));
+    const first = (socket.sent[0] as { response: { id: string } }).response.id;
+    expect(first).toMatch(/^resp_[0-9a-f]{32}$/);
+
+    socket.sent.length = 0;
+    socket.deliver(turn());
+    await until(() => types(socket).includes("response.completed"));
+    expect((socket.sent[0] as { response: { id: string } }).response.id).not.toBe(first);
+  });
+
+  it("refuses to replay another connection's unprompted response", async () => {
+    const store = new Store();
+    const owner = connected([], store);
+    const other = connected([], store);
+    owner.connect();
+    owner.socket.deliver(turn());
+    await until(() => types(owner.socket).includes("response.completed"));
+    const id = (owner.socket.sent[0] as { response: { id: string } }).response.id;
+
+    other.connect();
+    other.socket.deliver(turn({ previous_response_id: id, input: "" }));
+    await until(() => types(other.socket).includes("response.completed"));
+    // The empty string input decodes to one empty message, and none of the owner's conversation comes with it.
+    expect(JSON.stringify(getAiState(store).calls[1]!.messages)).not.toContain("fix it");
+    expect(getAiState(store).calls[1]!.warnings.join(" ")).toContain("Unknown previous_response_id");
+  });
+
   it("refuses a path that is not the Responses endpoint", () => {
     const refused: number[] = [];
     registerAiSocket(
       {
         path: "/v1/chat/completions",
-        headers: {},
+        headers: { host: "127.0.0.1:4014" },
         accept: () => undefined,
         refuse: (status) => refused.push(status),
       },
       new Store(),
+      "http://127.0.0.1:4014",
     );
     expect(refused).toEqual([404]);
   });

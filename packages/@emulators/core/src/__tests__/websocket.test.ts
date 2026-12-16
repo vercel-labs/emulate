@@ -27,6 +27,28 @@ function handshake(path: string): string {
   ].join("\r\n");
 }
 
+/** A masked client frame with the given opcode, finish bit, and payload. */
+function frameOf(payload: Buffer, opcode: number, fin = true): Buffer {
+  const mask = Buffer.from([0x11, 0x22, 0x33, 0x44]);
+  const header = payload.length < 126 ? 2 : payload.length < 65536 ? 4 : 10;
+  const frame = Buffer.alloc(header + 4 + payload.length);
+  frame[0] = (fin ? 0x80 : 0) | opcode;
+  if (payload.length < 126) {
+    frame[1] = 0x80 | payload.length;
+  } else if (payload.length < 65536) {
+    frame[1] = 0x80 | 126;
+    frame.writeUInt16BE(payload.length, 2);
+  } else {
+    frame[1] = 0x80 | 127;
+    frame.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  mask.copy(frame, header);
+  for (let index = 0; index < payload.length; index += 1) {
+    frame[header + 4 + index] = payload[index]! ^ mask[index % 4]!;
+  }
+  return frame;
+}
+
 /** A client frame: masked, with the payload length in the shortest form that fits. */
 function clientFrame(text: string, opcode = 0x1): Buffer {
   const payload = Buffer.from(text, "utf8");
@@ -235,6 +257,38 @@ describe("WebSocket transport", () => {
     expect(raced).toBe("closed");
     socket.destroy();
     await closeServer(server);
+  });
+
+  it("closes a message that arrives in too many fragments", async () => {
+    const messages: string[] = [];
+    const server = serve({
+      fetch: () => new Response("http"),
+      port: 0,
+      upgrade: (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+        const connection = acceptWebSocket(request, socket, head);
+        connection?.onMessage((text) => messages.push(text));
+      },
+    });
+    const sockets: Socket[] = [];
+    try {
+      const socket = await connectTo(server);
+      sockets.push(socket);
+      const received = serverFrames(socket);
+      socket.write(handshake("/v1/responses"));
+      await until(() => received.handshake() !== "");
+
+      // An opening text frame, a flood of empty continuations, and the frame that would finish the message.
+      const frames = [frameOf(Buffer.from("hi"), 0x1, false)];
+      for (let index = 0; index < 2000; index += 1) frames.push(frameOf(Buffer.alloc(0), 0x0, false));
+      frames.push(frameOf(Buffer.alloc(0), 0x0, true));
+      socket.write(Buffer.concat(frames));
+
+      await until(() => received.closeCodes.length === 1);
+      expect(received.closeCodes).toEqual([1009]);
+      expect(messages).toEqual([]);
+    } finally {
+      await closeServer(server, sockets);
+    }
   });
 
   it("serves the plugin's upgrade through createServer", async () => {

@@ -1442,7 +1442,7 @@ Each line below points a coding agent at an AI service on port `4014`. Any model
 - pi: add a provider to `~/.pi/agent/models.json` with `baseUrl` `http://localhost:4014/v1`, `api` `openai-responses`, and `apiKey` `test`, then run `pi --provider emulate --model gpt-5.5`.
 - OpenCode: add `"provider": {"emulate": {"npm": "@ai-sdk/openai-compatible", "name": "emulate", "options": {"baseURL": "http://localhost:4014/v1", "apiKey": "test"}, "models": {"gpt-5.5": {}}}}` to `~/.config/opencode/opencode.json`, then run `opencode run "your prompt"`.
 
-The Responses WebSocket carries one `response.create` frame per turn on `/v1/responses`. Each reply arrives as the event objects a streamed HTTP reply carries, ending at `response.completed`, and an error arrives as `{"type": "error", "status": ..., "error": {...}}`. A frame with `generate: false` is a warmup: it is validated, answered with an empty response, and it leaves rule budgets for the turns that follow.
+The Responses WebSocket carries one `response.create` frame per turn on `/v1/responses`. Each reply arrives as the event objects a streamed HTTP reply carries, ending at `response.completed`, and an error arrives as `{"type": "error", "status": ..., "error": {...}}`. A frame with `generate: false` is a warmup: it is validated, answered with an empty response, and it leaves rule budgets for the turns that follow. Over the WebSocket, replies carry opaque response ids, the route applies the same Host and Origin rule as the HTTP data routes so a page on another site cannot open it, and a reply kept for `previous_response_id` replay stays bound to the connection that produced it.
 
 ### Gemini
 
