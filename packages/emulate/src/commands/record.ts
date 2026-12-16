@@ -30,6 +30,7 @@ export async function recordCommand(options: RecordOptions): Promise<void> {
     fetch: (request) => rejectCrossSiteRequest(request, loopbackOnly) ?? proxy.fetch(request),
     port: options.port,
     hostname: host,
+    abortOnClose: true,
   });
   try {
     await waitForListening(httpServer);

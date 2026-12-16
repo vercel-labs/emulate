@@ -219,6 +219,16 @@ describe("githubPlugin.extractSeed", () => {
     }
   });
 
+  it("does not fabricate /user/orgs memberships when multiple authenticated users were recorded", () => {
+    const seed = extract([
+      exchange("/user", { login: "alice", name: "Alice" }),
+      exchange("/user", { login: "bob", name: "Bob" }),
+      exchange("/user/orgs", [{ login: "acme", id: 3, type: "Organization" }]),
+    ]);
+
+    expect(seed.orgs).toEqual([{ login: "acme" }]);
+  });
+
   it("merges repeats and skips failed, empty, and non-object bodies", () => {
     const seed = extract([
       exchange("/user", { login: "octocat", name: "The Octocat" }),

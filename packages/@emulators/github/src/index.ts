@@ -783,15 +783,13 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
     else users.set(key, { login: owner.login });
   }
 
-  if (userOrgKeys.size > 0) {
-    const members = [...authenticatedUsers]
-      .map((key) => users.get(key)?.login)
-      .filter((login): login is string => login !== undefined)
-      .map((login) => ({ login }));
-    if (members.length > 0) {
+  if (userOrgKeys.size > 0 && authenticatedUsers.size === 1) {
+    const [onlyUserKey] = authenticatedUsers;
+    const login = onlyUserKey === undefined ? undefined : users.get(onlyUserKey)?.login;
+    if (login !== undefined) {
       for (const key of userOrgKeys) {
         const org = orgs.get(key);
-        if (org) org.members = members.map((member) => ({ login: member.login }));
+        if (org) org.members = [{ login }];
       }
     }
   }
