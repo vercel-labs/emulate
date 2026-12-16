@@ -145,4 +145,25 @@ describe("Gmail recipient parsing and limits", () => {
     const res = await post("alice", "/messages/send", { ...plain, to: ",,," });
     expect(res.status).toBe(400);
   });
+
+  it("accepts a group that another address or group follows", async () => {
+    const { post } = fixture();
+    // A group is one address of the list, so the comma after its semicolon separates it from the next one.
+    for (const to of [
+      `Devs: ${users.bob};, ${users.carol}`,
+      `Devs: ${users.bob}, ${users.carol};, ${users.bob}`,
+      `Devs: ${users.bob};, Ops: ${users.carol};`,
+      `Devs:;, ${users.bob}`,
+      `${users.bob}, Ops: ${users.carol};`,
+      `Devs: ${users.bob};`,
+    ]) {
+      const res = await post("alice", "/messages/send", { ...plain, to });
+      expect(res.status, to).toBe(200);
+    }
+    // A comma with no address before it is still malformed.
+    for (const to of [`${users.bob},, ${users.carol}`, `Devs: ${users.bob};,, ${users.carol}`]) {
+      const res = await post("alice", "/messages/send", { ...plain, to });
+      expect(res.status, to).toBe(400);
+    }
+  });
 });

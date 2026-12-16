@@ -881,6 +881,9 @@ function parseMailboxList(header: string): Mailbox[] | null {
   let current: HeaderToken[] = [];
   let inGroup = false;
   let lastWasComma = false;
+  // A comma with nothing pending is malformed (`a@b,,c@d`), except right after a group's closing
+  // semicolon: the group is one address of the list, so a comma may separate it from the next one.
+  let lastWasGroupEnd = false;
   const flush = (allowEmpty: boolean): boolean => {
     if (current.length === 0) return allowEmpty;
     const mailbox = parseMailbox(current);
@@ -898,6 +901,7 @@ function parseMailboxList(header: string): Mailbox[] | null {
       }
       current = [];
       inGroup = true;
+      lastWasGroupEnd = false;
       continue;
     }
     if (isSpecial(token, ";")) {
@@ -905,14 +909,22 @@ function parseMailboxList(header: string): Mailbox[] | null {
       if (!inGroup || !flush(true)) return null;
       inGroup = false;
       lastWasComma = false;
+      lastWasGroupEnd = true;
       continue;
     }
     if (isSpecial(token, ",")) {
-      if (!flush(false)) return null;
+      if (current.length === 0) {
+        // Nothing to flush: legal only where the previous address ended a group.
+        if (!lastWasGroupEnd) return null;
+      } else if (!flush(false)) {
+        return null;
+      }
       lastWasComma = true;
+      lastWasGroupEnd = false;
       continue;
     }
     lastWasComma = false;
+    lastWasGroupEnd = false;
     current.push(token);
   }
   // A header may end after a group; it may not end on a comma with no address after it.
