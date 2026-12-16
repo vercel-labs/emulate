@@ -85,21 +85,24 @@ const clerk = createClerkClient({
 
 ### Embedded in Next.js (adapter-next)
 
-`withEmulate` wraps the Next.js config you pass and returns it with the emulator font tracing entry added. Put the emulator URL in that config so server code picks it up:
+`withEmulate` wraps the Next.js config you pass and returns it with the emulator font tracing entry added:
 
 ```typescript
 // next.config.ts
 import type { NextConfig } from 'next'
 import { withEmulate } from '@emulators/adapter-next'
 
-const nextConfig: NextConfig = {
-  env: {
-    CLERK_API_URL: `http://localhost:${process.env.PORT ?? '3000'}/emulate/clerk`,
-    CLERK_SECRET_KEY: 'sk_test_emulate',
-  },
-}
+const nextConfig: NextConfig = {}
 
 export default withEmulate(nextConfig)
+```
+
+Keep `CLERK_SECRET_KEY` and `CLERK_API_URL` in `.env.local` or the server runtime environment and read them only from server code. Do not put `CLERK_SECRET_KEY` in `nextConfig.env`, because Next.js inlines those values into browser bundles even without a `NEXT_PUBLIC_` prefix:
+
+```bash
+# .env.local
+CLERK_API_URL=http://localhost:3000/emulate/clerk
+CLERK_SECRET_KEY=sk_test_emulate
 ```
 
 The catch-all route handler must export all six methods, including `OPTIONS`, so preflight requests reach the emulator:
