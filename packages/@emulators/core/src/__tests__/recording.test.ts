@@ -1,6 +1,6 @@
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRecordingProxy } from "../recording.js";
 
@@ -34,6 +34,11 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
+/** Resolves after `ms` milliseconds. */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.close()));
 });
@@ -63,6 +68,74 @@ describe("createRecordingProxy", () => {
     const [exchange] = proxy.recordings();
     expect(exchange.responseBody).toEqual(payload);
     expect(exchange.responseHeaders["content-encoding"]).toBeUndefined();
+    expect(exchange.truncated).toBe(false);
+  });
+
+  it("preserves content-encoding when a supplied fetch returns compressed bytes", async () => {
+    const payload = { ok: true };
+    const compressed = gzipSync(Buffer.from(JSON.stringify(payload)));
+    const proxy = createRecordingProxy({
+      upstream: "http://upstream.test",
+      fetch: async () =>
+        new Response(new Uint8Array(compressed), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "content-encoding": "gzip",
+            "content-length": String(compressed.byteLength),
+          },
+        }),
+    });
+
+    const response = await proxy.fetch(new Request("http://proxy.test/compressed"));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-encoding")).toBe("gzip");
+    expect(response.headers.get("content-length")).toBe(String(compressed.byteLength));
+    const received = Buffer.from(await response.arrayBuffer());
+    expect(received.equals(compressed)).toBe(true);
+    expect(JSON.parse(gunzipSync(received).toString())).toEqual(payload);
+
+    await proxy.flush();
+    const [exchange] = proxy.recordings();
+    expect(exchange.responseBody).toBeUndefined();
+    expect(exchange.responseHeaders["content-encoding"]).toBe("gzip");
+    expect(exchange.truncated).toBe(false);
+  });
+
+  it("returns 502 when upstream headers arrive after the timeout", async () => {
+    const url = await upstream(() => {});
+    const proxy = createRecordingProxy({ upstream: url, timeoutMs: 80 });
+
+    const response = await proxy.fetch(new Request("http://proxy.test/stalled"));
+
+    expect(response.status).toBe(502);
+    expect(await response.text()).toBe("Upstream request failed");
+    await proxy.flush();
+    expect(proxy.recordings()).toEqual([]);
+  });
+
+  it("streams response bodies past the header timeout", async () => {
+    const parts = ['{"slow":"', 'body"}'];
+    const body = parts.join("");
+    const url = await upstream(async (_request, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.flushHeaders();
+      response.write(parts[0]);
+      await delay(200);
+      if (response.destroyed) return;
+      response.write(parts[1]);
+      await delay(200);
+      if (!response.destroyed) response.end();
+    });
+    const proxy = createRecordingProxy({ upstream: url, timeoutMs: 300 });
+
+    const response = await proxy.fetch(new Request("http://proxy.test/slow"));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(body);
+
+    await proxy.flush();
+    const [exchange] = proxy.recordings();
+    expect(exchange.responseBody).toEqual({ slow: "body" });
     expect(exchange.truncated).toBe(false);
   });
 

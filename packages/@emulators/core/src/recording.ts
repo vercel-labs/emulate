@@ -15,15 +15,9 @@ const HOP_BY_HOP_HEADERS = [
   "content-length",
 ];
 
-const DECODED_BODY_HEADERS = [
-  "content-encoding",
-  "transfer-encoding",
-  "content-length",
-  "connection",
-  "keep-alive",
-  "proxy-connection",
-  "upgrade",
-];
+const HOP_BY_HOP_RESPONSE_HEADERS = ["transfer-encoding", "connection", "keep-alive", "proxy-connection", "upgrade"];
+
+const AUTO_DECODED_ENCODINGS = new Set(["gzip", "x-gzip", "deflate", "br", "zstd"]);
 
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
@@ -77,6 +71,7 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
   const timeoutMs = Math.floor(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error("timeoutMs must be a nonnegative number");
   const fetchUpstream = options.fetch ?? globalThis.fetch;
+  const usesDefaultFetch = options.fetch === undefined || options.fetch === globalThis.fetch;
   const basePath = target.pathname.replace(/\/+$/, "");
   const upstream = `${target.origin}${basePath}`;
   const redactedUpstream = redactor.redactUrl(upstream).replace(/\/$/, "");
@@ -109,6 +104,7 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
     stream: ReadableStream<Uint8Array>,
     exchange: RecordedExchange,
     contentType: string,
+    stillEncoded: boolean,
     signal: AbortSignal,
   ): void {
     track(
@@ -116,7 +112,7 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
         try {
           const captured = await readBounded(stream, maxBodyBytes, signal);
           exchange.truncated = captured.truncated;
-          exchange.responseBody = decodeBody(captured, contentType, redactor);
+          exchange.responseBody = stillEncoded ? undefined : decodeBody(captured, contentType, redactor);
         } catch {
           exchange.responseBody = undefined;
         }
@@ -127,8 +123,20 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
   async function forward(request: Request): Promise<Response> {
     const requestUrl = new URL(request.url);
     const requestHeaders = forwardRequestHeaders(request.headers);
-    const signal = timeoutMs > 0 ? AbortSignal.any([request.signal, AbortSignal.timeout(timeoutMs)]) : request.signal;
-    const init: StreamingRequestInit = { method: request.method, headers: requestHeaders, redirect: "manual", signal };
+    const headerTimeout = timeoutMs > 0 ? new AbortController() : undefined;
+    const timer = headerTimeout
+      ? setTimeout(
+          () => headerTimeout.abort(new DOMException("Upstream response timed out", "TimeoutError")),
+          timeoutMs,
+        )
+      : undefined;
+    const fetchSignal = headerTimeout ? AbortSignal.any([request.signal, headerTimeout.signal]) : request.signal;
+    const init: StreamingRequestInit = {
+      method: request.method,
+      headers: requestHeaders,
+      redirect: "manual",
+      signal: fetchSignal,
+    };
     if (request.body && request.method !== "GET" && request.method !== "HEAD") {
       init.body = request.body;
       init.duplex = "half";
@@ -139,9 +147,17 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
       upstreamResponse = await fetchUpstream(`${targetBase}${requestUrl.pathname}${requestUrl.search}`, init);
     } catch {
       return failureResponse();
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
 
-    const responseHeaders = forwardedResponseHeaders(upstreamResponse, request.method);
+    const hasBody = !(
+      request.method === "HEAD" ||
+      NULL_BODY_STATUSES.has(upstreamResponse.status) ||
+      !upstreamResponse.body
+    );
+    const decompressed = hasBody && wasAutoDecompressed(upstreamResponse.headers, usesDefaultFetch);
+    const responseHeaders = forwardedResponseHeaders(upstreamResponse, request.method, decompressed);
     const exchange: RecordedExchange = {
       method: request.method,
       path: redactor.redactPath(requestUrl),
@@ -153,13 +169,19 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
     };
     remember(exchange);
 
-    if (request.method === "HEAD" || NULL_BODY_STATUSES.has(upstreamResponse.status) || !upstreamResponse.body) {
+    if (!hasBody || !upstreamResponse.body) {
       if (upstreamResponse.body) void upstreamResponse.body.cancel().catch(() => {});
       return new Response(null, { status: upstreamResponse.status, headers: responseHeaders });
     }
 
     const [clientBody, recordedBody] = upstreamResponse.body.tee();
-    capture(recordedBody, exchange, upstreamResponse.headers.get("content-type") ?? "", signal);
+    capture(
+      recordedBody,
+      exchange,
+      upstreamResponse.headers.get("content-type") ?? "",
+      responseHeaders.has("content-encoding"),
+      request.signal,
+    );
     return new Response(clientBody, { status: upstreamResponse.status, headers: responseHeaders });
   }
 
@@ -212,16 +234,25 @@ function forwardRequestHeaders(source: Headers): Headers {
   return headers;
 }
 
-/** Copies upstream headers and drops `Content-Length` whenever the forwarded body may differ in length. */
-function forwardedResponseHeaders(source: Response, method: string): Headers {
+/** Copies upstream headers, drops hop-by-hop fields, and keeps encoding headers until the body is decoded. */
+function forwardedResponseHeaders(source: Response, method: string, decompressed: boolean): Headers {
   const headers = new Headers(source.headers);
-  const encoded = headers.has("content-encoding");
-  const hasBody = !(method === "HEAD" || NULL_BODY_STATUSES.has(source.status));
-  for (const name of DECODED_BODY_HEADERS) {
-    if (name === "content-length" && !encoded && !hasBody) continue;
-    headers.delete(name);
+  for (const name of HOP_BY_HOP_RESPONSE_HEADERS) headers.delete(name);
+  if (decompressed) {
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+  } else if (method !== "HEAD" && !NULL_BODY_STATUSES.has(source.status) && source.body === null) {
+    headers.delete("content-length");
   }
   return headers;
+}
+
+/** True when the default fetch decoded every content coding on the response. */
+function wasAutoDecompressed(headers: Headers, usesDefaultFetch: boolean): boolean {
+  if (!usesDefaultFetch) return false;
+  const encoding = headers.get("content-encoding");
+  if (!encoding) return false;
+  return encoding.split(",").every((coding) => AUTO_DECODED_ENCODINGS.has(coding.trim().toLowerCase()));
 }
 
 /** Reads at most `limit` bytes, stopping when `signal` aborts so a closed client stream is released. */
