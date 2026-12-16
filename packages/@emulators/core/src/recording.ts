@@ -156,7 +156,7 @@ export function createRecordingProxy(options: RecordingProxyOptions): RecordingP
       NULL_BODY_STATUSES.has(upstreamResponse.status) ||
       !upstreamResponse.body
     );
-    const decompressed = hasBody && wasAutoDecompressed(upstreamResponse.headers, usesDefaultFetch);
+    const decompressed = hasBody && wasAutoDecompressed(upstreamResponse, usesDefaultFetch);
     const responseHeaders = forwardedResponseHeaders(upstreamResponse, request.method, decompressed);
     const exchange: RecordedExchange = {
       method: request.method,
@@ -247,10 +247,10 @@ function forwardedResponseHeaders(source: Response, method: string, decompressed
   return headers;
 }
 
-/** True when the default fetch decoded every content coding on the response. */
-function wasAutoDecompressed(headers: Headers, usesDefaultFetch: boolean): boolean {
-  if (!usesDefaultFetch) return false;
-  const encoding = headers.get("content-encoding");
+/** True when `fetch` decoded every content coding on the response rather than returning a manual compressed `Response`. */
+function wasAutoDecompressed(response: Response, usesDefaultFetch: boolean): boolean {
+  if (!usesDefaultFetch && response.url === "") return false;
+  const encoding = response.headers.get("content-encoding");
   if (!encoding) return false;
   return encoding.split(",").every((coding) => AUTO_DECODED_ENCODINGS.has(coding.trim().toLowerCase()));
 }

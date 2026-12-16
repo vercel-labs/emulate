@@ -71,6 +71,36 @@ describe("createRecordingProxy", () => {
     expect(exchange.truncated).toBe(false);
   });
 
+  it("drops stale encoding headers when a wrapped native fetch decodes gzip", async () => {
+    const payload = { message: "wrapped ".repeat(100), ok: true };
+    const url = await upstream((_request, response) => {
+      const body = gzipSync(Buffer.from(JSON.stringify(payload)));
+      response.writeHead(200, {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "content-length": String(body.byteLength),
+      });
+      response.end(body);
+    });
+
+    const proxy = createRecordingProxy({
+      upstream: url,
+      fetch: (input, init) => globalThis.fetch(input, init),
+    });
+    const response = await proxy.fetch(new Request("http://proxy.test/wrapped-gzip"));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-encoding")).toBeNull();
+    expect(response.headers.get("content-length")).toBeNull();
+    expect(await response.json()).toEqual(payload);
+
+    await proxy.flush();
+    const [exchange] = proxy.recordings();
+    expect(exchange.responseBody).toEqual(payload);
+    expect(exchange.responseHeaders["content-encoding"]).toBeUndefined();
+    expect(exchange.truncated).toBe(false);
+  });
+
   it("preserves content-encoding when a supplied fetch returns compressed bytes", async () => {
     const payload = { ok: true };
     const compressed = gzipSync(Buffer.from(JSON.stringify(payload)));
