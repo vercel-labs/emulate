@@ -387,62 +387,66 @@ describe("emulate record", () => {
     expect(await run.exited).toBe(0);
   });
 
-  it("exits and writes completed recordings on SIGINT while another response body is stalled", { timeout: 30_000 }, async () => {
-    let stalledStarted!: () => void;
-    const stalledReady = new Promise<void>((resolve) => {
-      stalledStarted = resolve;
-    });
-    const stalledResponses: Array<{ destroy: () => void }> = [];
-    const upstreamPort = await upstream((request, response) => {
-      if (request.url === "/user") {
+  it(
+    "exits and writes completed recordings on SIGINT while another response body is stalled",
+    { timeout: 30_000 },
+    async () => {
+      let stalledStarted!: () => void;
+      const stalledReady = new Promise<void>((resolve) => {
+        stalledStarted = resolve;
+      });
+      const stalledResponses: Array<{ destroy: () => void }> = [];
+      const upstreamPort = await upstream((request, response) => {
+        if (request.url === "/user") {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(JSON.stringify({ login: "octocat", name: "The Octocat" }));
+          return;
+        }
         response.writeHead(200, { "content-type": "application/json" });
-        response.end(JSON.stringify({ login: "octocat", name: "The Octocat" }));
-        return;
+        response.flushHeaders();
+        response.write('{"partial":');
+        stalledResponses.push(response);
+        stalledStarted();
+      });
+      const directory = tempDirectory();
+      const output = join(directory, "emulate.config.yaml");
+      const port = await availablePort();
+
+      const run = spawnCli(
+        [
+          "record",
+          "--service",
+          "github",
+          "--upstream",
+          `http://127.0.0.1:${upstreamPort}`,
+          "--port",
+          String(port),
+          "--output",
+          output,
+        ],
+        directory,
+      );
+      await waitForReady(run);
+
+      try {
+        const userRes = await fetch(`http://127.0.0.1:${port}/user`);
+        expect(userRes.status).toBe(200);
+        await userRes.json();
+
+        const stalledFetch = fetch(`http://127.0.0.1:${port}/stalled`).catch(() => undefined);
+        await stalledReady;
+
+        run.child.kill("SIGINT");
+        expect(await run.exited).toBe(0);
+        await stalledFetch;
+
+        const parsed = parseYaml(readFileSync(output, "utf-8")) as { github: { users: Array<{ login: string }> } };
+        expect(parsed.github.users).toEqual([{ login: "octocat", name: "The Octocat" }]);
+      } finally {
+        for (const response of stalledResponses) response.destroy();
       }
-      response.writeHead(200, { "content-type": "application/json" });
-      response.flushHeaders();
-      response.write('{"partial":');
-      stalledResponses.push(response);
-      stalledStarted();
-    });
-    const directory = tempDirectory();
-    const output = join(directory, "emulate.config.yaml");
-    const port = await availablePort();
-
-    const run = spawnCli(
-      [
-        "record",
-        "--service",
-        "github",
-        "--upstream",
-        `http://127.0.0.1:${upstreamPort}`,
-        "--port",
-        String(port),
-        "--output",
-        output,
-      ],
-      directory,
-    );
-    await waitForReady(run);
-
-    try {
-      const userRes = await fetch(`http://127.0.0.1:${port}/user`);
-      expect(userRes.status).toBe(200);
-      await userRes.json();
-
-      const stalledFetch = fetch(`http://127.0.0.1:${port}/stalled`).catch(() => undefined);
-      await stalledReady;
-
-      run.child.kill("SIGINT");
-      expect(await run.exited).toBe(0);
-      await stalledFetch;
-
-      const parsed = yamlParse(readFileSync(output, "utf-8")) as { github: { users: Array<{ login: string }> } };
-      expect(parsed.github.users).toEqual([{ login: "octocat", name: "The Octocat" }]);
-    } finally {
-      for (const response of stalledResponses) response.destroy();
-    }
-  });
+    },
+  );
 
   it("documents the command without adding it to the MCP tool surface", async () => {
     const help = await runCli(["record", "--help"], tempDirectory());
