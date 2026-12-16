@@ -201,6 +201,8 @@ Twilio API coverage:
   Accounts, API keys, phone numbers, available phone number search, Messaging, Verify, Voice, Conversations, webhooks,
   simulators, and inspector. Search numbers to buy with GET
   /2010-04-01/Accounts/{AccountSid}/AvailablePhoneNumbers/{CountryCode}/{Local|Mobile|TollFree}.json.
+  Twilio's magic numbers return their documented errors on Messages, Calls, and IncomingPhoneNumbers, such as
+  21211 for a message to +15005550001. +15005550006 is a valid From without a seeded phone number.
 
 Slack interactivity:
   Configure slack.oauth_apps[].interactivity_url and slack.signing_secret for signed button and modal callbacks.

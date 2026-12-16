@@ -76,6 +76,18 @@ Only an `active` account can send messages or place calls. A `suspended` or `clo
 - Results use the live API's capability keys `voice`, `SMS`, `MMS`, and `fax`, while seed entries use lower-case keys.
 - An invalid `AreaCode` returns HTTP 400 with error `21451`.
 
+## Magic Numbers
+
+Twilio's [magic inputs](https://www.twilio.com/docs/iam/test-credentials) return the same error codes as Twilio's test credentials. Errors use HTTP 400 unless noted, and nothing is created when one is returned.
+
+- `Messages.json` `To`: `+15005550001` returns `21211`, `+15005550002` returns `21612`, `+15005550003` returns `21408`, `+15005550004` returns `21610`, and `+15005550009` returns `21614`.
+- `Messages.json` `From`: `+15005550001` returns `21212`, `+15005550007` returns `21606`, and `+15005550008` returns `21611` with HTTP 429.
+- `Calls.json` `To`: `+15005550001` returns `21217`, `+15005550002` returns `21214`, `+15005550003` returns `21215`, and `+15005550004` returns `21216`.
+- `Calls.json` `From`: `+15005550001` returns `21212`.
+- `IncomingPhoneNumbers.json`: `PhoneNumber` `+15005550000` returns `21422`, `PhoneNumber` `+15005550001` returns `21421`, `AreaCode` `533` returns `21452`, and `AreaCode` `500` buys `+15005550006`.
+- `+15005550006` is a valid `From` for messages and calls without a seeded phone number.
+- Unlike Twilio's test credentials, the emulator also accepts owned phone numbers as `From`, sends status callbacks for accepted messages, and applies a magic `To` to SMS only, so `whatsapp:+15005550001` is accepted.
+
 ## SMS And OTP Testing
 
 - The seeded Verify Service code is `123456`.
