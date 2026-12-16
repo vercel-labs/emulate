@@ -660,6 +660,7 @@ type SeedOrganization = {
   name?: string;
   description?: string;
   email?: string;
+  members?: Array<{ login: string }>;
 };
 
 type SeedRepo = {
@@ -684,13 +685,16 @@ const REPO_TEXT_FIELDS = ["description", "language", "default_branch"] as const;
 /**
  * Builds a GitHub seed config from recorded response bodies. Every repo owner also lands in users or orgs,
  * because seedFromConfig skips a repo whose owner is absent, and each repo uses the owner casing recorded for
- * that user or org so the exact seed lookup finds it.
+ * that user or org so the exact seed lookup finds it. The user recorded on /user joins every org recorded on
+ * /user/orgs, so the seeded emulator replays that user's memberships.
  */
 function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Record<string, unknown> {
   const users = new Map<string, SeedUser>();
   const orgs = new Map<string, SeedOrganization>();
   const repos = new Map<string, SeedRepo>();
   const owners = new Map<string, RepoOwner>();
+  const authenticatedUsers = new Set<string>();
+  const userOrgKeys = new Set<string>();
 
   function addUser(login: string, source: Record<string, unknown> = {}): void {
     const key = login.toLowerCase();
@@ -747,7 +751,10 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
       addRepo(item);
       return;
     }
-    if (path === "/user/orgs" && typeof item.login === "string") addOrg(item.login, item);
+    if (path === "/user/orgs" && typeof item.login === "string") {
+      addOrg(item.login, item);
+      userOrgKeys.add(item.login.toLowerCase());
+    }
   }
 
   for (const exchange of recordings) {
@@ -760,8 +767,10 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
     }
     if (!isRecord(body)) continue;
     const login = typeof body.login === "string" ? body.login : undefined;
-    if (login !== undefined && path === "/user") addUser(login, body);
-    else if (login !== undefined && USER_PATH.test(path)) {
+    if (login !== undefined && path === "/user") {
+      addUser(login, body);
+      authenticatedUsers.add(login.toLowerCase());
+    } else if (login !== undefined && USER_PATH.test(path)) {
       if (body.type === "Organization") addOrg(login, body);
       else addUser(login, body);
     } else if (login !== undefined && ORG_PATH.test(path)) addOrg(login, body);
@@ -772,6 +781,19 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
     if (users.has(key) || orgs.has(key)) continue;
     if (owner.type === "Organization") orgs.set(key, { login: owner.login });
     else users.set(key, { login: owner.login });
+  }
+
+  if (userOrgKeys.size > 0) {
+    const members = [...authenticatedUsers]
+      .map((key) => users.get(key)?.login)
+      .filter((login): login is string => login !== undefined)
+      .map((login) => ({ login }));
+    if (members.length > 0) {
+      for (const key of userOrgKeys) {
+        const org = orgs.get(key);
+        if (org) org.members = members.map((member) => ({ login: member.login }));
+      }
+    }
   }
 
   for (const repo of repos.values()) repo.owner = canonicalOwner(repo.owner);

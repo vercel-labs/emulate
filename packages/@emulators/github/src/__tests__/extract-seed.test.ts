@@ -114,7 +114,7 @@ describe("githubPlugin.extractSeed", () => {
       ],
       orgs: [
         { login: "acme", name: "Acme", description: "Acme Corp", email: "info@acme.example" },
-        { login: "globex", description: "Globex" },
+        { login: "globex", description: "Globex", members: [{ login: "octocat" }] },
       ],
       repos: [
         {
@@ -193,6 +193,30 @@ describe("githubPlugin.extractSeed", () => {
     const response = await app.request(`${base}/repos/Acme/widgets`, { headers: auth() });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ full_name: "Acme/widgets", owner: { login: "Acme" } });
+  });
+
+  it("keeps the authenticated user's org memberships so /user/orgs replays them", async () => {
+    const user = exchange("/user", { login: "octocat", id: 1, type: "User" });
+    const memberships = exchange("/user/orgs", [
+      { login: "acme", id: 3, type: "Organization" },
+      { login: "globex", id: 4, type: "Organization" },
+    ]);
+
+    for (const recordings of [
+      [user, memberships],
+      [memberships, user],
+    ]) {
+      const seed = extract(recordings);
+      expect(seed.orgs).toEqual([
+        { login: "acme", members: [{ login: "octocat" }] },
+        { login: "globex", members: [{ login: "octocat" }] },
+      ]);
+
+      const app = createTestApp(seed);
+      const response = await app.request(`${base}/user/orgs`, { headers: auth() });
+      expect(response.status).toBe(200);
+      expect(((await response.json()) as Array<{ login: string }>).map((org) => org.login)).toEqual(["acme", "globex"]);
+    }
   });
 
   it("merges repeats and skips failed, empty, and non-object bodies", () => {

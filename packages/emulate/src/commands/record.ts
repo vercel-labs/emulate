@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from "fs";
+import { closeSync, constants, existsSync, fchmodSync, openSync, writeFileSync } from "node:fs";
 import { isIPv4, isIPv6 } from "node:net";
 import { resolve } from "path";
 import { stringify as yamlStringify } from "yaml";
@@ -63,10 +63,7 @@ export async function recordCommand(options: RecordOptions): Promise<void> {
       await proxy.flush();
       const seed = loadedSvc.plugin.extractSeed?.(proxy.recordings());
       if (seed && Object.keys(seed).length > 0) {
-        writeFileSync(outputPath, yamlStringify({ [service]: seed }), {
-          encoding: "utf-8",
-          flag: options.force ? "w" : "wx",
-        });
+        writeSeedFile(outputPath, yamlStringify({ [service]: seed }), options.force);
         console.log(`\n  ${pc.green("Wrote")} ${options.output}`);
       } else {
         console.log(`\n  ${pc.yellow("No seed data extracted")}${pc.dim(", so nothing was written")}`);
@@ -93,6 +90,18 @@ function validateOutput(output: string, force: boolean): string {
     throw new Error(`Output file already exists: ${output}. Pass --force to overwrite it.`);
   }
   return path;
+}
+
+/** Writes the seed config so only the current user can read it, on a fresh write and on a --force overwrite. */
+function writeSeedFile(path: string, contents: string, force: boolean): void {
+  const flags = constants.O_WRONLY | constants.O_CREAT | (force ? constants.O_TRUNC : constants.O_EXCL);
+  const fd = openSync(path, flags, 0o600);
+  try {
+    if (process.platform !== "win32") fchmodSync(fd, 0o600);
+    writeFileSync(fd, contents, "utf-8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function isLoopbackBindHost(host: string): boolean {

@@ -48,6 +48,8 @@ export interface StripeSeedConfig {
     product_name: string;
     currency: string;
     unit_amount: number;
+    type?: "one_time" | "recurring";
+    active?: boolean;
   }>;
   webhooks?: Array<{
     url: string;
@@ -137,8 +139,8 @@ export function seedFromConfig(
           product_id: product.stripe_id,
           currency: pr.currency.toLowerCase(),
           unit_amount: pr.unit_amount,
-          type: "one_time",
-          active: true,
+          type: pr.type ?? "one_time",
+          active: pr.active ?? true,
           metadata: {},
         });
       }
@@ -161,19 +163,30 @@ export function seedFromConfig(
 
 type SeedCustomer = { id?: string; email?: string; name?: string; description?: string };
 type SeedProduct = { id?: string; name: string; description?: string };
-type SeedPrice = { id?: string; product_id?: string; product_name: string; currency: string; unit_amount: number };
+type SeedPrice = {
+  id?: string;
+  product_id?: string;
+  product_name: string;
+  currency: string;
+  unit_amount: number;
+  type?: "one_time" | "recurring";
+  active?: boolean;
+};
 type PriceCandidate = {
   id?: string;
   currency: string;
   unitAmount: number;
   productId?: string;
   productName?: string;
+  type?: "one_time" | "recurring";
+  active?: boolean;
 };
 const CUSTOMER_TEXT_FIELDS = ["name", "description"] as const;
 
 /**
  * Builds a Stripe seed config from recorded response bodies. A price is kept only when its product name
- * resolves, because seedFromConfig creates prices from the products it seeds.
+ * resolves, because seedFromConfig creates prices from the products it seeds, and it keeps the recorded type
+ * and active flag so recurring and archived prices replay.
  */
 function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Record<string, unknown> {
   const customers = new Map<string, SeedCustomer>();
@@ -214,6 +227,9 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
     const candidate: PriceCandidate = { currency, unitAmount };
     const id = text(value.id);
     if (id !== undefined) candidate.id = id;
+    const type = priceType(value);
+    if (type !== undefined) candidate.type = type;
+    if (typeof value.active === "boolean") candidate.active = value.active;
     const product = value.product;
     if (typeof product === "string" && product.length > 0) candidate.productId = product;
     else if (isRecord(product)) {
@@ -256,6 +272,8 @@ function extractSeedFromRecordings(recordings: readonly RecordedExchange[]): Rec
     };
     if (candidate.id !== undefined) price.id = candidate.id;
     if (candidate.productId !== undefined) price.product_id = candidate.productId;
+    if (candidate.type !== undefined) price.type = candidate.type;
+    if (candidate.active !== undefined) price.active = candidate.active;
     prices.set(key, price);
   }
 
@@ -274,6 +292,12 @@ function stripeObjects(body: Record<string, unknown>): Record<string, unknown>[]
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Reads a recorded price type, falling back to recurring when only a recurring config is present. */
+function priceType(value: Record<string, unknown>): "one_time" | "recurring" | undefined {
+  if (value.type === "one_time" || value.type === "recurring") return value.type;
+  return isRecord(value.recurring) ? "recurring" : undefined;
 }
 
 function text(value: unknown): string | undefined {

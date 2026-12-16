@@ -140,6 +140,55 @@ describe("stripePlugin.extractSeed", () => {
     expect(seed).toEqual({ customers: [{ id: "cus_1", email: "ada@example.com", name: "Ada" }] });
   });
 
+  it("keeps a recurring, inactive price so subscription and archived-price flows replay", async () => {
+    const seed = extract([
+      exchange("/v1/products/prod_1", { id: "prod_1", object: "product", name: "Pro plan" }),
+      exchange("/v1/prices/price_1", {
+        id: "price_1",
+        object: "price",
+        currency: "usd",
+        unit_amount: 1500,
+        type: "recurring",
+        active: false,
+        recurring: { interval: "month" },
+        product: "prod_1",
+      }),
+      exchange("/v1/prices/price_2", {
+        id: "price_2",
+        object: "price",
+        currency: "usd",
+        unit_amount: 900,
+        recurring: { interval: "year" },
+        product: "prod_1",
+      }),
+    ]);
+
+    expect(seed.prices).toEqual([
+      {
+        product_name: "Pro plan",
+        currency: "usd",
+        unit_amount: 1500,
+        id: "price_1",
+        product_id: "prod_1",
+        type: "recurring",
+        active: false,
+      },
+      {
+        product_name: "Pro plan",
+        currency: "usd",
+        unit_amount: 900,
+        id: "price_2",
+        product_id: "prod_1",
+        type: "recurring",
+      },
+    ]);
+
+    const app = createTestApp(seed);
+    const prices = await list(app, "/v1/prices");
+    expect(prices.find((price) => price.id === "price_1")).toMatchObject({ type: "recurring", active: false });
+    expect(prices.find((price) => price.id === "price_2")).toMatchObject({ type: "recurring", active: true });
+  });
+
   it("ignores failed, deleted, truncated, and non-object bodies", () => {
     const seed = extract([
       exchange("/v1/customers/cus_1", { id: "cus_1", object: "customer", email: "ada@example.com" }, 500),

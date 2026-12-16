@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createPortProbe, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -198,6 +198,35 @@ describe("emulate record", () => {
     const written = readFileSync(output, "utf-8");
     expect(parseYaml(written)).toEqual({ github: { users: [{ login: "octocat" }] } });
     expect(written).not.toContain("existing");
+  });
+
+  it("writes the seed file owner-only on a fresh write and on a --force overwrite", { timeout: 30_000 }, async () => {
+    const upstreamPort = await upstream((_request, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ login: "octocat" }));
+    });
+    const directory = tempDirectory();
+    const output = join(directory, "emulate.config.yaml");
+    const posix = process.platform !== "win32";
+
+    const freshPort = await availablePort();
+    const fresh = spawnCli(recordArgs("github", upstreamPort, freshPort, output), directory);
+    await waitForReady(fresh);
+    expect((await fetch(`http://127.0.0.1:${freshPort}/user`)).status).toBe(200);
+    fresh.child.kill("SIGINT");
+    expect(await fresh.exited).toBe(0);
+    if (posix) expect(statSync(output).mode & 0o777).toBe(0o600);
+
+    if (posix) chmodSync(output, 0o644);
+
+    const forcedPort = await availablePort();
+    const forced = spawnCli([...recordArgs("github", upstreamPort, forcedPort, output), "--force"], directory);
+    await waitForReady(forced);
+    expect((await fetch(`http://127.0.0.1:${forcedPort}/user`)).status).toBe(200);
+    forced.child.kill("SIGINT");
+    expect(await forced.exited).toBe(0);
+    if (posix) expect(statSync(output).mode & 0o777).toBe(0o600);
+    expect(readFileSync(output, "utf-8")).toContain("octocat");
   });
 
   it.each(["missing", "__proto__", "toString"])(
