@@ -298,23 +298,32 @@ export function formatGraphChat(chat: MicrosoftChat): Record<string, unknown> {
 
 /** Formats a MicrosoftTeamsMessage into a Graph chatMessage resource. */
 export function formatGraphMessage(msg: MicrosoftTeamsMessage): Record<string, unknown> {
-  const from = msg.from_bot_id
+  const from = msg.from_connector_id
     ? {
         application: {
-          id: msg.from_bot_id.replace(/^28:/, ""),
+          id: msg.from_connector_id,
           displayName: msg.from_display_name,
-          applicationIdentityType: "bot",
+          applicationIdentityType: "office365Connector",
         },
         user: null,
       }
-    : {
-        user: {
-          id: msg.from_user_oid ?? "",
-          displayName: msg.from_display_name,
-          userIdentityType: "aadUser",
-        },
-        application: null,
-      };
+    : msg.from_bot_id
+      ? {
+          application: {
+            id: msg.from_bot_id.replace(/^28:/, ""),
+            displayName: msg.from_display_name,
+            applicationIdentityType: "bot",
+          },
+          user: null,
+        }
+      : {
+          user: {
+            id: msg.from_user_oid ?? "",
+            displayName: msg.from_display_name,
+            userIdentityType: "aadUser",
+          },
+          application: null,
+        };
 
   return {
     id: msg.message_id,
@@ -433,6 +442,7 @@ export function insertTeamsMessage(ms: MicrosoftStore, fields: TeamsMessageField
     body: fields.body,
     ...(fields.from_user_oid !== undefined ? { from_user_oid: fields.from_user_oid } : {}),
     ...(fields.from_bot_id !== undefined ? { from_bot_id: fields.from_bot_id } : {}),
+    ...(fields.from_connector_id !== undefined ? { from_connector_id: fields.from_connector_id } : {}),
     from_display_name: fields.from_display_name,
     attachments: fields.attachments,
     mentions: fields.mentions,

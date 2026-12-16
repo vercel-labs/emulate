@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import type { Context, RouteContext } from "@emulators/core";
 import type {
   MicrosoftBot,
@@ -737,6 +738,11 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         ? [{ contentType: "application/vnd.microsoft.card.adaptive", content: body }]
         : [];
     if (!content && attachments.length === 0) return c.text("Bad payload: text or attachments required.", 400);
+    let senderId = webhook.sender_id;
+    if (!senderId) {
+      senderId = randomUUID();
+      ms().incomingWebhooks.update(webhook.id, { sender_id: senderId });
+    }
     const message = insertTeamsMessage(ms(), {
       message_id: generateMessageId(),
       scope_type: "channel",
@@ -745,7 +751,7 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
       reply_to_id: null,
       subject: typeof body.title === "string" ? body.title : null,
       body: { contentType: "text", content },
-      from_bot_id: `webhook:${webhook.webhook_id}`,
+      from_connector_id: senderId,
       from_display_name: webhook.name,
       attachments,
       mentions: [],

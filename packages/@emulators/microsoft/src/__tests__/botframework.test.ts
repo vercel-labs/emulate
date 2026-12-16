@@ -29,7 +29,10 @@ interface GraphMessage {
   id: string;
   etag: string;
   body: { contentType: string; content: string };
-  from: { application: { id: string } | null; user: { id: string } | null };
+  from: {
+    application: { id: string; displayName?: string; applicationIdentityType?: string } | null;
+    user: { id: string } | null;
+  };
 }
 interface Activity {
   conversation: { id: string; isGroup: boolean; conversationType: string };
@@ -212,9 +215,106 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     expect(configuredMs.teamsMessages.all()).toHaveLength(0);
     const accepted = await api(configured.app, "POST", `/webhooks/teams/${webhookId}`, { body: { text: "Bound" } });
     expect([accepted.status, await accepted.text()]).toEqual([200, "1"]);
-    expect(configuredMs.teamsMessages.all().map((message) => [message.channel_id, message.from_bot_id])).toEqual([
-      [GENERAL, `webhook:${webhookId}`],
-    ]);
+    const senderId = hooks[0]!.sender_id;
+    expect(senderId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(senderId).not.toBe(webhookId);
+    expect(
+      configuredMs.teamsMessages
+        .all()
+        .map((message) => [message.channel_id, message.from_connector_id, message.from_bot_id]),
+    ).toEqual([[GENERAL, senderId, undefined]]);
+  });
+  it("does not expose incoming webhook capability ids to read-only Graph clients in strict mode", async () => {
+    const { app, store } = createMicrosoftTestApp({
+      strict_scopes: true,
+      oauth_clients: [
+        {
+          client_id: "readonly-client",
+          client_secret: "readonly-secret",
+          name: "Read-only App",
+          redirect_uris: [REDIRECT_URI],
+          app_roles: ["ChannelMessage.Read.All"],
+        },
+      ],
+      bots: [botRecord("observer-bot")],
+      incoming_webhooks: [
+        { channel: GENERAL, name: "Generated Secret Hook" },
+        { id: "wh_explicit_secret_cap", channel: GENERAL, name: "Explicit Secret Hook" },
+      ],
+    });
+    const ms = getMicrosoftStore(store);
+    const hooks = ms.incomingWebhooks.all();
+    expect(hooks).toHaveLength(2);
+
+    const appReadToken = (await issueClientCredentialsToken(app, "readonly-client", "readonly-secret", GRAPH_SCOPE))
+      .access_token;
+    const delegatedReadToken = await issueUserToken(
+      app,
+      "testuser@outlook.com",
+      "ChannelMessage.Read.All",
+      "readonly-client",
+      "readonly-secret",
+    );
+    const botAuthToken = await botToken(app, "observer-bot");
+
+    for (const hook of hooks) {
+      const firstPost = await api(app, "POST", `/webhooks/teams/${hook.webhook_id}`, {
+        body: { text: `First from ${hook.name}` },
+      });
+      const secondPost = await api(app, "POST", `/webhooks/teams/${hook.webhook_id}`, {
+        body: { text: `Second from ${hook.name}` },
+      });
+      expect([firstPost.status, secondPost.status]).toEqual([200, 200]);
+
+      const stored = ms.teamsMessages.all().filter((message) => message.body.content.endsWith(hook.name));
+      expect(stored).toHaveLength(2);
+      expect(stored.map((message) => message.from_connector_id)).toEqual([hook.sender_id, hook.sender_id]);
+      expect(stored.every((message) => message.from_bot_id === undefined)).toBe(true);
+
+      for (const readToken of [appReadToken, delegatedReadToken]) {
+        const listRes = await apiJson<{ value: GraphMessage[] }>(app, "GET", GENERAL_MESSAGES, { token: readToken });
+        expect(listRes.status).toBe(200);
+        expect(JSON.stringify(listRes.data)).not.toContain(hook.webhook_id);
+        expect(JSON.stringify(listRes.data)).not.toContain("webhook:");
+
+        const matching = listRes.data.value.filter((message) => message.body.content.endsWith(hook.name));
+        expect(matching).toHaveLength(2);
+        for (const item of matching) {
+          expect(item.from).toEqual({
+            application: {
+              id: hook.sender_id,
+              displayName: hook.name,
+              applicationIdentityType: "office365Connector",
+            },
+            user: null,
+          });
+          const singleRes = await apiJson<GraphMessage>(app, "GET", `${GENERAL_MESSAGES}/${item.id}`, {
+            token: readToken,
+          });
+          expect(singleRes.status).toBe(200);
+          expect(JSON.stringify(singleRes.data)).not.toContain(hook.webhook_id);
+          expect(singleRes.data.from).toEqual(item.from);
+        }
+      }
+
+      const countBeforeSpoof = ms.teamsMessages.all().length;
+      const spoofed = await api(app, "POST", `/webhooks/teams/${hook.sender_id}`, {
+        body: { text: "Unauthorized spoof" },
+      });
+      expect(spoofed.status).toBe(404);
+      expect(ms.teamsMessages.all()).toHaveLength(countBeforeSpoof);
+
+      const activityPath = `${GENERAL_CONVERSATION}/activities/${stored[0]!.message_id}`;
+      const botEdit = await apiJson<{ error: { code: string } }>(app, "PUT", activityPath, {
+        token: botAuthToken,
+        body: { text: "Bot overwrite attempt" },
+      });
+      const botDelete = await apiJson<{ error: { code: string } }>(app, "DELETE", activityPath, {
+        token: botAuthToken,
+      });
+      expect([botEdit.status, botEdit.data.error.code]).toEqual([403, "Authorization_RequestDenied"]);
+      expect([botDelete.status, botDelete.data.error.code]).toEqual([403, "Authorization_RequestDenied"]);
+    }
   });
   it("delivers signed bot activities, adaptive card invokes, reactions, and proactive DMs", async () => {
     const receiver = await startInvokeReceiver();
@@ -1854,8 +1954,11 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
     const ms = getMicrosoftStore(store);
     const posted = await api(app, "POST", "/webhooks/teams/wh_test_hook", { body: { text: "Webhook message" } });
     expect(posted.status).toBe(200);
+    const webhook = ms.incomingWebhooks.findOneBy("webhook_id", "wh_test_hook")!;
     const message = ms.teamsMessages.all().find((entry) => entry.body.content === "Webhook message")!;
-    expect(message.from_bot_id).toBe("webhook:wh_test_hook");
+    expect(message.from_bot_id).toBeUndefined();
+    expect(message.from_connector_id).toBe(webhook.sender_id);
+    expect(message.from_connector_id).not.toContain("wh_test_hook");
     const activityPath = `${GENERAL_CONVERSATION}/activities/${message.message_id}`;
 
     const put = await apiJson<{ error: { code: string } }>(app, "PUT", activityPath, {

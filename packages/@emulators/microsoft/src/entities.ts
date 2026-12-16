@@ -175,6 +175,7 @@ export interface MicrosoftTeamsMessage extends Entity {
   };
   from_user_oid?: string;
   from_bot_id?: string;
+  from_connector_id?: string;
   from_display_name: string;
   attachments: Array<Record<string, unknown>>;
   mentions: Array<Record<string, unknown>>;
@@ -197,6 +198,7 @@ export interface MicrosoftBot extends Entity {
 
 export interface MicrosoftIncomingWebhook extends Entity {
   webhook_id: string;
+  sender_id: string;
   team_id: string;
   channel_id: string;
   name: string;

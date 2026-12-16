@@ -127,6 +127,24 @@ function generateIncomingWebhookId(): string {
   return `wh_${randomBytes(16).toString("hex")}`;
 }
 
+/** Inserts an incoming webhook with an independent non-secret sender identity. */
+function insertIncomingWebhook(
+  ms: MicrosoftStore,
+  channel: MicrosoftChannel,
+  wh: { id?: string; name?: string },
+): void {
+  const webhookId = wh.id ?? generateIncomingWebhookId();
+  if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) return;
+  ms.incomingWebhooks.insert({
+    webhook_id: webhookId,
+    sender_id: randomUUID(),
+    team_id: channel.team_id,
+    channel_id: channel.channel_id,
+    name: wh.name ?? `${channel.display_name} Webhook`,
+    url: `/webhooks/teams/${webhookId}`,
+  });
+}
+
 function seedChannelMembers(ms: MicrosoftStore, channel: MicrosoftChannel, specs: SeedChannel["members"]): void {
   if (channel.membership_type === "standard") return;
   const explicit = (specs ?? []).flatMap((spec) => {
@@ -399,17 +417,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         }
         seedChannelMembers(ms, channel, ch.members);
         if (ch.incoming_webhooks) {
-          for (const wh of ch.incoming_webhooks) {
-            const webhookId = wh.id ?? generateIncomingWebhookId();
-            if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) continue;
-            ms.incomingWebhooks.insert({
-              webhook_id: webhookId,
-              team_id: channel.team_id,
-              channel_id: channel.channel_id,
-              name: wh.name ?? `${channel.display_name} Webhook`,
-              url: `/webhooks/teams/${webhookId}`,
-            });
-          }
+          for (const wh of ch.incoming_webhooks) insertIncomingWebhook(ms, channel, wh);
         }
       }
     }
@@ -450,15 +458,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
       const team = wh.team ? resolveTeamRef(ms, wh.team) : defaultTeam;
       const channel = resolveChannelRef(ms, wh.channel, team?.team_id);
       if (!channel) continue;
-      const webhookId = wh.id ?? generateIncomingWebhookId();
-      if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) continue;
-      ms.incomingWebhooks.insert({
-        webhook_id: webhookId,
-        team_id: channel.team_id,
-        channel_id: channel.channel_id,
-        name: wh.name ?? `${channel.display_name} Webhook`,
-        url: `/webhooks/teams/${webhookId}`,
-      });
+      insertIncomingWebhook(ms, channel, wh);
     }
   }
 
