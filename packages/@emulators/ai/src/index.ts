@@ -2,7 +2,7 @@ import type { AppEnv, ContentfulStatusCode, Context, ServicePlugin, Store } from
 import { aiErrorBody, registerAiRoutes, setAiSeed, SUPPORTED_DATA_PATHS } from "./dispatch.js";
 import { AiRequestError } from "./errors.js";
 import { parseConfig } from "./rules.js";
-import type { AiConfig, AiApiKeySeed, Rule } from "./types.js";
+import type { AiConfig, AiApiKeySeed, Rule, RuleReplyEvent } from "./types.js";
 
 export type * from "./types.js";
 export { AiRequestError, AiConfigError } from "./errors.js";
@@ -18,6 +18,11 @@ export interface AiSeedConfig {
   rules?: Array<Omit<Rule, "match"> & { match?: Rule["match"] }>;
   keys?: AiApiKeySeed[];
   managementKey?: string;
+  /** Built-in answers to harness side requests. Each one is on with a derived answer unless the seed turns it off. */
+  harness?: {
+    title?: { enabled?: boolean; reply?: RuleReplyEvent[] };
+    permission?: { enabled?: boolean; reply?: RuleReplyEvent[] };
+  };
 }
 
 /** Renders every AI error and unmatched path in the OpenAI error envelope. */

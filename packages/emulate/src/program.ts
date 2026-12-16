@@ -139,6 +139,11 @@ Expo Push API coverage:
 AI API coverage:
   Serves OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent, unary and streamed.
   Rules script text, structured output, tool calls, reasoning, refusals, errors, and stream faults.
+  A reply event of type run names a command instead of a tool: the request's own shell tool runs it, with
+  arguments built from the schema that tool declares.
+  A rule may answer a tool result through onResult branches picked by status, exit status, or output text.
+  Session title and permission requests that a harness makes for itself get built-in answers.
+  ai.harness overrides or turns them off.
   A text rule's reasoningField names where Chat Completions carries its reasoning text: reasoning_content or reasoning.
   Serves OpenAI and xAI image generations and edits with real, deterministic image files; match.task: image scopes rules.
   Serves OpenAI speech, transcription, translation, and Chat Completions audio, plus ElevenLabs speech and transcription.

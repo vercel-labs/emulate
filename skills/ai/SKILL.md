@@ -98,6 +98,8 @@ When no rule matches:
 | Supported schema           | Deterministic, schema-valid object                      |
 | Forced tool choice         | Tool call with arguments generated from its schema      |
 | Tool result                | `Received the result of <tool or call id>.`             |
+| Session title request      | A one-line title taken from the conversation            |
+| Permission request         | `allow`                                                 |
 
 ## Schema validation and generation
 
@@ -130,7 +132,7 @@ ai:
 
 If the project config uses a `services:` map, put this seed under `services.<name>.seed` without the `ai:` wrapper. A top-level `ai:` block starts a separate service.
 
-- Set exactly one of `reply`, `variants`, or `error` per rule.
+- Set exactly one of `reply`, `variants`, `onResult`, or `error` per rule.
 - `reasoningField` (`reasoning_content` or `reasoning`) sends a text rule's `reasoning` text in that Chat Completions field; omit it to report only reasoning tokens.
 - `times` counts matches, including errors, faults, and retries. Exhausted rules are skipped; omit `times` for no limit.
 
@@ -156,6 +158,7 @@ If the project config uses a `services:` map, put this seed under `services.<nam
 | `text`        | `text`                              | Assistant text                                                          |
 | `object`      | `value`                             | JSON text                                                               |
 | `tool_call`   | `name`, `arguments`, optional `id`  | Tool call; omit `id` to generate one                                    |
+| `run`         | `command`, optional `tool`, `arguments` | Shell step; calls the shell tool the request declares               |
 | `reasoning`   | `text`                              | See [Reasoning](#reasoning)                                             |
 | `refusal`     | `text`                              | Native refusal shape                                                    |
 | `image`       | optional `data`, `revisedPrompt`    | `task: image`; `data` is base64 file bytes, otherwise a rendered image  |
@@ -165,6 +168,33 @@ If the project config uses a `services:` map, put this seed under `services.<nam
 | `decision`    | `answers`                           | `task: decision`; answers keyed by question id, `null` for a refusal    |
 
 Use a JSON object for `tool_call.arguments`, not a JSON string.
+
+A `run` event names a command instead of a tool. The emulator calls the shell tool the request declares and builds its arguments from that tool's schema, so one seed drives harnesses that name the tool differently:
+
+```yaml
+    - id: run-tests
+      match: { textContains: run the tests }
+      reply: [{ type: run, command: npm test }]
+```
+
+- The command goes in the tool's required command parameter (`command`, `cmd`, `script`, and similar names). Every other required parameter is filled from its schema.
+- Set `tool` when a request declares more than one shell tool, and `arguments` to add parameters the tool declares.
+- A request without a tool that takes a command fails with a 400 that lists the declared tools.
+
+`onResult` answers by the tool result the request carries. Each branch holds `reply` or `error` plus the overrides a variant takes, and the first branch whose conditions hold answers:
+
+```yaml
+    - id: after-tests
+      match: { hasToolResult: true }
+      onResult:
+        - when: { status: fail }
+          reply: [{ type: run, command: npm test -- --runInBand }]
+        - reply: [{ type: text, text: The tests pass. }]
+```
+
+- Conditions: `status` (`pass`, `fail`, `error`, or `blocked`), `exit`, and `outputContains`. Every condition a branch sets must hold.
+- A branch without `when` answers every result, so list it last.
+- `fail` comes from a nonzero exit status in the result text (`Exit code 3`, `Command exited with code 3`, `exit_code: 2`). `blocked` comes from a result marked as an error that reports a refused call, such as a denied permission.
 
 ### Finish and request limits
 
@@ -206,6 +236,24 @@ Use a JSON object for `tool_call.arguments`, not a JSON string.
 - Variants can override rule-level `finish`, `timing`, and `fault`.
 - `ai.random.seed` shuffles each rule's cycle. The same seed and match order give the same sequence, with each entry used once per cycle.
 - Each rule counts its own matches. Startup, reset, and `PUT /_ai/rules` restart the sequence.
+
+### Harness side requests
+
+A harness also asks for a session title, or for a verdict on whether a tool call may run. The emulator answers both, so neither echoes the prompt back.
+
+- A title request is a text request that declares no tools and asks for a title. The reply is the first line of the conversation, cut to 60 characters, without markup lines or role labels.
+- A permission request asks whether a call is allowed, permitted, or safe. The reply is `allow`.
+- Rules answer first, so a matching rule overrides both. The answers also apply with `strict: true`.
+- `ai.harness.title` and `ai.harness.permission` each take `enabled` (default `true`) and a `reply` list of `text` events.
+
+```yaml
+ai:
+  harness:
+    title:
+      reply: [{ type: text, text: Checkout flow }]
+    permission:
+      enabled: false
+```
 
 ## Provider surfaces
 

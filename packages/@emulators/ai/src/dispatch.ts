@@ -339,8 +339,8 @@ function keepSecrets(current: AiConfig, replacement: AiConfig): AiConfig {
 }
 
 function configView(state: AiState) {
-  const { strict, timing, random, models } = state.config;
-  return { rules: ruleViews(state), strict, timing, random, models };
+  const { strict, timing, random, models, harness } = state.config;
+  return { rules: ruleViews(state), strict, timing, random, models, harness };
 }
 
 function ruleViews(state: AiState): RuleView[] {
