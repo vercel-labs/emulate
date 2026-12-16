@@ -42,6 +42,23 @@ await anthropic.messages.create({ model: "claude-x", max_tokens: 16, messages: [
 - API keys are never required or logged, and generation routes accept any key. Any model id is accepted and echoed back, including `provider/model` slugs.
 - Use a placeholder API key if your SDK requires one, such as `OPENAI_API_KEY=test`.
 
+## Coding agents
+
+Point an agent at an AI service on port `4014` the same way as an SDK. Any model id works.
+
+```bash
+# Codex CLI 0.178, over the Responses WebSocket
+CODEX_API_KEY=test codex -c 'openai_base_url="http://localhost:4014/v1"'
+
+# Claude Code, over the Messages route
+ANTHROPIC_BASE_URL=http://localhost:4014 ANTHROPIC_API_KEY=test claude
+```
+
+- Codex opens a WebSocket at `/v1/responses` first, and the emulator answers it, so a session runs on one connection with no HTTP fallback. Codex ignores `OPENAI_BASE_URL`.
+- The WebSocket carries one `response.create` frame per turn, and each reply arrives as the event objects a streamed HTTP reply carries, ending at `response.completed`. An error arrives as `{"type": "error", "status": ..., "error": {...}}`.
+- A frame with `generate: false` is a warmup: it is validated, answered with an empty response, and it leaves rule budgets for the turns after it, so seed a rule for the first real turn rather than the warmup.
+- fx, pi, and OpenCode take a base URL through their own config files. See [AI Responses](https://emulate.dev/docs/ai).
+
 ## Routes
 
 The emulator matches routes by path suffix, so any prefix works (such as `/v1` or `/api/v1`). An unsupported data path such as `/v1/embeddings` returns a native 404 naming the supported data paths.
@@ -49,6 +66,7 @@ The emulator matches routes by path suffix, so any prefix works (such as `/v1` o
 | Method   | Path                                                             | Behavior                                        |
 | -------- | ---------------------------------------------------------------- | ----------------------------------------------- |
 | `POST`   | `/v1/responses`                                                  | OpenAI Responses                                |
+| `WS`     | `/v1/responses`                                                  | Responses over a WebSocket, one frame per turn  |
 | `POST`   | `/v1/chat/completions`                                           | OpenAI Chat Completions                         |
 | `POST`   | `/v1/messages`                                                   | Anthropic Messages                              |
 | `POST`   | `/v1/messages/count_tokens`                                      | Anthropic input token count                     |

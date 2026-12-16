@@ -41,7 +41,7 @@ function formatFrame(frame: SseFrame): string {
 }
 
 /** Resolves the wait before a frame: `ttftMs` for the first, then `chunkDelayMs` by frame, repeating the last entry. */
-function frameDelay(timing: Timing, index: number): number {
+export function frameDelay(timing: Timing, index: number): number {
   if (index === 0) return timing.ttftMs;
   const delayMs = timing.chunkDelayMs;
   if (typeof delayMs === "number") return delayMs;

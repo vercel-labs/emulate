@@ -1,5 +1,5 @@
 import type { AppEnv, ContentfulStatusCode, Context, ServicePlugin, Store } from "@emulators/core";
-import { aiErrorBody, registerAiRoutes, setAiSeed, SUPPORTED_DATA_PATHS } from "./dispatch.js";
+import { aiErrorBody, registerAiRoutes, registerAiSocket, setAiSeed, SUPPORTED_DATA_PATHS } from "./dispatch.js";
 import { AiRequestError } from "./errors.js";
 import { parseConfig } from "./rules.js";
 import type { AiConfig, AiApiKeySeed, Rule } from "./types.js";
@@ -50,6 +50,9 @@ export const aiPlugin: ServicePlugin = {
   formatError,
   register(app, store, _webhooks, baseUrl, _tokenMap, options) {
     registerAiRoutes({ app, store, baseUrl, baseUrlDerived: options?.baseUrlDerived === true });
+  },
+  upgrade(upgrade, store) {
+    registerAiSocket(upgrade, store);
   },
   seed(store) {
     setAiSeed(store, parseConfig(undefined));

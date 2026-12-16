@@ -153,6 +153,7 @@ AI API coverage:
   Set baseURL to http://localhost:<port>/v1 for the openai SDK, @ai-sdk/openai, and compatible providers,
   and to http://localhost:<port> for @anthropic-ai/sdk.
   Any model id and any API key are accepted; keys are never required, stored, or logged.
+  A WebSocket on .../responses answers the Responses frames Codex sends before it falls back to HTTP.
   Control calls, rules, and reset at /_ai/calls, /_ai/rules, and /_ai/reset; inspect at /.
   In a project config with services, the seed goes under services.<name>.seed, not a top-level ai block.
   Docs: https://emulate.dev/docs/ai

@@ -1,4 +1,7 @@
 import { Hono, cors, type Context } from "./http.js";
+import { STATUS_CODES, type IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import { acceptWebSocket, isWebSocketUpgrade, type WebSocketUpgrade } from "./websocket.js";
 import { Store } from "./store.js";
 import { WebhookDispatcher } from "./webhooks.js";
 import {
@@ -106,5 +109,42 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
 
   app.notFound((c) => renderError(notFound(), c));
 
-  return { app, store, webhooks, port, baseUrl, tokenMap };
+  /** Hands an upgrade to the plugin, which accepts the paths it serves and refuses the rest. */
+  const upgrade = (request: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    const path = (request.url ?? "/").split("?")[0] ?? "/";
+    const handler = plugin.upgrade;
+    if (!handler || !isWebSocketUpgrade(request.headers)) {
+      socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    let settled = false;
+    const refuse = (status: number): void => {
+      if (settled) return;
+      settled = true;
+      socket.end(
+        `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? "Error"}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+      );
+    };
+    const upgradeRequest: WebSocketUpgrade = {
+      path,
+      headers: request.headers,
+      accept() {
+        if (settled) return undefined;
+        settled = true;
+        const connection = acceptWebSocket(request, socket, head);
+        if (connection === undefined) refuse(400);
+        return connection;
+      },
+      refuse,
+    };
+    try {
+      handler.call(plugin, upgradeRequest, store, baseUrl);
+      if (!settled) refuse(404);
+    } catch {
+      settled = true;
+      socket.destroy();
+    }
+  };
+
+  return { app, store, webhooks, port, baseUrl, tokenMap, upgrade };
 }

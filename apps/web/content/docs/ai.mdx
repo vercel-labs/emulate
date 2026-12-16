@@ -36,6 +36,20 @@ openai.chat("anthropic/claude-sonnet-5");
 - Every generation response carries a deterministic request id: `x-request-id` on the OpenAI and Gemini routes and `request-id` on the Anthropic Messages route.
 - Point `@google/genai` at the origin with `httpOptions.baseUrl`, and `@ai-sdk/google` at `http://localhost:4014/v1beta`.
 
+## Coding agents
+
+Point a coding agent at an AI service on port `4014` the same way as an SDK. Any model id works, and replies echo the id the agent asked for.
+
+| Agent            | Setup                                                                                                                                                                                                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Codex CLI 0.178  | `CODEX_API_KEY=test codex -c 'openai_base_url="http://localhost:4014/v1"'`                                                                                                                                                                                               |
+| Claude Code      | `ANTHROPIC_BASE_URL=http://localhost:4014 ANTHROPIC_API_KEY=test claude`                                                                                                                                                                                                 |
+| fx               | Add `"providers": {"emulate": {"base_url": "http://localhost:4014/v1", "protocol": "openai-responses", "auth": {"type": "none"}}}` to `~/.fx/settings.json`, then run `fx --provider emulate --model gpt-5.5`                                                              |
+| pi               | Add a provider to `~/.pi/agent/models.json` with `baseUrl` `http://localhost:4014/v1`, `api` `openai-responses`, and `apiKey` `test`, then run `pi --provider emulate --model gpt-5.5`                                                                                     |
+| OpenCode         | Add `"provider": {"emulate": {"npm": "@ai-sdk/openai-compatible", "name": "emulate", "options": {"baseURL": "http://localhost:4014/v1", "apiKey": "test"}, "models": {"gpt-5.5": {}}}}` to `~/.config/opencode/opencode.json`, then run `opencode run "your prompt"`       |
+
+Codex opens a WebSocket at `/v1/responses` before it sends a turn, and the emulator answers it, so a session runs on one connection with no HTTP fallback. Codex ignores `OPENAI_BASE_URL`, and a custom `model_providers` entry with `wire_api = "responses"` uses HTTP only. The WebSocket carries one `response.create` frame per turn, and each reply arrives as the event objects a streamed HTTP reply carries, ending at `response.completed`. An error arrives as `{"type": "error", "status": ..., "error": {...}}`. A frame with `generate: false` is a warmup: it is validated, answered with an empty response, and it leaves rule budgets for the turns that follow.
+
 ## Routes
 
 The format is read from the end of the path, so any prefix works (`/v1`, `/api/v1`).

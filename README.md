@@ -1432,6 +1432,18 @@ globalThis.AI_SDK_DEFAULT_PROVIDER = createGateway({ baseURL: "http://localhost:
 const result = await generateText({ model: "anthropic/claude-sonnet-5", prompt: "Hi" });
 ```
 
+### Coding agents
+
+Each line below points a coding agent at an AI service on port `4014`. Any model id works, and replies echo the id the agent asked for.
+
+- Codex CLI 0.178: `CODEX_API_KEY=test codex -c 'openai_base_url="http://localhost:4014/v1"'`. Codex opens a WebSocket at `/v1/responses` before it sends a turn, and the emulator answers it, so the session runs on one connection with no HTTP fallback. Codex ignores `OPENAI_BASE_URL`, and a custom `model_providers` entry with `wire_api = "responses"` uses HTTP only.
+- Claude Code: `ANTHROPIC_BASE_URL=http://localhost:4014 ANTHROPIC_API_KEY=test claude`. The Messages route serves it.
+- fx: add `"providers": {"emulate": {"base_url": "http://localhost:4014/v1", "protocol": "openai-responses", "auth": {"type": "none"}}}` to `~/.fx/settings.json`, then run `fx --provider emulate --model gpt-5.5`.
+- pi: add a provider to `~/.pi/agent/models.json` with `baseUrl` `http://localhost:4014/v1`, `api` `openai-responses`, and `apiKey` `test`, then run `pi --provider emulate --model gpt-5.5`.
+- OpenCode: add `"provider": {"emulate": {"npm": "@ai-sdk/openai-compatible", "name": "emulate", "options": {"baseURL": "http://localhost:4014/v1", "apiKey": "test"}, "models": {"gpt-5.5": {}}}}` to `~/.config/opencode/opencode.json`, then run `opencode run "your prompt"`.
+
+The Responses WebSocket carries one `response.create` frame per turn on `/v1/responses`. Each reply arrives as the event objects a streamed HTTP reply carries, ending at `response.completed`, and an error arrives as `{"type": "error", "status": ..., "error": {...}}`. A frame with `generate: false` is a warmup: it is validated, answered with an empty response, and it leaves rule budgets for the turns that follow.
+
 ### Gemini
 
 Text streams follow Gemini's shape with `usageMetadata` on every event, a turn's function calls in one event, and `finishReason` on a final empty-text event that carries `thoughtSignature` only when the reply made no function call.
@@ -1449,6 +1461,7 @@ Text streams follow Gemini's shape with `usageMetadata` on every event, a turn's
 | GET    | `/v1/messages/batches/{id}/results` | Batch results as JSONL                                                 |
 | GET    | `/v1/responses/{id}`                | Retrieve a stored response                                             |
 | DELETE | `/v1/responses/{id}`                | Delete a stored response                                               |
+| WS     | `/v1/responses`                     | Responses over a WebSocket, one `response.create` frame per turn       |
 | GET    | `/v1/models`                        | List configured and previously requested model ids                     |
 | GET    | `/_ai/calls`                        | Recorded calls                                                         |
 | DELETE | `/_ai/calls`                        | Clear the call record                                                  |

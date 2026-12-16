@@ -1,0 +1,211 @@
+import { Store, type WebSocketConnection, type WebSocketUpgrade } from "@emulators/core";
+import { describe, expect, it } from "vitest";
+import { registerAiSocket } from "../dispatch.js";
+import { parseConfig } from "../rules.js";
+import { resetAiState } from "../state.js";
+
+/** A WebSocket the test drives by hand: it records every message the emulator sends. */
+class FakeSocket implements WebSocketConnection {
+  readonly sent: unknown[] = [];
+  open = true;
+  private messages: Array<(text: string) => void> = [];
+  private closes: Array<() => void> = [];
+
+  send(text: string): void {
+    this.sent.push(JSON.parse(text));
+  }
+
+  close(): void {
+    this.open = false;
+    for (const handler of this.closes) handler();
+  }
+
+  onMessage(handler: (text: string) => void): void {
+    this.messages.push(handler);
+  }
+
+  onClose(handler: () => void): void {
+    this.closes.push(handler);
+  }
+
+  deliver(frame: unknown): void {
+    const text = typeof frame === "string" ? frame : JSON.stringify(frame);
+    for (const handler of this.messages) handler(text);
+  }
+}
+
+/** The tools Codex 0.178 declares: a function, a custom tool, and the hosted tools it always sends. */
+const tools = [
+  {
+    type: "function",
+    name: "exec_command",
+    description: "Runs a command.",
+    parameters: { type: "object", properties: { cmd: { type: "string" } } },
+    strict: false,
+  },
+  { type: "custom", name: "apply_patch", description: "Edits files." },
+  { type: "web_search", external_web_access: false, search_content_types: ["text", "image"] },
+  { type: "tool_search", execution: "client" },
+];
+
+const patch = "*** Begin Patch\n*** End Patch";
+
+function connected(): { socket: FakeSocket; store: Store; connect: () => void } {
+  const store = new Store();
+  resetAiState(
+    store,
+    parseConfig({
+      rules: [
+        {
+          id: "run",
+          match: { hasToolResult: false },
+          times: 1,
+          reply: [{ type: "tool_call", name: "exec_command", arguments: { cmd: "ls" } }],
+        },
+        {
+          id: "patch",
+          match: { hasToolResult: true },
+          reply: [{ type: "tool_call", name: "apply_patch", arguments: { input: patch } }],
+        },
+      ],
+    }),
+  );
+  const socket = new FakeSocket();
+  let accepted = false;
+  const upgrade: WebSocketUpgrade = {
+    path: "/v1/responses",
+    headers: { authorization: "Bearer test" },
+    accept: () => socket,
+    refuse: () => undefined,
+  };
+  return {
+    socket,
+    store,
+    connect: () => {
+      if (accepted) return;
+      accepted = true;
+      registerAiSocket(upgrade, store);
+    },
+  };
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !check(); attempt += 1) await new Promise((r) => setTimeout(r, 5));
+  expect(check()).toBe(true);
+}
+
+function types(socket: FakeSocket): string[] {
+  return socket.sent.map((frame) => (frame as { type: string }).type);
+}
+
+function turn(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    type: "response.create",
+    model: "gpt-5.5",
+    stream: true,
+    input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "fix it" }] }],
+    tools,
+    tool_choice: "auto",
+    parallel_tool_calls: true,
+    store: false,
+    ...extra,
+  };
+}
+
+describe("Responses WebSocket", () => {
+  it("answers a warmup with an empty response and keeps the rules for the turns after it", async () => {
+    const { socket, connect } = connected();
+    connect();
+
+    socket.deliver(turn({ generate: false }));
+    await until(() => types(socket).includes("response.completed"));
+
+    const completed = socket.sent.at(-1) as { response: { output: unknown[]; usage: unknown } };
+    const created = socket.sent[0] as { sequence_number: number; response: { id: string } };
+    expect(completed.response.output).toEqual([]);
+    expect(socket.sent.map((frame) => (frame as { sequence_number: number }).sequence_number)).toEqual(
+      socket.sent.map((_, index) => index),
+    );
+
+    // Codex chains its first real turn to the warmup response, which carries nothing: the turn still reaches the rule.
+    socket.sent.length = 0;
+    socket.deliver(turn({ previous_response_id: created.response.id }));
+    await until(() => types(socket).includes("response.completed"));
+    const call = (socket.sent.at(-1) as { response: { output: Array<Record<string, unknown>> } }).response.output[0];
+    expect(call).toMatchObject({ type: "function_call", name: "exec_command", arguments: '{"cmd":"ls"}' });
+  });
+
+  it("sends a custom tool call as a call item with its input text", async () => {
+    const { socket, connect } = connected();
+    connect();
+
+    socket.deliver(
+      turn({
+        input: [
+          { type: "function_call", call_id: "call_1", name: "exec_command", arguments: '{"cmd":"ls"}' },
+          { type: "function_call_output", call_id: "call_1", output: "hello.txt" },
+        ],
+      }),
+    );
+    await until(() => types(socket).includes("response.completed"));
+
+    const call = (
+      socket.sent.find((frame) => (frame as { type: string }).type === "response.output_item.done") as {
+        item: Record<string, unknown>;
+      }
+    ).item;
+    expect(call).toMatchObject({
+      type: "custom_tool_call",
+      name: "apply_patch",
+      call_id: expect.any(String),
+      input: patch,
+    });
+    expect(types(socket)).toContain("response.custom_tool_call_input.delta");
+    expect(types(socket)).toContain("response.custom_tool_call_input.done");
+  });
+
+  it("sends the native error frame for a request it rejects", async () => {
+    const { socket, connect } = connected();
+    connect();
+
+    socket.deliver(turn({ tools: [{ type: "file_search" }] }));
+    await until(() => socket.sent.length > 0);
+    expect(socket.sent[0]).toEqual({
+      type: "error",
+      status: 400,
+      error: {
+        type: "invalid_request_error",
+        message: 'Unsupported feature: tool type "file_search". The AI emulator does not implement it.',
+        param: "tools[0].type",
+        code: "unsupported_feature",
+      },
+    });
+  });
+
+  it("rejects frames that are not request frames and acknowledges an interrupt", async () => {
+    const { socket, connect } = connected();
+    connect();
+
+    socket.deliver("not json");
+    await until(() => socket.sent.length === 1);
+    expect(socket.sent[0]).toMatchObject({ type: "error", status: 400 });
+
+    socket.deliver({ type: "response.interrupt", response_id: "resp_1" });
+    await until(() => socket.sent.length === 2);
+    expect(socket.sent[1]).toEqual({ type: "response.interrupt.accepted", response_id: "resp_1" });
+  });
+
+  it("refuses a path that is not the Responses endpoint", () => {
+    const refused: number[] = [];
+    registerAiSocket(
+      {
+        path: "/v1/chat/completions",
+        headers: {},
+        accept: () => undefined,
+        refuse: (status) => refused.push(status),
+      },
+      new Store(),
+    );
+    expect(refused).toEqual([404]);
+  });
+});
