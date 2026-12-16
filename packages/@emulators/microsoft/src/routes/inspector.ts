@@ -124,7 +124,9 @@ export function inspectorRoutes(ctx: RouteContext): void {
               : `Chat (${chatsById.get(message.chat_id ?? "") ?? message.chat_id ?? ""})`;
           const author = message.from_bot_id
             ? `${escapeHtml(message.from_display_name)} ${badge("bot", "granted")}`
-            : escapeHtml(message.from_display_name);
+            : message.from_connector_id
+              ? `${escapeHtml(message.from_display_name)} ${badge("webhook", "granted")}`
+              : escapeHtml(message.from_display_name);
           const preview = message.deleted
             ? badge("deleted", "denied")
             : escapeHtml(

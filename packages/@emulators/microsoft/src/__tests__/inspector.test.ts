@@ -223,6 +223,11 @@ describe("Microsoft Teams inspector", () => {
       delivered_at: now,
     });
 
+    const posted = await api(app, "POST", "/webhooks/teams/wh_secret_credential_123", {
+      body: { text: "Webhook posted message" },
+    });
+    expect(posted.status).toBe(200);
+
     const secrets = [
       "wh_secret_credential_123",
       "redirect-secret",
@@ -246,6 +251,9 @@ describe("Microsoft Teams inspector", () => {
       }
     }
 
+    expect(pages.messages).toContain("Webhook posted message");
+    expect(pages.messages).toContain("Credential Hook");
+    expect(pages.messages).toContain("webhook");
     expect(pages.bots).toContain("/webhooks/teams/:webhookId");
     expect(pages.bots).toContain("http://127.0.0.1:9/api/messages");
     expect(pages.bots).toContain("http://127.0.0.1:9/hook");
