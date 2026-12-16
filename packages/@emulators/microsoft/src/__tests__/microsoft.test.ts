@@ -773,3 +773,101 @@ describe("Microsoft plugin integration", () => {
     expect(body.error.code).toBe("Request_ResourceNotFound");
   });
 });
+
+describe("Microsoft token errors", () => {
+  let app: Hono;
+
+  beforeEach(() => {
+    app = createTestApp().app;
+  });
+
+  async function refresh(refreshToken: string, clientSecret = "test-secret"): Promise<Response> {
+    return app.request(`${base}/oauth2/v2.0/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: refreshToken,
+        client_id: "test-client",
+        client_secret: clientSecret,
+      }).toString(),
+    });
+  }
+
+  async function errorCodes(res: Response): Promise<{ status: number; error: unknown; codes: unknown }> {
+    const body = (await res.json()) as Record<string, unknown>;
+    return { status: res.status, error: body.error, codes: body.error_codes };
+  }
+
+  it("wraps an error in the Entra ID envelope with its AADSTS code, trace and correlation ids", async () => {
+    const res = await exchangeCode(app, "not-an-issued-code");
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as Record<string, unknown>;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    expect(body.error).toBe("invalid_grant");
+    expect(body.error_codes).toEqual([9002313]);
+    expect(body.trace_id).toMatch(uuid);
+    expect(body.correlation_id).toMatch(uuid);
+    expect(body.timestamp).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z$/);
+    expect(body.error_uri).toBe("https://login.microsoftonline.com/error?code=9002313");
+    expect(body.error_description).toBe(
+      `AADSTS9002313: Invalid request. Request is malformed or invalid. Trace ID: ${body.trace_id} Correlation ID: ${body.correlation_id} Timestamp: ${body.timestamp}`,
+    );
+  });
+
+  it("refuses a malformed code before checking the client", async () => {
+    expect(await errorCodes(await exchangeCode(app, "not-an-issued-code", { client_id: "unknown-client" }))).toEqual({
+      status: 400,
+      error: "invalid_grant",
+      codes: [9002313],
+    });
+    expect(await errorCodes(await exchangeCode(app, "not-an-issued-code", { client_secret: "wrong-secret" }))).toEqual({
+      status: 400,
+      error: "invalid_grant",
+      codes: [9002313],
+    });
+  });
+
+  it("refuses a malformed refresh token before checking the client", async () => {
+    expect(await errorCodes(await refresh("not-an-issued-token", "wrong-secret"))).toEqual({
+      status: 400,
+      error: "invalid_grant",
+      codes: [9002313],
+    });
+  });
+
+  it("names the client failure for an issued code", async () => {
+    const { code } = await getAuthCode(app);
+    expect(await errorCodes(await exchangeCode(app, code, { client_id: "unknown-client" }))).toEqual({
+      status: 401,
+      error: "invalid_client",
+      codes: [700016],
+    });
+    expect(await errorCodes(await exchangeCode(app, code, { client_secret: "wrong-secret" }))).toEqual({
+      status: 401,
+      error: "invalid_client",
+      codes: [7000215],
+    });
+  });
+
+  it("answers a redeemed code with AADSTS54005 and a revoked refresh token with AADSTS70008", async () => {
+    const { code } = await getAuthCode(app);
+    const issued = (await (await exchangeCode(app, code)).json()) as Record<string, string>;
+    expect(await errorCodes(await exchangeCode(app, code))).toEqual({
+      status: 400,
+      error: "invalid_grant",
+      codes: [54005],
+    });
+
+    await app.request(`${base}/oauth2/v2.0/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: issued.refresh_token ?? "" }).toString(),
+    });
+    expect(await errorCodes(await refresh(issued.refresh_token ?? ""))).toEqual({
+      status: 400,
+      error: "invalid_grant",
+      codes: [70008],
+    });
+  });
+});

@@ -230,6 +230,8 @@ For PKCE, include `code_verifier` in the token request.
 
 Supports `Authorization: Basic` header with base64-encoded `client_id:client_secret` as an alternative to body parameters.
 
+Token errors use the Entra ID envelope: `error`, an `error_description` that starts with the `AADSTS` code and ends with the trace ID, correlation ID and timestamp, plus `error_codes`, `timestamp`, `trace_id`, `correlation_id` and `error_uri`. A code or refresh token the emulator never issued fails first as `400 invalid_grant` with `AADSTS9002313`, before the client is checked, as on Entra ID. An unknown client returns `401 invalid_client` with `AADSTS700016` and a wrong secret `AADSTS7000215`. A redeemed code returns `AADSTS54005`, and an expired code or a revoked refresh token `AADSTS70008`.
+
 ### Client Credentials
 
 ```bash
