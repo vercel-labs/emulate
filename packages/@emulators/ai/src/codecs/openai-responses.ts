@@ -1771,14 +1771,24 @@ function afterReply(reply: Reply, decoded: Decoded, ctx: CodecContext): void {
 /** Looks up a stored Responses object and returns the wire reply, or the native 404. */
 export function getStoredResponse(ctx: ResponsesStoreContext, id: string): Response {
   const stored = ctx.state.responses.get(id);
-  if (!stored) return sendJson(errorBody(notFound(id)), 404);
+  // A reply kept for one connection's own replay is that connection's to see, so retrieval answers as if it were absent.
+  if (!stored || stored.session !== undefined) return sendJson(errorBody(notFound(id)), 404);
   return sendJson(stored.response);
 }
 
-/** Deletes a stored Responses object, returning the native deleted object or the native 404. */
-export function deleteStoredResponse(ctx: ResponsesStoreContext, id: string): Response {
+/**
+ * Deletes a stored Responses object, returning the native deleted object or the native 404. A caller that names the
+ * connection may delete that connection's own retained reply, which retrieval never shows.
+ */
+export function deleteStoredResponse(
+  ctx: ResponsesStoreContext,
+  id: string,
+  options: { session?: string } = {},
+): Response {
   const stored = ctx.state.responses.get(id);
-  if (!stored) return sendJson(errorBody(notFound(id)), 404);
+  if (!stored || (stored.session !== undefined && stored.session !== options.session)) {
+    return sendJson(errorBody(notFound(id)), 404);
+  }
   removeStoredResponse(ctx.state, id);
   return sendJson({ id, object: "response.deleted", deleted: true });
 }

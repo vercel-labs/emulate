@@ -1,4 +1,4 @@
-import { sampleSchema } from "./defaults.js";
+import { sampleBudget, sampleSchema } from "./defaults.js";
 import { AiRequestError } from "./errors.js";
 import type { AIRequest, Json, JsonSchema, ToolDefinition } from "./types.js";
 
@@ -17,6 +17,9 @@ const SHELL_TEXT = /\b(?:shell|bash|zsh|terminal|command|cmd|exec(?:ute)?|run(?:
 const PROSE_NAMES = /^(?:description|justification|summary|reason|purpose|explanation|note|title)$/i;
 
 const SUMMARY_LIMIT = 60;
+
+/** The most parameters one run step fills, whichever tool schema it matches. */
+const MAX_RUN_FIELDS = 64;
 
 /** The command parameter a tool accepts, or undefined when the tool is not a shell tool. */
 interface CommandParameter {
@@ -79,8 +82,18 @@ export function runArguments(
 
   const schema = objectSchema(tool);
   const properties = (schema.properties ?? {}) as Record<string, JsonSchema>;
-  const required = Array.isArray(schema.required) ? schema.required.filter((name) => typeof name === "string") : [];
+  const named = Array.isArray(schema.required) ? schema.required.filter((name) => typeof name === "string") : [];
+  // A schema may name one parameter more than once, so the field count is over distinct names.
+  const required = [...new Set(named)];
+  if (required.length > MAX_RUN_FIELDS) {
+    throw new AiRequestError(
+      `The rule runs its command through the tool "${tool.name}", whose schema requires ${required.length} parameters. A run step fills at most ${MAX_RUN_FIELDS}.`,
+      "tools",
+    );
+  }
   const args: Record<string, Json> = {};
+  // One budget covers every argument this request samples, so the request's output bound holds across the fields.
+  const budget = sampleBudget();
 
   for (const name of required) {
     const property = properties[name];
@@ -89,7 +102,7 @@ export function runArguments(
     } else if (PROSE_NAMES.test(name) && isStringSchema(property)) {
       args[name] = summarize(command);
     } else {
-      args[name] = sampleSchema(property ?? true, command, `tools.${tool.name}.parameters.properties.${name}`);
+      args[name] = sampleSchema(property ?? true, command, `tools.${tool.name}.parameters.properties.${name}`, budget);
     }
   }
   if (!Object.hasOwn(args, parameter.name)) args[parameter.name] = commandValue(parameter, command);

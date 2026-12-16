@@ -1,5 +1,6 @@
 import { Store, type WebSocketConnection, type WebSocketUpgrade } from "@emulators/core";
 import { describe, expect, it } from "vitest";
+import { deleteStoredResponse, getStoredResponse } from "../codecs/openai-responses.js";
 import { registerAiSocket } from "../dispatch.js";
 import { parseConfig } from "../rules.js";
 import { getAiState, resetAiState } from "../state.js";
@@ -359,6 +360,48 @@ describe("Responses WebSocket", () => {
     // The empty string input decodes to one empty message, and none of the owner's conversation comes with it.
     expect(JSON.stringify(getAiState(store).calls[1]!.messages)).not.toContain("fix it");
     expect(getAiState(store).calls[1]!.warnings.join(" ")).toContain("Unknown previous_response_id");
+  });
+
+  it("keeps a reply kept for one connection's replay away from HTTP retrieval", async () => {
+    const { socket, store, connect } = connected([
+      { id: "first", match: { textContains: "first" }, reply: [{ type: "text", text: "first reply" }] },
+    ]);
+    connect();
+
+    socket.deliver(turn({ input: "first turn" }));
+    await until(() => types(socket).includes("response.completed"));
+    const id = (socket.sent[0] as { response: { id: string } }).response.id;
+    expect(getStoredResponse({ store, state: getAiState(store) }, id).status).toBe(404);
+    expect(deleteStoredResponse({ store, state: getAiState(store) }, id).status).toBe(404);
+    expect(getAiState(store).responses.size).toBe(1);
+
+    // The connection keeps chaining to the reply it may see, and its own cleanup still removes it.
+    socket.sent.length = 0;
+    socket.deliver(
+      turn({
+        previous_response_id: id,
+        input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "again" }] }],
+      }),
+    );
+    await until(() => types(socket).includes("response.completed"));
+    expect(getAiState(store).calls[1]!.warnings).toEqual([]);
+    expect(JSON.stringify(getAiState(store).calls[1]!.messages)).toContain("first reply");
+
+    socket.close();
+    expect(getAiState(store).responses.size).toBe(0);
+  });
+
+  it("keeps a reply the request asked to store reachable over HTTP", async () => {
+    const { socket, store, connect } = connected();
+    connect();
+
+    socket.deliver(turn({ store: true }));
+    await until(() => types(socket).includes("response.completed"));
+    const id = (socket.sent[0] as { response: { id: string } }).response.id;
+    expect(getStoredResponse({ store, state: getAiState(store) }, id).status).toBe(200);
+
+    socket.close();
+    expect(getStoredResponse({ store, state: getAiState(store) }, id).status).toBe(200);
   });
 
   it("refuses a path that is not the Responses endpoint", () => {
