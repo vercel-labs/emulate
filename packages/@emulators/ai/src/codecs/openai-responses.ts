@@ -1733,7 +1733,7 @@ function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFra
 }
 
 function afterReply(reply: Reply, decoded: Decoded, ctx: CodecContext): void {
-  if (!decoded.request.store) return;
+  if (!decoded.request.store && ctx.retain !== true) return;
   const extras = extrasOf(decoded);
   const prepared = preparedFor(reply, decoded, ctx);
   const responses = ctx.state.responses;

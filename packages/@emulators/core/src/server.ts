@@ -1,5 +1,5 @@
 import { Hono, cors, type Context } from "./http.js";
-import { STATUS_CODES, type IncomingMessage } from "node:http";
+import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { acceptWebSocket, isWebSocketUpgrade, type WebSocketUpgrade } from "./websocket.js";
 import { Store } from "./store.js";
@@ -121,9 +121,7 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
     const refuse = (status: number): void => {
       if (settled) return;
       settled = true;
-      socket.end(
-        `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? "Error"}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
-      );
+      socket.end(`HTTP/1.1 ${status} ${refusalText(status)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
     };
     const upgradeRequest: WebSocketUpgrade = {
       path,
@@ -147,4 +145,18 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
   };
 
   return { app, store, webhooks, port, baseUrl, tokenMap, upgrade };
+}
+
+/** The reason phrase an upgrade refusal uses, kept local so the module bundles no `node:http` export. */
+function refusalText(status: number): string {
+  switch (status) {
+    case 400:
+      return "Bad Request";
+    case 403:
+      return "Forbidden";
+    case 404:
+      return "Not Found";
+    default:
+      return "Error";
+  }
 }

@@ -213,6 +213,30 @@ describe("WebSocket transport", () => {
     }
   });
 
+  it("closes an open connection when the server closes", async () => {
+    const server = serve({
+      fetch: () => new Response("http"),
+      port: 0,
+      upgrade: (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+        acceptWebSocket(request, socket, head);
+      },
+    });
+    const socket = await connectTo(server);
+    const received = serverFrames(socket);
+    socket.write(handshake("/v1/responses"));
+    await until(() => received.handshake() !== "");
+
+    const ended = new Promise<void>((resolve) => socket.on("close", () => resolve()));
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    const raced = await Promise.race([
+      Promise.all([ended, closed]).then(() => "closed" as const),
+      new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 2000)),
+    ]);
+    expect(raced).toBe("closed");
+    socket.destroy();
+    await closeServer(server);
+  });
+
   it("serves the plugin's upgrade through createServer", async () => {
     const paths: string[] = [];
     const { app, upgrade } = createServer(

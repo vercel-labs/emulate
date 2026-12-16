@@ -2,7 +2,7 @@ import { Store, type WebSocketConnection, type WebSocketUpgrade } from "@emulato
 import { describe, expect, it } from "vitest";
 import { registerAiSocket } from "../dispatch.js";
 import { parseConfig } from "../rules.js";
-import { resetAiState } from "../state.js";
+import { getAiState, resetAiState } from "../state.js";
 
 /** A WebSocket the test drives by hand: it records every message the emulator sends. */
 class FakeSocket implements WebSocketConnection {
@@ -50,12 +50,14 @@ const tools = [
 
 const patch = "*** Begin Patch\n*** End Patch";
 
-function connected(): { socket: FakeSocket; store: Store; connect: () => void } {
+function connected(extraRules: unknown[] = []): { socket: FakeSocket; store: Store; connect: () => void } {
   const store = new Store();
   resetAiState(
     store,
     parseConfig({
+      timing: { ttftMs: 0, chunkDelayMs: 25 },
       rules: [
+        ...extraRules,
         {
           id: "run",
           match: { hasToolResult: false },
@@ -67,7 +69,7 @@ function connected(): { socket: FakeSocket; store: Store; connect: () => void } 
           match: { hasToolResult: true },
           reply: [{ type: "tool_call", name: "apply_patch", arguments: { input: patch } }],
         },
-      ],
+      ] as never,
     }),
   );
   const socket = new FakeSocket();
@@ -193,6 +195,77 @@ describe("Responses WebSocket", () => {
     socket.deliver({ type: "response.interrupt", response_id: "resp_1" });
     await until(() => socket.sent.length === 2);
     expect(socket.sent[1]).toEqual({ type: "response.interrupt.accepted", response_id: "resp_1" });
+  });
+
+  it("keeps the earlier turns so a chain by previous_response_id still sees them", async () => {
+    const { socket, store, connect } = connected();
+    connect();
+
+    socket.deliver(turn());
+    await until(() => types(socket).includes("response.completed"));
+    const created = socket.sent[0] as { response: { id: string } };
+
+    socket.sent.length = 0;
+    // Codex sends only the tool output with the chain id after a tool call.
+    socket.deliver(
+      turn({
+        previous_response_id: created.response.id,
+        input: [
+          { type: "function_call", call_id: "call_1", name: "exec_command", arguments: '{"cmd":"ls"}' },
+          { type: "function_call_output", call_id: "call_1", output: "hello.txt" },
+        ],
+      }),
+    );
+    await until(() => types(socket).includes("response.completed"));
+
+    const calls = getAiState(store).calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.warnings).toEqual([]);
+    expect(calls[1]!.messages).toContainEqual({
+      role: "user",
+      parts: [{ type: "text", text: "fix it" }],
+    });
+  });
+
+  it("removes the responses it kept for replay when the connection closes", async () => {
+    const { socket, store, connect } = connected();
+    connect();
+
+    socket.deliver(turn());
+    await until(() => types(socket).includes("response.completed"));
+    expect(getAiState(store).responses.size).toBe(1);
+
+    socket.close();
+    expect(getAiState(store).responses.size).toBe(0);
+  });
+
+  it("drops the connection instead of completing when a rule asks for a disconnect", async () => {
+    const { socket, connect } = connected([
+      {
+        id: "drop",
+        match: { textContains: "drop", stream: true },
+        reply: [{ type: "text", text: "cut off" }],
+        fault: { kind: "disconnect", afterChunks: 0 },
+      },
+    ]);
+    connect();
+
+    socket.deliver(turn({ input: "drop it" }));
+    await until(() => !socket.open);
+    expect(types(socket)).not.toContain("response.completed");
+  });
+
+  it("stops a delayed reply when the emulator resets mid-turn", async () => {
+    const { socket, store, connect } = connected([
+      { id: "slow", match: { textContains: "slow" }, reply: [{ type: "text", text: "late" }] },
+    ]);
+    connect();
+
+    socket.deliver(turn({ input: "slow please" }));
+    await until(() => socket.sent.length > 0);
+    resetAiState(store, parseConfig({}));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(types(socket)).not.toContain("response.completed");
   });
 
   it("refuses a path that is not the Responses endpoint", () => {

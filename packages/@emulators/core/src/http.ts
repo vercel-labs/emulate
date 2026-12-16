@@ -516,17 +516,27 @@ export function serve(options: ServeOptions): Server {
   });
   server.listen(port, options.hostname ?? "127.0.0.1");
   const upgrade = options.upgrade;
+  /** Upgraded sockets leave the HTTP server's connection list, so shutdown closes them here. */
+  const upgraded = new Set<Duplex>();
   server.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
     if (!upgrade) {
       socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
       return;
     }
+    upgraded.add(socket);
+    socket.once("close", () => upgraded.delete(socket));
     try {
       upgrade(request, socket, head);
     } catch {
       socket.destroy();
     }
   });
+  const close = server.close.bind(server);
+  server.close = ((callback?: (error?: Error) => void) => {
+    for (const socket of upgraded) socket.destroy();
+    upgraded.clear();
+    return close(callback);
+  }) as typeof server.close;
   return server;
 }
 

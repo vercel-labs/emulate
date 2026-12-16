@@ -400,8 +400,9 @@ function runGeneration(
   headers: Headers,
   body: unknown,
   stamp: CallStamp,
+  retain?: boolean,
 ): GenerationOutcome {
-  const ctx = context(store, state, path, undefined, headers);
+  const ctx = context(store, state, path, undefined, headers, retain);
   let decoded: Decoded;
   try {
     decoded = codec.decode(body, ctx);
@@ -480,6 +481,8 @@ function socketError(failure: HttpFailure): Json {
 interface SocketSession {
   /** Ids of the warmup responses it answered, which carry no content for a later turn to replay. */
   warmups: Set<string>;
+  /** Ids of the responses it kept for `previous_response_id`, removed when the connection closes. */
+  retained: Set<string>;
 }
 
 /**
@@ -554,7 +557,9 @@ async function socketTurn(
   const stamp: CallStamp = { generation: scope.generation, callsGeneration: scope.callsGeneration };
   let result: GenerationOutcome;
   try {
-    result = runGeneration(store, state, responsesCodec, path, headers, body, stamp);
+    // A turn after a tool call sends only the tool output with `previous_response_id`, so the connection keeps every
+    // reply for replay even though Codex asks for `store: false`.
+    result = runGeneration(store, state, responsesCodec, path, headers, body, stamp, true);
   } catch (error) {
     scope.dispose();
     throw error;
@@ -575,20 +580,50 @@ async function socketTurn(
     scope.dispose();
     throw error;
   }
+  const created = frames[0]?.data as { response?: { id?: unknown } } | undefined;
+  if (typeof created?.response?.id === "string") session.retained.add(created.response.id);
+
+  /** Ends a turn the emulator reset or the client left, before a later frame reaches the client. */
+  const stop = (): void => {
+    settleCall(state, ready.call, stamp, "client_aborted");
+    scope.dispose();
+  };
+  const interrupted = (): boolean => {
+    if (!scope.signal.aborted && isCurrentGeneration(state, stamp)) return false;
+    stop();
+    return true;
+  };
+
+  const fault = ready.fault;
+  let contentChunks = 0;
+  let faultApplied = false;
   for (const [index, frameOut] of frames.entries()) {
+    if (fault !== undefined && !faultApplied && contentChunks >= fault.afterChunks) {
+      faultApplied = true;
+      ready.call.fault = fault.kind;
+      // A disconnect drops the connection where an HTTP reply would error its body, and a stall holds the frames back.
+      if (fault.kind === "disconnect") {
+        settleCall(state, ready.call, stamp, "error");
+        scope.dispose();
+        connection.close(1011, "The emulator dropped the stream.");
+        return;
+      }
+      if (!(await delay(fault.stallMs ?? 0, scope.signal)) && interrupted()) return;
+      if (interrupted()) return;
+    }
     const wait = frameDelay(ready.timing, index);
-    if (wait > 0 && !(await delay(wait, signal))) {
-      settleCall(state, ready.call, stamp, "client_aborted");
-      scope.dispose();
-      return;
+    if (wait > 0) {
+      await delay(wait, scope.signal);
+      if (interrupted()) return;
     }
     if (!connection.open) {
-      settleCall(state, ready.call, stamp, "client_aborted");
-      scope.dispose();
+      stop();
       return;
     }
     send(frameOut.data);
+    if (typeof frameOut.content === "string") contentChunks += 1;
   }
+  if (interrupted()) return;
   settleCall(state, ready.call, stamp, "completed");
   scope.dispose();
 }
@@ -606,9 +641,15 @@ export function registerAiSocket(upgrade: WebSocketUpgrade, store: Store): void 
     if (typeof value === "string") headers.set(name, value);
     else if (Array.isArray(value)) headers.set(name, value.join(", "));
   }
-  const session: SocketSession = { warmups: new Set() };
+  const session: SocketSession = { warmups: new Set(), retained: new Set() };
   const closing = new AbortController();
-  connection.onClose(() => closing.abort());
+  connection.onClose(() => {
+    closing.abort();
+    // The retained responses existed for this connection's replay only, so the session removes them when it ends.
+    const state = getAiState(store);
+    for (const id of session.retained) deleteStoredResponse({ store, state }, id);
+    session.retained.clear();
+  });
   let queue = Promise.resolve();
   connection.onMessage((text) => {
     queue = queue
@@ -875,13 +916,21 @@ function mediaErrorResponse(
   return new Response(JSON.stringify(route.errorBody(failure, requestId)), { status: failure.status, headers });
 }
 
-function context(store: Store, state: AiState, path: string, origin?: string, headers?: Headers): CodecContext {
+function context(
+  store: Store,
+  state: AiState,
+  path: string,
+  origin?: string,
+  headers?: Headers,
+  retain?: boolean,
+): CodecContext {
   return {
     store,
     state,
     path,
     ...(origin === undefined ? {} : { origin }),
     ...(headers === undefined ? {} : { headers }),
+    ...(retain === undefined ? {} : { retain }),
     makeId(prefix: string): string {
       return `${prefix}_${nextId(state)}`;
     },
