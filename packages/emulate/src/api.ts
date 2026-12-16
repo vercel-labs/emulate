@@ -10,7 +10,8 @@ import {
   type CustomRuntime,
   type CustomRuntimeOptions,
 } from "@emulators/core";
-import type { Server } from "node:http";
+import type { IncomingMessage, Server } from "node:http";
+import type { Duplex } from "node:stream";
 export {
   defineEmulator,
   type EmulatorDefinition,
@@ -161,12 +162,14 @@ async function createBuiltinEmulator(options: EmulatorOptions): Promise<Emulator
   const loaded = await entry.load();
 
   let handler: ((request: Request) => Response | Promise<Response>) | undefined;
+  let upgrade: ((request: IncomingMessage, socket: Duplex, head: Buffer) => void) | undefined;
   await assertPortFree(options.hostname, port);
   const httpServer = serve({
     fetch: (request) => (handler ? handler(request) : new Response("Starting", { status: 503 })),
     port,
     hostname: options.hostname,
     abortOnClose: loaded.plugin.abortOnClose,
+    upgrade: (request, socket, head) => upgrade?.(request, socket, head),
   });
   try {
     await waitForListening(httpServer);
@@ -211,13 +214,20 @@ async function createBuiltinEmulator(options: EmulatorOptions): Promise<Emulator
 
     const fallbackUser = entry.defaultFallback(svcSeedConfig);
 
-    const { app, store, webhooks, tokenMap } = createServer(loaded.plugin, {
+    const {
+      app,
+      store,
+      webhooks,
+      tokenMap,
+      upgrade: serveUpgrade,
+    } = createServer(loaded.plugin, {
       port,
       baseUrl,
       tokens,
       appKeyResolver,
       fallbackUser,
     });
+    upgrade = serveUpgrade;
     cachedResolver = loaded.createAppKeyResolver?.(store);
     const startupTokens = structuredClone(serializeTokenMap(tokenMap));
 

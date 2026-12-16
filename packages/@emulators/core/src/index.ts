@@ -30,6 +30,7 @@ export {
   type ServeOptions,
 } from "./http.js";
 export { type ServicePlugin, type RouteContext, type RegisterOptions } from "./plugin.js";
+export { acceptWebSocket, isWebSocketUpgrade, type WebSocketConnection, type WebSocketUpgrade } from "./websocket.js";
 export {
   WebhookDispatcher,
   parseCallbackHttpUrl,

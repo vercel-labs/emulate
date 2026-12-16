@@ -15,6 +15,16 @@ export interface CodecContext {
   origin?: string;
   /** The request headers, for wire formats that carry the model or streaming flag outside the body. */
   headers?: Headers;
+  /**
+   * Keeps each reply for replay even when the request sets `store: false`, which a transport does when its client
+   * chains the next turn by `previous_response_id`. The caller removes those responses when the session ends.
+   */
+  retain?: boolean;
+  /**
+   * Names the connection that retains those replies. A response kept for one connection replays for that connection
+   * alone, so a client that learns its id still cannot read the conversation behind it.
+   */
+  session?: string;
   makeId(prefix: string): string;
 }
 

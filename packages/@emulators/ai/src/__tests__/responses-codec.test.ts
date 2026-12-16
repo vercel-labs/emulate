@@ -1004,3 +1004,231 @@ describe("responsesCodec stored responses", () => {
     expect(deleted.request.warnings).toEqual([`Unknown item_reference "${itemId}"; dropping it.`]);
   });
 });
+
+describe("responsesCodec Codex tool types", () => {
+  const parameters = {
+    type: "object",
+    properties: { cmd: { type: "string" } },
+    required: ["cmd"],
+    additionalProperties: false,
+  };
+  const codexTools = [
+    { type: "function", name: "exec_command", description: "Runs a command.", parameters, strict: false },
+    {
+      type: "custom",
+      name: "apply_patch",
+      description: "Edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
+      format: { type: "grammar", syntax: "lark", definition: "start: end" },
+    },
+    { type: "web_search", external_web_access: false, search_content_types: ["text", "image"] },
+    { type: "tool_search", execution: "client", description: "Searches deferred tools." },
+  ];
+
+  it("declares function and custom tools as scriptable, and echoes every declared tool", () => {
+    const { ctx, decoded } = decodedOf({ model: "gpt-5.5", input: "fix it", tools: codexTools });
+
+    expect(decoded.request.tools).toEqual([
+      { name: "exec_command", description: "Runs a command.", parameters },
+      {
+        name: "apply_patch",
+        description: "Edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
+        parameters: {
+          type: "object",
+          properties: { input: { type: "string", description: "The tool input as plain text." } },
+          required: ["input"],
+          additionalProperties: false,
+        },
+      },
+    ]);
+
+    const body = encode(decoded, ctx, [{ type: "text", text: "hi" }]) as ResponseBody & { tools: unknown };
+    expect(body.tools).toEqual(codexTools);
+  });
+
+  it("sends a custom tool call as the call item with its input text", () => {
+    const { ctx, decoded } = decodedOf({ model: "gpt-5.5", input: "fix it", tools: codexTools });
+    const patch = "*** Begin Patch\n*** End Patch";
+
+    const frames = responsesCodec.streamFrames(
+      reply(
+        [{ type: "tool_call", id: "call_patch", name: "apply_patch", arguments: JSON.stringify({ input: patch }) }],
+        "tool_calls",
+      ),
+      decoded,
+      ctx,
+    );
+
+    const types = eventTypes(frames);
+    expect(types[0]).toBe("response.created");
+    expect(types[1]).toBe("response.in_progress");
+    expect(types[2]).toBe("response.output_item.added");
+    expect(types.at(-1)).toBe("response.completed");
+    const inputEvents = types.filter((type) => type?.startsWith("response.custom_tool_call_input."));
+    expect(inputEvents.at(0)).toBe("response.custom_tool_call_input.delta");
+    expect(inputEvents.at(-1)).toBe("response.custom_tool_call_input.done");
+    expect(inputEvents.filter((type) => type === "response.custom_tool_call_input.done")).toHaveLength(1);
+
+    const deltas = frames.filter((frame) => frame.event === "response.custom_tool_call_input.delta");
+    expect(deltas.map((frame) => (frame.data as { delta: string }).delta).join("")).toBe(patch);
+    expect(deltas.map((frame) => frame.content).join("")).toBe(patch);
+
+    const done = frames.find((frame) => frame.event === "response.custom_tool_call_input.done");
+    const item = (
+      frames.find((frame) => frame.event === "response.output_item.done")?.data as {
+        item: Record<string, unknown>;
+      }
+    ).item;
+    expect(done?.data).toMatchObject({ item_id: item.id, output_index: 0, input: patch });
+    expect(item).toEqual({
+      id: expect.stringMatching(/^ctc_/) as unknown as string,
+      type: "custom_tool_call",
+      status: "completed",
+      call_id: "call_patch",
+      name: "apply_patch",
+      input: patch,
+    });
+  });
+
+  it("keeps a custom tool call's argument text when the reply wrote something else", () => {
+    const { ctx, decoded } = decodedOf({ model: "gpt-5.5", input: "fix it", tools: codexTools });
+    const body = encode(
+      decoded,
+      ctx,
+      [{ type: "tool_call", id: "call_patch", name: "apply_patch", arguments: '{"patch":"x"}' }],
+      "tool_calls",
+    ) as ResponseBody & { output: Array<Record<string, unknown>> };
+
+    expect(body.output[0]).toMatchObject({ type: "custom_tool_call", input: '{"patch":"x"}' });
+  });
+
+  it("reads a replayed custom tool call and its output", () => {
+    const { decoded } = decodedOf({
+      model: "gpt-5.5",
+      input: [
+        { type: "custom_tool_call", call_id: "call_patch", name: "apply_patch", input: "*** Begin Patch" },
+        { type: "custom_tool_call_output", call_id: "call_patch", output: "Done." },
+      ],
+      tools: codexTools,
+    });
+
+    expect(decoded.request.messages).toEqual([
+      {
+        role: "assistant",
+        parts: [{ type: "tool_call", id: "call_patch", name: "apply_patch", arguments: '{"input":"*** Begin Patch"}' }],
+      },
+      { role: "tool", parts: [{ type: "tool_result", id: "call_patch", name: "apply_patch", output: "Done." }] },
+    ]);
+    expect(decoded.request.warnings).toEqual([]);
+  });
+
+  it("declares the tools an additional_tools item carries", () => {
+    const lookup = { type: "function", name: "lookup", description: "Look up a record.", parameters };
+    const patchTool = { type: "custom", name: "apply_patch", description: "Edit files." };
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-5.5",
+      input: [
+        { type: "additional_tools", role: "user", tools: [lookup, patchTool] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "fix it" }] },
+      ],
+    });
+
+    expect(decoded.request.tools).toEqual([
+      { name: "lookup", description: "Look up a record.", parameters },
+      {
+        name: "apply_patch",
+        description: "Edit files.",
+        parameters: {
+          type: "object",
+          properties: { input: { type: "string", description: "The tool input as plain text." } },
+          required: ["input"],
+          additionalProperties: false,
+        },
+      },
+    ]);
+    expect(messageTexts(decoded)).toEqual(["fix it"]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        { type: "tool_call", id: "call_lookup", name: "lookup", arguments: '{"cmd":"ls"}' },
+        { type: "tool_call", id: "call_patch", name: "apply_patch", arguments: '{"input":"*** Begin Patch"}' },
+      ],
+      "tool_calls",
+    ) as ResponseBody & { tools: unknown; output: Array<Record<string, unknown>> };
+
+    expect(body.tools).toEqual([]);
+    expect(body.output[0]).toMatchObject({ type: "function_call", name: "lookup", arguments: '{"cmd":"ls"}' });
+    expect(body.output[1]).toMatchObject({ type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch" });
+  });
+
+  it("keeps a declared tool ahead of an additional_tools repeat of it", () => {
+    const { decoded } = decodedOf({
+      model: "gpt-5.5",
+      input: [{ type: "additional_tools", role: "user", tools: [{ type: "function", name: "lookup", parameters }] }],
+      tools: [{ type: "function", name: "lookup", description: "Declared first.", parameters }],
+    });
+
+    expect(decoded.request.tools).toEqual([{ name: "lookup", description: "Declared first.", parameters }]);
+  });
+
+  it("resolves a custom tool choice to the tool it names", () => {
+    const { decoded } = decodedOf({
+      model: "gpt-5.5",
+      input: "fix it",
+      tool_choice: { type: "custom", name: "apply_patch" },
+      tools: codexTools,
+    });
+
+    expect(decoded.request.toolChoice).toEqual({ name: "apply_patch" });
+    expect(currentTurn(decoded.request).forcedTool?.name).toBe("apply_patch");
+  });
+
+  it("declares a namespace's custom member and calls it under the namespace", () => {
+    const namespace = {
+      type: "namespace",
+      name: "functions",
+      description: "",
+      tools: [
+        { type: "custom", name: "exec", description: "Run JavaScript code to orchestrate tool calls." },
+        { type: "function", name: "wait", description: "Wait for a command.", parameters },
+      ],
+    };
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-6.3-astra",
+      input: [{ type: "additional_tools", role: "developer", tools: [namespace] }, "run it"],
+    });
+
+    expect(decoded.request.tools.map((tool) => tool.name)).toEqual(["exec", "wait"]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        {
+          type: "tool_call",
+          id: "call_exec",
+          name: "exec",
+          arguments: JSON.stringify({ input: "await tools.wait({})" }),
+        },
+      ],
+      "tool_calls",
+    ) as ResponseBody & { output: Array<Record<string, unknown>> };
+
+    expect(body.output[0]).toMatchObject({
+      type: "custom_tool_call",
+      name: "exec",
+      namespace: "functions",
+      call_id: "call_exec",
+      input: "await tools.wait({})",
+    });
+  });
+
+  it("rejects an additional_tools item whose tools field is not an array", () => {
+    const error = decodeError({
+      model: "gpt-5.5",
+      input: [{ type: "additional_tools", role: "user", tools: "lookup" }],
+    });
+    expect(error.param).toBe("input[0].tools");
+  });
+});
