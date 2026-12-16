@@ -1,4 +1,4 @@
-import type { Hono } from "@emulators/core";
+import type { Hono, MiddlewareHandler } from "@emulators/core";
 import type { AppEnv, RouteContext, ServicePlugin, Store, TokenMap, WebhookDispatcher } from "@emulators/core";
 import { generateClerkId, nowUnix, createDefaultUser, createDefaultEmailAddress } from "./helpers.js";
 import { oauthRoutes } from "./routes/oauth.js";
@@ -219,10 +219,72 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: ClerkSeed
   }
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function parseOrigin(value: string): string | undefined {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function isAllowedCorsOrigin(origin: string, configuredOrigin: string | undefined): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (configuredOrigin !== undefined && parsed.origin === configuredOrigin) return true;
+  return LOOPBACK_HOSTS.has(parsed.hostname) || parsed.hostname.endsWith(".localhost");
+}
+
+/**
+ * Answers CORS for clerk-js, which calls the Frontend API cross-origin with credentials, echoing
+ * local or configured origins instead of wildcard while refusing arbitrary remote origins.
+ */
+function clerkCors(baseUrl: string): MiddlewareHandler<AppEnv> {
+  const configuredOrigin = parseOrigin(baseUrl);
+  return async (c, next) => {
+    const origin = c.req.header("Origin");
+
+    c.header("Vary", "Origin");
+    if (origin) {
+      if (isAllowedCorsOrigin(origin, configuredOrigin)) {
+        c.header("Access-Control-Allow-Origin", origin);
+        c.header("Access-Control-Allow-Credentials", "true");
+        c.header("Access-Control-Expose-Headers", "Clerk-Db-Jwt, Authorization");
+      } else if (c.req.method.toUpperCase() === "OPTIONS") {
+        return c.body(null, 403);
+      }
+    } else {
+      c.header("Access-Control-Allow-Origin", "*");
+      c.header("Access-Control-Expose-Headers", "Clerk-Db-Jwt, Authorization");
+    }
+
+    if (c.req.method.toUpperCase() === "OPTIONS") {
+      c.header("Access-Control-Allow-Methods", "GET,HEAD,PUT,POST,DELETE,PATCH,OPTIONS");
+      c.header(
+        "Access-Control-Allow-Headers",
+        c.req.header("Access-Control-Request-Headers") ?? "Authorization, Content-Type, Clerk-Db-Jwt",
+      );
+      return c.body(null, 204);
+    }
+
+    await next();
+  };
+}
+
 export const clerkPlugin: ServicePlugin = {
   name: "clerk",
+  cors: false,
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
+    app.use("*", clerkCors(baseUrl));
     oauthRoutes(ctx);
     userRoutes(ctx);
     emailAddressRoutes(ctx);

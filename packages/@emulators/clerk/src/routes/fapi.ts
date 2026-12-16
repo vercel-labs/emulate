@@ -181,6 +181,11 @@ async function readFapiBody(c: Context<AppEnv>): Promise<Record<string, string>>
   }
 }
 
+/** Reads the method a POST stands in for, from the query string or the body, uppercased. */
+async function readTunnelledMethod(c: Context<AppEnv>): Promise<string> {
+  return (c.req.query("_method") ?? (await readFapiBody(c))._method ?? "").toUpperCase();
+}
+
 function signIns(store: Store): Map<string, PendingSignIn> {
   return trackedMap<PendingSignIn>(store, SIGN_INS_KEY);
 }
@@ -290,7 +295,8 @@ function userOf(cs: ClerkStore, signIn: PendingSignIn): ClerkUser | undefined {
 /** Creates an active session owned by the given FAPI client and records it as that client's active session. */
 function createSession(store: Store, clientId: string, userId: string): ClerkSession {
   const now = nowUnix();
-  const session = getClerkStore(store).sessions.insert({
+  const cs = getClerkStore(store);
+  const session = cs.sessions.insert({
     clerk_id: generateClerkId("sess_"),
     user_id: userId,
     client_id: clientId,
@@ -301,6 +307,8 @@ function createSession(store: Store, clientId: string, userId: string): ClerkSes
     created_at_unix: now,
     updated_at_unix: now,
   });
+  const user = cs.users.findOneBy("clerk_id", userId);
+  if (user) cs.users.update(user.id, { last_sign_in_at: now, updated_at_unix: now });
   setActiveSession(store, clientId, session.clerk_id);
   return session;
 }
@@ -708,9 +716,31 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   const readClientHandler = async (c: Context<AppEnv>) => clientEnvelope(c, resolveRequestClientId(c, store));
   app.get("/v1/client", readClientHandler);
 
+  const endAllSessions = (clientId: string | null): void => {
+    if (clientId === null) return;
+    const now = nowUnix();
+    for (const session of cs.sessions.all()) {
+      if (session.client_id === clientId && isSessionActive(session)) {
+        cs.sessions.update(session.id, { status: "ended", updated_at_unix: now });
+      }
+    }
+  };
+
+  const deleteClientHandler = async (c: Context<AppEnv>): Promise<Response> => {
+    const clientId = resolveRequestClientId(c, store);
+    endAllSessions(clientId);
+    return respond(c, store, baseUrl, clientId, null);
+  };
+
   const createClientHandler = async (c: Context<AppEnv>) => clientEnvelope(c, resolveOrCreateClientId(c, store));
-  app.post("/v1/client", createClientHandler);
-  app.put("/v1/client", createClientHandler);
+
+  const writeClientHandler = async (c: Context<AppEnv>): Promise<Response> => {
+    if ((await readTunnelledMethod(c)) === "DELETE") return deleteClientHandler(c);
+    return createClientHandler(c);
+  };
+
+  app.post("/v1/client", writeClientHandler);
+  app.put("/v1/client", writeClientHandler);
 
   app.post("/v1/client/sign_ins", async (c) => {
     const body = await readFapiBody(c);
@@ -993,31 +1023,31 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
     return respond(c, store, baseUrl, clientId, removedJson);
   };
   app.post("/v1/client/sessions/:sessionId/remove", removeSession);
+
+  const removeSessionTunnelHandler = async (c: Context<AppEnv>): Promise<Response> => {
+    if ((await readTunnelledMethod(c)) !== "DELETE") {
+      return clerkError(
+        c,
+        400,
+        "client_state_invalid",
+        "Invalid action",
+        "POST /v1/client/sessions/:sessionId only supports the _method=DELETE form.",
+      );
+    }
+    return removeSession(c);
+  };
+  app.post("/v1/client/sessions/:sessionId", removeSessionTunnelHandler);
   app.delete("/v1/client/sessions/:sessionId", removeSession);
 
-  const endAllSessions = (clientId: string | null): void => {
-    if (clientId === null) return;
-    const now = nowUnix();
-    for (const session of cs.sessions.all()) {
-      if (session.client_id === clientId && isSessionActive(session)) {
-        cs.sessions.update(session.id, { status: "ended", updated_at_unix: now });
-      }
-    }
-  };
-
   const removeAllSessionsHandler = async (c: Context<AppEnv>): Promise<Response> => {
-    if (c.req.method === "POST") {
-      const body = await readFapiBody(c);
-      const requested = (c.req.query("_method") ?? body._method ?? "").toUpperCase();
-      if (requested !== "DELETE") {
-        return clerkError(
-          c,
-          400,
-          "client_state_invalid",
-          "Invalid action",
-          "POST /v1/client/sessions only supports the _method=DELETE form.",
-        );
-      }
+    if (c.req.method === "POST" && (await readTunnelledMethod(c)) !== "DELETE") {
+      return clerkError(
+        c,
+        400,
+        "client_state_invalid",
+        "Invalid action",
+        "POST /v1/client/sessions only supports the _method=DELETE form.",
+      );
     }
     const clientId = resolveRequestClientId(c, store);
     endAllSessions(clientId);
@@ -1026,11 +1056,6 @@ export function fapiRoutes({ app, store, baseUrl }: RouteContext): void {
   app.post("/v1/client/sessions", removeAllSessionsHandler);
   app.delete("/v1/client/sessions", removeAllSessionsHandler);
 
-  const deleteClientHandler = async (c: Context<AppEnv>) => {
-    const clientId = resolveRequestClientId(c, store);
-    endAllSessions(clientId);
-    return respond(c, store, baseUrl, clientId, null);
-  };
   app.delete("/v1/client", deleteClientHandler);
 
   app.get("/v1/me/organization_memberships", async (c) => {
