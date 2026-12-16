@@ -12,7 +12,7 @@ Run it through the CLI:
 npx emulate --service twilio
 ```
 
-The first supported surface includes seeded Account SID/Auth Token credentials, API key credentials, incoming phone numbers, Programmable Messaging, Messaging Services, Verify, basic Voice calls, Conversations REST resources, signed webhooks, simulator routes, and an inspector.
+The first supported surface includes seeded Account SID/Auth Token credentials, API key credentials, incoming phone numbers, available phone number search, Programmable Messaging, Messaging Services, Verify, basic Voice calls, Conversations REST resources, signed webhooks, simulator routes, and an inspector.
 
 Default local credentials:
 
@@ -26,6 +26,8 @@ TWILIO_VERIFY_SERVICE_SID=VA00000000000000000000000000000000
 ```
 
 Twilio uses multiple product hosts. When testing with the official Node SDK, use a custom request client that rewrites Twilio hosts to the local emulator. The emulator exposes product-prefixed local routes such as `/verify/v2` and `/messaging/v1`.
+
+Number searches through `GET /2010-04-01/Accounts/{AccountSid}/AvailablePhoneNumbers/{CountryCode}/Local.json`, `Mobile.json`, and `TollFree.json` return seeded `available_phone_numbers` entries for the requested country and type. Without a seed, local `US` and `CA` searches return generated numbers in the fictional 555-0100 to 555-0199 range, so an app can search for a number and then buy it with `POST /2010-04-01/Accounts/{AccountSid}/IncomingPhoneNumbers.json`.
 
 For SMS and OTP tests, the seeded Verify Service uses code `123456`. Test runners can also read the latest local code with `GET /_twilio/simulate/verification-code?To=...&ServiceSid=...` using Basic auth. Inbound SMS webhooks are simulated with `POST /_twilio/simulate/inbound-message`, using an assigned Messaging Service `inbound_request_url` before falling back to the phone number `sms_url`. Outbound delivery transitions are simulated with `POST /_twilio/simulate/message-status`.
 

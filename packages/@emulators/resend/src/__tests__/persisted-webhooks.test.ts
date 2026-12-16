@@ -44,8 +44,8 @@ function runtime(saved: { value: string | null }, seed: Record<string, unknown>)
   );
 }
 
-function send(runtime: ReturnType<typeof runtime>) {
-  return runtime.handle(
+function send(app: ReturnType<typeof runtime>) {
+  return app.handle(
     new Request(`${base}/emulate/resend/emails`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer re_test" },

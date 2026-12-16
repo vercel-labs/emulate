@@ -1,5 +1,7 @@
+import type { InsertInput } from "@emulators/core";
 import type {
   TwilioAccount,
+  TwilioAvailablePhoneNumber,
   TwilioCall,
   TwilioConversation,
   TwilioConversationMessage,
@@ -55,12 +57,38 @@ export function formatPhoneNumber(number: TwilioIncomingPhoneNumber): Record<str
   };
 }
 
+export function formatAvailablePhoneNumber(number: InsertInput<TwilioAvailablePhoneNumber>): Record<string, unknown> {
+  return {
+    friendly_name: number.friendly_name,
+    phone_number: number.phone_number,
+    lata: number.lata,
+    locality: number.locality,
+    rate_center: number.rate_center,
+    latitude: number.latitude,
+    longitude: number.longitude,
+    region: number.region,
+    postal_code: number.postal_code,
+    iso_country: number.iso_country,
+    address_requirements: number.address_requirements,
+    beta: number.beta,
+    // The live API returns SMS and MMS in upper case on number search, though seed config uses lower case.
+    capabilities: {
+      voice: number.capabilities.voice,
+      SMS: number.capabilities.sms,
+      MMS: number.capabilities.mms,
+      fax: number.capabilities.fax,
+    },
+  };
+}
+
 export function formatMessagingService(service: TwilioMessagingService): Record<string, unknown> {
   return {
     sid: service.sid,
     account_sid: service.account_sid,
     friendly_name: service.friendly_name,
     inbound_request_url: service.inbound_request_url,
+    fallback_url: service.fallback_url,
+    fallback_method: service.fallback_method,
     status_callback: service.status_callback,
     date_created: service.created_at,
     date_updated: service.updated_at,

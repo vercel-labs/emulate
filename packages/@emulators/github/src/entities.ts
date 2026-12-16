@@ -21,6 +21,14 @@ export interface GitHubUser extends Entity {
   following: number;
 }
 
+/** A user's public SSH signing key, stored separately from SSH authentication keys. */
+export interface GitHubSshSigningKey extends Entity {
+  user_id: number;
+  fingerprint: string;
+  key: string;
+  title: string;
+}
+
 export interface GitHubOrg extends Entity {
   login: string;
   node_id: string;
@@ -432,6 +440,15 @@ export interface GitHubSecret extends Entity {
   org_id: number | null;
   name: string;
   visibility: "all" | "private" | "selected";
+}
+
+export interface GitHubVariable extends Entity {
+  repo_id: number | null;
+  org_id: number | null;
+  name: string;
+  value: string;
+  visibility: "all" | "private" | "selected";
+  selected_repository_ids: number[];
 }
 
 export interface GitHubCheckAnnotation {

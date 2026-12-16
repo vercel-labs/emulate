@@ -2,7 +2,7 @@ import { PassThrough } from "node:stream";
 import { Option, type Command } from "commander";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createProgram } from "../program.js";
-import { startMcpServer } from "../mcp.js";
+import { result, startMcpServer } from "../mcp.js";
 import { createJsonRpcStream } from "./mcp-protocol.js";
 
 type Tool = {
@@ -92,6 +92,16 @@ async function connect() {
   client.notification("notifications/initialized");
   return client;
 }
+
+describe("result redaction", () => {
+  it("redacts credentials and secret query values in uppercase URLs", () => {
+    const value = result("HTTPS://user:secret@example.com/?token=abc&public=kept");
+    expect(value.structuredContent.stdout).toBe("https://example.com/?token=%5Bredacted%5D&public=kept");
+    expect(value.content[0]!.text).toBe(value.structuredContent.stdout);
+    expect(JSON.stringify(value)).not.toContain("secret");
+    expect(JSON.stringify(value)).not.toContain("user:");
+  });
+});
 
 describe("MCP command discovery", () => {
   it("maps actual Commander commands, option types, and CLI defaults", async () => {

@@ -74,7 +74,7 @@ const client = new WebClient(token, {
 })
 ```
 
-All Web API endpoints require `Authorization: Bearer <token>`.
+All Web API endpoints require a token: an `Authorization: Bearer <token>` header, or, for URL-encoded POST requests, a `token` parameter in the request body. Slack does not accept a token in the query string, and a JSON request must send it in the header. For compatibility, the emulator also accepts a `token` argument for `auth.revoke` and `apps.uninstall` in a JSON body or the query string.
 
 ## Apple Sign In
 

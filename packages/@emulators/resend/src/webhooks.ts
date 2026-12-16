@@ -102,6 +102,6 @@ export function subscribeWebhook(webhooks: WebhookDispatcher, webhook: ResendWeb
   } else {
     // Svix treats a 3xx response as a failed attempt and does not follow it. Following one would also let an
     // allowed endpoint send the delivery on to a host outside resend.webhook_hosts.
-    webhooks.register({ id: webhook.id, owner: "resend", followRedirects: false, ...subscription });
+    webhooks.register({ id: webhook.id, owner: "resend", redirect: "manual", ...subscription });
   }
 }

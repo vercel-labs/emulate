@@ -5,6 +5,15 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import {
+  DISCOVER_TTL_MS,
+  LIST_TTL_MS,
+  META_CLIENT_CAPABILITIES,
+  META_PROTOCOL_VERSION,
+  META_SERVER_INFO,
+  MODERN_PROTOCOL_VERSION,
+  SUPPORTED_PROTOCOL_VERSIONS,
+} from "../mcp-session.js";
 import { createJsonRpcStream, type JsonRpcMessage } from "./mcp-protocol.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -364,4 +373,97 @@ export default {
     },
     30000,
   );
+
+  it("serves the modern protocol era after discovery", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "emulate-mcp-modern-"));
+    const { child, client, exited } = spawnMcpProcess(directory, { ...process.env, PORTLESS_URL: "" });
+    const meta = {
+      [META_PROTOCOL_VERSION]: MODERN_PROTOCOL_VERSION,
+      [META_CLIENT_CAPABILITIES]: { roots: {} },
+    };
+    try {
+      const discovered = await client.request("server/discover", { _meta: meta });
+      expect(discovered.result).toMatchObject({
+        resultType: "complete",
+        supportedVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
+        capabilities: { tools: {} },
+        ttlMs: DISCOVER_TTL_MS,
+        cacheScope: "public",
+        _meta: { [META_SERVER_INFO]: { name: "emulate", version: expect.any(String) } },
+      });
+
+      const listed = (await client.request("tools/list", { _meta: meta })).result as {
+        tools: Array<{ name: string }>;
+        ttlMs: number;
+        cacheScope: string;
+        resultType: string;
+        _meta: Record<string, unknown>;
+      };
+      expect(listed.tools.map((tool) => tool.name)).toContain("start");
+      expect(listed).toMatchObject({
+        ttlMs: LIST_TTL_MS,
+        cacheScope: "public",
+        resultType: "complete",
+        _meta: { [META_SERVER_INFO]: { name: "emulate" } },
+      });
+
+      expect((await client.request("tools/list", {})).error).toMatchObject({
+        code: -32602,
+        message: expect.stringContaining(META_PROTOCOL_VERSION),
+      });
+      expect((await client.request("ping")).result).toEqual({});
+      expect(
+        (
+          await client.request("tools/list", {
+            _meta: { ...meta, [META_PROTOCOL_VERSION]: "2025-11-25" },
+          })
+        ).error,
+      ).toMatchObject({
+        code: -32022,
+        data: { supported: [...SUPPORTED_PROTOCOL_VERSIONS], requested: "2025-11-25" },
+      });
+
+      const called = (await client.request("tools/call", { name: "list", arguments: {}, _meta: meta })).result as
+        | ToolResult
+        | undefined;
+      expect(called).toMatchObject({
+        resultType: "complete",
+        isError: false,
+        _meta: { [META_SERVER_INFO]: { name: "emulate" } },
+      });
+      expect(resultText(called!).trim().length).toBeGreaterThan(0);
+
+      const progress: Array<{ progressToken: unknown; message: string }> = [];
+      client.onNotification((message) => {
+        if (message.method !== "notifications/progress") return;
+        progress.push(message.params as { progressToken: unknown; message: string });
+      });
+      for (const progressToken of [0, "stdio-token"]) {
+        const tracked = (
+          await client.request("tools/call", {
+            name: "list",
+            arguments: {},
+            _meta: { ...meta, progressToken },
+          })
+        ).result as ToolResult;
+        expect(tracked).toMatchObject({ resultType: "complete", isError: false });
+      }
+      for (const progressToken of [0, "stdio-token"])
+        expect(progress.some((entry) => entry.progressToken === progressToken)).toBe(true);
+      expect(progress.find((entry) => entry.progressToken === 0)?.message).toBe("Waiting to run list");
+      expect(
+        progress.every((entry) => typeof entry.progressToken === "number" || typeof entry.progressToken === "string"),
+      ).toBe(true);
+    } finally {
+      const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+      try {
+        child.stdin.end();
+        await exited;
+        client.close();
+      } finally {
+        clearTimeout(timer);
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  }, 30000);
 });

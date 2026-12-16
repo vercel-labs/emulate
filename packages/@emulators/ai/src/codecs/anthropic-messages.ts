@@ -281,6 +281,8 @@ function decodeUserMessage(content: unknown, path: string): Message[] {
 function decodeMessage(raw: unknown, path: string): Message[] {
   if (!isRecord(raw)) fail("Expected a message object.", path);
   const role = raw.role;
+  // Claude Code sends instruction turns as role "system" inside messages, beside the top-level system field.
+  if (role === "system") return [{ role, parts: decodeContent(raw.content, `${path}.content`) }];
   if (role !== "user" && role !== "assistant") fail('Expected "user" or "assistant".', `${path}.role`);
   if (role === "assistant") return [{ role, parts: decodeContent(raw.content, `${path}.content`) }];
   return decodeUserMessage(raw.content, `${path}.content`);
@@ -362,12 +364,18 @@ function decodeStopSequences(raw: unknown): string[] | undefined {
   return raw.map((value, index) => requireString(value, `stop_sequences.${index}`));
 }
 
-function decode(body: unknown, ctx: CodecContext): Decoded {
-  void ctx;
+/** Decodes a Messages body. Token counting omits `max_tokens`; creating a message requires it. */
+export function decodeMessages(body: unknown, options?: { requireMaxTokens?: boolean }): Decoded {
+  const requireMaxTokens = options?.requireMaxTokens !== false;
   if (!isRecord(body)) fail("Expected a JSON object body.");
   const model = requireString(body.model, "model");
-  const maxTokens = requireNumber(body.max_tokens, "max_tokens");
-  if (!Number.isInteger(maxTokens) || maxTokens <= 0) fail("Expected a positive integer.", "max_tokens");
+  let maxTokens: number | undefined;
+  if (body.max_tokens === undefined || body.max_tokens === null) {
+    if (requireMaxTokens) fail("Expected a number.", "max_tokens");
+  } else {
+    maxTokens = requireNumber(body.max_tokens, "max_tokens");
+    if (!Number.isInteger(maxTokens) || maxTokens <= 0) fail("Expected a positive integer.", "max_tokens");
+  }
   if (!Array.isArray(body.messages) || body.messages.length === 0) {
     fail("Expected a non-empty array of messages.", "messages");
   }
@@ -389,7 +397,7 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
     stream: optionalBoolean(body.stream, "stream") ?? false,
     output: decodeOutput(body.output_config),
     reasoning: body.thinking !== undefined && body.thinking !== null,
-    maxOutputTokens: maxTokens,
+    ...(maxTokens === undefined ? {} : { maxOutputTokens: maxTokens }),
     stop: decodeStopSequences(body.stop_sequences),
     store: false,
     references: [],
@@ -397,6 +405,11 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
   };
 
   return { request, extras: {} };
+}
+
+function decode(body: unknown, ctx: CodecContext): Decoded {
+  void ctx;
+  return decodeMessages(body);
 }
 
 function stopReason(finish: FinishReason): string {

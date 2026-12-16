@@ -1,4 +1,4 @@
-import { Hono, cors, type CorsOptions } from "./http.js";
+import { Hono, cors, preserveHeadBody, type CorsOptions } from "./http.js";
 import { type PersistenceAdapter } from "./persistence.js";
 import { WebhookDispatcher } from "./webhooks.js";
 import { createCustomInspector, type InspectorOptions } from "./custom-inspector.js";
@@ -223,6 +223,7 @@ export async function createCustomRuntime<State extends object>(
       active: new Set(),
       webhooks: new WebhookDispatcher({ signal: controller.signal, neutral: true }),
     };
+    preserveHeadBody(gen.app);
     gen.app.onError((error, c) => {
       const status = error && typeof error === "object" && "status" in error ? Number(error.status) : 500;
       return c.json(

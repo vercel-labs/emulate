@@ -1,6 +1,7 @@
 import { Store, type Collection } from "@emulators/core";
 import type {
   GitHubUser,
+  GitHubSshSigningKey,
   GitHubOrg,
   GitHubTeam,
   GitHubTeamMember,
@@ -29,6 +30,7 @@ import type {
   GitHubJob,
   GitHubArtifact,
   GitHubSecret,
+  GitHubVariable,
   GitHubCheckRun,
   GitHubCheckSuite,
   GitHubOAuthApp,
@@ -40,6 +42,7 @@ import type {
 
 export interface GitHubStore {
   users: Collection<GitHubUser>;
+  sshSigningKeys: Collection<GitHubSshSigningKey>;
   orgs: Collection<GitHubOrg>;
   teams: Collection<GitHubTeam>;
   teamMembers: Collection<GitHubTeamMember>;
@@ -68,6 +71,7 @@ export interface GitHubStore {
   jobs: Collection<GitHubJob>;
   artifacts: Collection<GitHubArtifact>;
   secrets: Collection<GitHubSecret>;
+  variables: Collection<GitHubVariable>;
   checkRuns: Collection<GitHubCheckRun>;
   checkSuites: Collection<GitHubCheckSuite>;
   oauthApps: Collection<GitHubOAuthApp>;
@@ -80,6 +84,7 @@ export interface GitHubStore {
 export function getGitHubStore(store: Store): GitHubStore {
   return {
     users: store.collection<GitHubUser>("github.users", ["login"]),
+    sshSigningKeys: store.collection<GitHubSshSigningKey>("github.ssh_signing_keys", ["user_id", "fingerprint"]),
     orgs: store.collection<GitHubOrg>("github.orgs", ["login"]),
     teams: store.collection<GitHubTeam>("github.teams", ["org_id", "slug"]),
     teamMembers: store.collection<GitHubTeamMember>("github.team_members", ["team_id", "user_id"]),
@@ -108,6 +113,7 @@ export function getGitHubStore(store: Store): GitHubStore {
     jobs: store.collection<GitHubJob>("github.jobs", ["run_id"]),
     artifacts: store.collection<GitHubArtifact>("github.artifacts", ["run_id", "repo_id"]),
     secrets: store.collection<GitHubSecret>("github.secrets", ["repo_id", "org_id"]),
+    variables: store.collection<GitHubVariable>("github.variables", ["repo_id", "org_id", "name"]),
     checkRuns: store.collection<GitHubCheckRun>("github.check_runs", ["repo_id", "head_sha"]),
     checkSuites: store.collection<GitHubCheckSuite>("github.check_suites", ["repo_id", "head_sha"]),
     oauthApps: store.collection<GitHubOAuthApp>("github.oauth_apps", ["client_id"]),

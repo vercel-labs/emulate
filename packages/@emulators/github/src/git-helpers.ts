@@ -1,7 +1,16 @@
 import { createHash } from "crypto";
+import { ApiError } from "@emulators/core";
 import type { GitHubStore } from "./store.js";
 import type { GitHubBlob, GitHubCommit, GitHubRepo, GitHubTree, GitHubUser } from "./entities.js";
 import { formatUser, generateNodeId } from "./helpers.js";
+import {
+  MAX_EXPANDED_DEPTH,
+  MAX_EXPANDED_ENTRIES,
+  MAX_EXPANDED_METADATA_BYTES,
+  MAX_PATH_BYTES,
+  MAX_PATH_COMPONENT_BYTES,
+  measurePath,
+} from "./path-limits.js";
 
 function gitObjectSha(type: "blob" | "tree" | "commit", content: Buffer): string {
   const header = Buffer.from(`${type} ${content.byteLength}\0`, "utf8");
@@ -34,11 +43,14 @@ export function findOrCreateBlob(gh: GitHubStore, repoId: number, content: Buffe
 type GitTreeEntry = GitHubTree["tree"][number];
 
 function treeContent(entries: GitTreeEntry[]): Buffer {
-  const ordered = [...entries].sort((left, right) => {
-    const leftName = left.type === "tree" ? `${left.path}/` : left.path;
-    const rightName = right.type === "tree" ? `${right.path}/` : right.path;
-    return Buffer.compare(Buffer.from(leftName, "utf8"), Buffer.from(rightName, "utf8"));
-  });
+  // Encode each name once, so a comparison of two trees costs no encoding.
+  const ordered = entries
+    .map((entry) => {
+      const name = entry.type === "tree" ? `${entry.path}/` : entry.path;
+      return { entry, nameBytes: Buffer.from(name, "utf8") };
+    })
+    .sort((left, right) => Buffer.compare(left.nameBytes, right.nameBytes))
+    .map(({ entry }) => entry);
   return Buffer.concat(
     ordered.flatMap((entry) => [
       Buffer.from(`${entry.mode.replace(/^0+/, "")} ${entry.path}\0`, "utf8"),
@@ -164,42 +176,84 @@ export interface FlatTree {
   dirs: Map<string, string>;
 }
 
+const WALK_ENTRY_MESSAGE = `Repository tree expands to more than ${MAX_EXPANDED_ENTRIES} entries, so it cannot be walked`;
+const WALK_METADATA_MESSAGE = `Repository tree expands to more than ${MAX_EXPANDED_METADATA_BYTES / (1024 * 1024)} MiB of path metadata, so it cannot be walked`;
+const WALK_COMPONENT_MESSAGE = `Repository tree holds a path component longer than ${MAX_PATH_COMPONENT_BYTES} bytes, so it cannot be walked`;
+const WALK_PATH_MESSAGE = `Repository tree holds a path longer than ${MAX_PATH_BYTES} bytes, so it cannot be walked`;
+const WALK_DEPTH_MESSAGE = `Repository tree is deeper than ${MAX_EXPANDED_DEPTH} directories, so it cannot be walked`;
+
 /**
  * Flatten a tree into full-path blob and directory maps. Handles both nested
  * subtree entries and flat trees whose entry paths contain slashes (the shape
  * POST /git/trees produces).
+ *
+ * The walk carries the same component, full path, depth, entry, and path metadata budgets the
+ * archive walk uses. A tree may point at the same subtree from several paths, so the number of
+ * spelled paths grows with the spellings rather than the stored trees, and a long parent name
+ * multiplies every path under it. Each name is measured once, in bytes and in components, before
+ * it is joined, and every retained entry and generated parent is charged as it is admitted, so
+ * the walk stops at the budget instead of building the whole set first.
  */
 export function flattenTree(gh: GitHubStore, repoId: number, treeSha: string): FlatTree {
   const blobs: FlatTree["blobs"] = new Map();
   const dirs: FlatTree["dirs"] = new Map();
+  let metadataBytes = 0;
+
+  const chargeEntry = (bytes: number) => {
+    if (blobs.size + dirs.size >= MAX_EXPANDED_ENTRIES) throw new ApiError(422, WALK_ENTRY_MESSAGE);
+    metadataBytes += bytes;
+    if (metadataBytes > MAX_EXPANDED_METADATA_BYTES) throw new ApiError(422, WALK_METADATA_MESSAGE);
+  };
+
+  const admitDirectory = (dir: string) => {
+    // A repeated parent is rejected before it is measured or retained, and the entry and depth
+    // budgets bound how many names one retained path can carry.
+    if (dirs.has(dir)) return;
+    chargeEntry(measurePath(dir).bytes + 1);
+    dirs.set(dir, "");
+  };
 
   const registerParentDirs = (path: string) => {
-    const parts = path.split("/");
-    for (let i = 1; i < parts.length; i++) {
-      const dir = parts.slice(0, i).join("/");
-      if (!dirs.has(dir)) dirs.set(dir, "");
+    // Step over the separators in place, so a flat entry name never becomes a segment array.
+    for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+      admitDirectory(path.slice(0, slash));
     }
   };
 
-  const walk = (sha: string, prefix: string, ancestors: Set<string>) => {
+  const ancestors = new Set<string>();
+  const walk = (sha: string, prefix: string, prefixBytes: number, prefixComponents: number) => {
     if (ancestors.has(sha)) return;
     const tree = gh.trees.findBy("repo_id", repoId).find((t) => t.sha === sha);
     if (!tree) return;
-    const nextAncestors = new Set(ancestors).add(sha);
-    for (const e of tree.tree) {
-      const path = prefix ? `${prefix}/${e.path}` : e.path;
-      if (e.type !== "tree") {
-        blobs.set(path, { mode: e.mode, type: e.type, sha: e.sha, size: e.size });
-        registerParentDirs(path);
-      } else {
-        dirs.set(path, e.sha);
-        registerParentDirs(path);
-        walk(e.sha, path, nextAncestors);
+    ancestors.add(sha);
+    try {
+      for (const e of tree.tree) {
+        const measured = measurePath(e.path);
+        if (measured.longestComponent > MAX_PATH_COMPONENT_BYTES) throw new ApiError(422, WALK_COMPONENT_MESSAGE);
+        const entryBytes = prefix ? prefixBytes + 1 + measured.bytes : measured.bytes;
+        if (entryBytes > MAX_PATH_BYTES) throw new ApiError(422, WALK_PATH_MESSAGE);
+        // A flat entry carries slashes of its own, so the depth of the whole path is known before
+        // the path is joined, not only from the number of subtree frames walked.
+        const components = prefixComponents + measured.depth + 1;
+        if (components > MAX_EXPANDED_DEPTH) throw new ApiError(422, WALK_DEPTH_MESSAGE);
+        const path = prefix ? `${prefix}/${e.path}` : e.path;
+        if (e.type !== "tree") {
+          if (!blobs.has(path)) chargeEntry(entryBytes);
+          blobs.set(path, { mode: e.mode, type: e.type, sha: e.sha, size: e.size });
+          registerParentDirs(path);
+        } else {
+          if (!dirs.has(path)) chargeEntry(entryBytes + 1);
+          dirs.set(path, e.sha);
+          registerParentDirs(path);
+          walk(e.sha, path, entryBytes, components);
+        }
       }
+    } finally {
+      ancestors.delete(sha);
     }
   };
 
-  walk(treeSha, "", new Set());
+  walk(treeSha, "", 0, 0);
   return { blobs, dirs };
 }
 

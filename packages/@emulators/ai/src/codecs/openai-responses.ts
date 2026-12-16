@@ -11,6 +11,7 @@ import type {
   ResponseInProgressEvent,
   ResponseIncompleteEvent,
   FunctionTool,
+  NamespaceTool,
   ResponseOutputItem,
   ResponseOutputItemAddedEvent,
   ResponseOutputItemDoneEvent,
@@ -60,7 +61,49 @@ import type {
 
 const FORMAT = "openai-responses";
 
-type WireResponse = Omit<OpenAIResponse, "output_text">;
+/** Response fields the Responses API returns that `openai@7.43.0` does not declare. */
+interface UndeclaredResponseFields {
+  store: boolean;
+  image: { context_compression: "enabled" | "disabled" };
+  input_transformations: Json[];
+  tool_usage: {
+    image_gen: {
+      input_tokens: number;
+      input_tokens_details: { image_tokens: number; text_tokens: number };
+      output_tokens: number;
+      output_tokens_details: { image_tokens: number; text_tokens: number };
+      total_tokens: number;
+    };
+    web_search: { num_requests: number };
+  };
+}
+
+type WireUsage = ResponseUsage & {
+  input_tokens_details: ResponseUsage["input_tokens_details"] & {
+    cache_write_tokens_details: { ttl_30m_tokens: number; ttl_12h_tokens: number };
+  };
+};
+
+/** The response as the API sends it: `usage` and `completed_at` are `null` before completion, and `user` is always present. */
+type WireResponse = Omit<OpenAIResponse, "output_text" | "usage" | "user"> &
+  Required<
+    Pick<
+      OpenAIResponse,
+      | "background"
+      | "completed_at"
+      | "max_tool_calls"
+      | "moderation"
+      | "prompt_cache_key"
+      | "prompt_cache_retention"
+      | "safety_identifier"
+      | "service_tier"
+      | "top_logprobs"
+    >
+  > &
+  UndeclaredResponseFields & { usage: WireUsage | null; user: string | null };
+
+/** A streamed delta, which carries the padding OpenAI adds unless the request opts out. */
+type Obfuscated<T> = T & { obfuscation?: string };
 
 type WireToolChoice = ToolChoiceOptions | ToolChoiceFunction;
 
@@ -79,9 +122,17 @@ type WireInProgressEvent = WireResponseEvent<ResponseInProgressEvent>;
 type WireCompletedEvent = WireResponseEvent<ResponseCompletedEvent>;
 type WireIncompleteEvent = WireResponseEvent<ResponseIncompleteEvent>;
 
+/** Where a namespace member's calls go on the wire: the member name under the namespace that declared it. */
+interface NamespacedTool {
+  name: string;
+  namespace: string;
+}
+
 interface ResponsesExtras {
   instructions?: string;
   tools: Tool[];
+  /** Canonical tool name to the member name and namespace its calls carry. Top-level functions are omitted. */
+  toolTargets: ReadonlyMap<string, NamespacedTool>;
   toolChoice: WireToolChoice;
   temperature: number | null;
   topP: number | null;
@@ -89,6 +140,8 @@ interface ResponsesExtras {
   reasoning?: WireReasoning;
   metadata: WireMetadata;
   truncation: "auto" | "disabled";
+  /** Whether streamed deltas carry the `obfuscation` pad; `stream_options.include_obfuscation: false` turns it off. */
+  includeObfuscation: boolean;
   inputItems: Json[];
   gaps: number[];
 }
@@ -236,6 +289,15 @@ function decodeTruncation(raw: unknown): "auto" | "disabled" {
   return optionalEnum(raw, "truncation", ["auto", "disabled"] as const) ?? "disabled";
 }
 
+/** Whether streamed deltas carry the `obfuscation` pad; only `stream_options.include_obfuscation: false` turns it off. */
+function decodeIncludeObfuscation(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return true;
+  if (!isRecord(raw)) invalid("Expected an object for 'stream_options'.", "stream_options");
+  const value = raw.include_obfuscation;
+  if (value === undefined || value === null) return true;
+  return requireBoolean(value, "stream_options.include_obfuscation");
+}
+
 function extrasOf(decoded: Decoded): ResponsesExtras {
   return decoded.extras as unknown as ResponsesExtras;
 }
@@ -263,44 +325,154 @@ function notFound(id: string): HttpFailure {
   };
 }
 
-function decodeTools(raw: unknown): { tools: Tool[]; definitions: ToolDefinition[] } {
-  if (raw === undefined || raw === null) return { tools: [], definitions: [] };
-  if (!Array.isArray(raw)) invalid("Expected an array of tools for 'tools'.", "tools");
-  const tools: Tool[] = [];
-  const definitions: ToolDefinition[] = [];
-  raw.forEach((tool, index) => {
-    const path = `tools[${index}]`;
-    if (!isRecord(tool)) invalid(`Expected an object for '${path}'.`, path);
-    if (tool.type !== "function") {
-      const name = typeof tool.type === "string" ? tool.type : "unknown";
-      unsupported(`tool type "${name}"`, `${path}.type`);
+function decodeFunctionTool(
+  tool: Record<string, unknown>,
+  path: string,
+): { wire: FunctionTool; definition: ToolDefinition } {
+  const name = requireString(tool.name, `${path}.name`, true);
+  const description = optionalString(tool.description, `${path}.description`);
+  let parameters: JsonSchema | undefined;
+  if (tool.parameters !== undefined && tool.parameters !== null) {
+    if (typeof tool.parameters !== "boolean" && !isRecord(tool.parameters)) {
+      invalid(`Expected a JSON Schema object for '${path}.parameters'.`, `${path}.parameters`);
     }
-    const name = requireString(tool.name, `${path}.name`, true);
-    const description = optionalString(tool.description, `${path}.description`);
-    let parameters: JsonSchema | undefined;
-    if (tool.parameters !== undefined && tool.parameters !== null) {
-      if (typeof tool.parameters !== "boolean" && !isRecord(tool.parameters)) {
-        invalid(`Expected a JSON Schema object for '${path}.parameters'.`, `${path}.parameters`);
-      }
-      parameters = tool.parameters as JsonSchema;
-    }
-    const strict =
-      tool.strict === undefined || tool.strict === null ? false : requireBoolean(tool.strict, `${path}.strict`);
-    tools.push({
+    parameters = tool.parameters as JsonSchema;
+  }
+  const strict =
+    tool.strict === undefined || tool.strict === null ? false : requireBoolean(tool.strict, `${path}.strict`);
+  return {
+    wire: {
       type: "function",
       name,
       ...(description === undefined ? {} : { description }),
       parameters: (parameters ?? { type: "object" }) as FunctionTool["parameters"],
       strict,
-    });
-    definitions.push({
+    },
+    definition: {
       name,
       ...(description === undefined ? {} : { description }),
       ...(parameters === undefined ? {} : { parameters }),
       ...(strict ? { strict: true } : {}),
+    },
+  };
+}
+
+/** A namespace only groups function tools. Calls use the member name plus `namespace`, not a flattened name. */
+function decodeNamespaceTool(
+  tool: Record<string, unknown>,
+  path: string,
+): { wire: NamespaceTool; members: Array<{ definition: ToolDefinition; parametersPath: string }> } {
+  const name = requireString(tool.name, `${path}.name`, true);
+  const description = optionalString(tool.description, `${path}.description`) ?? "";
+  if (!Array.isArray(tool.tools)) invalid(`Expected an array of tools for '${path}.tools'.`, `${path}.tools`);
+  const nested: NamespaceTool["tools"] = [];
+  const members: Array<{ definition: ToolDefinition; parametersPath: string }> = [];
+  tool.tools.forEach((child, index) => {
+    const childPath = `${path}.tools[${index}]`;
+    if (!isRecord(child)) invalid(`Expected an object for '${childPath}'.`, childPath);
+    if (child.type !== "function") {
+      const childType = typeof child.type === "string" ? child.type : "unknown";
+      unsupported(`tool type "${childType}"`, `${childPath}.type`);
+    }
+    const decoded = decodeFunctionTool(child, childPath);
+    nested.push(decoded.wire);
+    members.push({ definition: decoded.definition, parametersPath: `${childPath}.parameters` });
+  });
+  return {
+    wire: { type: "namespace", name, description, tools: nested },
+    members,
+  };
+}
+
+/**
+ * The name rules and tool choices use for a declared tool: the bare name while it is unique, or
+ * `namespace.member` once another declaration shares it, so every declared tool stays addressable.
+ */
+function canonicalToolName(bare: string, namespace: string, shared: ReadonlySet<string>): string {
+  return shared.has(bare) ? `${namespace}.${bare}` : bare;
+}
+
+function decodeTools(raw: unknown): {
+  tools: Tool[];
+  definitions: ToolDefinition[];
+  parameterParams: string[];
+  toolTargets: Map<string, NamespacedTool>;
+} {
+  if (raw === undefined || raw === null) {
+    return { tools: [], definitions: [], parameterParams: [], toolTargets: new Map() };
+  }
+  if (!Array.isArray(raw)) invalid("Expected an array of tools for 'tools'.", "tools");
+  type Declared =
+    | { kind: "function"; wire: Tool; definition: ToolDefinition; parametersPath: string }
+    | {
+        kind: "namespace";
+        wire: Tool;
+        namespace: string;
+        members: Array<{ definition: ToolDefinition; parametersPath: string }>;
+      };
+  const declared: Declared[] = [];
+  raw.forEach((tool, index) => {
+    const path = `tools[${index}]`;
+    if (!isRecord(tool)) invalid(`Expected an object for '${path}'.`, path);
+    if (tool.type === "namespace") {
+      const decoded = decodeNamespaceTool(tool, path);
+      declared.push({ kind: "namespace", wire: decoded.wire, namespace: decoded.wire.name, members: decoded.members });
+      return;
+    }
+    if (tool.type !== "function") {
+      const name = typeof tool.type === "string" ? tool.type : "unknown";
+      unsupported(`tool type "${name}"`, `${path}.type`);
+    }
+    const decoded = decodeFunctionTool(tool, path);
+    declared.push({
+      kind: "function",
+      wire: decoded.wire,
+      definition: decoded.definition,
+      parametersPath: `${path}.parameters`,
     });
   });
-  return { tools, definitions };
+
+  const uses = new Map<string, number>();
+  const countUse = (name: string) => {
+    uses.set(name, (uses.get(name) ?? 0) + 1);
+  };
+  for (const entry of declared) {
+    if (entry.kind === "function") countUse(entry.definition.name);
+    else for (const member of entry.members) countUse(member.definition.name);
+  }
+  const shared = new Set([...uses].filter(([, count]) => count > 1).map(([name]) => name));
+
+  const tools: Tool[] = [];
+  const definitions: ToolDefinition[] = [];
+  const parameterParams: string[] = [];
+  const topLevel = new Set<string>();
+  const toolTargets = new Map<string, NamespacedTool>();
+  for (const entry of declared) {
+    tools.push(entry.wire);
+    if (entry.kind === "function") {
+      definitions.push(entry.definition);
+      parameterParams.push(entry.parametersPath);
+      topLevel.add(entry.definition.name);
+      continue;
+    }
+    for (const member of entry.members) {
+      const name = canonicalToolName(member.definition.name, entry.namespace, shared);
+      definitions.push(name === member.definition.name ? member.definition : { ...member.definition, name });
+      parameterParams.push(member.parametersPath);
+      if (!toolTargets.has(name)) toolTargets.set(name, { name: member.definition.name, namespace: entry.namespace });
+    }
+  }
+  // A reply that names a shared member without its namespace keeps reaching the first declaration that
+  // used it, so existing rules stay valid; the qualified name addresses every other declaration.
+  for (const entry of declared) {
+    if (entry.kind !== "namespace") continue;
+    for (const member of entry.members) {
+      const bare = member.definition.name;
+      if (!shared.has(bare) || topLevel.has(bare) || toolTargets.has(bare)) continue;
+      toolTargets.set(bare, { name: bare, namespace: entry.namespace });
+    }
+  }
+  return { tools, definitions, parameterParams, toolTargets };
 }
 
 function decodeToolChoice(raw: unknown): { choice: AiToolChoice; wire: WireToolChoice } {
@@ -353,7 +525,7 @@ function decodeOutput(raw: unknown): OutputSpec | undefined {
 
 /** Builds the response's `text` field from validated values only, so unknown request keys are never echoed. */
 function textWire(raw: unknown): ResponsesExtras["text"] {
-  const wire: Record<string, unknown> = { format: { type: "text" } };
+  const wire: Record<string, unknown> = { format: { type: "text" }, verbosity: "medium" };
   if (!isRecord(raw)) return wire as ResponsesExtras["text"];
   const verbosity = optionalEnum(raw.verbosity, "text.verbosity", ["low", "medium", "high"] as const);
   if (verbosity !== undefined) wire.verbosity = verbosity;
@@ -420,12 +592,18 @@ function decodeMessageItem(item: Record<string, unknown>, path: string): Message
   return { role, parts };
 }
 
+/** A namespaced call keeps its namespace as `namespace.member`, so a replayed call still names the tool it targeted. */
+function namespacedCallName(name: string, namespace: unknown, path: string): string {
+  const declared = optionalString(namespace, `${path}.namespace`);
+  return declared === undefined || declared.length === 0 ? name : `${declared}.${name}`;
+}
+
 function decodeFunctionCall(
   item: Record<string, unknown>,
   path: string,
 ): { message: Message; callId: string; name: string } {
   const callId = requireString(item.call_id, `${path}.call_id`, true);
-  const name = requireString(item.name, `${path}.name`, true);
+  const name = namespacedCallName(requireString(item.name, `${path}.name`, true), item.namespace, path);
   const args = requireString(item.arguments, `${path}.arguments`);
   return {
     message: { role: "assistant", parts: [{ type: "tool_call", id: callId, name, arguments: args }] },
@@ -488,13 +666,14 @@ function storedOutputMessages(items: Json[]): Message[] {
       }
       messages.push({ role: "assistant", parts });
     } else if (item.type === "function_call") {
+      const bare = typeof item.name === "string" ? item.name : "";
       messages.push({
         role: "assistant",
         parts: [
           {
             type: "tool_call",
             id: typeof item.call_id === "string" ? item.call_id : "",
-            name: typeof item.name === "string" ? item.name : "",
+            name: typeof item.namespace === "string" && item.namespace.length > 0 ? `${item.namespace}.${bare}` : bare,
             arguments: textOf(item.arguments),
           },
         ],
@@ -631,8 +810,8 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
     invalid("Expected a non-negative integer for 'max_output_tokens'.", "max_output_tokens");
   }
 
-  const { tools, definitions } = decodeTools(raw.tools);
-  assertToolsSupported(model, definitions, (index) => `tools[${index}].parameters`);
+  const { tools, definitions, parameterParams, toolTargets } = decodeTools(raw.tools);
+  assertToolsSupported(model, definitions, (index) => parameterParams[index] ?? `tools[${index}].parameters`);
   const { choice, wire: toolChoiceWire } = decodeToolChoice(raw.tool_choice);
   const parallelToolCalls =
     raw.parallel_tool_calls === undefined || raw.parallel_tool_calls === null
@@ -816,6 +995,7 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
   const extras: ResponsesExtras = {
     ...(instructions === undefined ? {} : { instructions }),
     tools,
+    toolTargets,
     toolChoice: toolChoiceWire,
     temperature: optionalDecimal(raw.temperature, "temperature", 0, 2) ?? 1,
     topP: optionalDecimal(raw.top_p, "top_p", 0, 1) ?? 1,
@@ -823,6 +1003,7 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
     ...(reasoning === undefined ? {} : { reasoning }),
     metadata,
     truncation: decodeTruncation(raw.truncation),
+    includeObfuscation: decodeIncludeObfuscation(raw.stream_options),
     inputItems: ownItems.map(messageToJson),
     gaps: ownGaps,
   };
@@ -830,10 +1011,14 @@ function decode(body: unknown, ctx: CodecContext): Decoded {
   return { request, extras: extras as unknown as Record<string, unknown> };
 }
 
-function usageWire(usage: Usage): ResponseUsage {
+function usageWire(usage: Usage): WireUsage {
   return {
     input_tokens: usage.input,
-    input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+    input_tokens_details: {
+      cached_tokens: 0,
+      cache_write_tokens: 0,
+      cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 },
+    },
     output_tokens: usage.output,
     output_tokens_details: { reasoning_tokens: usage.reasoning },
     total_tokens: usage.input + usage.output,
@@ -847,13 +1032,20 @@ function itemStatus(finish: FinishReason): ResponseOutputMessage["status"] {
 function buildOutput(
   reply: Reply,
   ctx: CodecContext,
+  toolTargets: ReadonlyMap<string, NamespacedTool>,
 ): { output: ResponseOutputItem[]; structured: Set<ResponseOutputText> } {
   const output: ResponseOutputItem[] = [];
   const structured = new Set<ResponseOutputText>();
   let text: string[] = [];
   let kind: "text" | "object" | undefined;
 
-  const flushText = () => {
+  /** The phase for buffered text: `commentary` when a tool call still follows it, otherwise `final_answer`. */
+  const textPhase = (from: number): "commentary" | "final_answer" =>
+    reply.events.some((event, position) => position >= from && event.type === "tool_call")
+      ? "commentary"
+      : "final_answer";
+
+  const flushText = (phase: "commentary" | "final_answer") => {
     if (text.length === 0) return;
     const part: ResponseOutputText = {
       type: "output_text",
@@ -868,56 +1060,66 @@ function buildOutput(
       role: "assistant",
       status: itemStatus(reply.finish),
       content: [part],
+      phase,
     });
     text = [];
     kind = undefined;
   };
 
-  for (const event of reply.events) {
+  for (let index = 0; index < reply.events.length; index += 1) {
+    const event = reply.events[index];
     switch (event.type) {
-      case "reasoning":
-        flushText();
+      case "reasoning": {
+        flushText(textPhase(index));
+        const id = ctx.makeId("rs");
         output.push({
-          id: ctx.makeId("rs"),
+          id,
           type: "reasoning",
           status: itemStatus(reply.finish),
           summary: [{ type: "summary_text", text: event.text }],
+          content: [],
+          encrypted_content: Buffer.from(`emulate:${id}`).toString("base64"),
         });
         break;
+      }
       case "text":
-        if (kind === "object") flushText();
+        if (kind === "object") flushText(textPhase(index));
         kind = "text";
         text.push(event.text);
         break;
       case "object":
-        if (kind === "text") flushText();
+        if (kind === "text") flushText(textPhase(index));
         kind = "object";
         text.push(JSON.stringify(event.value));
         break;
-      case "tool_call":
-        flushText();
+      case "tool_call": {
+        flushText(textPhase(index));
+        const target = toolTargets.get(event.name);
         output.push({
           id: ctx.makeId("fc"),
           type: "function_call",
           status: itemStatus(reply.finish),
           call_id: event.id,
-          name: event.name,
+          name: target?.name ?? event.name,
           arguments: event.arguments,
+          ...(target === undefined ? {} : { namespace: target.namespace }),
         });
         break;
+      }
       case "refusal":
-        flushText();
+        flushText(textPhase(index));
         output.push({
           id: ctx.makeId("msg"),
           type: "message",
           role: "assistant",
           status: itemStatus(reply.finish),
           content: [{ type: "refusal", refusal: event.text }],
+          phase: "final_answer",
         });
         break;
     }
   }
-  flushText();
+  flushText(textPhase(reply.events.length));
   return { output, structured };
 }
 
@@ -934,6 +1136,32 @@ function responseStatus(finish: FinishReason): {
   return { status: "completed", incompleteDetails: null };
 }
 
+/** The effective `reasoning.context` for a model: `all_turns` from gpt-5.6 onward, `current_turn` before it. */
+function defaultReasoningContext(model: string): "all_turns" | "current_turn" {
+  const version = /gpt-(\d+)(?:\.(\d+))?/.exec(model);
+  if (version === null) return "current_turn";
+  const major = Number(version[1]);
+  const minor = Number(version[2] ?? 0);
+  return major > 5 || (major === 5 && minor >= 6) ? "all_turns" : "current_turn";
+}
+
+/** The response's `reasoning` object: the model's effective context, then the values the request asked for. */
+function reasoningWire(extras: ResponsesExtras, model: string): WireReasoning {
+  const defaults: WireReasoning = {
+    context: defaultReasoningContext(model),
+    effort: null,
+    mode: "standard",
+    summary: null,
+  };
+  const requested = extras.reasoning;
+  if (requested === undefined) return defaults;
+  return {
+    ...defaults,
+    ...requested,
+    context: requested.context === undefined || requested.context === "auto" ? defaults.context : requested.context,
+  };
+}
+
 function buildResponse(
   reply: Reply,
   decoded: Decoded,
@@ -948,25 +1176,47 @@ function buildResponse(
     id,
     object: "response",
     access_programs: null,
+    background: false,
     created_at: createdAt,
     status,
-    ...(status === "completed" ? { completed_at: createdAt } : {}),
+    completed_at: status === "completed" ? createdAt : null,
     error: null,
+    image: { context_compression: "disabled" },
     incomplete_details: incompleteDetails,
+    input_transformations: [],
     instructions: extras.instructions ?? null,
+    max_tool_calls: null,
     metadata: extras.metadata,
     model: request.model,
+    moderation: null,
     output,
     parallel_tool_calls: request.parallelToolCalls,
     previous_response_id: request.previousResponseId ?? null,
-    reasoning: extras.reasoning ?? { effort: null, summary: null },
+    prompt_cache_key: null,
+    prompt_cache_retention: "24h",
+    reasoning: reasoningWire(extras, request.model),
+    safety_identifier: null,
+    service_tier: "default",
+    store: request.store,
     temperature: extras.temperature,
     text: extras.text,
     tool_choice: extras.toolChoice,
+    tool_usage: {
+      image_gen: {
+        input_tokens: 0,
+        input_tokens_details: { image_tokens: 0, text_tokens: 0 },
+        output_tokens: 0,
+        output_tokens_details: { image_tokens: 0, text_tokens: 0 },
+        total_tokens: 0,
+      },
+      web_search: { num_requests: 0 },
+    },
     tools: extras.tools,
+    top_logprobs: 0,
     top_p: extras.topP,
     truncation: extras.truncation,
     usage: usageWire(reply.usage),
+    user: null,
     max_output_tokens: request.maxOutputTokens ?? null,
   };
 }
@@ -977,29 +1227,55 @@ function preparedFor(reply: Reply, decoded: Decoded, ctx: CodecContext): Prepare
   if (existing) return existing;
   const id = ctx.makeId("resp");
   const createdAt = CREATED_AT;
-  const { output, structured } = buildOutput(reply, ctx);
+  const { output, structured } = buildOutput(reply, ctx, extrasOf(decoded).toolTargets);
   const response = buildResponse(reply, decoded, id, createdAt, output);
   const prepared: PreparedReply = { id, createdAt, output, structured, response };
   cache.prepared = prepared;
   return prepared;
 }
 
+/** The response a stream opens with: in progress, on the `auto` tier, with no usage or completion time yet. */
 function emptyResponse(prepared: PreparedReply): WireResponse {
   return {
     ...prepared.response,
     status: "in_progress",
     output: [],
     incomplete_details: null,
-    usage: undefined,
-    completed_at: undefined,
+    usage: null,
+    completed_at: null,
+    service_tier: "auto",
     error: null,
   };
 }
 
+/** A deterministic alphanumeric pad, sized so the delta and pad together fill a 16-code-unit boundary. */
+function obfuscationFor(seed: string, delta: string): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  const source = `${seed}:${delta}`;
+  let hash = 2166136261;
+  for (let index = 0; index < source.length; index += 1) {
+    hash = Math.imul(hash ^ source.charCodeAt(index), 16777619) >>> 0;
+  }
+  const length = 16 - (delta.length % 16);
+  let pad = "";
+  for (let index = 0; index < length; index += 1) {
+    hash ^= hash << 13;
+    hash >>>= 0;
+    hash ^= hash >>> 17;
+    hash ^= hash << 5;
+    hash >>>= 0;
+    pad += alphabet[hash % alphabet.length];
+  }
+  return pad;
+}
+
 function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFrame[] {
   const prepared = preparedFor(reply, decoded, ctx);
+  const { includeObfuscation } = extrasOf(decoded);
   const frames: SseFrame[] = [];
   let sequence = 0;
+  const pad = (delta: string) =>
+    includeObfuscation ? { obfuscation: obfuscationFor(`${prepared.id}:${sequence}`, delta) } : {};
   const add = (data: { type: string }, content?: string) => {
     frames.push({
       event: data.type,
@@ -1036,13 +1312,14 @@ function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFra
           add(partAdded);
           const deltas = prepared.structured.has(part) ? jsonChunks(part.text) : payloadChunks(part.text);
           for (const delta of deltas) {
-            const event: Unsequenced<ResponseTextDeltaEvent> = {
+            const event: Unsequenced<Obfuscated<ResponseTextDeltaEvent>> = {
               type: "response.output_text.delta",
               item_id: item.id,
               output_index: outputIndex,
               content_index: contentIndex,
               delta,
               logprobs: [],
+              ...pad(delta),
             };
             add(event, delta);
           }
@@ -1118,11 +1395,12 @@ function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFra
       };
       add(added);
       for (const delta of jsonChunks(item.arguments)) {
-        const event: Unsequenced<ResponseFunctionCallArgumentsDeltaEvent> = {
+        const event: Unsequenced<Obfuscated<ResponseFunctionCallArgumentsDeltaEvent>> = {
           type: "response.function_call_arguments.delta",
           item_id: item.id ?? `fc_${outputIndex}`,
           output_index: outputIndex,
           delta,
+          ...pad(delta),
         };
         add(event, delta);
       }

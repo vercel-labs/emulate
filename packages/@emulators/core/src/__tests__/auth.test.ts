@@ -52,6 +52,60 @@ describe("authMiddleware", () => {
     expect(tokenMap.has("unknown-secret")).toBe(false);
   });
 
+  it("reads a token from the plugin reader when there is no Authorization header", async () => {
+    tokenMap.set("reader-token", { login: "reader", id: 2, scopes: ["repo"] });
+    const fallbackUser = { login: "fallback", id: 99, scopes: [] };
+
+    const app = new Hono<AppEnv>();
+    app.use(
+      "*",
+      authMiddleware(tokenMap, undefined, fallbackUser, (c) => c.req.header("X-Test-Token")),
+    );
+    app.get("/test", (c) =>
+      c.json({
+        user: c.get("authUser") ?? null,
+        token: c.get("authToken") ?? null,
+        scopes: c.get("authScopes") ?? null,
+      }),
+    );
+
+    const known = (await (
+      await app.request("/test", { headers: { "X-Test-Token": "  reader-token  " } })
+    ).json()) as any;
+    expect(known).toEqual({
+      user: { login: "reader", id: 2, scopes: ["repo"] },
+      token: "reader-token",
+      scopes: ["repo"],
+    });
+
+    const unknown = (await (await app.request("/test", { headers: { "X-Test-Token": "other" } })).json()) as any;
+    expect(unknown.user).toEqual(fallbackUser);
+
+    expect(((await (await app.request("/test")).json()) as any).user).toBeNull();
+  });
+
+  it("prefers the Authorization header and does not call the plugin reader", async () => {
+    tokenMap.set("header-token", { login: "header", id: 1, scopes: [] });
+    tokenMap.set("reader-token", { login: "reader", id: 2, scopes: [] });
+    let reads = 0;
+
+    const app = new Hono<AppEnv>();
+    app.use(
+      "*",
+      authMiddleware(tokenMap, undefined, undefined, (c) => {
+        reads++;
+        return c.req.header("X-Test-Token");
+      }),
+    );
+    app.get("/test", (c) => c.json({ user: c.get("authUser") }));
+
+    const res = await app.request("/test", {
+      headers: { Authorization: "Bearer header-token", "X-Test-Token": "reader-token" },
+    });
+    expect(((await res.json()) as any).user.login).toBe("header");
+    expect(reads).toBe(0);
+  });
+
   it("does not set authUser when there is no Authorization header", async () => {
     tokenMap.set("test-token", { login: "testuser", id: 1, scopes: ["repo"] });
 

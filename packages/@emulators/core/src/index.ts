@@ -32,10 +32,21 @@ export {
 export { type ServicePlugin, type RouteContext, type RegisterOptions } from "./plugin.js";
 export {
   WebhookDispatcher,
+  parseCallbackHttpUrl,
+  parseCallbackOriginUrl,
+  createCallbackEgressPolicy,
   type WebhookSubscription,
   type WebhookDelivery,
   type WebhookHeaderContext,
   type WebhookHeaderFactory,
+  type WebhookDispatcherOptions,
+  type WebhookEgressPolicy,
+  type WebhookResolvedAddress,
+  type WebhookAddressResolver,
+  type WebhookTransport,
+  type WebhookTransportRequest,
+  type WebhookTransportResponse,
+  type WebhookPinnedRequestOptions,
 } from "./webhooks.js";
 export {
   errorHandler,
@@ -50,6 +61,7 @@ export {
 } from "./middleware/error-handler.js";
 export {
   authMiddleware,
+  type RequestTokenReader,
   requireAuth,
   requireAppAuth,
   serializeTokenMap,
@@ -81,7 +93,14 @@ export {
   type InspectorTab,
 } from "./ui.js";
 export { registerFontRoutes } from "./fonts.js";
-export { normalizeUri, matchesRedirectUri, constantTimeSecretEqual, bodyStr, parseCookies } from "./oauth-helpers.js";
+export {
+  normalizeUri,
+  matchesRedirectUri,
+  callbackRegistrationError,
+  constantTimeSecretEqual,
+  bodyStr,
+  parseCookies,
+} from "./oauth-helpers.js";
 export { debug } from "./debug.js";
 export { type PersistenceAdapter, filePersistence } from "./persistence.js";
 export {
