@@ -1,7 +1,7 @@
 import { decodeJwt } from "jose";
 import { Hono } from "@emulators/core";
 import { beforeEach, describe, expect, it } from "vitest";
-import { Store, WebhookDispatcher, authMiddleware, type TokenMap } from "@emulators/core";
+import { Store, WebhookDispatcher, authMiddleware, createServer, type TokenMap } from "@emulators/core";
 import { clerkPlugin, getClerkStore, seedFromConfig } from "../index.js";
 
 const base = "http://localhost:4200";
@@ -427,6 +427,97 @@ describe("Clerk plugin - Frontend API", () => {
     });
   });
 
+  describe("cross-origin requests", () => {
+    const origin = "http://localhost:3000";
+    const serverBase = "http://localhost:4200";
+
+    it("answers the preflight clerk-js sends before a credentialed call", async () => {
+      const { app: serverApp } = createServer(clerkPlugin, { baseUrl: serverBase });
+
+      const res = await serverApp.request(`${serverBase}/v1/dev_browser`, {
+        method: "OPTIONS",
+        headers: {
+          Origin: origin,
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "clerk-db-jwt, content-type",
+        },
+      });
+
+      expect(res.status).toBe(204);
+      expect(res.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(res.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(res.headers.get("vary")).toBe("Origin");
+      expect(res.headers.get("access-control-allow-methods")).toContain("POST");
+      expect(res.headers.get("access-control-allow-headers")).toBe("clerk-db-jwt, content-type");
+    });
+
+    it("answers a credentialed dev browser call and client read with the calling origin", async () => {
+      const { app: serverApp } = createServer(clerkPlugin, { baseUrl: serverBase });
+
+      const created = await serverApp.request(`${serverBase}/v1/dev_browser`, {
+        method: "POST",
+        headers: { Origin: origin },
+      });
+      expect(created.status).toBe(200);
+      expect(created.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(created.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(created.headers.get("vary")).toBe("Origin");
+      expect(created.headers.get("access-control-expose-headers")).toBe("Clerk-Db-Jwt, Authorization");
+
+      const clientId = setCookieValue(created)!;
+      const read = await serverApp.request(`${serverBase}/v1/client`, {
+        headers: { Origin: origin, Cookie: `__client=${clientId}` },
+      });
+      expect(read.status).toBe(200);
+      expect(read.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(read.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(read.headers.get("vary")).toBe("Origin");
+    });
+
+    it("answers the same headers for an app the plugin registers itself", async () => {
+      const read = await app.request(`${base}/v1/client`, { headers: { Origin: origin } });
+      expect(read.status).toBe(200);
+      expect(read.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(read.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(read.headers.get("vary")).toBe("Origin");
+
+      const preflight = await app.request(`${base}/v1/client`, {
+        method: "OPTIONS",
+        headers: { Origin: origin, "Access-Control-Request-Headers": "authorization" },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(preflight.headers.get("access-control-allow-headers")).toBe("authorization");
+    });
+
+    it("falls back to a wildcard origin for a request that carries none", async () => {
+      const { app: serverApp } = createServer(clerkPlugin, { baseUrl: serverBase });
+
+      const res = await serverApp.request(`${serverBase}/v1/environment`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("access-control-allow-origin")).toBe("*");
+      expect(res.headers.get("access-control-allow-credentials")).toBeNull();
+    });
+
+    it("refuses arbitrary remote origins for credentialed CORS", async () => {
+      const { app: serverApp } = createServer(clerkPlugin, { baseUrl: serverBase });
+
+      const preflight = await serverApp.request(`${serverBase}/v1/client`, {
+        method: "OPTIONS",
+        headers: { Origin: "https://evil.example" },
+      });
+      expect(preflight.status).toBe(403);
+      expect(preflight.headers.get("access-control-allow-origin")).toBeNull();
+      expect(preflight.headers.get("access-control-allow-credentials")).toBeNull();
+
+      const res = await serverApp.request(`${serverBase}/v1/environment`, {
+        headers: { Origin: "https://evil.example" },
+      });
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+      expect(res.headers.get("access-control-allow-credentials")).toBeNull();
+    });
+  });
+
   describe("sign in", () => {
     it("walks needs_first_factor to complete with a password", async () => {
       const created = await post(app, browser, "/v1/client/sign_ins", { identifier: "alice@example.com" });
@@ -824,6 +915,43 @@ describe("Clerk plugin - Frontend API", () => {
       expect(restored.response.status).toBe("needs_first_factor");
       expect(restored.response.created_session_id).toBeNull();
       expect(getClerkStore(store).sessions.all()).toHaveLength(0);
+    });
+
+    it("returns a fresh last_sign_in_at on the user a password sign-in creates a session for", async () => {
+      const startedAt = Date.now();
+      const { client } = await signInWithPassword(app, browser, "alice@example.com", "alice123");
+      const signedInUser = client.sessions[0].user;
+
+      expect(signedInUser.last_sign_in_at).toBeGreaterThan(1_000_000_000_000);
+      expect(signedInUser.last_sign_in_at % 1000).toBe(0);
+      expect(signedInUser.last_sign_in_at).toBeLessThanOrEqual(Date.now());
+      expect(signedInUser.last_sign_in_at).toBeGreaterThanOrEqual(startedAt - 1000);
+
+      const stored = userByEmail(store, "alice@example.com")!;
+      expect(stored.last_sign_in_at).toBe(signedInUser.last_sign_in_at / 1000);
+
+      const listed = await readClient(app, browser);
+      expect(listed.sessions[0].user.last_sign_in_at).toBe(signedInUser.last_sign_in_at);
+
+      const backend = await app.request(`${base}/v1/users/${stored.clerk_id}`, {
+        headers: { Authorization: "Bearer sk_test_emulate" },
+      });
+      expect(((await backend.json()) as { last_sign_in_at: number }).last_sign_in_at).toBe(stored.last_sign_in_at);
+    });
+
+    it("returns last_sign_in_at after an email code sign-in", async () => {
+      const { client } = await readEnvelope(
+        await post(app, browser, "/v1/client/sign_ins", {
+          strategy: "email_code",
+          identifier: "alice@example.com",
+          code: "424242",
+        }),
+      );
+
+      expect(client.sessions[0].user.last_sign_in_at).toBeGreaterThan(1_000_000_000_000);
+      expect((await readClient(app, browser)).sessions[0].user.last_sign_in_at).toBe(
+        client.sessions[0].user.last_sign_in_at,
+      );
     });
   });
 
@@ -1329,6 +1457,57 @@ describe("Clerk plugin - Frontend API", () => {
       expect(cs.sessions.findOneBy("clerk_id", second.response.created_session_id)?.status).toBe("active");
       expect((await readClient(app, browser)).sessions).toEqual([]);
       expect((await readClient(app, other)).sessions).toHaveLength(1);
+    });
+
+    it("destroys the client when DELETE is tunnelled through POST", async () => {
+      const other = await openDevBrowser(app);
+      await signInWithPassword(app, browser, "alice@example.com", "alice123");
+      const kept = await signInWithPassword(app, other, "bob@example.com", "bob12345");
+
+      const res = await post(app, browser, "/v1/client?_method=DELETE");
+      expect(res.status).toBe(200);
+      const { response, client } = await readEnvelope(res);
+      expect(response).toBeNull();
+      expect(client.id).toBe(browser.clientId);
+      expect(client.sessions).toEqual([]);
+      expect(client.last_active_session_id).toBeNull();
+
+      const reloaded = await readClient(app, browser);
+      expect(reloaded.sessions).toEqual([]);
+      expect(reloaded.last_active_session_id).toBeNull();
+      expect(activeSessions(store).map((session) => session.client_id)).toEqual([other.clientId]);
+      expect((await readClient(app, other)).sessions.map((session: any) => session.id)).toEqual([
+        kept.response.created_session_id,
+      ]);
+    });
+
+    it("destroys the client when the request body carries _method=DELETE", async () => {
+      await signInWithPassword(app, browser, "alice@example.com", "alice123");
+      const form = await post(app, browser, "/v1/client", { _method: "DELETE" });
+      expect(form.status).toBe(200);
+      expect(activeSessions(store)).toHaveLength(0);
+
+      await signInWithPassword(app, browser, "alice@example.com", "alice123");
+      const json = await postJson(app, browser, "/v1/client", { _method: "DELETE" });
+      expect(json.status).toBe(200);
+      expect(activeSessions(store)).toHaveLength(0);
+    });
+
+    it("removes a session when DELETE is tunnelled through POST", async () => {
+      const { response } = await signInWithPassword(app, browser, "alice@example.com", "alice123");
+      const sessionId = response.created_session_id as string;
+
+      const res = await post(app, browser, `/v1/client/sessions/${sessionId}?_method=DELETE`);
+      expect(res.status).toBe(200);
+      expect(getClerkStore(store).sessions.findOneBy("clerk_id", sessionId)).toBeUndefined();
+    });
+
+    it("rejects a POST to a session that is not tunnelled as DELETE", async () => {
+      const { response } = await signInWithPassword(app, browser, "alice@example.com", "alice123");
+
+      const res = await post(app, browser, `/v1/client/sessions/${response.created_session_id}`);
+      expect(res.status).toBe(400);
+      expect(await errorCode(res)).toBe("client_state_invalid");
     });
   });
 
