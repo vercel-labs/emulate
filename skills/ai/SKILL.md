@@ -194,7 +194,7 @@ A `run` event names a command instead of a tool. The emulator calls the shell to
 
 - Conditions: `status` (`pass`, `fail`, `error`, or `blocked`), `exit`, and `outputContains`. Every condition a branch sets must hold.
 - A branch without `when` answers every result, so list it last.
-- `fail` comes from a nonzero exit status in the result text (`Exit code 3`, `Command exited with code 3`, `exit_code: 2`). `blocked` comes from a result marked as an error that reports a refused call, such as a denied permission.
+- `fail` comes from a nonzero exit status in the result text (`Exit code 3`, `Command exited with code 3`, `exit_code: 2`, or a JSON field such as `{"exit_code":2}`). Only the first and last 8192 characters of a result are read. `blocked` comes from a result marked as an error that reports a refused call, such as a denied permission.
 
 ### Finish and request limits
 
@@ -245,6 +245,7 @@ A harness also asks for a session title, or for a verdict on whether a tool call
 - A permission request asks whether a call is allowed, permitted, or safe. The reply is `allow`.
 - Rules answer first, so a matching rule overrides both. The answers also apply with `strict: true`.
 - `ai.harness.title` and `ai.harness.permission` each take `enabled` (default `true`) and a `reply` list of `text` events.
+- A side request that asks for structured output or forces a tool call keeps that shape, so neither built-in answer applies.
 
 ```yaml
 ai:

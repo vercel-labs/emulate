@@ -303,6 +303,10 @@ describe("tool result outcomes", () => {
     ["an exit status in the result", "Exit code 3", true, "fail", 3],
     ["another harness's exit wording", "(no output)\n\nCommand exited with code 3", true, "fail", 3],
     ["a reported success", "Process exited with code 0\nout: ok", false, "pass", 0],
+    ["a JSON exit status", '{"output":"boom","exit_code":2}', true, "fail", 2],
+    ["a camelCase JSON exit status", '{"exitCode": 4}', true, "fail", 4],
+    ["an underscored exit status", "exit_status: 126", true, "fail", 126],
+    ["a JSON exit status of zero", '{"exit_code":0}', false, "pass", 0],
     [
       "a refused permission",
       "Permission for this tool use was denied. The action was NOT performed.",
@@ -323,6 +327,48 @@ describe("tool result outcomes", () => {
       });
     });
   }
+
+  const adversarial = `Exit code${" ".repeat(200_000)}!`;
+
+  it("reads a long run of separators in bounded time", () => {
+    const started = performance.now();
+    const outcome = toolOutcome({ type: "tool_result", id: "call_1", output: adversarial, isError: false });
+    const elapsed = performance.now() - started;
+    expect(outcome.status).toBe("pass");
+    expect(elapsed).toBeLessThan(250);
+  });
+
+  it("reads a long result of repeated keys in bounded time", () => {
+    const output = `${"exit with ".repeat(20_000)}!`;
+    const started = performance.now();
+    const outcome = toolOutcome({ type: "tool_result", id: "call_1", output, isError: true });
+    const elapsed = performance.now() - started;
+    expect(outcome.status).toBe("error");
+    expect(elapsed).toBeLessThan(250);
+  });
+
+  it("leaves a long result unread when no rule branches on it", () => {
+    const { store } = setup({
+      rules: [{ id: "plain", match: { hasToolResult: true }, reply: [{ type: "text", text: "ok" }] }],
+    });
+    const started = performance.now();
+    expect(replyText(decide(store, resultRequest(adversarial, true)))).toBe("ok");
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+
+  it("reads an exit status near the end of a long result", () => {
+    const output = `${"x".repeat(20_000)}\nExit code 7`;
+    expect(toolOutcome({ type: "tool_result", id: "call_1", output, isError: true })).toEqual({
+      status: "fail",
+      exit: 7,
+      output,
+    });
+  });
+
+  it("reads only the ends of a very long result", () => {
+    const output = `${"a".repeat(20_000)}\nExit code 7\n${"b".repeat(20_000)}`;
+    expect(toolOutcome({ type: "tool_result", id: "call_1", output, isError: true }).status).toBe("error");
+  });
 });
 
 describe("result branches", () => {
@@ -574,6 +620,27 @@ describe("harness side requests", () => {
     const withTools = titleRequest();
     const outcome = decide(store, { ...withTools, tools: BASH_HARNESS });
     expect(matchedDefault(outcome)).toBe("echo");
+  });
+
+  it("leaves a request that asks for structured output to the shape it asked for", () => {
+    const { store } = setup({});
+    const outcome = decide(store, { ...titleRequest(), output: { kind: "json_object" } });
+    expect(matchedDefault(outcome)).toBe("json_object");
+  });
+
+  it("leaves a request that forces a tool call to that tool", () => {
+    const { store } = setup({});
+    const forced = request({
+      tools: BASH_HARNESS,
+      toolChoice: { name: "Bash" },
+      messages: [
+        { role: "system", parts: [{ type: "text", text: "Is this command allowed to run? Answer allow or deny." }] },
+        { role: "user", parts: [{ type: "text", text: "Bash: rm -rf build" }] },
+      ],
+    });
+    const outcome = decide(store, forced);
+    expect(matchedDefault(outcome)).toBe("forced_tool");
+    expect(toolCallOf(outcome).name).toBe("Bash");
   });
 
   it("keeps a title inside one short line", () => {

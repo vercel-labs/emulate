@@ -1,3 +1,4 @@
+import { currentTurn } from "./turn.js";
 import type { AIRequest, DefaultKind, HarnessAnswers, ReplyEvent, RuleReplyEvent } from "./types.js";
 
 /**
@@ -30,12 +31,15 @@ const TITLE_LIMIT = 60;
 /**
  * The built-in answer to a harness side request, or undefined when the request is not one.
  * A matching rule answers first, so a seed overrides these by matching or by turning them off.
+ * A request that constrains its output keeps that shape, so the default for the shape answers instead.
  */
 export function harnessReply(
   request: AIRequest,
   answers: HarnessAnswers,
 ): { kind: DefaultKind; events: ReplyEvent[] } | undefined {
   if ((request.task ?? "text") !== "text") return undefined;
+  if (request.output !== undefined) return undefined;
+  if (currentTurn(request).forcedTool !== undefined) return undefined;
 
   if (answers.title.enabled && isTitleRequest(request)) {
     return { kind: "harness_title", events: answerOf(answers.title.reply, titleFrom(request)) };

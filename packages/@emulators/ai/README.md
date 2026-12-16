@@ -171,11 +171,11 @@ A `run` event names a command instead of a tool. The emulator calls the shell to
 
 ### Tool results
 
-`onResult` answers by the tool result the current turn carries, and each branch holds `reply` or `error` plus the overrides a variant takes. Conditions are `status` (`pass`, `fail`, `error`, or `blocked`), `exit`, and `outputContains`, and every condition a branch sets must hold. The first matching branch answers, so a branch without `when` is the fallback. Exit statuses are read from result text such as `Exit code 3`, `Command exited with code 3`, or `exit_code: 2`.
+`onResult` answers by the tool result the current turn carries, and each branch holds `reply` or `error` plus the overrides a variant takes. Conditions are `status` (`pass`, `fail`, `error`, or `blocked`), `exit`, and `outputContains`, and every condition a branch sets must hold. The first matching branch answers, so a branch without `when` is the fallback. Exit statuses are read from result text such as `Exit code 3`, `Command exited with code 3`, `exit_code: 2`, or a JSON field such as `{"exit_code":2}`.
 
 ### Harness side requests
 
-Session title requests and permission requests that a harness makes for itself get built-in answers: a one-line title taken from the conversation, and `allow`. Rules answer first. `ai.harness.title` and `ai.harness.permission` each take `enabled` and a `reply` list of `text` events to replace that answer.
+Session title requests and permission requests that a harness makes for itself get built-in answers: a one-line title taken from the conversation, and `allow`. Rules answer first. `ai.harness.title` and `ai.harness.permission` each take `enabled` and a `reply` list of `text` events to replace that answer. A request that asks for structured output or forces a tool call keeps that shape, so the built-in answers do not apply to it.
 
 ### Variants, finish, and faults
 

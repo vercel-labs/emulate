@@ -1,7 +1,7 @@
 import { AiConfigError, AiRequestError } from "./errors.js";
 import { parseApiKeySeeds } from "./keys.js";
 import { runArguments, shellTool } from "./portable.js";
-import { currentTurn, type Turn } from "./turn.js";
+import { currentTurn, turnResult, type Turn } from "./turn.js";
 import type {
   AIRequest,
   AiConfig,
@@ -367,13 +367,13 @@ function eventToReplyEvent(event: RuleReplyEvent, request: AIRequest, makeId: ()
 export function resultBranch(rule: Rule, turn: Turn): RuleBranch | undefined {
   const branches = rule.onResult;
   if (!branches) return undefined;
-  if (!turn.result) {
+  const result = turnResult(turn);
+  if (!result) {
     throw new AiRequestError(
       `The rule "${rule.id}" answers a tool result, but this request carries none. Add "hasToolResult: true" to its match.`,
       "messages",
     );
   }
-  const result = turn.result;
   const branch = branches.find((candidate) => branchMatches(candidate.when, result));
   if (!branch) {
     const exit = result.exit === undefined ? "" : `, exit ${result.exit}`;

@@ -604,7 +604,7 @@ Conditions in `when` must all hold:
 | `exit`           | The reported exit status equals the number              |
 | `outputContains` | The result text contains the string                     |
 
-Exit statuses are read from text such as `Exit code 3`, `Command exited with code 3`, `Process exited with code 1`, and `exit_code: 2`, so harnesses that report them in their own words branch the same way. A rule with `onResult` fails with a 400 when its request carries no tool result, and so does a result no branch answers. Both errors name the rule.
+Exit statuses are read from text such as `Exit code 3`, `Command exited with code 3`, `Process exited with code 1`, `exit_code: 2`, and JSON fields such as `{"exit_code":2}` or `{"exitCode":2}`, so harnesses that report them in their own words branch the same way. Only the first and last 8192 characters of a result are examined, and the emulator reads a result only when a rule branches on it. A rule with `onResult` fails with a 400 when its request carries no tool result, and so does a result no branch answers. Both errors name the rule.
 
 Branch replies may hold `run` steps, so a failed command can answer with the next command to try.
 
@@ -646,7 +646,7 @@ ai:
       enabled: false
 ```
 
-A title defaults to the first line of the conversation, cut to 60 characters, without markup lines or role labels. A permission answer defaults to `allow`. Each answer takes `enabled`, which defaults to `true`, and a `reply` list of `text` events. Rules answer first, so a matching rule overrides a built-in answer. The answers also apply with `ai.strict: true`, so a strict seed does not fail these requests.
+A title defaults to the first line of the conversation, cut to 60 characters, without markup lines or role labels. A permission answer defaults to `allow`. Each answer takes `enabled`, which defaults to `true`, and a `reply` list of `text` events. Rules answer first, so a matching rule overrides a built-in answer. The answers also apply with `ai.strict: true`, so a strict seed does not fail these requests. A side request that asks for structured output or forces a tool call keeps the shape it asked for, and the built-in answers stay out of its way.
 
 ### Strict mode
 
