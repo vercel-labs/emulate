@@ -139,10 +139,11 @@ export function organizationDomainRoutes({ app, store, tokenMap }: RouteContext)
     if (isAuthResponse(auth)) return auth;
 
     const orgId = c.req.param("orgId");
+    const body = await readJsonBody(c);
+
     const org = cs.organizations.findOneBy("clerk_id", orgId);
     if (!org) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Organization not found");
 
-    const body = await readJsonBody(c);
     if (typeof body.name !== "string" || body.name.trim() === "") {
       return clerkError(c, 422, "INVALID_REQUEST_BODY", "name is required");
     }
@@ -194,13 +195,14 @@ export function organizationDomainRoutes({ app, store, tokenMap }: RouteContext)
 
     const orgId = c.req.param("orgId");
     const domainId = c.req.param("domainId");
+    const body = await readJsonBody(c);
+
     const org = cs.organizations.findOneBy("clerk_id", orgId);
     if (!org) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Organization not found");
 
     const domain = findOrganizationDomain(cs, orgId, domainId);
     if (!domain) return clerkError(c, 404, "RESOURCE_NOT_FOUND", "Domain not found");
 
-    const body = await readJsonBody(c);
     const now = nowUnix();
     const patch: Partial<ClerkOrganizationDomain> = { updated_at_unix: now };
 

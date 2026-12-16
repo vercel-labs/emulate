@@ -360,6 +360,39 @@ describe("Clerk plugin - organization domains", () => {
     expect(listRes.status).toBe(404);
   });
 
+  it("returns 404 and stores no domain when the organization is deleted while the body uploads", async () => {
+    const orgId = await createOrg("Acme Corp");
+
+    let releaseBody!: () => void;
+    const bodyGate = new Promise<void>((resolve) => {
+      releaseBody = resolve;
+    });
+    const suspendedBody = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await bodyGate;
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ name: "acme.com" })));
+        controller.close();
+      },
+    });
+
+    const pending = app.request(`${base}/v1/organizations/${orgId}/domains`, {
+      method: "POST",
+      headers: headers(),
+      body: suspendedBody,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" });
+
+    const deleteRes = await send(app, "DELETE", `/v1/organizations/${orgId}`);
+    expect(deleteRes.status).toBe(200);
+
+    releaseBody();
+    const createRes = await pending;
+    expect(createRes.status).toBe(404);
+    const createError = (await createRes.json()) as ErrorJson;
+    expect(createError.errors[0].code).toBe("RESOURCE_NOT_FOUND");
+    expect(getClerkStore(store).organizationDomains.all()).toHaveLength(0);
+  });
+
   it("seeds admin permissions with domain access", async () => {
     seedFromConfig(store, base, {
       users: [{ email_addresses: ["admin@acme.com"] }, { email_addresses: ["member@acme.com"] }],
