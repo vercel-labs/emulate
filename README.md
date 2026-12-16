@@ -47,6 +47,8 @@ Resend `POST /emails` and `POST /emails/batch` support 24-hour `Idempotency-Key`
 The AI service answers OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent requests with deterministic, rule-driven replies. Apps using the `openai` SDK, the Anthropic SDK, `@google/genai`, the Vercel AI SDK, or an OpenAI-compatible gateway can be tested offline without keys. It covers:
 
 - Text, streaming, structured output, tool loops, reasoning, refusals, stored responses, errors, disconnects, and stalls
+- Portable tool scripts: a `run` step calls the shell tool each client declares, and `onResult` replies branch on the tool result
+- Built-in answers for the session title and permission requests a harness makes for itself, with seeded overrides
 - Images: OpenAI and xAI generations and edits as real files, scripted by `task: image` rules
 - Audio: OpenAI speech, transcription, and Chat Completions audio, plus ElevenLabs speech and transcription, as real audio files and timed transcripts
 - Video: OpenAI, xAI, and Veo (Gemini API and Vertex AI) jobs, driven by an explicit poll-driven state machine that serves real H.264 MP4s
