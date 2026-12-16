@@ -594,6 +594,14 @@ describe("anthropic batch result bytes", () => {
 describe("anthropic batch writes across a state reset", () => {
   const origin = "http://localhost:4000";
 
+  beforeEach(() => {
+    vi.spyOn(performance, "now").mockReturnValue(0);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   /** The batch a reset leaves behind, distinguishable by its single result line. */
   const keptLine = '{"custom_id":"kept","result":{"type":"succeeded"}}';
 
