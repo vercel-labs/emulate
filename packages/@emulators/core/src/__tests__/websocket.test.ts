@@ -291,6 +291,44 @@ describe("WebSocket transport", () => {
     }
   });
 
+  it("stops reading and tears the socket down once the reader stops", async () => {
+    const messages: string[] = [];
+    const server = serve({
+      fetch: () => new Response("http"),
+      port: 0,
+      upgrade: (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+        const connection = acceptWebSocket(request, socket, head);
+        connection?.onMessage((text) => messages.push(text));
+      },
+    });
+    const sockets: Socket[] = [];
+    try {
+      const socket = await connectTo(server);
+      sockets.push(socket);
+      socket.on("error", () => undefined);
+      let closed = false;
+      socket.on("close", () => {
+        closed = true;
+      });
+      const received = serverFrames(socket);
+      socket.write(handshake("/v1/responses"));
+      await until(() => received.handshake() !== "");
+
+      // An unmasked frame breaks the protocol, which stops the reader and closes the connection.
+      socket.write(Buffer.from([0x81, 0x02, 0x68, 0x69]));
+      await until(() => received.closeCodes.length === 1);
+      expect(received.closeCodes).toEqual([1002]);
+
+      // A peer that keeps writing must not keep the connection open or fill the server's buffers.
+      for (let index = 0; index < 200; index += 1) socket.write(Buffer.alloc(4096, 0x41));
+      await until(() => closed);
+      expect(closed).toBe(true);
+      expect(messages).toEqual([]);
+    } finally {
+      await closeServer(server, sockets);
+    }
+  });
+
   it("serves the plugin's upgrade through createServer", async () => {
     const paths: string[] = [];
     const { app, upgrade } = createServer(
