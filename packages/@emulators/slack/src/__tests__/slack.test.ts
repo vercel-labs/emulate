@@ -1593,6 +1593,62 @@ describe("Slack plugin - conversations", () => {
     }
   });
 
+  it("pages thread replies with limit and cursor", async () => {
+    const ss = getSlackStore(store);
+    const channel = ss.channels.all()[0].channel_id;
+    const parentTs = "1700000002.000001";
+    const insert = (ts: string, text: string, threadTs?: string) =>
+      ss.messages.insert({
+        ts,
+        channel_id: channel,
+        user: "U000000001",
+        text,
+        type: "message" as const,
+        ...(threadTs ? { thread_ts: threadTs } : {}),
+        reply_count: 0,
+        reply_users: [],
+        reactions: [],
+      });
+    const replies = async (args: Record<string, unknown>) =>
+      (await (
+        await app.request(`${base}/api/conversations.replies`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ channel, ts: parentTs, ...args }),
+        })
+      ).json()) as any;
+
+    insert(parentTs, "parent");
+    for (let i = 1; i <= 5; i++) insert(`1700000002.00000${i + 1}`, `reply ${i}`, parentTs);
+
+    const pages: string[][] = [];
+    let cursor = "";
+    do {
+      const page = await replies({ limit: 2, ...(cursor ? { cursor } : {}) });
+      expect(page.ok).toBe(true);
+      pages.push(page.messages.map((message: any) => message.text));
+      cursor = page.response_metadata.next_cursor;
+      expect(page.has_more).toBe(cursor !== "");
+    } while (cursor);
+    expect(pages).toEqual([
+      ["parent", "reply 1", "reply 2"],
+      ["parent", "reply 3", "reply 4"],
+      ["parent", "reply 5"],
+    ]);
+
+    const bounded = await replies({ limit: 1, oldest: "1700000002.000003" });
+    expect(bounded.messages.map((message: any) => message.text)).toEqual(["parent", "reply 3"]);
+    expect(bounded.has_more).toBe(true);
+    const next = await replies({
+      limit: 1,
+      oldest: "1700000002.000003",
+      cursor: bounded.response_metadata.next_cursor,
+    });
+    expect(next.messages.map((message: any) => message.text)).toEqual(["parent", "reply 4"]);
+
+    expect((await replies({ cursor: "not-a-cursor" })).error).toBe("invalid_cursor");
+  });
+
   it("joins and leaves a channel", async () => {
     // Create a new channel
     const createRes = await app.request(`${base}/api/conversations.create`, {
