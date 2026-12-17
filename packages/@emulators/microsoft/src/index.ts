@@ -1,4 +1,4 @@
-import { randomUUID } from "crypto";
+import { randomBytes, randomUUID } from "crypto";
 import type { Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getMicrosoftStore, type MicrosoftStore } from "./store.js";
@@ -9,6 +9,7 @@ import {
   generateMessageId,
   generateOid,
   generateTeamsChannelId,
+  generateWebhookSenderId,
   insertChannelMember,
   insertChatMember,
   insertTeamMember,
@@ -21,6 +22,7 @@ import { microsoftAuthMiddleware } from "./auth.js";
 import { bindTokenMap } from "./tokens.js";
 import { oauthRoutes } from "./routes/oauth.js";
 import { teamsRoutes } from "./routes/teams.js";
+import { botFrameworkRoutes } from "./routes/botframework.js";
 import { mailRoutes } from "./routes/mail.js";
 
 export { getMicrosoftStore, type MicrosoftStore } from "./store.js";
@@ -120,6 +122,39 @@ const DEFAULT_GENERAL_CHANNEL_ID = "19:general@thread.tacv2";
 const DEFAULT_RANDOM_CHANNEL_ID = "19:random@thread.tacv2";
 
 type SeedChannel = NonNullable<MicrosoftSeedTeam["channels"]>[number];
+
+/** Returns a high-entropy capability id for a seeded incoming webhook. */
+function generateIncomingWebhookId(): string {
+  return `wh_${randomBytes(16).toString("hex")}`;
+}
+
+/** Inserts an incoming webhook with an independent non-secret sender identity. */
+function insertIncomingWebhook(
+  ms: MicrosoftStore,
+  channel: MicrosoftChannel,
+  wh: { id?: string; name?: string },
+): void {
+  const webhookId = wh.id ?? generateIncomingWebhookId();
+  const existing = ms.incomingWebhooks.findOneBy("webhook_id", webhookId);
+  if (existing) {
+    if (
+      !existing.sender_id ||
+      existing.sender_id === existing.webhook_id ||
+      existing.sender_id.startsWith("webhook:")
+    ) {
+      ms.incomingWebhooks.update(existing.id, { sender_id: generateWebhookSenderId(existing.webhook_id) });
+    }
+    return;
+  }
+  ms.incomingWebhooks.insert({
+    webhook_id: webhookId,
+    sender_id: generateWebhookSenderId(webhookId),
+    team_id: channel.team_id,
+    channel_id: channel.channel_id,
+    name: wh.name ?? `${channel.display_name} Webhook`,
+    url: `/webhooks/teams/${webhookId}`,
+  });
+}
 
 function seedChannelMembers(ms: MicrosoftStore, channel: MicrosoftChannel, specs: SeedChannel["members"]): void {
   if (channel.membership_type === "standard") return;
@@ -274,7 +309,7 @@ function validateSeedConfig(ms: MicrosoftStore, config: MicrosoftSeedConfig): vo
   }
 }
 
-/** Seeds Microsoft users, OAuth clients, Teams, channels, chats, messages, and channel webhooks from config. */
+/** Seeds Microsoft users, OAuth clients, Teams, channels, chats, bots, and webhooks from config. */
 export function seedFromConfig(store: Store, _baseUrl: string, config: MicrosoftSeedConfig): void {
   const ms = getMicrosoftStore(store);
   validateSeedConfig(ms, config);
@@ -322,6 +357,20 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         redirect_uris: client.redirect_uris,
         tenant_id: client.tenant_id ?? DEFAULT_TENANT_ID,
         ...(client.app_roles ? { app_roles: client.app_roles } : {}),
+      });
+    }
+  }
+
+  if (config.bots) {
+    for (const bot of config.bots) {
+      if (ms.bots.findOneBy("app_id", bot.app_id)) continue;
+      ms.bots.insert({
+        app_id: bot.app_id,
+        app_secret: bot.app_secret,
+        bot_id: `28:${bot.app_id}`,
+        name: bot.name,
+        messaging_endpoint: bot.messaging_endpoint,
+        tenant_id: bot.tenant_id ?? DEFAULT_TENANT_ID,
       });
     }
   }
@@ -379,17 +428,7 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
         }
         seedChannelMembers(ms, channel, ch.members);
         if (ch.incoming_webhooks) {
-          for (const wh of ch.incoming_webhooks) {
-            const webhookId = wh.id ?? `wh_${randomUUID().slice(0, 8)}`;
-            if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) continue;
-            ms.incomingWebhooks.insert({
-              webhook_id: webhookId,
-              team_id: channel.team_id,
-              channel_id: channel.channel_id,
-              name: wh.name ?? `${channel.display_name} Webhook`,
-              url: `/webhooks/teams/${webhookId}`,
-            });
-          }
+          for (const wh of ch.incoming_webhooks) insertIncomingWebhook(ms, channel, wh);
         }
       }
     }
@@ -424,6 +463,16 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: Microsoft
     }
   }
 
+  if (config.incoming_webhooks) {
+    const defaultTeam = ms.teams.all()[0];
+    for (const wh of config.incoming_webhooks) {
+      const team = wh.team ? resolveTeamRef(ms, wh.team) : defaultTeam;
+      const channel = resolveChannelRef(ms, wh.channel, team?.team_id);
+      if (!channel) continue;
+      insertIncomingWebhook(ms, channel, wh);
+    }
+  }
+
   if (config.messages) {
     const defaultTeam = ms.teams.all()[0];
     const defaultUser = ms.users.all()[0];
@@ -446,6 +495,7 @@ export const microsoftPlugin: ServicePlugin = {
     oauthRoutes(ctx);
     mailRoutes(ctx);
     teamsRoutes(ctx);
+    botFrameworkRoutes(ctx);
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);
