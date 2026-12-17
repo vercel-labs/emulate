@@ -16,6 +16,7 @@ import {
   twilioError,
   twilioList,
 } from "../helpers.js";
+import { MAGIC_CALL_FROM, MAGIC_CALL_TO, MAGIC_VALID_NUMBER, magicInputError } from "../magic-numbers.js";
 
 export function callRoutes({ app, store }: RouteContext): void {
   const ts = getTwilioStore(store);
@@ -42,8 +43,11 @@ export function callRoutes({ app, store }: RouteContext): void {
     const from = normalizePhoneNumber(bodyString(body, "From"));
     if (!to) return twilioError(c, 400, "To is required", 21201);
     if (!from) return twilioError(c, 400, "From is required", 21201);
-    const ownedNumber = ts.phoneNumbers.findOneBy("phone_number", from);
-    if (!ownedNumber || ownedNumber.account_sid !== account.sid) {
+    const magicError = magicInputError(c, MAGIC_CALL_FROM, from) ?? magicInputError(c, MAGIC_CALL_TO, to);
+    if (magicError) return magicError;
+    const number = ts.phoneNumbers.findOneBy("phone_number", from);
+    const ownedNumber = number && number.account_sid === account.sid ? number : null;
+    if (!ownedNumber && from !== MAGIC_VALID_NUMBER) {
       return twilioError(c, 400, "From phone number is not owned by this account", 21210);
     }
     const now = new Date().toISOString();
@@ -58,7 +62,7 @@ export function callRoutes({ app, store }: RouteContext): void {
       price: null,
       price_unit: "USD",
       parent_call_sid: null,
-      phone_number_sid: ownedNumber.sid,
+      phone_number_sid: ownedNumber?.sid ?? null,
       start_time: null,
       end_time: null,
       duration: "0",
