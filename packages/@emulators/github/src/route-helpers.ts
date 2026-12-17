@@ -92,7 +92,11 @@ function hasInstallationPermission(authUser: AuthUser, permissions: string[], re
   });
 }
 
-function canAccessRepoWithPermission(
+/**
+ * Whether the caller may read or write a repository while holding at least one of `permissions`, mirroring the
+ * per-resource checks the REST routes apply to installation tokens.
+ */
+export function canAccessRepoWithPermission(
   gh: GitHubStore,
   authUser: AuthUser | undefined,
   repo: GitHubRepo,
