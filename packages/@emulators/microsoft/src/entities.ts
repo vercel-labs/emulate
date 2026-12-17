@@ -27,6 +27,14 @@ export interface MicrosoftOAuthClient extends Entity {
   app_roles?: string[];
 }
 
+export interface MicrosoftOrganization extends Entity {
+  /** Tenant ID, which Graph also returns as the organization `id` */
+  tenant_id: string;
+  display_name: string;
+  /** Verified domain names, default domain first; empty means the users' email domains */
+  verified_domains: string[];
+}
+
 export interface MicrosoftRecipient {
   name: string;
   address: string;
@@ -43,6 +51,11 @@ export interface MicrosoftAttachment {
   content_bytes: string;
   is_inline: boolean;
   content_id: string | null;
+}
+
+export interface MicrosoftInternetMessageHeader {
+  name: string;
+  value: string;
 }
 
 export interface MicrosoftMailFolder extends Entity {
@@ -86,4 +99,12 @@ export interface MicrosoftMessage extends Entity {
   has_attachments: boolean;
   importance: string;
   attachments: MicrosoftAttachment[];
+  // Optional so mailbox state saved before these fields existed still restores.
+  reply_to?: MicrosoftRecipient[];
+  /** Custom `x-` headers set when the message was created */
+  internet_message_headers?: MicrosoftInternetMessageHeader[];
+  /** Message-ID this message answers, set on replies */
+  in_reply_to?: string | null;
+  /** Message-IDs of the earlier messages in the thread, oldest first */
+  references?: string[];
 }

@@ -1,4 +1,4 @@
-import type { Store } from "@emulators/core";
+import type { Context, Store } from "@emulators/core";
 import type { MicrosoftOAuthClient } from "./entities.js";
 
 const ACCESS_TOKENS_KEY = "microsoft.oauth.accessTokens";
@@ -44,6 +44,12 @@ export function canonicalMailRole(value: string): string | null {
   if (canonical === "mail.readwrite") return "Mail.ReadWrite";
   if (canonical === "mail.send") return "Mail.Send";
   return null;
+}
+
+export function bearerToken(c: Context): string {
+  const header = (c.req.header("Authorization") ?? "").trim();
+  const match = /^(?:Bearer|token)\s+(.+)$/i.exec(header);
+  return match ? match[1].trim() : "";
 }
 
 function accessTokens(store: Store): Map<string, MicrosoftAccessToken> {

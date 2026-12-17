@@ -25,8 +25,11 @@ import {
   formatMessage,
   formatSnapshotEntry,
   insertMessage,
+  isInefficientFilter,
+  messagesFor,
   messagesInFolder,
   moveMessage,
+  newThread,
   parseMessageFilter,
   parseMessageInput,
   parseOrderBy,
@@ -35,6 +38,8 @@ import {
   parseTop,
   previewBody,
   removeMessage,
+  replyInput,
+  replyThread,
   sendDraft,
   sortMessages,
   updateMessage,
@@ -43,7 +48,7 @@ import {
   type MailFilter,
   type MailOrderBy,
 } from "../mail.js";
-import { canonicalScope, findAccessToken, type MicrosoftAccessToken } from "../tokens.js";
+import { bearerToken, canonicalScope, findAccessToken, type MicrosoftAccessToken } from "../tokens.js";
 
 type MicrosoftMs = ReturnType<typeof getMicrosoftStore>;
 type GraphErrorStatus = 400 | 401 | 403 | 404 | 410 | 413 | 422;
@@ -97,12 +102,6 @@ function deltaRoundTooLarge(c: Context, message: string) {
 }
 
 class RequestBodyTooLargeError extends Error {}
-
-function bearerToken(c: Context): string {
-  const header = (c.req.header("Authorization") ?? "").trim();
-  const match = /^(?:Bearer|token)\s+(.+)$/i.exec(header);
-  return match ? match[1].trim() : "";
-}
 
 /**
  * A delegated token reaches a mailbox only when it carries the mail scope the operation
@@ -199,7 +198,7 @@ function queryFailure(c: Context, parameter: string, error: unknown): Response {
 
 function payloadFailure(c: Context, error: unknown): Response {
   if (error instanceof MailPayloadError) {
-    return graphError(c, 400, "BadRequest", error.message);
+    return graphError(c, 400, error.code, error.message);
   }
   throw error;
 }
@@ -266,6 +265,53 @@ function withCursorParameter(rawUrl: string, name: "$deltatoken" | "$skiptoken",
   return literalDollar(url.toString());
 }
 
+function listMessages(c: Context, messages: MicrosoftMessage[], context: string): Response {
+  const url = new URL(c.req.url);
+  const top = parseTop(url.searchParams.get("$top"), 10);
+  const skip = parseSkip(url.searchParams.get("$skip"));
+  const select = parseSelect(url.searchParams.get("$select"));
+  const filterRaw = url.searchParams.get("$filter");
+  const orderByRaw = url.searchParams.get("$orderby");
+  const includeAttachments = expandAttachments(c);
+
+  let filter: MailFilter | null;
+  try {
+    filter = parseMessageFilter(filterRaw);
+  } catch (error) {
+    return queryFailure(c, "$filter", error);
+  }
+
+  let orderBy: MailOrderBy;
+  try {
+    orderBy = parseOrderBy(orderByRaw);
+  } catch (error) {
+    return queryFailure(c, "$orderby", error);
+  }
+
+  if (filterRaw?.trim() && orderByRaw?.trim() && isInefficientFilter(filterRaw, orderByRaw)) {
+    return graphError(c, 400, "InefficientFilter", "The restriction or sort order is too complex for this operation.");
+  }
+
+  const matching = sortMessages(
+    messages.filter((message) => !filter || filter(message)),
+    orderBy,
+  );
+  const page = matching.slice(skip, skip + top);
+
+  const envelope: Record<string, unknown> = {
+    "@odata.context": context,
+    value: page.map((message) => formatMessage(message, { select, includeAttachments })),
+  };
+
+  if (skip + top < matching.length) {
+    const next = new URL(c.req.url);
+    next.searchParams.set("$skip", String(skip + top));
+    envelope["@odata.nextLink"] = literalDollar(next.toString());
+  }
+
+  return c.json(envelope);
+}
+
 function hasRecipients(message: MicrosoftMessage): boolean {
   return message.to_recipients.length + message.cc_recipients.length + message.bcc_recipients.length > 0;
 }
@@ -276,6 +322,70 @@ function hasRecipients(message: MicrosoftMessage): boolean {
  */
 export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
   const ms = getMicrosoftStore(store);
+
+  const createReply = async (c: Context): Promise<Response> => {
+    const auth = authorize(c, ms, store, "write");
+    if (auth instanceof Response) return auth;
+    const user = auth.user;
+    ensureMailbox(ms, user);
+
+    const original = findMessage(ms, user, c.req.param("messageId"));
+    if (!original) {
+      return graphError(c, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
+    }
+    if (c.req.param("folderId")) {
+      const folder = resolveFolder(c, ms, user);
+      if (folder instanceof Response) return folder;
+      if (original.folder_id !== folder.folder_id) {
+        return graphError(c, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
+      }
+    }
+
+    const contentType = c.req.header("Content-Type") ?? "";
+    if (contentType.toLowerCase().startsWith("text/plain")) {
+      return graphError(c, 400, "BadRequest", "The emulator only accepts a JSON body for createReply, not MIME.");
+    }
+
+    const body = await readJsonBody(c);
+    if (body instanceof Response) return body;
+    if (body.comment !== undefined && body.comment !== null && typeof body.comment !== "string") {
+      return graphError(c, 400, "BadRequest", "The comment parameter must be a string.");
+    }
+    const comment = typeof body.comment === "string" ? body.comment : undefined;
+    const overrides = asRecord(body.message ?? {});
+    if (!overrides) {
+      return graphError(c, 400, "BadRequest", "The message parameter must be an object.");
+    }
+    if (comment !== undefined && overrides.body !== undefined) {
+      return graphError(
+        c,
+        400,
+        "BadRequest",
+        "Specify either a comment or the body property of the message parameter, not both.",
+      );
+    }
+
+    const drafts = findMailFolder(ms, user, "drafts");
+    if (!drafts) {
+      return graphError(c, 404, "ErrorItemNotFound", "The Drafts folder was not found in the store.");
+    }
+
+    let input;
+    try {
+      input = replyInput(original, comment, overrides);
+    } catch (error) {
+      return payloadFailure(c, error);
+    }
+
+    const draft = insertMessage(ms, store, user, drafts, { ...input, isDraft: true, thread: replyThread(original) });
+    return c.json(
+      {
+        "@odata.context": `${baseUrl}/v1.0/$metadata#users('${user.email}')/messages/$entity`,
+        ...formatMessage(draft, { includeAttachments: true }),
+      },
+      201,
+    );
+  };
 
   for (const prefix of ["/v1.0/me", "/v1.0/users/:userId"]) {
     // ---------- Mail folders ----------
@@ -380,45 +490,20 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
       const folder = resolveFolder(c, ms, user);
       if (folder instanceof Response) return folder;
 
-      const url = new URL(c.req.url);
-      const top = parseTop(url.searchParams.get("$top"), 10);
-      const skip = parseSkip(url.searchParams.get("$skip"));
-      const select = parseSelect(url.searchParams.get("$select"));
-      const filterRaw = url.searchParams.get("$filter");
-      const includeAttachments = expandAttachments(c);
-
-      let filter: MailFilter | null;
-      try {
-        filter = parseMessageFilter(filterRaw);
-      } catch (error) {
-        return queryFailure(c, "$filter", error);
-      }
-
-      let orderBy: MailOrderBy;
-      try {
-        orderBy = parseOrderBy(url.searchParams.get("$orderby"));
-      } catch (error) {
-        return queryFailure(c, "$orderby", error);
-      }
-
-      const matching = sortMessages(
-        messagesInFolder(ms, folder).filter((message) => !filter || filter(message)),
-        orderBy,
+      return listMessages(
+        c,
+        messagesInFolder(ms, folder),
+        `${baseUrl}/v1.0/$metadata#users('${user.email}')/mailFolders('${folder.folder_id}')/messages`,
       );
-      const page = matching.slice(skip, skip + top);
+    });
 
-      const envelope: Record<string, unknown> = {
-        "@odata.context": `${baseUrl}/v1.0/$metadata#users('${user.email}')/mailFolders('${folder.folder_id}')/messages`,
-        value: page.map((message) => formatMessage(message, { select, includeAttachments })),
-      };
+    app.get(`${prefix}/messages`, (c) => {
+      const auth = authorize(c, ms, store, "read");
+      if (auth instanceof Response) return auth;
+      const user = auth.user;
+      ensureMailbox(ms, user);
 
-      if (skip + top < matching.length) {
-        const next = new URL(c.req.url);
-        next.searchParams.set("$skip", String(skip + top));
-        envelope["@odata.nextLink"] = literalDollar(next.toString());
-      }
-
-      return c.json(envelope);
+      return listMessages(c, messagesFor(ms, user), `${baseUrl}/v1.0/$metadata#users('${user.email}')/messages`);
     });
 
     // ---------- Delta sync ----------
@@ -608,6 +693,9 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
 
     // ---------- Message mutations ----------
 
+    app.post(`${prefix}/messages/:messageId/createReply`, createReply);
+    app.post(`${prefix}/mailFolders/:folderId/messages/:messageId/createReply`, createReply);
+
     app.post(`${prefix}/messages`, async (c) => {
       const auth = authorize(c, ms, store, "write");
       if (auth instanceof Response) return auth;
@@ -629,7 +717,7 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
         return payloadFailure(c, error);
       }
 
-      const message = insertMessage(ms, store, user, drafts, { ...input, isDraft: true });
+      const message = insertMessage(ms, store, user, drafts, { ...input, isDraft: true, thread: newThread() });
 
       return c.json(
         {
@@ -700,6 +788,7 @@ export function mailRoutes({ app, store, baseUrl }: RouteContext): void {
         isDraft: false,
         sentAt,
         receivedAt: sentAt,
+        thread: newThread(),
       });
       deliverMessage(ms, store, message);
 

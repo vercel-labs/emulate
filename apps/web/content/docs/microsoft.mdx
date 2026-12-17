@@ -14,15 +14,18 @@ Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with a
 - `GET /oidc/userinfo` - OpenID Connect user info
 - `GET /v1.0/me` - Microsoft Graph user profile
 - `GET /v1.0/users/:userId` - Microsoft Graph user by object ID
+- `GET /v1.0/organization` - the caller's tenant, with `verifiedDomains`
 - `GET /v1.0/me/mailFolders` - list mail folders
 - `GET /v1.0/me/mailFolders/:folderId` - mail folder by ID or well-known name
 - `GET /v1.0/me/mailFolders/:folderId/childFolders` - list child folders
 - `POST /v1.0/me/mailFolders` - create a mail folder
 - `GET /v1.0/me/mailFolders/:folderId/messages` - list messages in a folder
 - `GET /v1.0/me/mailFolders/:folderId/messages/delta` - sync messages with a delta cursor
+- `GET /v1.0/me/messages` - list messages in every folder of the mailbox
 - `GET /v1.0/me/messages/:messageId` - message with `changeKey` and `@odata.etag`
 - `GET /v1.0/me/messages/:messageId/$value` - raw MIME message
 - `POST /v1.0/me/messages` - create a draft
+- `POST /v1.0/me/messages/:messageId/createReply` - create a reply draft
 - `POST /v1.0/me/messages/:messageId/send` - send a draft
 - `POST /v1.0/me/sendMail` - send mail
 - `PATCH /v1.0/me/messages/:messageId` - update a message
@@ -68,6 +71,27 @@ A user seeded with `xms_edov: true` or `xms_edov: false` also gets the `xms_edov
 
 The `/v1.0/me` endpoint returns an OData-style response with `displayName`, `mail`, `userPrincipalName`, and `id`.
 
+### Organization
+
+`GET /v1.0/organization` returns a collection holding the one organization of the token's tenant, with `id` (the tenant ID), `displayName`, `verifiedDomains`, `tenantType`, and `createdDateTime`. Delegated tokens need `User.Read`, `Organization.Read.All`, or `Directory.Read.All`. As in Graph, a token with only `User.Read` gets `null` for every property except `id`, `displayName`, and `verifiedDomains`. Client credentials tokens need `Organization.Read.All` or `Directory.Read.All` in the client's `app_roles`. Other tokens get `403 Authorization_RequestDenied`. `$select` narrows the properties, and an unknown property returns `400 Request_BadRequest`.
+
+Seed an organization per tenant with `organizations`. The first verified domain is the default, and a domain ending in `.onmicrosoft.com` is marked as the initial domain. A tenant without a seeded organization is named `Default Directory`, and its verified domains are the email domains of its users.
+
+```yaml
+microsoft:
+  organizations:
+    - tenant_id: 0b5c2a6e-31d4-4c86-9d34-6f5c0f9d2a11
+      display_name: Contoso
+      verified_domains:
+        - contoso.com
+        - contoso.onmicrosoft.com
+```
+
+```bash
+curl "http://localhost:4005/v1.0/organization?\$select=displayName,verifiedDomains" \
+  -H "Authorization: Bearer microsoft_..."
+```
+
 ### Mail
 
 Each seeded user gets a mailbox with the default folders `inbox`, `drafts`, `sentitems`, `deleteditems`, `archive`, `junkemail`, and `outbox`. Every mail route also works under `/v1.0/users/{userId}`, where `userId` is an object ID, email address, or user principal name, so an app can poll a mailbox after sign-in.
@@ -100,7 +124,22 @@ Delta pages read from a snapshot frozen when the round started, so a message del
 
 Only a round that needs more than one page is kept for its continuation tokens. Kept rounds are bounded per mailbox and overall, and the least recently read round is dropped first, starting with the requesting mailbox. A new round with more changes than one mailbox can keep returns `422 DeltaRoundTooLarge`, with the options of a narrower `$filter` or the paged messages endpoint, instead of `410`, so a client can tell an oversized round from a continuation that was evicted.
 
-Message queries accept a narrow `$filter` subset (`subject eq '...'`, `receivedDateTime` comparisons, and `isRead`, `isDraft`, or `hasAttachments` against `true` or `false`), and `$orderby` on `receivedDateTime`, `sentDateTime`, `subject`, or `isRead` with `asc` or `desc`. Unsupported or malformed expressions return `400 BadRequest`.
+Message queries accept a narrow `$filter` subset (`subject eq '...'`, `receivedDateTime` comparisons, and `isRead`, `isDraft`, or `hasAttachments` against `true` or `false`), and `$orderby` on `receivedDateTime`, `sentDateTime`, `subject`, or `isRead` with `asc` or `desc`. A sort without a direction is ascending, and a list without `$orderby` is newest first. Unsupported or malformed expressions return `400 BadRequest`. As in Graph, a query with both `$filter` and `$orderby` must filter on the sorted property first, so `$filter=receivedDateTime ge 2026-01-01T00:00:00Z&$orderby=receivedDateTime` works and `$filter=isRead eq false&$orderby=receivedDateTime` returns `400 InefficientFilter`.
+
+### Message List
+
+`GET /v1.0/me/messages` lists messages from every folder, including Drafts, Sent Items, and Deleted Items. It takes the same `$filter`, `$orderby`, `$select`, `$top` (default 10, up to 1000), and `$expand=attachments` options as a folder listing, and returns `@odata.nextLink` while more pages remain.
+
+```bash
+curl "http://localhost:4005/v1.0/me/messages?\$filter=receivedDateTime%20ge%202026-01-01T00:00:00Z&\$orderby=receivedDateTime&\$top=50" \
+  -H "Authorization: Bearer microsoft_..."
+```
+
+### Internet Message Headers
+
+A draft or `sendMail` message can carry up to five custom headers in `internetMessageHeaders`. Each name must start with `x-` or `X-`, otherwise the request returns `400 InvalidInternetMessageHeader`, and a sixth header returns `400 InvalidInternetMessageHeaderCollection`. The headers travel with delivered copies and appear in the raw MIME message.
+
+`internetMessageHeaders` is returned only when `$select` names it. A sent or received message lists `Date`, `From`, `To`, `Cc`, `Reply-To`, `Subject`, `Message-ID`, `In-Reply-To`, `References`, and its custom headers, and a draft lists only its custom headers. Messages also return `replyTo`.
 
 ### Send Mail and Attachments
 
@@ -127,9 +166,22 @@ curl -X POST http://localhost:4005/v1.0/me/sendMail \
   }'
 ```
 
+### Replies
+
+`POST /v1.0/me/messages/{messageId}/createReply` creates a reply draft in Drafts and returns it with `201`. The draft is addressed to the original's `replyTo`, or to its sender when `replyTo` is empty, gets an `RE:` subject, and has an HTML body with the `comment` above the quoted original. Properties in the optional `message` object, such as `toRecipients`, `ccRecipients`, or `subject`, replace the derived ones. Sending both `comment` and `message.body` returns `400`, and the route also works as `/mailFolders/{folderId}/messages/{messageId}/createReply`. Send the draft with `POST /v1.0/me/messages/{draftId}/send`. The emulator accepts only JSON bodies here, not base64 MIME.
+
+```bash
+curl -X POST "http://localhost:4005/v1.0/me/messages/<message-id>/createReply" \
+  -H "Authorization: Bearer microsoft_..." \
+  -H "Content-Type: application/json" \
+  -d '{ "comment": "<p>Thanks, see you then.</p>" }'
+```
+
+A reply draft keeps the original's `conversationId`, and when sent it carries `In-Reply-To` and `References`. Delivered copies keep the sender's `internetMessageId` and join the conversation of any message in the recipient's mailbox with a matching Message-ID, so both sides of a thread share one `conversationId` per mailbox.
+
 ### Message Detail and Raw MIME
 
-`GET /v1.0/me/messages/{messageId}` returns the message with `changeKey` and `@odata.etag`. The `changeKey` rotates on every update. `GET /v1.0/me/messages/{messageId}/$value` returns the raw message as `message/rfc822`, including `From`, `To`, `Subject`, `Date`, `Message-ID`, the body, and any attachments as base64 parts in a `multipart/mixed` message.
+`GET /v1.0/me/messages/{messageId}` returns the message with `changeKey` and `@odata.etag`. The `changeKey` rotates on every update. `GET /v1.0/me/messages/{messageId}/$value` returns the raw message as `message/rfc822`, including `From`, `To`, `Subject`, `Date`, `Message-ID`, any custom headers, the body, and any attachments as base64 parts in a `multipart/mixed` message.
 
 ```bash
 curl "http://localhost:4005/v1.0/me/messages/<message-id>/\$value" \
