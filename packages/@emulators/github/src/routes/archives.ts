@@ -7,17 +7,38 @@ import type { GitHubCommit, GitHubRepo, GitHubTree } from "../entities.js";
 import { lookupRepo } from "../helpers.js";
 import { assertRepoContentsRead, notFoundResponse, ownerLoginOf } from "../route-helpers.js";
 import { blobBytes, resolveRefToCommit } from "../git-helpers.js";
+import {
+  MAX_EXPANDED_DEPTH,
+  MAX_EXPANDED_ENTRIES,
+  MAX_EXPANDED_METADATA_BYTES,
+  MAX_PATH_BYTES,
+  MAX_PATH_COMPONENT_BYTES,
+  measurePath,
+} from "../path-limits.js";
 
 type ArchiveFormat = "tarball" | "zipball";
 
 interface ArchiveEntry {
   /** Slash separated path inside the archive. Directory paths end with "/". */
   path: string;
+  /**
+   * `path` encoded once as UTF-8. Sorting and the ZIP writer compare and emit this buffer, and the
+   * tar writer reuses its byte length instead of measuring the string again.
+   */
+  nameBytes: Buffer;
   kind: "file" | "directory" | "symlink";
   /** Unix permission bits, for example 0o644 or 0o755. */
   mode: number;
   /** File bytes, or the link target for symlinks. Empty for directories. */
   data: Buffer;
+}
+
+/**
+ * Builds an entry and encodes its path once, so sorting and the ZIP writer reuse the buffer and
+ * the tar writer reuses its byte length.
+ */
+function archiveEntry(path: string, kind: ArchiveEntry["kind"], mode: number, data: Buffer): ArchiveEntry {
+  return { path, nameBytes: Buffer.from(path, "utf8"), kind, mode, data };
 }
 
 const FORMATS: Record<ArchiveFormat, { segment: string; extension: string; contentType: string }> = {
@@ -35,9 +56,17 @@ const TAR_MTIME_MAX = 0o77777777777;
 
 // GitHub caps archive download work, and so does the emulator: a tree walk that expands
 // without limits buffers every blob and can exhaust memory before a response exists.
-const MAX_ARCHIVE_ENTRIES = 10_000;
-const MAX_ARCHIVE_DEPTH = 64;
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
+/** ZIP local header and central directory record sizes, before the file name. */
+const ZIP_LOCAL_RECORD_BYTES = 30;
+const ZIP_CENTRAL_RECORD_BYTES = 46;
+/**
+ * Metadata one entry adds around its path in both formats: a ustar header, the pax header a
+ * long path or link target needs, and the ZIP local and central records.
+ */
+const ENTRY_METADATA_OVERHEAD_BYTES = TAR_BLOCK * 2 + ZIP_LOCAL_RECORD_BYTES + ZIP_CENTRAL_RECORD_BYTES;
+/** Copies of a name the formats keep: the pax record text, the ZIP local name, and the ZIP central name. */
+const ENTRY_PATH_COPIES = 3;
 /** A chain of symlinks counts as a loop once it runs this long, which mirrors the kernel. */
 const SYMLINK_HOP_LIMIT = 40;
 /** Largest link target the archive follows, in UTF-8 bytes. */
@@ -47,9 +76,12 @@ const MAX_SYMLINK_COMPONENTS = 64;
 /** Segments one chain may walk, so a target of many segments cannot cost more than this to resolve. */
 const MAX_SYMLINK_STEPS = 256;
 
-const ENTRY_BUDGET_MESSAGE = `Repository tree has more than ${MAX_ARCHIVE_ENTRIES} archive entries, so it cannot be archived`;
-const DEPTH_BUDGET_MESSAGE = `Repository tree is deeper than ${MAX_ARCHIVE_DEPTH} directories, so it cannot be archived`;
+const ENTRY_BUDGET_MESSAGE = `Repository tree has more than ${MAX_EXPANDED_ENTRIES} archive entries, so it cannot be archived`;
+const DEPTH_BUDGET_MESSAGE = `Repository tree is deeper than ${MAX_EXPANDED_DEPTH} directories, so it cannot be archived`;
 const BYTE_BUDGET_MESSAGE = `Repository tree holds more than ${MAX_ARCHIVE_BYTES} bytes of file content, so it cannot be archived`;
+const COMPONENT_BUDGET_MESSAGE = `Repository tree holds a path component longer than ${MAX_PATH_COMPONENT_BYTES} bytes, so it cannot be archived`;
+const PATH_BUDGET_MESSAGE = `Repository tree holds an archive path longer than ${MAX_PATH_BYTES} bytes, so it cannot be archived`;
+const METADATA_BUDGET_MESSAGE = `Repository tree expands past ${MAX_EXPANDED_METADATA_BYTES / (1024 * 1024)} MiB of path metadata, so it cannot be archived`;
 
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
 const WINDOWS_ABSOLUTE_TARGET = /^[a-zA-Z]:/;
@@ -237,55 +269,86 @@ function dropEscapingSymlinks(entries: ArchiveEntry[]): ArchiveEntry[] {
 type TreeBlobEntry = { mode: string; type: "blob" | "commit"; sha: string; size?: number };
 
 /**
- * Flattens the tree into full paths while enforcing the entry and depth budgets as
- * it expands. A tree may point at the same subtree from several paths, so the number
- * of paths grows with the number of reachable spellings instead of the number of
- * stored trees, and a walk that collects first and checks second can exhaust memory.
- * Checking inside the walk stops at the budget right away.
+ * Flattens the tree into full paths while enforcing the entry, depth, path, and path metadata
+ * budgets as it expands. A tree may point at the same subtree from several paths, so the number
+ * of paths grows with the number of reachable spellings instead of the number of stored trees,
+ * and a walk that collects first and checks second can exhaust memory. Checking inside the walk
+ * stops at the budget right away, and each name is measured once, in bytes and in components,
+ * before the joined path exists, so a long or deep name is rejected before it is allocated. The
+ * walk returns the path metadata it charged, so directory names generated from the retained
+ * paths continue the same budget instead of starting a second one.
  */
-function walkTreeWithinBudget(gh: GitHubStore, repoId: number, treeSha: string): Map<string, TreeBlobEntry> {
+function walkTreeWithinBudget(
+  gh: GitHubStore,
+  repoId: number,
+  treeSha: string,
+  rootBytes: number,
+): { blobs: Map<string, TreeBlobEntry>; metadataBytes: number } {
   const trees = new Map<string, GitHubTree>(gh.trees.findBy("repo_id", repoId).map((tree) => [tree.sha, tree]));
   const blobs = new Map<string, TreeBlobEntry>();
   let visited = 0;
+  // Path metadata the walk has expanded so far, in the copies both archive formats keep.
+  let metadataBytes = 0;
 
-  const walk = (sha: string, prefix: string, ancestors: Set<string>) => {
+  const walk = (sha: string, prefix: string, prefixBytes: number, prefixComponents: number, ancestors: Set<string>) => {
     // A subtree that is its own ancestor would walk forever.
     if (ancestors.has(sha)) return;
     const tree = trees.get(sha);
     if (!tree) return;
     const nextAncestors = new Set(ancestors).add(sha);
     for (const entry of tree.tree) {
+      const measured = measurePath(entry.path);
+      if (measured.longestComponent > MAX_PATH_COMPONENT_BYTES) throw new ApiError(422, COMPONENT_BUDGET_MESSAGE);
+      const pathBytes = prefixBytes + 1 + measured.bytes;
+      if (pathBytes > MAX_PATH_BYTES) throw new ApiError(422, PATH_BUDGET_MESSAGE);
+      // A flat entry carries slashes of its own, so the components of the whole path are known
+      // before the path is joined, not only from the number of subtree frames walked.
+      const components = prefixComponents + measured.depth + 1;
+      if (components > MAX_EXPANDED_DEPTH) throw new ApiError(422, DEPTH_BUDGET_MESSAGE);
+      metadataBytes += pathBytes * ENTRY_PATH_COPIES + ENTRY_METADATA_OVERHEAD_BYTES;
+      if (metadataBytes > MAX_EXPANDED_METADATA_BYTES) throw new ApiError(422, METADATA_BUDGET_MESSAGE);
+      if (++visited > MAX_EXPANDED_ENTRIES) throw new ApiError(422, ENTRY_BUDGET_MESSAGE);
       const path = prefix ? `${prefix}/${entry.path}` : entry.path;
-      if (++visited > MAX_ARCHIVE_ENTRIES) throw new ApiError(422, ENTRY_BUDGET_MESSAGE);
-      if (path.split("/").length > MAX_ARCHIVE_DEPTH) throw new ApiError(422, DEPTH_BUDGET_MESSAGE);
-      if (entry.type === "tree") walk(entry.sha, path, nextAncestors);
+      if (entry.type === "tree") walk(entry.sha, path, pathBytes, components, nextAncestors);
       else blobs.set(path, { mode: entry.mode, type: entry.type, sha: entry.sha, size: entry.size });
     }
   };
 
-  walk(treeSha, "", new Set());
-  return blobs;
+  walk(treeSha, "", rootBytes, 0, new Set());
+  return { blobs, metadataBytes };
 }
 
 function collectEntries(gh: GitHubStore, repo: GitHubRepo, commit: GitHubCommit, prefix: string): ArchiveEntry[] {
-  const paths = walkTreeWithinBudget(gh, repo.id, commit.tree_sha);
+  // The archive root is generated rather than stored, so it is validated and charged on its own
+  // before any entry measures a path from it.
+  const root = measurePath(prefix);
+  if (root.longestComponent > MAX_PATH_COMPONENT_BYTES) throw new ApiError(422, COMPONENT_BUDGET_MESSAGE);
+  if (root.bytes > MAX_PATH_BYTES) throw new ApiError(422, PATH_BUDGET_MESSAGE);
+
+  const walked = walkTreeWithinBudget(gh, repo.id, commit.tree_sha, root.bytes);
+  const paths = walked.blobs;
   const blobs = new Map(gh.blobs.findBy("repo_id", repo.id).map((blob) => [blob.sha, blob]));
   const entries = new Map<string, ArchiveEntry>();
   const directories = new Set<string>();
   let totalBytes = 0;
+  // The walk's path metadata continues here, so generated directory names count against the same
+  // budget. A path can name a parent that was admitted already; the lookup rejects it before
+  // anything is measured or retained, and the entry and depth budgets bound how many names one
+  // retained path can carry, so a repeated parent cannot drive work past those limits.
+  let metadataBytes = walked.metadataBytes;
 
-  const assertBudget = () => {
-    if (entries.size > MAX_ARCHIVE_ENTRIES) throw new ApiError(422, ENTRY_BUDGET_MESSAGE);
-    if (totalBytes > MAX_ARCHIVE_BYTES) throw new ApiError(413, BYTE_BUDGET_MESSAGE);
-  };
-  const assertDepth = (path: string) => {
-    if (path.split("/").length > MAX_ARCHIVE_DEPTH) throw new ApiError(422, DEPTH_BUDGET_MESSAGE);
-  };
   const addDirectory = (path: string) => {
     if (directories.has(path)) return;
+    const name = `${path}/`;
+    const measured = measurePath(name);
+    // The emitted name carries the trailing slash, so its length is what the limits measure.
+    if (measured.longestComponent > MAX_PATH_COMPONENT_BYTES) throw new ApiError(422, COMPONENT_BUDGET_MESSAGE);
+    if (measured.bytes > MAX_PATH_BYTES) throw new ApiError(422, PATH_BUDGET_MESSAGE);
+    if (entries.size >= MAX_EXPANDED_ENTRIES) throw new ApiError(422, ENTRY_BUDGET_MESSAGE);
+    metadataBytes += measured.bytes * ENTRY_PATH_COPIES + ENTRY_METADATA_OVERHEAD_BYTES;
+    if (metadataBytes > MAX_EXPANDED_METADATA_BYTES) throw new ApiError(422, METADATA_BUDGET_MESSAGE);
     directories.add(path);
-    entries.set(`${path}/`, { path: `${path}/`, kind: "directory", mode: 0o755, data: EMPTY });
-    assertBudget();
+    entries.set(name, archiveEntry(name, "directory", 0o755, EMPTY));
   };
 
   // Directories come from the archive-safe paths themselves, so a rejected path
@@ -294,16 +357,15 @@ function collectEntries(gh: GitHubStore, repo: GitHubRepo, commit: GitHubCommit,
   for (const path of paths.keys()) {
     const safe = archiveSafePath(path);
     if (!safe) continue;
-    assertDepth(safe);
-    const segments = safe.split("/");
-    for (let index = 1; index < segments.length; index++)
-      addDirectory(`${prefix}/${segments.slice(0, index).join("/")}`);
+    // Each parent is admitted from the path itself, without building a segment array first.
+    for (let slash = safe.indexOf("/"); slash !== -1; slash = safe.indexOf("/", slash + 1)) {
+      addDirectory(`${prefix}/${safe.slice(0, slash)}`);
+    }
   }
 
   for (const [path, entry] of paths) {
     const safe = archiveSafePath(path);
     if (!safe) continue;
-    assertDepth(safe);
     const archivePath = `${prefix}/${safe}`;
     if (entry.type === "commit" || entry.mode === "160000") {
       // Submodules are empty directories in a git archive.
@@ -314,13 +376,14 @@ function collectEntries(gh: GitHubStore, repo: GitHubRepo, commit: GitHubCommit,
     if (!blob) continue;
     const data = blobBytes(blob);
     totalBytes += data.byteLength;
+    if (totalBytes > MAX_ARCHIVE_BYTES) throw new ApiError(413, BYTE_BUDGET_MESSAGE);
+    if (entries.size >= MAX_EXPANDED_ENTRIES) throw new ApiError(422, ENTRY_BUDGET_MESSAGE);
     entries.set(
       archivePath,
       entry.mode === "120000"
-        ? { path: archivePath, kind: "symlink", mode: 0o777, data }
-        : { path: archivePath, kind: "file", mode: entry.mode === "100755" ? 0o755 : 0o644, data },
+        ? archiveEntry(archivePath, "symlink", 0o777, data)
+        : archiveEntry(archivePath, "file", entry.mode === "100755" ? 0o755 : 0o644, data),
     );
-    assertBudget();
   }
 
   // A path pair that collides on a case-insensitive filesystem cannot both be extracted, so
@@ -330,9 +393,12 @@ function collectEntries(gh: GitHubStore, repo: GitHubRepo, commit: GitHubCommit,
   return dropSymlinkChildren(sanitizeEntries(dropEscapingSymlinks(pruned)));
 }
 
-/** Sorts entries by the byte order of their paths, which keeps collision winners stable. */
+/**
+ * Sorts entries by the byte order of their paths, which keeps collision winners stable. Every
+ * entry carries its path encoded once, so a comparison compares two buffers and allocates nothing.
+ */
 function sortEntries(entries: ArchiveEntry[]): ArchiveEntry[] {
-  return entries.sort((left, right) => Buffer.compare(Buffer.from(left.path), Buffer.from(right.path)));
+  return entries.sort((left, right) => Buffer.compare(left.nameBytes, right.nameBytes));
 }
 
 /**
@@ -460,8 +526,8 @@ function tarHeader(fields: TarHeaderFields): Buffer {
 }
 
 /** Split a long path across the ustar name and prefix fields, when it fits. */
-function splitTarName(path: string): { name: string; prefix: string } | undefined {
-  if (Buffer.byteLength(path, "utf8") <= TAR_NAME_LENGTH) return { name: path, prefix: "" };
+function splitTarName(path: string, pathBytes: number): { name: string; prefix: string } | undefined {
+  if (pathBytes <= TAR_NAME_LENGTH) return { name: path, prefix: "" };
   for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
     const prefix = path.slice(0, slash);
     const name = path.slice(slash + 1);
@@ -490,7 +556,7 @@ function tarEntry(entry: ArchiveEntry, mtime: number): Buffer[] {
   const typeflag = entry.kind === "directory" ? "5" : entry.kind === "symlink" ? "2" : "0";
   const data = entry.kind === "file" ? entry.data : EMPTY;
   const linkname = entry.kind === "symlink" ? entry.data.toString("utf8") : "";
-  const split = splitTarName(entry.path);
+  const split = splitTarName(entry.path, entry.nameBytes.byteLength);
 
   const records: Buffer[] = [];
   if (!split) records.push(paxRecord("path", entry.path));
@@ -626,14 +692,14 @@ function createZipball(entries: ArchiveEntry[], mtime: Date): Buffer {
   let offset = 0;
 
   for (const entry of entries) {
-    const name = Buffer.from(entry.path, "utf8");
+    const name = entry.nameBytes;
     const data = entry.kind === "directory" ? EMPTY : entry.data;
     const checksum = crc32(data);
     const typeBits = entry.kind === "directory" ? 0o040000 : entry.kind === "symlink" ? 0o120000 : 0o100000;
     const external =
       (((typeBits | entry.mode) << 16) | (entry.kind === "directory" ? ZIP_DIRECTORY_ATTRIBUTE : 0)) >>> 0;
 
-    const local = Buffer.alloc(30);
+    const local = Buffer.alloc(ZIP_LOCAL_RECORD_BYTES);
     local.writeUInt32LE(ZIP_LOCAL_HEADER, 0);
     local.writeUInt16LE(ZIP_VERSION, 4);
     local.writeUInt16LE(ZIP_UTF8_NAMES, 6);
@@ -646,7 +712,7 @@ function createZipball(entries: ArchiveEntry[], mtime: Date): Buffer {
     local.writeUInt16LE(name.byteLength, 26);
     local.writeUInt16LE(0, 28);
 
-    const central = Buffer.alloc(46);
+    const central = Buffer.alloc(ZIP_CENTRAL_RECORD_BYTES);
     central.writeUInt32LE(ZIP_CENTRAL_HEADER, 0);
     central.writeUInt16LE(ZIP_MADE_BY_UNIX, 4);
     central.writeUInt16LE(ZIP_VERSION, 6);

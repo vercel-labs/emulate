@@ -13,6 +13,7 @@ import {
 import type { Store } from "@emulators/core";
 import { getRuntimeSettings, recordCoverageHit } from "../store/collections.js";
 import { checkStorefrontFieldAccess, type StorefrontAuthResult } from "../auth/storefront.js";
+import { MAX_RESPONSE_BYTES, RESPONSE_BUDGET_MESSAGE } from "./response-budget.js";
 
 export interface ExecutionTrackerContext {
   store: Store;
@@ -20,6 +21,10 @@ export interface ExecutionTrackerContext {
   unimplemented: Set<string>;
   resolverCalls: number;
   workUnits: number;
+  /** UTF-8 bytes of string leaves already resolved for the current response. */
+  responseBytes: number;
+  /** Sticky once the incremental response-work ceiling is crossed. */
+  responseBudgetExhausted: boolean;
 }
 
 const MAX_RUNTIME_RESOLVER_CALLS = 15_000;
@@ -34,6 +39,43 @@ export function chargeWork(ctx: ExecutionTrackerContext, units: number): void {
       extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
     });
   }
+}
+
+/**
+ * Adds the UTF-8 size of a resolved string or list-of-strings leaf to the incremental execution
+ * budget. Once the running total passes the ceiling, the context becomes sticky-exhausted and this
+ * throws the shared budget error so the caller stops resolving further output.
+ */
+export function chargeResponseString(ctx: ExecutionTrackerContext, value: unknown): void {
+  ensureResponseBudget(ctx);
+  let bytes = 0;
+  if (typeof value === "string") {
+    bytes = Buffer.byteLength(value, "utf8");
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") bytes += Buffer.byteLength(item, "utf8");
+    }
+  }
+  if (bytes <= 0) return;
+  ctx.responseBytes = (ctx.responseBytes ?? 0) + bytes;
+  if (ctx.responseBytes > MAX_RESPONSE_BYTES) throwResponseBudgetExhausted(ctx);
+}
+
+/**
+ * Sticky guard for resolver entry. After the ceiling is crossed every later resolver throws before
+ * it can touch domain state, so aliased reads and mutation resolvers stop immediately.
+ */
+export function ensureResponseBudget(ctx: ExecutionTrackerContext): void {
+  if (ctx.responseBudgetExhausted || (ctx.responseBytes ?? 0) > MAX_RESPONSE_BYTES) {
+    throwResponseBudgetExhausted(ctx);
+  }
+}
+
+function throwResponseBudgetExhausted(ctx: ExecutionTrackerContext): never {
+  ctx.responseBudgetExhausted = true;
+  throw new GraphQLError(RESPONSE_BUDGET_MESSAGE, {
+    extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
+  });
 }
 
 function chargeResolverCall(context: ExecutionTrackerContext): void {
@@ -94,6 +136,7 @@ export function attachResolvers<TContext extends ExecutionTrackerContext>(
 
       if (explicit) {
         field.resolve = (source, args, context, info) => {
+          ensureResponseBudget(context);
           chargeResolverCall(context);
           const denied = checkStorefrontFieldAccess(context.auth, context.store, coordinate);
           if (denied) {
@@ -101,13 +144,16 @@ export function attachResolvers<TContext extends ExecutionTrackerContext>(
               extensions: { code: "ACCESS_DENIED" },
             });
           }
-          return explicit(source, args, context, info);
+          const value = explicit(source, args, context, info);
+          chargeResponseString(context, value);
+          return value;
         };
         continue;
       }
 
       if (typeName === mutationTypeName) {
         field.resolve = (_source, _args, context) => {
+          ensureResponseBudget(context);
           chargeResolverCall(context);
           context.unimplemented.add(coordinate);
           recordCoverageHit(context.store, coordinate, "not_implemented_error");
@@ -119,6 +165,7 @@ export function attachResolvers<TContext extends ExecutionTrackerContext>(
       }
 
       field.resolve = (source, _args, context) => {
+        ensureResponseBudget(context);
         chargeResolverCall(context);
         const denied = checkStorefrontFieldAccess(context.auth, context.store, coordinate);
         if (denied) {
@@ -129,7 +176,9 @@ export function attachResolvers<TContext extends ExecutionTrackerContext>(
 
         if (source !== null && source !== undefined && typeof source === "object") {
           if (Object.prototype.hasOwnProperty.call(source, fieldName)) {
-            return (source as Record<string, unknown>)[fieldName];
+            const value = (source as Record<string, unknown>)[fieldName];
+            chargeResponseString(context, value);
+            return value;
           }
         }
 

@@ -3,14 +3,17 @@ import { isIP } from "node:net";
 import type { Context } from "@emulators/core";
 import type { ContentfulStatusCode } from "@emulators/core";
 import type { Store } from "@emulators/core";
+import type { WebhookEgressPolicy } from "@emulators/core";
 import { getSlackStore } from "./store.js";
 import type {
   SlackChannel,
   SlackEventSubscription,
   SlackFile,
+  SlackFileShare,
   SlackJsonObject,
   SlackMessage,
   SlackScheduledMessage,
+  SlackUser,
   SlackView,
 } from "./entities.js";
 
@@ -162,6 +165,47 @@ export function slackConversationWriteScope(ch: SlackChannel): SlackScopeRequire
 export function slackConversationJoinScope(ch: SlackChannel): SlackScopeRequirement {
   if (ch.is_private) return "groups:write";
   return ["channels:join", "channels:write"];
+}
+
+const MAX_SLACK_TS_LENGTH = 32;
+
+/** Parses a Slack timestamp into integer microseconds, so time bounds compare exactly instead of through floating point. */
+export function slackTsMicros(ts: string): bigint | undefined {
+  if (ts.length > MAX_SLACK_TS_LENGTH) return undefined;
+  const match = /^(\d{1,15})(?:\.(\d{1,6}))?$/.exec(ts.trim());
+  if (!match) return undefined;
+  return BigInt(match[1]) * 1_000_000n + BigInt((match[2] ?? "").padEnd(6, "0"));
+}
+
+/** Finds the Slack user behind an authenticated token, matching the user id first and the display name second. */
+export function getSlackAuthUser(store: Store, authUser: { login: string }): SlackUser | undefined {
+  const ss = getSlackStore(store);
+  return ss.users.findOneBy("user_id", authUser.login) ?? ss.users.findOneBy("name", authUser.login);
+}
+
+/** Returns the identifiers a channel member list may use for a user: the user id and the display name. */
+export function slackMemberAliases(user: SlackUser | undefined, userId: string): Set<string> {
+  return new Set([userId, user?.name].filter((value): value is string => Boolean(value)));
+}
+
+/** Returns the stored member entry for a user, accepting either the user id or the display name. */
+export function findSlackChannelMember(
+  channel: SlackChannel,
+  user: SlackUser | undefined,
+  userId: string,
+): string | undefined {
+  const aliases = slackMemberAliases(user, userId);
+  return channel.members.find((member) => aliases.has(member));
+}
+
+/** Reports whether a user belongs to a channel, accepting either the user id or the display name. */
+export function isSlackChannelMember(channel: SlackChannel, user: SlackUser | undefined, userId: string): boolean {
+  return findSlackChannelMember(channel, user, userId) !== undefined;
+}
+
+/** A conversation is readable when it is public or the caller is a member, which covers private channels, DMs, and MPIMs. */
+export function canReadSlackConversation(channel: SlackChannel, user: SlackUser | undefined, userId: string): boolean {
+  return !channel.is_private || isSlackChannelMember(channel, user, userId);
 }
 
 export async function parseSlackBody(c: Context): Promise<Record<string, unknown>> {
@@ -324,6 +368,56 @@ export function formatSlackPermalink(baseUrl: string, channel: string, msg: Slac
   return `${permalink}?${params.toString()}`;
 }
 
+function slackFileChannelIds(file: SlackFile): string[] {
+  return [...file.channels, ...file.groups, ...file.ims];
+}
+
+function filterSlackVisibleShares(shares: Record<string, SlackFileShare[]> | undefined, visibleIds: Set<string>) {
+  const entries = Object.entries(shares ?? {}).filter(([channelId]) => visibleIds.has(channelId));
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** Formats a message for the caller, keeping only the file shares that live in conversations they can read. */
+export function formatSlackMessageForAuth(store: Store, msg: SlackMessage, authUser: { login: string }) {
+  const ss = getSlackStore(store);
+  const authSlackUser = getSlackAuthUser(store, authUser);
+  const authUserId = authSlackUser?.user_id ?? authUser.login;
+
+  const visibleFileForAuth = (file: SlackFile): SlackFile => {
+    const visibleIds = new Set(
+      slackFileChannelIds(file).filter((channelId) => {
+        const channel = ss.channels.findOneBy("channel_id", channelId);
+        return channel ? canReadSlackConversation(channel, authSlackUser, authUserId) : false;
+      }),
+    );
+    const publicShares = filterSlackVisibleShares(file.shares.public, visibleIds);
+    const privateShares = filterSlackVisibleShares(file.shares.private, visibleIds);
+    const shares: SlackFile["shares"] = {};
+    if (publicShares) shares.public = publicShares;
+    if (privateShares) shares.private = privateShares;
+
+    return {
+      ...file,
+      channels: file.channels.filter((channelId) => visibleIds.has(channelId)),
+      groups: file.groups.filter((channelId) => visibleIds.has(channelId)),
+      ims: file.ims.filter((channelId) => visibleIds.has(channelId)),
+      shares,
+    };
+  };
+
+  return formatSlackMessage({
+    ...msg,
+    ...(msg.files
+      ? {
+          files: msg.files
+            .map((file) => ss.files.findOneBy("file_id", file.file_id) ?? file)
+            .filter((file) => !file.deleted)
+            .map(visibleFileForAuth),
+        }
+      : {}),
+  });
+}
+
 export const SLACK_APP_SUBSCRIPTION_REPO_PREFIX = "slack-app:";
 
 export const SLACK_MESSAGE_SUBSCRIPTIONS = [
@@ -368,33 +462,98 @@ const SLACK_BLOCKED_EGRESS_HOSTS = new Set(["0", "0.0.0.0", "metadata.google.int
 
 function isBlockedSlackIpv4(host: string): boolean {
   const [a, b, c] = host.split(".").map((part) => Number.parseInt(part, 10));
-  // Unspecified addresses, link-local (including 169.254.169.254 cloud metadata), and aliyun metadata.
-  if (a === 0) return true;
+  if (a === undefined || b === undefined || c === undefined) return true;
+  // Loopback stays reachable so a local receiver needs no allowlist entry.
+  if (a === 127) return false;
+  // Unspecified and this-network, private, link-local (including 169.254.169.254 cloud metadata), aliyun
+  // metadata, carrier-grade NAT, and multicast or reserved space never receive event callbacks.
+  if (a === 0 || a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
   if (a === 169 && b === 254) return true;
-  return a === 100 && b === 100 && c === 100;
+  if (a === 100 && b === 100 && c === 100) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return a >= 224;
 }
 
-/** Cloud metadata, unspecified, and link-local destinations never receive event callbacks. */
+/**
+ * Parses an IPv6 literal into its eight groups. A trailing dotted IPv4 suffix (`::ffff:127.0.0.1`) counts as the
+ * last two groups, the same as the hexadecimal form (`::ffff:7f00:1`), so both spellings reach one comparison.
+ */
+function slackIpv6Groups(host: string): number[] | undefined {
+  const [head = "", tail] = host.split("::");
+  const parse = (part: string) =>
+    part
+      ? part.split(":").flatMap((group) => {
+          const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(group);
+          if (!ipv4) return [Number.parseInt(group, 16) || 0];
+          const [a, b, c, d] = ipv4.slice(1).map((octet) => Number.parseInt(octet, 10));
+          return [(a! << 8) | b!, (c! << 8) | d!];
+        })
+      : [];
+  if (tail === undefined) {
+    const groups = parse(head);
+    return groups.length === 8 ? groups : undefined;
+  }
+  const left = parse(head);
+  const right = parse(tail);
+  const missing = 8 - left.length - right.length;
+  if (missing < 0) return undefined;
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
+}
+
+function isBlockedSlackIpv6(host: string): boolean {
+  const groups = slackIpv6Groups(host);
+  if (!groups) return false;
+  // Unspecified, in any written form.
+  if (groups.every((group) => group === 0)) return true;
+  // Loopback, in any written form.
+  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return false;
+  const [first, sixth] = [groups[0]!, groups[5]!];
+  if (groups.slice(0, 5).every((group) => group === 0) && sixth === 0xffff) {
+    return isBlockedSlackIpv4([groups[6]! >> 8, groups[6]! & 0xff, groups[7]! >> 8, groups[7]! & 0xff].join("."));
+  }
+  if ((first & 0xffc0) === 0xfe80) return true; // link-local unicast fe80::/10
+  if ((first & 0xfe00) === 0xfc00) return true; // unique local fc00::/7, including fd00:ec2::254
+  return (first & 0xff00) === 0xff00; // multicast
+}
+
+/** Private, link-local, metadata, and unspecified destinations never receive event callbacks. */
+function isBlockedSlackEgressAddress(address: string): boolean {
+  const host = address.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || SLACK_BLOCKED_EGRESS_HOSTS.has(host)) return true;
+  const version = isIP(host);
+  if (version === 4) return isBlockedSlackIpv4(host);
+  if (version === 6) return isBlockedSlackIpv6(host);
+  return false;
+}
+
+function isSlackLoopbackAddress(address: string): boolean {
+  const host = address.toLowerCase().replace(/^\[|\]$/g, "");
+  const version = isIP(host);
+  if (version === 4) return host.startsWith("127.");
+  if (version !== 6) return false;
+  const groups = slackIpv6Groups(host);
+  if (groups === undefined) return false;
+  if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+    return ((groups[6]! >> 8) & 0xff) === 127;
+  }
+  return groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1;
+}
+
+/** The names and literals that address a local receiver: `localhost`, a `.localhost` name, or a loopback IP. */
+function isSlackLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const normalized = host.replace(/\.+$/, "");
+  if (normalized === "localhost" || normalized.endsWith(".localhost")) return true;
+  return isIP(host) !== 0 && isSlackLoopbackAddress(host);
+}
+
 function isBlockedSlackEgressHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (!host || SLACK_BLOCKED_EGRESS_HOSTS.has(host)) return true;
-  if (host === "::" || host === "::0") return true;
-
-  const version = isIP(host);
-  if (version === 4) return isBlockedSlackIpv4(host);
-  if (version === 6) {
-    if (host === "fe80" || host.startsWith("fe80:")) return true;
-    if (host === "fd00:ec2::254") return true;
-    // IPv4-mapped addresses hide the cloud metadata address behind an IPv6 host, in dotted or hex form.
-    const mapped = /^::ffff:(?:(\d{1,3}(?:\.\d{1,3}){3})|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/.exec(host);
-    if (mapped) {
-      if (mapped[1]) return isBlockedSlackIpv4(mapped[1]);
-      const high = Number.parseInt(mapped[2]!, 16);
-      const low = Number.parseInt(mapped[3]!, 16);
-      return isBlockedSlackIpv4([high >> 8, high & 0xff, low >> 8, low & 0xff].join("."));
-    }
-  }
-  return false;
+  if (isIP(host) === 0) return false;
+  return isBlockedSlackEgressAddress(host);
 }
 
 function parseSlackUrl(value: unknown): URL | undefined {
@@ -424,8 +583,33 @@ export function slackAllowedEventOrigins(store: Store): string[] {
 }
 
 /**
+ * The address policy for a workspace's event receivers. An allowlisted origin always passes, a local receiver
+ * named `localhost`, a `.localhost` name, or a loopback address stays available, and every other destination must
+ * be a public address. The dispatcher asks about each address a hostname resolves to, so a name that also answers
+ * with a private, link-local, or metadata address is refused before a connection opens, and a public name cannot
+ * point a callback at a local service. An allowlist entry is matched against the full origin, so it grants only
+ * the scheme, host, and port it names.
+ */
+export function slackEventEgressPolicy(allowedOrigins: readonly string[] = []): WebhookEgressPolicy {
+  const allowed = new Set(
+    allowedOrigins.flatMap((origin) => {
+      const parsed = parseSlackUrl(origin);
+      return parsed ? [parsed.origin.toLowerCase()] : [];
+    }),
+  );
+
+  return {
+    allowsAddress(url: URL, address: string): boolean {
+      if (allowed.has(url.origin.toLowerCase())) return true;
+      if (isSlackLoopbackAddress(address)) return isSlackLoopbackHost(url.hostname);
+      return !isBlockedSlackEgressAddress(address);
+    },
+  };
+}
+
+/**
  * Event subscription destinations must be HTTP(S) without credentials and must not point at unspecified,
- * link-local, or cloud metadata addresses. Loopback hosts stay available for local receivers, and
+ * private, link-local, or cloud metadata addresses. Loopback hosts stay available for local receivers, and
  * `allowedOrigins` lets a workspace point subscriptions at private hosts it trusts.
  */
 export function parseSlackRequestUrl(value: unknown, allowedOrigins: readonly string[] = []): string | undefined {
@@ -437,10 +621,7 @@ export function parseSlackRequestUrl(value: unknown, allowedOrigins: readonly st
 }
 
 function isAllowlistedSlackOrigin(url: URL, allowedOrigins: readonly string[]): boolean {
-  return allowedOrigins.some((origin) => {
-    const allowed = parseSlackUrl(origin);
-    return allowed !== undefined && (allowed.origin === url.origin || allowed.hostname === url.hostname);
-  });
+  return allowedOrigins.some((origin) => parseSlackUrl(origin)?.origin.toLowerCase() === url.origin.toLowerCase());
 }
 
 /** `response_url_base` stands in for Slack's hooks host, so only its origin is meaningful. */

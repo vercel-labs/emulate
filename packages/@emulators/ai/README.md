@@ -134,7 +134,7 @@ ai:
 
 Rules are evaluated in order, and the first match wins. Every supplied matcher must hold. `times` caps how many times a rule can fire. An unknown configuration key fails at startup, with its path.
 
-`PUT /_ai/rules` accepts `rules`, plus optional `strict`, `timing`, `random`, and `models`. It ignores `port` and `baseUrl`. A body with only `rules` resets the other fields to their defaults. Every replacement restores each rule's full `times` budget.
+`PUT /_ai/rules` accepts `rules`, plus optional `strict`, `timing`, `random`, `models`, and `harness`. It ignores `port` and `baseUrl`. A body with only `rules` resets the other fields to their defaults. Every replacement restores each rule's full `times` budget.
 
 ## Rules
 
@@ -158,15 +158,28 @@ Rules are evaluated in order, and the first match wins. Every supplied matcher m
 | `text`      | `{ type: text, text }`                                                                                                                                         |
 | `object`    | `{ type: object, value }`, sent as JSON text                                                                                                                   |
 | `tool_call` | `{ type: tool_call, name, arguments }`                                                                                                                         |
+| `run`       | `{ type: run, command, tool?, arguments? }`, a shell step that names no tool and takes the one the request declares                                             |
 | `reasoning` | `{ type: reasoning, text }`                                                                                                                                    |
 | `refusal`   | `{ type: refusal, text }`, native refusal shape                                                                                                                |
 | `image`     | `{ type: image, data?, revisedPrompt? }` for `task: image` rules; `data` is base64 file bytes returned verbatim, and without it the emulator renders the image |
 
-`arguments` must be a JSON object. A string is rejected at startup and on `PUT /_ai/rules`. `reasoning` becomes a reasoning summary on Responses and a signed `thinking` block on Messages. Chat Completions has no field for reasoning and reports only reasoning tokens.
+`arguments` must be a JSON object. A string is rejected at startup and on `PUT /_ai/rules`. `reasoning` becomes a reasoning summary on Responses and a signed `thinking` block on Messages. Chat Completions sends that text in the rule's `reasoningField`: `reasoning` for OpenRouter, Groq, Ollama, and current vLLM, or `reasoning_content` for DeepSeek, Fireworks, xAI, and older vLLM. Without a field, Chat replies report only reasoning tokens.
+
+### Portable shell steps
+
+A `run` event names a command instead of a tool. The emulator calls the shell tool the request declares and builds its arguments from that tool's schema, so one seed fits harnesses that name the tool differently. The command lands in the tool's required command parameter (`command`, `cmd`, `script`, and similar names), and the call fills the rest of the required parameters from their schemas. Set `tool` when a request declares more than one shell tool. A request that declares no tool taking a command fails with a 400 that lists the tools it does declare.
+
+### Tool results
+
+`onResult` answers by the tool result the current turn carries, and each branch holds `reply` or `error` plus the overrides a variant takes. Conditions are `status` (`pass`, `fail`, `error`, or `blocked`), `exit`, and `outputContains`, and every condition a branch sets must hold. The first matching branch answers, so a branch without `when` is the fallback. Exit statuses are read from result text such as `Exit code 3`, `Command exited with code 3`, `exit_code: 2`, or a JSON field such as `{"exit_code":2}`.
+
+### Harness side requests
+
+Session title requests and permission requests that a harness makes for itself get built-in answers: a one-line title taken from the conversation, and `allow`. Rules answer first. `ai.harness.title` and `ai.harness.permission` each take `enabled` and a `reply` list of `text` events to replace that answer. A request that asks for structured output or forces a tool call keeps that shape, so the built-in answers do not apply to it.
 
 ### Variants, finish, and faults
 
-- A rule sets one of `reply`, `variants`, or `error`. With `variants`, `ai.random.seed` shuffles entries per rule so every variant runs once per cycle; an SDK retry takes the next entry.
+- A rule sets one of `reply`, `variants`, `onResult`, or `error`. With `variants`, `ai.random.seed` shuffles entries per rule so every variant runs once per cycle. An SDK retry takes the next entry.
 - A variant holds `reply` or `error`, and can override rule-level `finish`, `timing`, and `fault`.
 - `finish` accepts `stop`, `tool_calls`, `length`, `refusal`, or `content_filter`. Without `finish`, a reply with a tool call ends with `tool_calls`, a refusal with no tool call is recorded as `refusal`, and anything else ends with `stop`.
 - A refusal (or `finish: refusal`) is recorded as `refusal`, while clients see `stop` on Chat Completions, `completed` on Responses, and `refusal` on Messages.
@@ -219,6 +232,7 @@ With no matching rule, the service:
 - returns a deterministic, schema-valid object when a schema was requested, or `{}` for JSON mode without a schema
 - returns a generated call when the request forces a tool
 - acknowledges a tool result or an attachment-only request
+- answers a session title request with a one-line title from the conversation, and a permission request with `allow`
 - accepts and echoes any model id
 - renders deterministic images for image requests and silence for speech requests
 - transcribes audio as `This is a deterministic transcript of <file name>.`

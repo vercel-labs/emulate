@@ -199,6 +199,90 @@ describe("Expo push send", () => {
     expect(sentMessages(server.store)).toHaveLength(0);
   });
 
+  it("refuses an over-limit request before expanding its many properties per recipient", async () => {
+    const server = setup();
+    const to = Array.from({ length: 101 }, (_, index) => `ExponentPushToken[t${index}]`);
+    const message = {
+      to,
+      title: "Broadcast",
+      body: "x".repeat(2000),
+      subtitle: "Weekly summary",
+      channelId: "promotions",
+      categoryId: "marketing",
+      icon: "icon",
+      targetContentId: "target",
+      filterCriteria: "criteria",
+      ttl: 3600,
+      expiration: 1_800_000_000,
+      badge: 1,
+      relevanceScore: 0.5,
+      mutableContent: true,
+      contentAvailable: true,
+      priority: "high",
+      interruptionLevel: "active",
+      sound: { critical: true, name: "default", volume: 0.5 },
+      richContent: { image: "https://example.test/image.png" },
+      data: Object.fromEntries(Array.from({ length: 50 }, (_, index) => [`key-${index}`, `value-${index}`])),
+    };
+
+    const response = await send(server, message);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      errors: [
+        {
+          code: "PUSH_TOO_MANY_NOTIFICATIONS",
+          message: "You are trying to send 101 push notifications in one request. Send 100 or fewer.",
+        },
+      ],
+    });
+    expect(sentMessages(server.store)).toHaveLength(0);
+
+    const log = (await (await server.app.request(`${base}/_expo/requests`)).json()) as {
+      data: Array<{ path: string; status: number; recipients: number; error_code: string | null }>;
+    };
+    expect(log.data.map((record) => [record.path, record.status, record.error_code, record.recipients])).toEqual([
+      ["/--/api/v2/push/send", 400, "PUSH_TOO_MANY_NOTIFICATIONS", 101],
+    ]);
+  });
+
+  it("counts recipients across all messages before the limit check", async () => {
+    const server = setup();
+    const response = await send(
+      server,
+      Array.from({ length: 40 }, (_, index) => ({
+        to: Array.from({ length: 3 }, (_, slot) => `ExponentPushToken[m${index}-${slot}]`),
+        title: "Broadcast",
+      })),
+    );
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { errors: Array<{ code: string; message: string }> }).errors[0]).toEqual({
+      code: "PUSH_TOO_MANY_NOTIFICATIONS",
+      message: "You are trying to send 120 push notifications in one request. Send 100 or fewer.",
+    });
+    expect(sentMessages(server.store)).toHaveLength(0);
+  });
+
+  it("fans out to exactly 100 recipients", async () => {
+    const server = setup();
+    const to = Array.from({ length: 100 }, (_, index) => `ExponentPushToken[t${index}]`);
+    const response = await send(server, { to, title: "Broadcast" });
+    expect(response.status).toBe(200);
+    const data = await ticketsOf(response);
+    expect(data).toHaveLength(100);
+    expect(data.every((ticket) => ticket.status === "ok")).toBe(true);
+
+    const records = sentMessages(server.store);
+    expect(records.map((record) => record.token)).toEqual(to);
+    expect(records[99].message.to).toBe(to[99]);
+  });
+
+  it("applies a shared payload budget to every recipient of one message", async () => {
+    const server = setup();
+    const data = await ticketsOf(await send(server, { to: [ALICE, BOB], data: { blob: "x".repeat(5000) } }));
+    expect(data.map((ticket) => ticket.details?.error)).toEqual(["MessageTooBig", "MessageTooBig"]);
+    expect(sentMessages(server.store)).toHaveLength(2);
+  });
+
   it("rejects tokens from two projects with PUSH_TOO_MANY_EXPERIENCE_IDS", async () => {
     const server = setup({
       devices: [

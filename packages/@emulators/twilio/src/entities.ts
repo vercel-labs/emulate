@@ -108,6 +108,8 @@ export interface TwilioMessagingService extends Entity {
   account_sid: string;
   friendly_name: string;
   inbound_request_url: string | null;
+  fallback_url: string | null;
+  fallback_method: string;
   status_callback: string | null;
 }
 

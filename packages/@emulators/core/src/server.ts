@@ -1,4 +1,7 @@
 import { Hono, cors, type Context } from "./http.js";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import { acceptWebSocket, isWebSocketUpgrade, type WebSocketUpgrade } from "./websocket.js";
 import { Store } from "./store.js";
 import { WebhookDispatcher } from "./webhooks.js";
 import {
@@ -64,7 +67,7 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
   app.onError(renderError);
   if (plugin.cors !== false) app.use("*", cors(plugin.cors));
   app.use("*", createErrorHandler(docsUrl));
-  app.use("*", authMiddleware(tokenMap, options.appKeyResolver, options.fallbackUser));
+  app.use("*", authMiddleware(tokenMap, options.appKeyResolver, options.fallbackUser, plugin.requestToken));
 
   if (plugin.rateLimit !== false) {
     const rateLimitCounters = new Map<string, { remaining: number; resetAt: number }>();
@@ -106,5 +109,54 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
 
   app.notFound((c) => renderError(notFound(), c));
 
-  return { app, store, webhooks, port, baseUrl, tokenMap };
+  /** Hands an upgrade to the plugin, which accepts the paths it serves and refuses the rest. */
+  const upgrade = (request: IncomingMessage, socket: Duplex, head: Buffer): void => {
+    const path = (request.url ?? "/").split("?")[0] ?? "/";
+    const handler = plugin.upgrade;
+    if (!handler || !isWebSocketUpgrade(request.headers)) {
+      socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    let settled = false;
+    const refuse = (status: number): void => {
+      if (settled) return;
+      settled = true;
+      socket.end(`HTTP/1.1 ${status} ${refusalText(status)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+    };
+    const upgradeRequest: WebSocketUpgrade = {
+      path,
+      headers: request.headers,
+      accept() {
+        if (settled) return undefined;
+        settled = true;
+        const connection = acceptWebSocket(request, socket, head);
+        if (connection === undefined) refuse(400);
+        return connection;
+      },
+      refuse,
+    };
+    try {
+      handler.call(plugin, upgradeRequest, store, baseUrl);
+      if (!settled) refuse(404);
+    } catch {
+      settled = true;
+      socket.destroy();
+    }
+  };
+
+  return { app, store, webhooks, port, baseUrl, tokenMap, upgrade };
+}
+
+/** The reason phrase an upgrade refusal uses, kept local so the module bundles no `node:http` export. */
+function refusalText(status: number): string {
+  switch (status) {
+    case 400:
+      return "Bad Request";
+    case 403:
+      return "Forbidden";
+    case 404:
+      return "Not Found";
+    default:
+      return "Error";
+  }
 }

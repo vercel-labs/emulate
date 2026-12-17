@@ -8,6 +8,7 @@ import {
   parseSlackBody,
   slackAllowedEventOrigins,
   slackError,
+  slackEventEgressPolicy,
   slackOk,
 } from "../helpers.js";
 import { getSlackStore } from "../store.js";
@@ -17,8 +18,8 @@ import { isSlackTokenInvalidated, isSlackTokenRevoked, slackRequestToken } from 
  * Management routes only accept a credential the emulator issued. The development fallback principal
  * that authenticates other routes is not enough to reconfigure where an app's events are sent.
  */
-function slackManagementToken(c: Context, store: Store): SlackToken | string {
-  const token = slackRequestToken(c);
+async function slackManagementToken(c: Context, store: Store): Promise<SlackToken | string> {
+  const token = await slackRequestToken(c);
   if (!token) return "not_authed";
   if (isSlackTokenRevoked(store, token)) return "token_revoked";
   if (isSlackTokenInvalidated(store, token)) return "invalid_auth";
@@ -37,8 +38,8 @@ export function eventSubscriptionRoutes({ app, store, webhooks }: RouteContext):
   const ss = () => getSlackStore(store);
 
   /** Credentials are checked before the app lookup, and app ownership before the write. */
-  function manage(c: Context, appId: string): { target: SlackOAuthApp } | Response {
-    const token = slackManagementToken(c, store);
+  async function manage(c: Context, appId: string): Promise<{ target: SlackOAuthApp } | Response> {
+    const token = await slackManagementToken(c, store);
     if (typeof token === "string") return slackError(c, token);
     const target = ss().oauthApps.findOneBy("app_id", appId);
     if (!target) return slackError(c, "app_not_found", 404);
@@ -47,7 +48,8 @@ export function eventSubscriptionRoutes({ app, store, webhooks }: RouteContext):
   }
 
   app.post("/_slack/apps/:appId/event-subscriptions", async (c) => {
-    const managed = manage(c, c.req.param("appId"));
+    const appId = c.req.param("appId");
+    const managed = await manage(c, appId);
     if (managed instanceof Response) return managed;
 
     const body = await parseSlackBody(c);
@@ -75,17 +77,26 @@ export function eventSubscriptionRoutes({ app, store, webhooks }: RouteContext):
     );
     if (!subscription) return slackError(c, "invalid_request_url");
 
+    // A hostname that answers with a blocked address is refused here, the same way each delivery refuses it.
+    const blocked = await webhooks.findBlockedAddress(
+      new URL(subscription.request_url),
+      slackEventEgressPolicy(slackAllowedEventOrigins(store)),
+    );
+    if (blocked) return slackError(c, "invalid_request_url");
+
     ss().oauthApps.update(managed.target.id, { event_subscriptions: subscription });
-    syncSlackEventSubscriptions(store, webhooks);
+    // An explicit save reconciles the stored configuration again, so re-saving the identical subscription after a
+    // hostname change registers the receiver instead of reusing the result of an earlier attempt.
+    await syncSlackEventSubscriptions(store, webhooks, { recheckAppId: appId });
     return slackOk(c, { event_subscriptions: formatSlackEventSubscription(subscription) });
   });
 
-  app.delete("/_slack/apps/:appId/event-subscriptions", (c) => {
-    const managed = manage(c, c.req.param("appId"));
+  app.delete("/_slack/apps/:appId/event-subscriptions", async (c) => {
+    const managed = await manage(c, c.req.param("appId"));
     if (managed instanceof Response) return managed;
 
     ss().oauthApps.update(managed.target.id, { event_subscriptions: undefined });
-    syncSlackEventSubscriptions(store, webhooks);
+    await syncSlackEventSubscriptions(store, webhooks);
     return slackOk(c, {});
   });
 }

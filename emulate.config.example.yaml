@@ -131,6 +131,11 @@ slack:
       topic: Random stuff
   bots:
     - name: my-bot
+  usergroups:
+    - name: Design
+      handle: design
+      users: [developer]
+      channels: [general]
   oauth_apps:
     - client_id: "12345.67890"
       client_secret: example_client_secret
@@ -168,9 +173,12 @@ slack:
         - reactions:read
         - reactions:write
         - team:read
+        - usergroups:read
+        - usergroups:write
       user_scopes:
         - users:read
         - users.profile:read
+        - search:read
       bot_name: my-bot
   strict_scopes: false
 

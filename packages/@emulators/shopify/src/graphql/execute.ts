@@ -33,6 +33,7 @@ import {
   type ListMeasure,
   type ScanBudget,
 } from "./list-limits.js";
+import { MAX_RESPONSE_BYTES, RESPONSE_BUDGET_MESSAGE } from "./response-budget.js";
 
 const MAX_CACHED_DOCUMENTS = 256;
 const MAX_CACHED_QUERY_BYTES = 65_536;
@@ -481,6 +482,20 @@ export async function executeShopifyGraphQL<TContext extends GraphQLExecutionCon
     variableValues: payload.variables,
     operationName: payload.operationName ?? undefined,
   });
+
+  // Resolver accounting is a work ceiling: it stops further resolution and sets a sticky flag once
+  // the running string total passes the budget. Map that to the same single budget error the
+  // transport uses, discarding any partial result and resolver errors collected meanwhile.
+  if (contextValue.responseBudgetExhausted || contextValue.responseBytes > MAX_RESPONSE_BYTES) {
+    return {
+      errors: [
+        {
+          message: RESPONSE_BUDGET_MESSAGE,
+          extensions: { code: "MAX_COMPLEXITY_EXCEEDED" },
+        },
+      ],
+    };
+  }
 
   const formatted: FormattedExecutionResult = {};
   if (result.data !== undefined) {

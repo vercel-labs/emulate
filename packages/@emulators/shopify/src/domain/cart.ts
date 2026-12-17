@@ -81,6 +81,16 @@ const MAX_LINE_ATTRIBUTES = 50;
 const MAX_ATTRIBUTE_KEY_BYTES = 255;
 const MAX_ATTRIBUTE_VALUE_BYTES = 1024;
 const MAX_DISCOUNT_CODE_INPUTS = 250;
+const MAX_DISCOUNT_CODE_BYTES = 255;
+const MAX_BUYER_EMAIL_BYTES = 255;
+const MAX_BUYER_PHONE_BYTES = 64;
+const MAX_CUSTOMER_ACCESS_TOKEN_BYTES = 2048;
+const MAX_NOTE_CHARS = 5000;
+const MAX_NOTE_BYTES = MAX_NOTE_CHARS * 4;
+const MAX_SELLING_PLAN_ID_BYTES = 255;
+const MAX_MERCHANDISE_ID_BYTES = 255;
+const MAX_CART_LINE_ID_BYTES = 512;
+export const CART_LINE_ID_MAX_BYTES = MAX_CART_LINE_ID_BYTES;
 
 function lineMergeKey(variantId: number, attributeSig: string, sellingPlanId: string | null): string {
   return JSON.stringify([variantId, attributeSig, sellingPlanId]);
@@ -132,6 +142,61 @@ function validateAttributes(
 function normalizeAttributes(attrs?: Array<{ key: string; value?: string | null }> | null): ShopifyAttribute[] {
   if (!attrs || attrs.length === 0) return [];
   return attrs.map((a) => ({ key: a.key, value: a.value ?? null }));
+}
+
+function exceedsBytes(value: string | null | undefined, maxBytes: number): boolean {
+  return typeof value === "string" && Buffer.byteLength(value, "utf8") > maxBytes;
+}
+
+function validateBuyerIdentity(
+  input: CartBuyerIdentityInputRecord | null | undefined,
+  field: string[],
+): CartUserErrorResult | null {
+  if (!input) return null;
+  const limits = [
+    ["email", input.email, MAX_BUYER_EMAIL_BYTES],
+    ["phone", input.phone, MAX_BUYER_PHONE_BYTES],
+    ["customerAccessToken", input.customerAccessToken, MAX_CUSTOMER_ACCESS_TOKEN_BYTES],
+  ] as const;
+  for (const [name, value, maxBytes] of limits) {
+    if (exceedsBytes(value, maxBytes)) {
+      return {
+        code: "INVALID",
+        field: [...field, name],
+        message: `Buyer identity ${name} cannot exceed ${maxBytes} bytes.`,
+      };
+    }
+  }
+  return null;
+}
+
+function validateNote(note: string | null | undefined, field: string[]): CartUserErrorResult | null {
+  if (typeof note !== "string") return null;
+  if (note.length > MAX_NOTE_CHARS || exceedsBytes(note, MAX_NOTE_BYTES)) {
+    return {
+      code: "NOTE_TOO_LONG",
+      field,
+      message: `Cart note cannot exceed ${MAX_NOTE_CHARS} characters.`,
+    };
+  }
+  return null;
+}
+
+function validateDiscountCodes(
+  codes: readonly string[] | null | undefined,
+  field: string[],
+): CartUserErrorResult | null {
+  if (!codes) return null;
+  for (let index = 0; index < codes.length; index++) {
+    if (exceedsBytes(codes[index], MAX_DISCOUNT_CODE_BYTES)) {
+      return {
+        code: "INVALID",
+        field: [...field, String(index)],
+        message: `Discount codes cannot exceed ${MAX_DISCOUNT_CODE_BYTES} bytes.`,
+      };
+    }
+  }
+  return null;
 }
 
 function attributeSignature(attrs: readonly ShopifyAttribute[]): string {
@@ -535,12 +600,30 @@ function validateAndMergeLines(
       return;
     }
 
+    if (exceedsBytes(input.merchandiseId, MAX_MERCHANDISE_ID_BYTES)) {
+      userErrors.push({
+        code: "INVALID",
+        field: ["lines", String(idx), "merchandiseId"],
+        message: `Merchandise ids cannot exceed ${MAX_MERCHANDISE_ID_BYTES} bytes.`,
+      });
+      return;
+    }
+
     const variant = findVariantForMerchandise(store, input.merchandiseId);
     if (!variant) {
       userErrors.push({
         code: "INVALID_MERCHANDISE_LINE",
         field: ["lines", String(idx), "merchandiseId"],
         message: `Merchandise '${input.merchandiseId}' does not exist.`,
+      });
+      return;
+    }
+
+    if (exceedsBytes(input.sellingPlanId, MAX_SELLING_PLAN_ID_BYTES)) {
+      userErrors.push({
+        code: "INVALID",
+        field: ["lines", String(idx), "sellingPlanId"],
+        message: `Selling plan ids cannot exceed ${MAX_SELLING_PLAN_ID_BYTES} bytes.`,
       });
       return;
     }
@@ -626,13 +709,12 @@ export function createCart(
   });
 
   const { lines, userErrors, warnings } = validateAndMergeLines(store, [], input?.lines ?? [], token);
-  if (input?.note && input.note.length > 5000) {
-    userErrors.push({
-      code: "NOTE_TOO_LONG",
-      field: ["input", "note"],
-      message: "Cart note cannot exceed 5000 characters.",
-    });
-  }
+  const noteError = validateNote(input?.note, ["input", "note"]);
+  if (noteError) userErrors.push(noteError);
+  const buyerIdentityError = validateBuyerIdentity(input?.buyerIdentity, ["input", "buyerIdentity"]);
+  if (buyerIdentityError) userErrors.push(buyerIdentityError);
+  const discountCodeError = validateDiscountCodes(input?.discountCodes, ["input", "discountCodes"]);
+  if (discountCodeError) userErrors.push(discountCodeError);
   const attributeError = validateAttributes(input?.attributes, ["input", "attributes"], MAX_CART_ATTRIBUTES, "cart");
   if (attributeError) {
     userErrors.push(attributeError);
@@ -740,12 +822,20 @@ export function cartLinesUpdate(
   const removals = new Set<string>();
 
   updates.forEach((upd, idx) => {
+    if (exceedsBytes(upd.id, MAX_CART_LINE_ID_BYTES)) {
+      userErrors.push({
+        code: "INVALID",
+        field: ["lines", String(idx), "id"],
+        message: `Cart line ids cannot exceed ${MAX_CART_LINE_ID_BYTES} bytes.`,
+      });
+      return;
+    }
     const parsedLine = parseCartLineId(upd.id);
     if (!parsedLine || (parsedLine.cartToken !== null && parsedLine.cartToken !== cart.token)) {
       userErrors.push({
         code: "INVALID",
         field: ["lines", String(idx), "id"],
-        message: `Invalid cart line id '${upd.id}'.`,
+        message: "Invalid cart line id.",
       });
       return;
     }
@@ -755,12 +845,20 @@ export function cartLinesUpdate(
       userErrors.push({
         code: "INVALID",
         field: ["lines", String(idx), "id"],
-        message: `Cart line '${upd.id}' does not exist.`,
+        message: "Cart line does not exist.",
       });
       return;
     }
 
     if (upd.merchandiseId !== undefined && upd.merchandiseId !== null) {
+      if (exceedsBytes(upd.merchandiseId, MAX_MERCHANDISE_ID_BYTES)) {
+        userErrors.push({
+          code: "INVALID",
+          field: ["lines", String(idx), "merchandiseId"],
+          message: `Merchandise ids cannot exceed ${MAX_MERCHANDISE_ID_BYTES} bytes.`,
+        });
+        return;
+      }
       const variant = findVariantForMerchandise(store, upd.merchandiseId);
       if (!variant) {
         userErrors.push({
@@ -788,6 +886,14 @@ export function cartLinesUpdate(
     }
 
     if (upd.sellingPlanId !== undefined) {
+      if (exceedsBytes(upd.sellingPlanId, MAX_SELLING_PLAN_ID_BYTES)) {
+        userErrors.push({
+          code: "INVALID",
+          field: ["lines", String(idx), "sellingPlanId"],
+          message: `Selling plan ids cannot exceed ${MAX_SELLING_PLAN_ID_BYTES} bytes.`,
+        });
+        return;
+      }
       line.selling_plan_id = upd.sellingPlanId ?? null;
     }
 
@@ -847,12 +953,20 @@ export function cartLinesRemove(store: Store, cartGid: string, lineIds: readonly
   const userErrors: CartUserErrorResult[] = [];
   const warnings: CartWarningResult[] = [];
   lineIds.forEach((rawId, idx) => {
+    if (exceedsBytes(rawId, MAX_CART_LINE_ID_BYTES)) {
+      userErrors.push({
+        code: "INVALID",
+        field: ["lineIds", String(idx)],
+        message: `Cart line ids cannot exceed ${MAX_CART_LINE_ID_BYTES} bytes.`,
+      });
+      return;
+    }
     const parsed = parseCartLineId(rawId);
     if (!parsed || (parsed.cartToken !== null && parsed.cartToken !== cart.token)) {
       userErrors.push({
         code: "INVALID",
         field: ["lineIds", String(idx)],
-        message: `Invalid cart line id '${rawId}'.`,
+        message: "Invalid cart line id.",
       });
       return;
     }
@@ -860,7 +974,7 @@ export function cartLinesRemove(store: Store, cartGid: string, lineIds: readonly
       userErrors.push({
         code: "INVALID",
         field: ["lineIds", String(idx)],
-        message: `Cart line '${rawId}' does not exist.`,
+        message: "Cart line does not exist.",
       });
       return;
     }
@@ -907,6 +1021,10 @@ export function cartDiscountCodesUpdate(
       warnings: [],
     };
   }
+  const discountCodeError = validateDiscountCodes(discountCodes, ["discountCodes"]);
+  if (discountCodeError) {
+    return { cart, userErrors: [discountCodeError], warnings: [] };
+  }
   const normalized = normalizeDiscountCodes(discountCodes);
   const updated = updateRow(ss.carts, cart.id, {
     discount_codes: normalized,
@@ -931,6 +1049,11 @@ export function cartBuyerIdentityUpdate(
       userErrors: [{ code: "INVALID", field: ["cartId"], message: "The specified cart does not exist." }],
       warnings: [],
     };
+  }
+
+  const identityError = validateBuyerIdentity(buyerIdentity, ["buyerIdentity"]);
+  if (identityError) {
+    return { cart, userErrors: [identityError], warnings: [] };
   }
 
   const nextCountry = buyerIdentity.countryCode ? buyerIdentity.countryCode.toUpperCase() : cart.country_code;
@@ -974,12 +1097,9 @@ export function cartNoteUpdate(store: Store, cartGid: string, note: string): Car
       warnings: [],
     };
   }
-  if (note.length > 5000) {
-    return {
-      cart,
-      userErrors: [{ code: "NOTE_TOO_LONG", field: ["note"], message: "Cart note cannot exceed 5000 characters." }],
-      warnings: [],
-    };
+  const noteError = validateNote(note, ["note"]);
+  if (noteError) {
+    return { cart, userErrors: [noteError], warnings: [] };
   }
   const updated = updateRow(ss.carts, cart.id, {
     note,
@@ -1029,6 +1149,9 @@ export function completeCartCheckout(
   const cart = getCartByToken(store, token, opts.key);
   if (!cart) {
     return { ok: false, error: "Checkout session not found or already completed." };
+  }
+  if (exceedsBytes(opts.email, MAX_BUYER_EMAIL_BYTES)) {
+    return { ok: false, error: `Email cannot exceed ${MAX_BUYER_EMAIL_BYTES} bytes.` };
   }
 
   const active = getActiveCartLines(store, cart);

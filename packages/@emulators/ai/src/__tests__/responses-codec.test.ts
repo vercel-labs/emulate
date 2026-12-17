@@ -1,7 +1,7 @@
 import { Store } from "@emulators/core";
 import { describe, expect, it } from "vitest";
 import type { CodecContext, Decoded } from "../codec.js";
-import { deleteStoredResponse, responsesCodec } from "../codecs/openai-responses.js";
+import { deleteStoredResponse, getStoredResponse, responsesCodec } from "../codecs/openai-responses.js";
 import { AiRequestError, defaultErrorType } from "../errors.js";
 import { parseConfig } from "../rules.js";
 import { resetAiState, STORED_RESPONSE_LIMIT } from "../state.js";
@@ -14,15 +14,32 @@ interface ResponseBody {
   object: string;
   status: string;
   model: string;
-  output: { type: string; content?: { type: string; text: string }[] }[];
+  output: { type: string; id?: string; phase?: string | null; content?: { type: string; text: string }[] }[];
   temperature: number | null;
   top_p: number | null;
   truncation: string;
-  reasoning: { effort?: string | null; summary?: string | null };
+  reasoning: { effort?: string | null; summary?: string | null; context?: string; mode?: string };
   previous_response_id: string | null;
-  usage?: { total_tokens: number };
+  usage?: {
+    total_tokens: number;
+    input_tokens_details?: { cached_tokens: number; cache_write_tokens: number; cache_write_tokens_details?: unknown };
+  };
   metadata?: Record<string, string>;
-  text: unknown;
+  text: { format?: { type: string }; verbosity?: string };
+  background?: boolean;
+  store?: boolean;
+  image?: { context_compression: string };
+  input_transformations?: unknown[];
+  max_tool_calls?: number | null;
+  moderation?: unknown;
+  prompt_cache_key?: string | null;
+  prompt_cache_retention?: string | null;
+  safety_identifier?: string | null;
+  service_tier?: string | null;
+  tool_usage?: { image_gen: { total_tokens: number }; web_search: { num_requests: number } };
+  top_logprobs?: number | null;
+  user?: string | null;
+  completed_at?: number | null;
 }
 
 const baseBody = { model: "gpt-x", input: "Hi" };
@@ -139,7 +156,7 @@ describe("responsesCodec.decode validation", () => {
     const upperBody = encode(upper.decoded, upper.ctx, [{ type: "text", text: "hi" }]);
     expect(upperBody.temperature).toBe(2);
     expect(upperBody.top_p).toBe(1);
-    expect(upperBody.reasoning).toEqual({ effort: "max", summary: "auto" });
+    expect(upperBody.reasoning).toEqual({ context: "current_turn", effort: "max", mode: "standard", summary: "auto" });
 
     const lower = decodedOf({ ...baseBody, temperature: 0, top_p: 0 });
     const lowerBody = encode(lower.decoded, lower.ctx, [{ type: "text", text: "hi" }]);
@@ -193,6 +210,7 @@ describe("responsesCodec.decode validation", () => {
     const empty = decodedOf({ ...baseBody, text: {} });
     expect(encode(empty.decoded, empty.ctx, [{ type: "text", text: "ok" }]).text).toEqual({
       format: { type: "text" },
+      verbosity: "medium",
     });
   });
 
@@ -205,6 +223,7 @@ describe("responsesCodec.decode validation", () => {
 
     expect(encode(decoded, ctx, [{ type: "text", text: "{}" }]).text).toEqual({
       format: { type: "json_schema", name: "n", description: "d", schema, strict: true },
+      verbosity: "medium",
     });
   });
 
@@ -566,6 +585,233 @@ describe("responsesCodec.streamFrames", () => {
   });
 });
 
+describe("responsesCodec response shape", () => {
+  it("returns every field the Responses API documents, at its defaults", () => {
+    const { ctx, decoded } = decodedOf(baseBody);
+    const body = encode(decoded, ctx, [{ type: "text", text: "hi" }]);
+
+    expect(body).toMatchObject({
+      background: false,
+      image: { context_compression: "disabled" },
+      input_transformations: [],
+      max_tool_calls: null,
+      moderation: null,
+      prompt_cache_key: null,
+      prompt_cache_retention: "24h",
+      safety_identifier: null,
+      service_tier: "default",
+      store: true,
+      top_logprobs: 0,
+      user: null,
+      output: [expect.objectContaining({ type: "message", phase: "final_answer" })],
+    });
+    expect(body.reasoning).toEqual({ context: "current_turn", effort: null, mode: "standard", summary: null });
+    expect(body.text).toEqual({ format: { type: "text" }, verbosity: "medium" });
+    expect(body.tool_usage).toEqual({
+      image_gen: {
+        input_tokens: 0,
+        input_tokens_details: { image_tokens: 0, text_tokens: 0 },
+        output_tokens: 0,
+        output_tokens_details: { image_tokens: 0, text_tokens: 0 },
+        total_tokens: 0,
+      },
+      web_search: { num_requests: 0 },
+    });
+    expect(body.usage?.input_tokens_details).toEqual({
+      cached_tokens: 0,
+      cache_write_tokens: 0,
+      cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 },
+    });
+    expect(body.completed_at).toEqual(expect.any(Number));
+    expect(body).not.toHaveProperty("billing");
+    expect(body).not.toHaveProperty("frequency_penalty");
+    expect(body).not.toHaveProperty("presence_penalty");
+  });
+
+  it("opens a stream in progress and completes with the same field set", () => {
+    const events = streamOf([{ type: "text", text: "Hello there" }]).frames.map(
+      (frame) => frame.data as Record<string, unknown>,
+    );
+    const responseOf = (type: string) =>
+      events.find((event) => event.type === type)?.response as Record<string, unknown>;
+    const created = responseOf("response.created");
+    const inProgress = responseOf("response.in_progress");
+    const completed = responseOf("response.completed");
+
+    for (const response of [created, inProgress]) {
+      expect(response).toMatchObject({
+        status: "in_progress",
+        usage: null,
+        completed_at: null,
+        service_tier: "auto",
+        store: true,
+        background: false,
+        image: { context_compression: "disabled" },
+        input_transformations: [],
+        max_tool_calls: null,
+        moderation: null,
+        prompt_cache_key: null,
+        prompt_cache_retention: "24h",
+        safety_identifier: null,
+        top_logprobs: 0,
+        user: null,
+        text: { format: { type: "text" }, verbosity: "medium" },
+        tool_usage: { image_gen: { total_tokens: 0 }, web_search: { num_requests: 0 } },
+      });
+    }
+
+    expect(completed).toMatchObject({ status: "completed", service_tier: "default", store: true, user: null });
+    expect(completed.usage).toEqual({
+      input_tokens: 5,
+      input_tokens_details: {
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 },
+      },
+      output_tokens: 2,
+      output_tokens_details: { reasoning_tokens: 1 },
+      total_tokens: 7,
+    });
+    expect(completed.completed_at).toEqual(expect.any(Number));
+  });
+
+  it("serves phase on messages and deterministic encrypted reasoning items", () => {
+    const { frames } = streamOf([
+      { type: "reasoning", text: "Think." },
+      { type: "text", text: "Hello" },
+    ]);
+    const items = frames
+      .map((frame) => frame.data as Record<string, unknown>)
+      .filter((event) => event.type === "response.output_item.done")
+      .map((event) => event.item as Record<string, unknown>);
+    const reasoningItem = items.find((item) => item.type === "reasoning");
+    const messageItem = items.find((item) => item.type === "message");
+
+    expect(reasoningItem).toMatchObject({ content: [], encrypted_content: expect.any(String) });
+    expect(reasoningItem?.encrypted_content).toBe(
+      Buffer.from(`emulate:${String(reasoningItem?.id)}`).toString("base64"),
+    );
+    expect(messageItem).toMatchObject({ type: "message", phase: "final_answer" });
+
+    const again = streamOf([
+      { type: "reasoning", text: "Think." },
+      { type: "text", text: "Hello" },
+    ]);
+    expect(again.frames).toEqual(frames);
+  });
+
+  it("labels text before a tool call as commentary and trailing text as the final answer", () => {
+    const events = [
+      { type: "text" as const, text: "Checking." },
+      { type: "tool_call" as const, id: "call_1", name: "find", arguments: "{}" },
+      { type: "text" as const, text: "Done." },
+    ];
+    const { ctx, decoded } = decodedOf(baseBody);
+    const body = encode(decoded, ctx, events);
+    expect(body.output.filter((item) => item.type === "message").map((item) => item.phase)).toEqual([
+      "commentary",
+      "final_answer",
+    ]);
+
+    const streamed = streamOf(events)
+      .frames.map((frame) => frame.data as Record<string, unknown>)
+      .filter((event) => event.type === "response.output_item.done")
+      .map((event) => event.item as Record<string, unknown>)
+      .filter((item) => item.type === "message");
+    expect(streamed.map((item) => item.phase)).toEqual(["commentary", "final_answer"]);
+  });
+
+  it("sizes the pad so a delta and its pad fill a 16-code-unit boundary", () => {
+    const cases = [
+      { text: "Hi", codePoints: 2 },
+      { text: "b".repeat(16), codePoints: 16 },
+      { text: "a".repeat(24), codePoints: 24 },
+      { text: "🙂".repeat(9), codePoints: 9 },
+    ];
+
+    for (const entry of cases) {
+      const deltas = streamOf([{ type: "text", text: entry.text }])
+        .frames.map((frame) => frame.data as { type: string; delta?: string; obfuscation?: string })
+        .filter((event) => event.type === "response.output_text.delta");
+
+      expect(deltas).toHaveLength(1);
+      const [delta] = deltas;
+      expect(delta.delta).toBe(entry.text);
+      expect(delta.delta?.length).toBe(entry.text.length);
+      expect([...entry.text]).toHaveLength(entry.codePoints);
+      expect(delta.obfuscation).toMatch(/^[A-Za-z0-9]+$/);
+      expect(delta.obfuscation).toHaveLength(16 - (entry.text.length % 16));
+      expect((entry.text.length + (delta.obfuscation?.length ?? 0)) % 16).toBe(0);
+    }
+  });
+
+  it("pads deltas deterministically and omits the pad on request", () => {
+    const first = streamOf([{ type: "text", text: "Hello there" }]);
+    const second = streamOf([{ type: "text", text: "Hello there" }]);
+    expect(second.frames).toEqual(first.frames);
+
+    const deltas = first.frames
+      .map((frame) => frame.data as { type: string; obfuscation?: string })
+      .filter((event) => event.type === "response.output_text.delta");
+    expect(deltas.length).toBeGreaterThan(1);
+    expect(deltas.every((event) => typeof event.obfuscation === "string" && event.obfuscation !== "")).toBe(true);
+    expect(new Set(deltas.map((event) => event.obfuscation)).size).toBe(deltas.length);
+
+    const toolDeltas = streamOf([{ type: "tool_call", id: "call_1", name: "find", arguments: "{}" }])
+      .frames.map((frame) => frame.data as { type: string; obfuscation?: string })
+      .filter((event) => event.type === "response.function_call_arguments.delta");
+    expect(toolDeltas.length).toBeGreaterThan(0);
+    expect(toolDeltas.every((event) => typeof event.obfuscation === "string" && event.obfuscation !== "")).toBe(true);
+
+    const ctx = makeContext();
+    const optedOut = responsesCodec.decode(
+      { ...baseBody, stream: true, stream_options: { include_obfuscation: false } },
+      ctx,
+    );
+    const plain = responsesCodec
+      .streamFrames(reply([{ type: "text", text: "Hello there" }]), optedOut, ctx)
+      .map((frame) => frame.data as Record<string, unknown>)
+      .filter((event) => event.type === "response.output_text.delta");
+    expect(plain.length).toBeGreaterThan(0);
+    expect(plain.some((event) => "obfuscation" in event)).toBe(false);
+  });
+
+  it("keeps the reasoning the request set and fills the model's context default", () => {
+    const explicit = decodedOf({
+      ...baseBody,
+      reasoning: { context: "all_turns", effort: "high", mode: "pro", summary: "auto" },
+    });
+    expect(encode(explicit.decoded, explicit.ctx, [{ type: "text", text: "hi" }]).reasoning).toEqual({
+      context: "all_turns",
+      effort: "high",
+      mode: "pro",
+      summary: "auto",
+    });
+
+    const auto = decodedOf({ ...baseBody, reasoning: { context: "auto" } });
+    expect(encode(auto.decoded, auto.ctx, [{ type: "text", text: "hi" }]).reasoning?.context).toBe("current_turn");
+
+    for (const model of ["gpt-5.6-luna", "gpt-6-luna"]) {
+      const modern = decodedOf({ model, input: "Hi" });
+      expect(encode(modern.decoded, modern.ctx, [{ type: "text", text: "hi" }]).reasoning?.context).toBe("all_turns");
+    }
+
+    for (const model of ["gpt-4o", "gpt-5.4-nano"]) {
+      const older = decodedOf({ model, input: "Hi" });
+      expect(encode(older.decoded, older.ctx, [{ type: "text", text: "hi" }]).reasoning?.context).toBe("current_turn");
+    }
+  });
+
+  it("stores the same object that the reply returns", async () => {
+    const ctx = makeContext();
+    const stored = storeBody(ctx, baseBody, [{ type: "text", text: "hi" }]);
+    expect(stored).toMatchObject({ background: false, store: true, service_tier: "default", user: null });
+
+    const fetched = await getStoredResponse({ store: ctx.store, state: ctx.state }, stored.id).json();
+    expect(fetched).toEqual(JSON.parse(JSON.stringify(stored)));
+  });
+});
+
 function storeBody(ctx: CodecContext, body: Record<string, unknown>, events: ReplyEvent[]): ResponseBody {
   const decoded = responsesCodec.decode(body, ctx);
   const turnReply = reply(events, "tool_calls");
@@ -756,5 +1002,233 @@ describe("responsesCodec stored responses", () => {
     expect(messageTexts(deleted)).toEqual(["third"]);
     expect(deleted.request.references).toEqual([{ id: itemId, kind: "item", resolved: false }]);
     expect(deleted.request.warnings).toEqual([`Unknown item_reference "${itemId}"; dropping it.`]);
+  });
+});
+
+describe("responsesCodec Codex tool types", () => {
+  const parameters = {
+    type: "object",
+    properties: { cmd: { type: "string" } },
+    required: ["cmd"],
+    additionalProperties: false,
+  };
+  const codexTools = [
+    { type: "function", name: "exec_command", description: "Runs a command.", parameters, strict: false },
+    {
+      type: "custom",
+      name: "apply_patch",
+      description: "Edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
+      format: { type: "grammar", syntax: "lark", definition: "start: end" },
+    },
+    { type: "web_search", external_web_access: false, search_content_types: ["text", "image"] },
+    { type: "tool_search", execution: "client", description: "Searches deferred tools." },
+  ];
+
+  it("declares function and custom tools as scriptable, and echoes every declared tool", () => {
+    const { ctx, decoded } = decodedOf({ model: "gpt-5.5", input: "fix it", tools: codexTools });
+
+    expect(decoded.request.tools).toEqual([
+      { name: "exec_command", description: "Runs a command.", parameters },
+      {
+        name: "apply_patch",
+        description: "Edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
+        parameters: {
+          type: "object",
+          properties: { input: { type: "string", description: "The tool input as plain text." } },
+          required: ["input"],
+          additionalProperties: false,
+        },
+      },
+    ]);
+
+    const body = encode(decoded, ctx, [{ type: "text", text: "hi" }]) as ResponseBody & { tools: unknown };
+    expect(body.tools).toEqual(codexTools);
+  });
+
+  it("sends a custom tool call as the call item with its input text", () => {
+    const { ctx, decoded } = decodedOf({ model: "gpt-5.5", input: "fix it", tools: codexTools });
+    const patch = "*** Begin Patch\n*** End Patch";
+
+    const frames = responsesCodec.streamFrames(
+      reply(
+        [{ type: "tool_call", id: "call_patch", name: "apply_patch", arguments: JSON.stringify({ input: patch }) }],
+        "tool_calls",
+      ),
+      decoded,
+      ctx,
+    );
+
+    const types = eventTypes(frames);
+    expect(types[0]).toBe("response.created");
+    expect(types[1]).toBe("response.in_progress");
+    expect(types[2]).toBe("response.output_item.added");
+    expect(types.at(-1)).toBe("response.completed");
+    const inputEvents = types.filter((type) => type?.startsWith("response.custom_tool_call_input."));
+    expect(inputEvents.at(0)).toBe("response.custom_tool_call_input.delta");
+    expect(inputEvents.at(-1)).toBe("response.custom_tool_call_input.done");
+    expect(inputEvents.filter((type) => type === "response.custom_tool_call_input.done")).toHaveLength(1);
+
+    const deltas = frames.filter((frame) => frame.event === "response.custom_tool_call_input.delta");
+    expect(deltas.map((frame) => (frame.data as { delta: string }).delta).join("")).toBe(patch);
+    expect(deltas.map((frame) => frame.content).join("")).toBe(patch);
+
+    const done = frames.find((frame) => frame.event === "response.custom_tool_call_input.done");
+    const item = (
+      frames.find((frame) => frame.event === "response.output_item.done")?.data as {
+        item: Record<string, unknown>;
+      }
+    ).item;
+    expect(done?.data).toMatchObject({ item_id: item.id, output_index: 0, input: patch });
+    expect(item).toEqual({
+      id: expect.stringMatching(/^ctc_/) as unknown as string,
+      type: "custom_tool_call",
+      status: "completed",
+      call_id: "call_patch",
+      name: "apply_patch",
+      input: patch,
+    });
+  });
+
+  it("keeps a custom tool call's argument text when the reply wrote something else", () => {
+    const { ctx, decoded } = decodedOf({ model: "gpt-5.5", input: "fix it", tools: codexTools });
+    const body = encode(
+      decoded,
+      ctx,
+      [{ type: "tool_call", id: "call_patch", name: "apply_patch", arguments: '{"patch":"x"}' }],
+      "tool_calls",
+    ) as ResponseBody & { output: Array<Record<string, unknown>> };
+
+    expect(body.output[0]).toMatchObject({ type: "custom_tool_call", input: '{"patch":"x"}' });
+  });
+
+  it("reads a replayed custom tool call and its output", () => {
+    const { decoded } = decodedOf({
+      model: "gpt-5.5",
+      input: [
+        { type: "custom_tool_call", call_id: "call_patch", name: "apply_patch", input: "*** Begin Patch" },
+        { type: "custom_tool_call_output", call_id: "call_patch", output: "Done." },
+      ],
+      tools: codexTools,
+    });
+
+    expect(decoded.request.messages).toEqual([
+      {
+        role: "assistant",
+        parts: [{ type: "tool_call", id: "call_patch", name: "apply_patch", arguments: '{"input":"*** Begin Patch"}' }],
+      },
+      { role: "tool", parts: [{ type: "tool_result", id: "call_patch", name: "apply_patch", output: "Done." }] },
+    ]);
+    expect(decoded.request.warnings).toEqual([]);
+  });
+
+  it("declares the tools an additional_tools item carries", () => {
+    const lookup = { type: "function", name: "lookup", description: "Look up a record.", parameters };
+    const patchTool = { type: "custom", name: "apply_patch", description: "Edit files." };
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-5.5",
+      input: [
+        { type: "additional_tools", role: "user", tools: [lookup, patchTool] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "fix it" }] },
+      ],
+    });
+
+    expect(decoded.request.tools).toEqual([
+      { name: "lookup", description: "Look up a record.", parameters },
+      {
+        name: "apply_patch",
+        description: "Edit files.",
+        parameters: {
+          type: "object",
+          properties: { input: { type: "string", description: "The tool input as plain text." } },
+          required: ["input"],
+          additionalProperties: false,
+        },
+      },
+    ]);
+    expect(messageTexts(decoded)).toEqual(["fix it"]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        { type: "tool_call", id: "call_lookup", name: "lookup", arguments: '{"cmd":"ls"}' },
+        { type: "tool_call", id: "call_patch", name: "apply_patch", arguments: '{"input":"*** Begin Patch"}' },
+      ],
+      "tool_calls",
+    ) as ResponseBody & { tools: unknown; output: Array<Record<string, unknown>> };
+
+    expect(body.tools).toEqual([]);
+    expect(body.output[0]).toMatchObject({ type: "function_call", name: "lookup", arguments: '{"cmd":"ls"}' });
+    expect(body.output[1]).toMatchObject({ type: "custom_tool_call", name: "apply_patch", input: "*** Begin Patch" });
+  });
+
+  it("keeps a declared tool ahead of an additional_tools repeat of it", () => {
+    const { decoded } = decodedOf({
+      model: "gpt-5.5",
+      input: [{ type: "additional_tools", role: "user", tools: [{ type: "function", name: "lookup", parameters }] }],
+      tools: [{ type: "function", name: "lookup", description: "Declared first.", parameters }],
+    });
+
+    expect(decoded.request.tools).toEqual([{ name: "lookup", description: "Declared first.", parameters }]);
+  });
+
+  it("resolves a custom tool choice to the tool it names", () => {
+    const { decoded } = decodedOf({
+      model: "gpt-5.5",
+      input: "fix it",
+      tool_choice: { type: "custom", name: "apply_patch" },
+      tools: codexTools,
+    });
+
+    expect(decoded.request.toolChoice).toEqual({ name: "apply_patch" });
+    expect(currentTurn(decoded.request).forcedTool?.name).toBe("apply_patch");
+  });
+
+  it("declares a namespace's custom member and calls it under the namespace", () => {
+    const namespace = {
+      type: "namespace",
+      name: "functions",
+      description: "",
+      tools: [
+        { type: "custom", name: "exec", description: "Run JavaScript code to orchestrate tool calls." },
+        { type: "function", name: "wait", description: "Wait for a command.", parameters },
+      ],
+    };
+    const { ctx, decoded } = decodedOf({
+      model: "gpt-6.3-astra",
+      input: [{ type: "additional_tools", role: "developer", tools: [namespace] }, "run it"],
+    });
+
+    expect(decoded.request.tools.map((tool) => tool.name)).toEqual(["exec", "wait"]);
+
+    const body = encode(
+      decoded,
+      ctx,
+      [
+        {
+          type: "tool_call",
+          id: "call_exec",
+          name: "exec",
+          arguments: JSON.stringify({ input: "await tools.wait({})" }),
+        },
+      ],
+      "tool_calls",
+    ) as ResponseBody & { output: Array<Record<string, unknown>> };
+
+    expect(body.output[0]).toMatchObject({
+      type: "custom_tool_call",
+      name: "exec",
+      namespace: "functions",
+      call_id: "call_exec",
+      input: "await tools.wait({})",
+    });
+  });
+
+  it("rejects an additional_tools item whose tools field is not an array", () => {
+    const error = decodeError({
+      model: "gpt-5.5",
+      input: [{ type: "additional_tools", role: "user", tools: "lookup" }],
+    });
+    expect(error.param).toBe("input[0].tools");
   });
 });

@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { zstdDecompressSync } from "node:zlib";
-import type { AppEnv, Context, Hono, Store } from "@emulators/core";
+import type { AppEnv, Context, Hono, Store, WebSocketConnection, WebSocketUpgrade } from "@emulators/core";
 import type { Codec, CodecContext, Decoded } from "./codec.js";
 import { anthropicExtraRoute, handleAnthropicExtra } from "./anthropic-extra.js";
 import { messagesCodec } from "./codecs/anthropic-messages.js";
@@ -39,8 +40,20 @@ import {
   type CallStamp,
   type RequestScope,
 } from "./state.js";
-import { delay, sseResponse, type SseOptions } from "./sse.js";
-import type { AIRequest, AiConfig, AiFormat, CallRecord, Delivery, HttpFailure, Json, Reply, Rule } from "./types.js";
+import { delay, frameDelay, sseResponse, type SseFrame, type SseOptions } from "./sse.js";
+import type {
+  AIRequest,
+  AiConfig,
+  AiFormat,
+  CallRecord,
+  Delivery,
+  HttpFailure,
+  Json,
+  Reply,
+  Rule,
+  StreamFault,
+  Timing,
+} from "./types.js";
 
 /** The data paths the service answers; the native 404 and startup output name them. */
 export const SUPPORTED_DATA_PATHS =
@@ -339,8 +352,8 @@ function keepSecrets(current: AiConfig, replacement: AiConfig): AiConfig {
 }
 
 function configView(state: AiState) {
-  const { strict, timing, random, models } = state.config;
-  return { rules: ruleViews(state), strict, timing, random, models };
+  const { strict, timing, random, models, harness } = state.config;
+  return { rules: ruleViews(state), strict, timing, random, models, harness };
 }
 
 function ruleViews(state: AiState): RuleView[] {
@@ -359,41 +372,46 @@ function listModels(c: Context<AppEnv>, state: AiState): Response {
   });
 }
 
-async function handleGeneration(
-  c: Context<AppEnv>,
+/**
+ * A generation the HTTP request and the WebSocket request both reach: the format's own context, the reply, and the
+ * record the inspector lists. `refused` carries the failure the format renders in its error envelope.
+ */
+type GenerationOutcome =
+  | { kind: "refused"; failure: HttpFailure; seq: number }
+  | {
+      kind: "ready";
+      codec: Codec;
+      ctx: CodecContext;
+      decoded: Decoded;
+      reply: Reply;
+      timing: Timing;
+      fault?: StreamFault;
+      call: CallRecord;
+    };
+
+/**
+ * Decodes one request body, matches it against the rules, and records the call. A rejection records the refused call
+ * too, so the inspector lists every request the emulator answered. The caller renders the result in its own transport.
+ */
+function runGeneration(
   store: Store,
   state: AiState,
-  scope: RequestScope,
   codec: Codec,
   path: string,
-  preread?: Promise<MediaBody>,
-): Promise<Response> {
-  const stamp: CallStamp = { generation: scope.generation, callsGeneration: scope.callsGeneration };
-  const ctx = context(store, state, path, undefined, c.req.raw.headers);
-  let body: unknown;
+  headers: Headers,
+  body: unknown,
+  stamp: CallStamp,
+  seam: GenerationSeam = {},
+): GenerationOutcome {
+  const ctx = context(store, state, path, undefined, headers, seam);
   let decoded: Decoded;
-  try {
-    body = preread ? jsonOf(await preread) : await readJson(c);
-  } catch (error) {
-    const status = error instanceof AiRequestError ? error.status : 500;
-    const call = rejectedCall(state, codec.format, path, body, status);
-    recordCall(state, call, stamp);
-    scope.dispose();
-    if (error instanceof AiRequestError) return errorResponse(codec, failureOf(error), call.seq);
-    throw error;
-  }
-  if (scope.signal.aborted || !isCurrentGeneration(state, stamp)) {
-    scope.dispose();
-    throw staleStateError();
-  }
   try {
     decoded = codec.decode(body, ctx);
   } catch (error) {
     const status = error instanceof AiRequestError ? error.status : 500;
     const call = rejectedCall(state, codec.format, path, body, status);
     recordCall(state, call, stamp);
-    scope.dispose();
-    if (error instanceof AiRequestError) return errorResponse(codec, failureOf(error), call.seq);
+    if (error instanceof AiRequestError) return { kind: "refused", failure: failureOf(error), seq: call.seq };
     throw error;
   }
 
@@ -411,8 +429,7 @@ async function handleGeneration(
     const call = rejectedCall(state, codec.format, path, body, status);
     fillCall(call, request);
     recordCall(state, call, stamp);
-    scope.dispose();
-    if (error instanceof AiRequestError) return errorResponse(codec, failureOf(error), call.seq);
+    if (error instanceof AiRequestError) return { kind: "refused", failure: failureOf(error), seq: call.seq };
     throw error;
   }
 
@@ -424,16 +441,302 @@ async function handleGeneration(
     call.status = outcome.failure.status;
     call.delivery = "completed";
     recordCall(state, call, stamp);
-    scope.dispose();
-    return errorResponse(codec, outcome.failure, call.seq);
+    return { kind: "refused", failure: outcome.failure, seq: call.seq };
   }
 
-  call.status = 200;
-  call.reply = { finish: outcome.reply.finish, summary: summarize(outcome.reply) };
-  let encoded: unknown;
-  if (!request.stream) {
+  return {
+    kind: "ready",
+    codec,
+    ctx,
+    decoded,
+    reply: outcome.reply,
+    timing: outcome.timing,
+    ...(outcome.fault === undefined ? {} : { fault: outcome.fault }),
+    call,
+  };
+}
+
+/** Records a reply the format has produced: stores it for replay, then lists the call in the inspector. */
+function completeGeneration(state: AiState, stamp: CallStamp, ready: GenerationOutcome & { kind: "ready" }): void {
+  ready.call.status = 200;
+  ready.call.reply = { finish: ready.reply.finish, summary: summarize(ready.reply) };
+  ready.codec.afterReply?.(ready.reply, ready.decoded, ready.ctx);
+  recordCall(state, ready.call, stamp);
+}
+
+/** What a transport adds to the seam both transports share, such as opaque ids and the connection's replay scope. */
+interface GenerationSeam {
+  retain?: boolean;
+  session?: string;
+  makeId?: (prefix: string) => string;
+}
+
+/** The error frame the Responses WebSocket carries, which is the HTTP error body with its status alongside. */
+function socketError(failure: HttpFailure): Json {
+  return {
+    type: "error",
+    status: failure.status,
+    error: {
+      type: failure.type ?? defaultErrorType(failure.status),
+      message: failure.message,
+      param: failure.param ?? null,
+      code: failure.code ?? null,
+    },
+  };
+}
+
+/** The state a Responses WebSocket keeps across the turns it carries. */
+interface SocketSession {
+  /** Names this connection, so the responses it keeps for replay stay bound to it. */
+  id: string;
+  /** Ids of the warmup responses it answered, which carry no content for a later turn to replay. */
+  warmups: Set<string>;
+  /**
+   * The responses it kept for `previous_response_id` although the request did not ask to store them, mapped to the
+   * instance generation that made them so a later reset cannot hand their ids to another connection.
+   */
+  retained: Map<string, number>;
+}
+
+/**
+ * Answers one `response.create` frame: the same decode, rule match, and call record an HTTP request gets, sent as the
+ * event objects a server-sent event stream would carry in its `data` lines.
+ */
+async function socketTurn(
+  connection: WebSocketConnection,
+  store: Store,
+  session: SocketSession,
+  path: string,
+  headers: Headers,
+  text: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const send = (value: unknown): void => connection.send(JSON.stringify(value));
+  let frame: unknown;
+  try {
+    frame = JSON.parse(text);
+  } catch {
+    send(socketError({ status: 400, message: "Expected a JSON request frame." }));
+    return;
+  }
+  if (!isRecord(frame)) {
+    send(socketError({ status: 400, message: "Expected a JSON object for the request frame." }));
+    return;
+  }
+  const type = typeof frame.type === "string" ? frame.type : "";
+  if (type === "response.interrupt") {
+    send({
+      type: "response.interrupt.accepted",
+      response_id: typeof frame.response_id === "string" ? frame.response_id : null,
+    });
+    return;
+  }
+  if (type !== "response.create") {
+    send(socketError({ status: 400, message: `Unsupported websocket frame type "${type}".` }));
+    return;
+  }
+
+  const { type: _type, ...body } = frame;
+  // A warmup asks for the connection, not a reply: it validates the request, answers with an empty response, and
+  // leaves the rules and their budgets for the turns that follow.
+  const warmup = body.generate === false;
+  delete body.generate;
+  if (typeof body.previous_response_id === "string" && session.warmups.has(body.previous_response_id)) {
+    delete body.previous_response_id;
+  }
+  body.stream = true;
+
+  const state = getAiState(store);
+  if (warmup) {
+    const ctx = context(store, state, path, undefined, headers);
+    let decoded: Decoded;
     try {
-      encoded = codec.encodeJson(outcome.reply, decoded, ctx);
+      decoded = responsesCodec.decode(body, ctx);
+    } catch (error) {
+      send(socketError(error instanceof AiRequestError ? failureOf(error) : internalFailure(error)));
+      return;
+    }
+    const frames = responsesCodec.streamFrames(
+      { events: [], finish: "stop", usage: { input: 0, output: 0, reasoning: 0 } },
+      decoded,
+      ctx,
+    );
+    const created = frames[0]?.data as { response?: { id?: unknown } } | undefined;
+    if (typeof created?.response?.id === "string") session.warmups.add(created.response.id);
+    for (const frameOut of frames) send(frameOut.data);
+    return;
+  }
+  const scope = beginRequest(state, signal);
+  const stamp: CallStamp = { generation: scope.generation, callsGeneration: scope.callsGeneration };
+  let result: GenerationOutcome;
+  try {
+    // A turn after a tool call sends only the tool output with `previous_response_id`, so the connection keeps every
+    // reply for replay even though Codex asks for `store: false`. Its ids are opaque, and a kept reply replays for
+    // this connection alone.
+    result = runGeneration(store, state, responsesCodec, path, headers, body, stamp, {
+      retain: true,
+      session: session.id,
+      makeId: (prefix) => `${prefix}_${randomUUID().replaceAll("-", "")}`,
+    });
+  } catch (error) {
+    scope.dispose();
+    throw error;
+  }
+  if (result.kind === "refused") {
+    scope.dispose();
+    send(socketError(result.failure));
+    return;
+  }
+
+  const ready = result;
+  completeGeneration(state, stamp, ready);
+  let frames: SseFrame[];
+  try {
+    frames = ready.codec.streamFrames(ready.reply, ready.decoded, ready.ctx);
+  } catch (error) {
+    settleCall(state, ready.call, stamp, "error");
+    scope.dispose();
+    throw error;
+  }
+  // Only a reply the request did not ask to store exists for this connection alone. A stored one stays for retrieval
+  // and for a later reconnection to chain to.
+  const created = frames[0]?.data as { response?: { id?: unknown } } | undefined;
+  if (typeof created?.response?.id === "string" && !ready.decoded.request.store) {
+    session.retained.set(created.response.id, stamp.generation);
+  }
+
+  /** Ends a turn the emulator reset or the client left, before a later frame reaches the client. */
+  const stop = (): void => {
+    settleCall(state, ready.call, stamp, "client_aborted");
+    scope.dispose();
+  };
+  const interrupted = (): boolean => {
+    if (!scope.signal.aborted && isCurrentGeneration(state, stamp)) return false;
+    stop();
+    return true;
+  };
+
+  const fault = ready.fault;
+  let contentChunks = 0;
+  let faultApplied = false;
+  for (const [index, frameOut] of frames.entries()) {
+    if (fault !== undefined && !faultApplied && contentChunks >= fault.afterChunks) {
+      faultApplied = true;
+      ready.call.fault = fault.kind;
+      // A disconnect drops the connection where an HTTP reply would error its body, and a stall holds the frames back.
+      if (fault.kind === "disconnect") {
+        settleCall(state, ready.call, stamp, "error");
+        scope.dispose();
+        connection.close(1011, "The emulator dropped the stream.");
+        return;
+      }
+      if (!(await delay(fault.stallMs ?? 0, scope.signal)) && interrupted()) return;
+      if (interrupted()) return;
+    }
+    const wait = frameDelay(ready.timing, index);
+    if (wait > 0) {
+      await delay(wait, scope.signal);
+      if (interrupted()) return;
+    }
+    if (!connection.open) {
+      stop();
+      return;
+    }
+    send(frameOut.data);
+    if (typeof frameOut.content === "string") contentChunks += 1;
+  }
+  if (interrupted()) return;
+  settleCall(state, ready.call, stamp, "completed");
+  scope.dispose();
+}
+
+/**
+ * Serves the Responses WebSocket: one connection carries a session's turns, each frame answered in order. A browser
+ * sends no preflight for a WebSocket, so the route applies the same origin and host rule as the HTTP data routes.
+ */
+export function registerAiSocket(upgrade: WebSocketUpgrade, store: Store, baseUrl: string): void {
+  if (!hasSuffix(upgrade.path, "/responses")) {
+    upgrade.refuse(404);
+    return;
+  }
+  const configured = parseUrl(baseUrl);
+  const host = headerOf(upgrade.headers, "host");
+  const origin = headerOf(upgrade.headers, "origin");
+  const caller = callerOf(origin, host === undefined ? undefined : parseUrl(`http://${host}`), configured);
+  if (caller === "untrusted-host" || caller === "foreign") {
+    upgrade.refuse(403);
+    return;
+  }
+  const connection = upgrade.accept();
+  if (connection === undefined) return;
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(upgrade.headers)) {
+    if (typeof value === "string") headers.set(name, value);
+    else if (Array.isArray(value)) headers.set(name, value.join(", "));
+  }
+  const session: SocketSession = { id: randomUUID(), warmups: new Set(), retained: new Map() };
+  const closing = new AbortController();
+  connection.onClose(() => {
+    closing.abort();
+    // The retained responses existed for this connection's replay only, so the session removes them when it ends. A
+    // reset restarts the instance's ids, so an id kept before one may now name a newer connection's response.
+    const state = getAiState(store);
+    for (const [id, generation] of session.retained) {
+      if (isCurrentGeneration(state, { generation })) deleteStoredResponse({ store, state }, id);
+    }
+    session.retained.clear();
+  });
+  let queue = Promise.resolve();
+  connection.onMessage((text) => {
+    queue = queue
+      .then(() => socketTurn(connection, store, session, upgrade.path, headers, text, closing.signal))
+      .catch(() => connection.close(1011, "The emulator could not answer the request."));
+  });
+}
+
+async function handleGeneration(
+  c: Context<AppEnv>,
+  store: Store,
+  state: AiState,
+  scope: RequestScope,
+  codec: Codec,
+  path: string,
+  preread?: Promise<MediaBody>,
+): Promise<Response> {
+  const stamp: CallStamp = { generation: scope.generation, callsGeneration: scope.callsGeneration };
+  let body: unknown;
+  try {
+    body = preread ? jsonOf(await preread) : await readJson(c);
+  } catch (error) {
+    const status = error instanceof AiRequestError ? error.status : 500;
+    const call = rejectedCall(state, codec.format, path, body, status);
+    recordCall(state, call, stamp);
+    scope.dispose();
+    if (error instanceof AiRequestError) return errorResponse(codec, failureOf(error), call.seq);
+    throw error;
+  }
+  if (scope.signal.aborted || !isCurrentGeneration(state, stamp)) {
+    scope.dispose();
+    throw staleStateError();
+  }
+
+  let result: GenerationOutcome;
+  try {
+    result = runGeneration(store, state, codec, path, c.req.raw.headers, body, stamp);
+  } catch (error) {
+    scope.dispose();
+    throw error;
+  }
+  if (result.kind === "refused") {
+    scope.dispose();
+    return errorResponse(codec, result.failure, result.seq);
+  }
+
+  const ready = result;
+  let encoded: unknown;
+  if (!ready.decoded.request.stream) {
+    try {
+      encoded = codec.encodeJson(ready.reply, ready.decoded, ready.ctx);
     } catch (error) {
       scope.dispose();
       throw error;
@@ -443,38 +746,37 @@ async function handleGeneration(
     scope.dispose();
     throw staleStateError();
   }
-  codec.afterReply?.(outcome.reply, decoded, ctx);
-  recordCall(state, call, stamp);
+  completeGeneration(state, stamp, ready);
 
-  if (!request.stream) {
-    const sent = await delay(outcome.timing.ttftMs, scope.signal);
-    settleCall(state, call, stamp, sent ? "completed" : "client_aborted");
+  if (!ready.decoded.request.stream) {
+    const sent = await delay(ready.timing.ttftMs, scope.signal);
+    settleCall(state, ready.call, stamp, sent ? "completed" : "client_aborted");
     scope.dispose();
     if (!sent) throw staleStateError();
-    return withRequestId(Response.json(encoded, { status: 200 }), codec, call.seq);
+    return withRequestId(Response.json(encoded, { status: 200 }), codec, ready.call.seq);
   }
 
   let frames;
   try {
-    frames = codec.streamFrames(outcome.reply, decoded, ctx);
+    frames = codec.streamFrames(ready.reply, ready.decoded, ready.ctx);
   } catch (error) {
-    settleCall(state, call, stamp, "error");
+    settleCall(state, ready.call, stamp, "error");
     scope.dispose();
     throw error;
   }
   const options: SseOptions = {
     signal: scope.signal,
-    timing: outcome.timing,
-    fault: outcome.fault,
+    timing: ready.timing,
+    fault: ready.fault,
     onFault(kind) {
-      call.fault = kind;
+      ready.call.fault = kind;
     },
     onSettled(delivery: Exclude<Delivery, "pending">) {
-      settleCall(state, call, stamp, delivery);
+      settleCall(state, ready.call, stamp, delivery);
       scope.dispose();
     },
   };
-  return withRequestId(sseResponse(frames, options), codec, call.seq);
+  return withRequestId(sseResponse(frames, options), codec, ready.call.seq);
 }
 
 /**
@@ -650,15 +952,24 @@ function mediaErrorResponse(
   return new Response(JSON.stringify(route.errorBody(failure, requestId)), { status: failure.status, headers });
 }
 
-function context(store: Store, state: AiState, path: string, origin?: string, headers?: Headers): CodecContext {
+function context(
+  store: Store,
+  state: AiState,
+  path: string,
+  origin?: string,
+  headers?: Headers,
+  seam: GenerationSeam = {},
+): CodecContext {
   return {
     store,
     state,
     path,
     ...(origin === undefined ? {} : { origin }),
     ...(headers === undefined ? {} : { headers }),
+    ...(seam.retain === undefined ? {} : { retain: seam.retain }),
+    ...(seam.session === undefined ? {} : { session: seam.session }),
     makeId(prefix: string): string {
-      return `${prefix}_${nextId(state)}`;
+      return seam.makeId === undefined ? `${prefix}_${nextId(state)}` : seam.makeId(prefix);
     },
   };
 }
@@ -854,6 +1165,12 @@ function parseUrl(value: string): URL | undefined {
 function originKey(url: URL): string {
   const host = LOOPBACK_HOSTS.has(url.hostname) ? "localhost" : url.hostname;
   return `${url.protocol}//${host}:${url.port}`;
+}
+
+/** One header from an upgrade request, which carries single and repeated values. */
+function headerOf(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
+  const value = headers[name];
+  return Array.isArray(value) ? value[0] : value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
