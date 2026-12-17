@@ -6,6 +6,7 @@ export interface ResolveBaseUrlOptions {
   baseUrl?: string;
   seedBaseUrl?: string;
   hostname?: string;
+  protocol?: "http" | "https";
 }
 
 function advertisedHost(hostname?: string): string {
@@ -21,7 +22,7 @@ function advertisedHost(hostname?: string): string {
  * 2. Explicit baseUrl (CLI flag or programmatic option)
  * 3. EMULATE_BASE_URL env var (with {service} interpolation)
  * 4. PORTLESS_URL env var (with {service} interpolation)
- * 5. http://<listening host>:<port>, with localhost for loopback and wildcard hosts
+ * 5. <protocol>://<listening host>:<port>, defaulting to http with localhost for loopback and wildcard hosts
  */
 export function resolveBaseUrl(opts: ResolveBaseUrlOptions): string {
   if (opts.seedBaseUrl) {
@@ -38,5 +39,5 @@ export function resolveBaseUrl(opts: ResolveBaseUrlOptions): string {
   if (portlessUrl) {
     return portlessUrl.replace(/\{service\}/g, opts.service);
   }
-  return `http://${advertisedHost(opts.hostname)}:${opts.port}`;
+  return `${opts.protocol ?? "http"}://${advertisedHost(opts.hostname)}:${opts.port}`;
 }

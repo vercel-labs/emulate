@@ -122,6 +122,8 @@ describe("MCP command discovery", () => {
         generatedSecretsFile: { type: "string" },
         baseUrl: { type: "string" },
         slug: { type: "string" },
+        tlsCert: { type: "string" },
+        tlsKey: { type: "string" },
         watch: { type: "boolean" },
       },
     });

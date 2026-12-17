@@ -55,6 +55,9 @@ npx emulate --seed config.yaml
 # Generate omitted service secrets into a private file
 npx emulate start --seed config.yaml --generated-secrets-file .emulate-secrets.json
 
+# Serve HTTPS from your own PEM files
+npx emulate start --tls-cert ./certs/localhost.crt --tls-key ./certs/localhost.key
+
 # Generate a starter config
 npx emulate init
 
@@ -76,11 +79,15 @@ npx emulate list
 | `--base-url` | none | Override advertised base URL (supports `{service}` template) |
 | `--portless` | off | Serve over HTTPS via portless (auto-registers aliases) |
 | `--slug` | none | Namespace slug for portless URLs: `<service>.<slug>.emulate.localhost` (requires `--portless`) |
+| `--tls-cert` | none | Path to a TLS certificate PEM file; serves HTTPS when paired with `--tls-key` |
+| `--tls-key` | none | Path to a TLS private key PEM file; serves HTTPS when paired with `--tls-cert` |
 | `--generated-secrets-file` | none | Generate omitted service secrets and write them to a new owner-only JSON file |
 
 The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
 
 For access from a container or another machine, use `npx emulate start --host 0.0.0.0`. Set `--base-url` to a URL reachable by those clients when using OAuth redirects or other advertised URLs.
+
+Both `--tls-cert` and `--tls-key` are required for HTTPS. One without the other, a missing or unreadable file, and `--portless` combined with either flag all stop startup with an error. `--base-url` stays allowed with TLS because it only overrides the advertised URL, so a custom reverse proxy or hostname can present its own certificate.
 
 To use the local stdio MCP server, run `npx emulate mcp` from the project root. The MCP client must launch it in the project directory so config and file paths resolve correctly. The server supports protocol `2026-07-28` and legacy versions: `stop` runs immediately, `list` calls run alongside a pending start, other commands queue in order, and `notifications/cancelled` ends a queued or running call without a response. Results remove terminal escapes and redact URL credentials and sensitive query values while preserving clean URLs. See the [MCP server guide](https://emulate.dev/docs/mcp) for tool details.
 
@@ -120,8 +127,27 @@ For GitHub App tests, inspect secret-free minted installation-token metadata at 
 | `hostname` | `127.0.0.1` | Listening address for built-in and custom emulators |
 | `seed` | none | Inline seed data (same shape as YAML config) |
 | `baseUrl` | none | Override advertised base URL. Per-service `baseUrl` in seed config takes highest priority, then this option, then `EMULATE_BASE_URL` env var (supports `{service}`), then `PORTLESS_URL` (supports `{service}`, automatically set by the `portless` CLI wrapper), then `http://<listening host>:<port>`, with `localhost` for loopback and wildcard hosts. |
+| `tls` | none | Serve HTTPS from `{ cert, key }` PEM material, each a `string` or `Buffer`. When set, `url` uses the `https://` scheme. |
 
 Use `hostname: '0.0.0.0'` to allow connections from containers or other machines, and `baseUrl` to advertise a URL reachable by those clients.
+
+To serve HTTPS in tests, pass PEM material as `tls`. Both fields are required, and an empty or missing one throws before the listener starts:
+
+```typescript
+import { readFileSync } from 'node:fs'
+import { createEmulator } from 'emulate'
+
+const github = await createEmulator({
+  service: 'github',
+  port: 4001,
+  tls: {
+    cert: readFileSync('./certs/localhost.crt'),
+    key: readFileSync('./certs/localhost.key'),
+  },
+})
+
+console.log(github.url)
+```
 
 ### Instance Methods
 
