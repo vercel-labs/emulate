@@ -172,9 +172,19 @@ export function removeMemberships(store: Store, memberId: string): void {
 
 type FieldTree = Map<string, FieldTree | null>;
 
+/** Two selections of the same field together: `null` (the whole field) wins over a list of subfields. */
+function unionTrees(a: FieldTree | null | undefined, b: FieldTree | null): FieldTree | null {
+  if (a === undefined) return b;
+  if (a === null || b === null) return null;
+  const out: FieldTree = new Map(a);
+  for (const [key, value] of b) out.set(key, unionTrees(out.get(key), value));
+  return out;
+}
+
 /**
  * Parses a partial response selector (`fields=nextPageToken,users(primaryEmail,name/givenName)`), as documented in
- * https://developers.google.com/workspace/admin/directory/v1/guides/performance#partial-response.
+ * https://developers.google.com/workspace/admin/directory/v1/guides/performance#partial-response. A `*` component
+ * stands for every field at its level ("`fields=items/pagemap/*` selects all objects in a pagemap").
  */
 export function parseFieldSelector(selector: string): FieldTree | null {
   let i = 0;
@@ -197,32 +207,9 @@ export function parseFieldSelector(selector: string): FieldTree | null {
   }
   function mergePath(tree: FieldTree, path: string[], leaf: FieldTree | null): void {
     const [head, ...rest] = path;
-    if (head === "*") return;
-    if (rest.length === 0) {
-      const existing = tree.get(head);
-      tree.set(
-        head,
-        existing === undefined ? leaf : existing === null || leaf === null ? null : mergeTrees(existing, leaf),
-      );
-      return;
-    }
-    let child = tree.get(head);
-    if (child === null) return;
-    if (child === undefined) {
-      child = new Map();
-      tree.set(head, child);
-    }
-    mergePath(child, rest, leaf);
-  }
-  function mergeTrees(a: FieldTree, b: FieldTree): FieldTree {
-    for (const [key, value] of b) {
-      const existing = a.get(key);
-      a.set(
-        key,
-        existing === undefined ? value : existing === null || value === null ? null : mergeTrees(existing, value),
-      );
-    }
-    return a;
+    let selection = leaf;
+    for (const key of rest.reverse()) selection = new Map([[key, selection]]);
+    tree.set(head, unionTrees(tree.get(head), selection));
   }
   const trimmed = selector.trim();
   if (trimmed === "" || trimmed === "*") return null;
@@ -233,11 +220,14 @@ export function selectFields(value: unknown, tree: FieldTree | null): unknown {
   if (tree === null) return value;
   if (Array.isArray(value)) return value.map((item) => selectFields(item, tree));
   if (!value || typeof value !== "object") return value;
+  const wildcard = tree.get("*");
   const out: Record<string, unknown> = {};
-  for (const [key, sub] of tree) {
-    if (key in (value as Record<string, unknown>)) {
-      out[key] = selectFields((value as Record<string, unknown>)[key], sub);
-    }
+  for (const [key, field] of Object.entries(value as Record<string, unknown>)) {
+    const explicit = tree.get(key);
+    if (explicit === undefined && wildcard === undefined) continue;
+    // `items/pagemap/*/title` returns "the `title` field (if present) of all objects that are children of `pagemap`".
+    if (explicit === undefined && wildcard !== null && (!field || typeof field !== "object")) continue;
+    out[key] = selectFields(field, wildcard === undefined ? explicit! : unionTrees(explicit, wildcard));
   }
   return out;
 }

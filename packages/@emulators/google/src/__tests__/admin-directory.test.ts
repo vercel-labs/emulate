@@ -151,6 +151,23 @@ describe("Google Admin SDK Directory API", () => {
     });
   });
 
+  it("selects every subfield for a wildcard in the fields parameter", async () => {
+    const { request, token } = fixture();
+    const auth = await token();
+    const full = (await (await request(`${directory}/users?domain=example.com`, auth)).json()) as Record<string, any>;
+    const select = async (fields: string) =>
+      (await request(`${directory}/users?domain=example.com&fields=${encodeURIComponent(fields)}`, auth)).json();
+
+    expect(await select("users/*")).toEqual({ users: full.users });
+    const names = { users: full.users.map((user: Record<string, any>) => ({ name: user.name })) };
+    expect(await select("users(name/*)")).toEqual(names);
+    expect(await select("users/name/*")).toEqual(names);
+    const givenNames = (await select("users/*/givenName")) as Record<string, any>;
+    expect(givenNames.users[0]).toMatchObject({ name: { givenName: "Ada" } });
+    expect(givenNames.users[0]).not.toHaveProperty("primaryEmail");
+    expect(givenNames.users[0]).not.toHaveProperty("kind");
+  });
+
   it("refuses invalid users with Google's error reasons", async () => {
     const { request, token } = fixture();
     const auth = await token();
