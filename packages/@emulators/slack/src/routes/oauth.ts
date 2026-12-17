@@ -191,8 +191,13 @@ export function oauthRoutes({ app, store, tokenMap }: RouteContext): void {
     const team = ss().teams.all()[0];
     const teamId = team?.team_id ?? "T000000001";
     const appId = ensureOAuthAppId(ss(), oauthApp, client_id || pending.clientId);
-    const requestedScopes = normalizeScopes(pending.scope, oauthApp?.scopes ?? ["chat:write", "channels:read"]);
     const userScopes = pending.userScope ? normalizeScopes(pending.userScope, []) : [];
+    // Slack issues a bot token only when the install asks for bot scopes. A request without any scope keeps the
+    // app's configured bot scopes.
+    const issueBotToken = Boolean(pending.scope) || userScopes.length === 0;
+    const requestedScopes = issueBotToken
+      ? normalizeScopes(pending.scope, oauthApp?.scopes ?? ["chat:write", "channels:read"])
+      : [];
     const bot = ensureBotForApp(ss(), oauthApp, appId, teamId);
     const installation = upsertInstallation(ss(), {
       appId,
@@ -205,22 +210,21 @@ export function oauthRoutes({ app, store, tokenMap }: RouteContext): void {
       userScopes,
     });
 
-    ss().tokens.insert({
-      token: accessToken,
-      token_type: "bot",
-      team_id: teamId,
-      user_id: bot.user.user_id,
-      scopes: requestedScopes,
-      app_id: appId,
-      client_id: client_id || pending.clientId,
-      installation_id: installation.installation_id,
-      bot_id: bot.bot.bot_id,
-      bot_user_id: bot.user.user_id,
-      authed_user_id: user.user_id,
-    });
-
-    if (tokenMap) {
-      tokenMap.set(accessToken, { login: bot.user.user_id, id: bot.user.id, scopes: requestedScopes });
+    if (issueBotToken) {
+      ss().tokens.insert({
+        token: accessToken,
+        token_type: "bot",
+        team_id: teamId,
+        user_id: bot.user.user_id,
+        scopes: requestedScopes,
+        app_id: appId,
+        client_id: client_id || pending.clientId,
+        installation_id: installation.installation_id,
+        bot_id: bot.bot.bot_id,
+        bot_user_id: bot.user.user_id,
+        authed_user_id: user.user_id,
+      });
+      tokenMap?.set(accessToken, { login: bot.user.user_id, id: bot.user.id, scopes: requestedScopes });
     }
 
     if (userScopes.length > 0) {
@@ -233,21 +237,26 @@ export function oauthRoutes({ app, store, tokenMap }: RouteContext): void {
         app_id: appId,
         client_id: client_id || pending.clientId,
         installation_id: installation.installation_id,
-        bot_id: bot.bot.bot_id,
-        bot_user_id: bot.user.user_id,
         authed_user_id: user.user_id,
       });
       tokenMap?.set(userAccessToken, { login: user.user_id, id: user.id, scopes: userScopes });
     }
 
-    debug("slack.oauth", `[Slack token] issued token for ${oauthApp?.name ?? "Slack App"} as ${bot.user.name}`);
+    debug(
+      "slack.oauth",
+      `[Slack token] issued ${issueBotToken ? `bot token as ${bot.user.name}` : `user token for ${user.name}`} for ${oauthApp?.name ?? "Slack App"}`,
+    );
 
     return c.json({
       ok: true,
-      access_token: accessToken,
-      token_type: "bot",
-      scope: requestedScopes.join(","),
-      bot_user_id: bot.user.user_id,
+      ...(issueBotToken
+        ? {
+            access_token: accessToken,
+            token_type: "bot",
+            scope: requestedScopes.join(","),
+            bot_user_id: bot.user.user_id,
+          }
+        : {}),
       app_id: appId,
       team: {
         id: teamId,

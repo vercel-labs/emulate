@@ -188,7 +188,7 @@ Uninstall dispatches `app_uninstalled` and `tokens_revoked` to matching event su
 
 - `GET /` - tabbed local inspector for conversations, messages, files, views, auth records, incoming webhooks, event subscriptions, and event deliveries
 
-`oauth.v2.access` returns a bot token, `bot_user_id`, `app_id`, team details, and the `authed_user` object. When `user_scope` is requested, `authed_user` also includes a user token and granted user scopes.
+`oauth.v2.access` returns a bot token, `bot_user_id`, `app_id`, team details, and the `authed_user` object. When `user_scope` is requested, `authed_user` also includes a user token and granted user scopes. An install that requests only `user_scope` gets no bot token: the response has no top-level `access_token`, `token_type`, `scope`, or `bot_user_id`. `auth.test` with a user token reports no `bot_id`.
 
 ## Event Dispatching
 
