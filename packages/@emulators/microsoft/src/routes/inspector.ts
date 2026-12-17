@@ -122,11 +122,12 @@ export function inspectorRoutes(ctx: RouteContext): void {
             message.scope_type === "channel"
               ? `${teamsById.get(message.team_id ?? "") ?? message.team_id ?? ""} / #${channelsById.get(message.channel_id ?? "") ?? message.channel_id ?? ""}`
               : `Chat (${chatsById.get(message.chat_id ?? "") ?? message.chat_id ?? ""})`;
-          const author = message.from_bot_id
-            ? `${escapeHtml(message.from_display_name)} ${badge("bot", "granted")}`
-            : message.from_connector_id
+          const author =
+            message.from_connector_id || message.from_bot_id?.startsWith("webhook:")
               ? `${escapeHtml(message.from_display_name)} ${badge("webhook", "granted")}`
-              : escapeHtml(message.from_display_name);
+              : message.from_bot_id
+                ? `${escapeHtml(message.from_display_name)} ${badge("bot", "granted")}`
+                : escapeHtml(message.from_display_name);
           const preview = message.deleted
             ? badge("deleted", "denied")
             : escapeHtml(
