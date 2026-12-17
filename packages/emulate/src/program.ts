@@ -29,6 +29,14 @@ MCP:
   Supports protocol 2026-07-28 and legacy versions. Stop runs immediately,
   list runs alongside a pending start, and other commands queue in order.
 
+Recording traffic:
+  Run 'npx emulate record' to proxy a real API and write a seed config when you press Ctrl+C.
+  Pass --service github or stripe and --upstream <url>; the proxy passes each request to that API.
+  GitHub extraction keeps users, orgs, and repos, and a repo owner is added as a user or org.
+  Stripe extraction keeps customers, products, and prices whose product name it can resolve.
+  Recorded bodies keep the first 8 KB; JSON bodies past that cap are skipped, and secrets are redacted.
+  The output defaults to emulate.config.yaml and is never overwritten without --force.
+
 Networking:
   Built-in and custom listeners bind to 127.0.0.1 by default.
   Use --host 0.0.0.0 for access from containers or other machines.

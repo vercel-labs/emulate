@@ -66,6 +66,9 @@ npx emulate init --service vercel
 
 # List available services
 npx emulate list
+
+# Record real API traffic into a seed config
+npx emulate record --service github --upstream https://api.github.com
 ```
 
 ### Options
@@ -94,6 +97,33 @@ To use the local stdio MCP server, run `npx emulate mcp` from the project root. 
 The generated-secrets destination must not exist. emulate removes inherited ACLs, verifies effective owner-only access, and publishes complete JSON before opening listeners or configuring portless. Handled startup failures remove the invocation-owned artifact. A hard termination can leave a complete artifact that must be removed manually after confirming no invocation is using it. Only service-generated values appear in the artifact. Linux requires `setfacl` and `getfacl` from the `acl` package. The flag fails closed when access controls cannot be verified and is not supported on Windows.
 
 The advertised base URL (used in OAuth redirects, webhook URLs, etc.) can be overridden via `--base-url`, the `EMULATE_BASE_URL` env var (supports `{service}` template), or per-service `baseUrl` in the seed config. When running under portless, the `PORTLESS_URL` env var is also detected automatically.
+
+### Record mode
+
+Use `npx emulate record` to build a seed config from real API traffic instead of writing it by hand.
+
+```bash
+# Record GitHub traffic, then Ctrl+C to write emulate.config.yaml
+npx emulate record --service github --upstream https://api.github.com
+
+# Stripe traffic into a separate file, overwriting it if it exists
+npx emulate record --service stripe --upstream https://api.stripe.com --port 4001 -o stripe.seed.yaml --force
+```
+
+Point your app at the printed proxy URL, exercise the flows you need, then press Ctrl+C. Each request reaches the upstream API with its method, path, query, and body intact, apart from hop-by-hop headers. Response bodies arrive decoded, so the upstream `content-encoding`, `content-length`, and `transfer-encoding` headers are dropped. The command keeps the newest 100 exchanges.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-s, --service` | required | Service whose seed config to write |
+| `-u, --upstream` | required | Upstream API base URL to forward requests to |
+| `-p, --port` | `4000` | Proxy port |
+| `--host` | `127.0.0.1` | Proxy listening address |
+| `-o, --output` | `emulate.config.yaml` | Seed config file to write |
+| `-f, --force` | off | Overwrite the output file when it already exists |
+
+GitHub extraction writes `users`, `orgs`, and `repos` from successful `/user`, `/users/:login`, `/orgs/:org`, and `/user/orgs` responses plus repo payloads and repo lists. Each extracted repo owner is added to `users` or `orgs`, because a repo whose owner is missing is not seeded. Stripe extraction writes `customers`, `products`, and `prices` from single responses, list responses, and expanded `product` objects, and keeps a price only when it can resolve the product name that seeds it.
+
+Recorded bodies keep the first 8 KB, and JSON bodies past that cap are skipped for extraction while the client still receives the full response. Credential fields in headers and JSON bodies are stored as `[redacted]`, and the printed upstream URL never includes credentials. An existing output file is never overwritten without `--force`.
 
 ## Programmatic API
 
