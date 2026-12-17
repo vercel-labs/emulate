@@ -24,6 +24,13 @@ export function generateOid(): string {
   return randomUUID();
 }
 
+/** Returns a non-secret UUID distinct from the incoming webhook capability id. */
+export function generateWebhookSenderId(webhookId: string): string {
+  let senderId = randomUUID();
+  while (senderId === webhookId) senderId = randomUUID();
+  return senderId;
+}
+
 /** Generates a Teams channel ID matching the 19:<hex>@thread.tacv2 format. */
 export function generateTeamsChannelId(): string {
   return `19:${randomBytes(16).toString("hex")}@thread.tacv2`;
@@ -298,32 +305,44 @@ export function formatGraphChat(chat: MicrosoftChat): Record<string, unknown> {
 
 /** Formats a MicrosoftTeamsMessage into a Graph chatMessage resource. */
 export function formatGraphMessage(msg: MicrosoftTeamsMessage): Record<string, unknown> {
-  const from = msg.from_connector_id
-    ? {
-        application: {
-          id: msg.from_connector_id,
-          displayName: msg.from_display_name,
-          applicationIdentityType: "office365Connector",
-        },
-        user: null,
-      }
-    : msg.from_bot_id
+  const connectorId =
+    msg.from_connector_id && !msg.from_connector_id.startsWith("webhook:") ? msg.from_connector_id : undefined;
+  const from =
+    connectorId !== undefined
       ? {
           application: {
-            id: msg.from_bot_id.replace(/^28:/, ""),
+            id: connectorId,
             displayName: msg.from_display_name,
-            applicationIdentityType: "bot",
+            applicationIdentityType: "office365Connector",
           },
           user: null,
         }
-      : {
-          user: {
-            id: msg.from_user_oid ?? "",
-            displayName: msg.from_display_name,
-            userIdentityType: "aadUser",
-          },
-          application: null,
-        };
+      : msg.from_connector_id || msg.from_bot_id?.startsWith("webhook:")
+        ? {
+            application: {
+              id: "",
+              displayName: msg.from_display_name,
+              applicationIdentityType: "office365Connector",
+            },
+            user: null,
+          }
+        : msg.from_bot_id
+          ? {
+              application: {
+                id: msg.from_bot_id.replace(/^28:/, ""),
+                displayName: msg.from_display_name,
+                applicationIdentityType: "bot",
+              },
+              user: null,
+            }
+          : {
+              user: {
+                id: msg.from_user_oid ?? "",
+                displayName: msg.from_display_name,
+                userIdentityType: "aadUser",
+              },
+              application: null,
+            };
 
   return {
     id: msg.message_id,

@@ -1,4 +1,3 @@
-import { randomUUID } from "crypto";
 import type { Context, RouteContext } from "@emulators/core";
 import type {
   MicrosoftBot,
@@ -15,6 +14,7 @@ import {
   channelMembersFor,
   generateChatId,
   generateMessageId,
+  generateWebhookSenderId,
   graphError,
   insertChatMember,
   insertTeamsMessage,
@@ -174,7 +174,12 @@ function requireActivityOwnership(
   caller: ConnectorCaller,
   message: MicrosoftTeamsMessage,
 ): Response | null {
-  if (!caller.bot || !message.from_bot_id || message.from_bot_id !== caller.bot.bot_id) {
+  if (
+    !caller.bot ||
+    !message.from_bot_id ||
+    message.from_bot_id.startsWith("webhook:") ||
+    message.from_bot_id !== caller.bot.bot_id
+  ) {
     return graphError(c, 403, "Authorization_RequestDenied", "Bots can only modify or delete their own messages.");
   }
   return null;
@@ -739,8 +744,8 @@ export function botFrameworkRoutes(ctx: RouteContext): void {
         : [];
     if (!content && attachments.length === 0) return c.text("Bad payload: text or attachments required.", 400);
     let senderId = webhook.sender_id;
-    if (!senderId) {
-      senderId = randomUUID();
+    if (!senderId || senderId === webhook.webhook_id || senderId.startsWith("webhook:")) {
+      senderId = generateWebhookSenderId(webhook.webhook_id);
       ms().incomingWebhooks.update(webhook.id, { sender_id: senderId });
     }
     const message = insertTeamsMessage(ms(), {

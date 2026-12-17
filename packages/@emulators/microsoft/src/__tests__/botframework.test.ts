@@ -316,6 +316,98 @@ describe("Microsoft Teams Bot Framework and incoming webhooks", () => {
       expect([botDelete.status, botDelete.data.error.code]).toEqual([403, "Authorization_RequestDenied"]);
     }
   });
+
+  it("redacts legacy webhook sender ids from restored snapshots in strict mode", async () => {
+    const legacyWebhookId = "wh_legacy_snapshot_secret";
+    const readonlyClient = {
+      client_id: "readonly-client",
+      client_secret: "readonly-secret",
+      name: "Read-only App",
+      redirect_uris: [REDIRECT_URI],
+      app_roles: ["ChannelMessage.Read.All"],
+    };
+    const source = createMicrosoftTestApp({
+      strict_scopes: true,
+      oauth_clients: [readonlyClient],
+      incoming_webhooks: [{ id: legacyWebhookId, channel: GENERAL, name: "Legacy Hook" }],
+    });
+    const sourceMs = getMicrosoftStore(source.store);
+    const legacyHook = sourceMs.incomingWebhooks.findOneBy("webhook_id", legacyWebhookId)!;
+    sourceMs.incomingWebhooks.update(legacyHook.id, { sender_id: legacyWebhookId });
+    sourceMs.teamsMessages.insert({
+      message_id: "msg-legacy-webhook",
+      scope_type: "channel",
+      team_id: DEFAULT_TEAM_ID,
+      channel_id: GENERAL,
+      reply_to_id: null,
+      message_type: "message",
+      subject: null,
+      body: { contentType: "text", content: "Restored webhook alert" },
+      from_bot_id: `webhook:${legacyWebhookId}`,
+      from_display_name: "Legacy Hook",
+      attachments: [],
+      mentions: [],
+      reactions: [],
+      etag: "etag-legacy",
+      deleted: false,
+      last_modified_at: null,
+      last_edited_at: null,
+    });
+
+    const restored = createMicrosoftTestApp({
+      strict_scopes: true,
+      oauth_clients: [readonlyClient],
+    });
+    restored.store.restore(source.store.snapshot());
+
+    const appReadToken = (
+      await issueClientCredentialsToken(restored.app, "readonly-client", "readonly-secret", GRAPH_SCOPE)
+    ).access_token;
+    const delegatedReadToken = await issueUserToken(
+      restored.app,
+      "testuser@outlook.com",
+      "ChannelMessage.Read.All",
+      "readonly-client",
+      "readonly-secret",
+    );
+
+    for (const readToken of [appReadToken, delegatedReadToken]) {
+      const listRes = await apiJson<{ value: GraphMessage[] }>(restored.app, "GET", GENERAL_MESSAGES, {
+        token: readToken,
+      });
+      expect(listRes.status).toBe(200);
+      expect(JSON.stringify(listRes.data)).not.toContain(legacyWebhookId);
+      expect(JSON.stringify(listRes.data)).not.toContain("webhook:");
+
+      const singleRes = await apiJson<GraphMessage>(restored.app, "GET", `${GENERAL_MESSAGES}/msg-legacy-webhook`, {
+        token: readToken,
+      });
+      expect(singleRes.status).toBe(200);
+      expect(JSON.stringify(singleRes.data)).not.toContain(legacyWebhookId);
+      expect(singleRes.data.from).toEqual({
+        application: {
+          id: "",
+          displayName: "Legacy Hook",
+          applicationIdentityType: "office365Connector",
+        },
+        user: null,
+      });
+    }
+
+    const posted = await api(restored.app, "POST", `/webhooks/teams/${legacyWebhookId}`, {
+      body: { text: "Post-restore webhook alert" },
+    });
+    expect(posted.status).toBe(200);
+    const updatedHook = getMicrosoftStore(restored.store).incomingWebhooks.findOneBy("webhook_id", legacyWebhookId)!;
+    expect(updatedHook.sender_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(updatedHook.sender_id).not.toBe(legacyWebhookId);
+
+    const afterPost = await apiJson<{ value: GraphMessage[] }>(restored.app, "GET", GENERAL_MESSAGES, {
+      token: appReadToken,
+    });
+    expect(afterPost.status).toBe(200);
+    expect(JSON.stringify(afterPost.data)).not.toContain(legacyWebhookId);
+  });
   it("delivers signed bot activities, adaptive card invokes, reactions, and proactive DMs", async () => {
     const receiver = await startInvokeReceiver();
     const { app, store } = makeApp({

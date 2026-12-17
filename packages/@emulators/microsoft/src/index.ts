@@ -9,6 +9,7 @@ import {
   generateMessageId,
   generateOid,
   generateTeamsChannelId,
+  generateWebhookSenderId,
   insertChannelMember,
   insertChatMember,
   insertTeamMember,
@@ -134,10 +135,20 @@ function insertIncomingWebhook(
   wh: { id?: string; name?: string },
 ): void {
   const webhookId = wh.id ?? generateIncomingWebhookId();
-  if (ms.incomingWebhooks.findOneBy("webhook_id", webhookId)) return;
+  const existing = ms.incomingWebhooks.findOneBy("webhook_id", webhookId);
+  if (existing) {
+    if (
+      !existing.sender_id ||
+      existing.sender_id === existing.webhook_id ||
+      existing.sender_id.startsWith("webhook:")
+    ) {
+      ms.incomingWebhooks.update(existing.id, { sender_id: generateWebhookSenderId(existing.webhook_id) });
+    }
+    return;
+  }
   ms.incomingWebhooks.insert({
     webhook_id: webhookId,
-    sender_id: randomUUID(),
+    sender_id: generateWebhookSenderId(webhookId),
     team_id: channel.team_id,
     channel_id: channel.channel_id,
     name: wh.name ?? `${channel.display_name} Webhook`,
