@@ -590,7 +590,8 @@ function buildSlackEventEnvelope(
         is_enterprise_install: false,
       },
     ],
-    event_id: `Ev${randomUUID().replaceAll("-", "")}`,
+    // Slack event IDs are "Ev" followed by upper-case letters and digits.
+    event_id: `Ev${randomUUID().replaceAll("-", "").toUpperCase()}`,
     event_time: Math.floor(Date.now() / 1000),
     ...(channel ? { is_ext_shared_channel: shared } : {}),
     event: {
