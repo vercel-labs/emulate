@@ -15,6 +15,7 @@ const browserShims = {
   path: "path",
   stream: "stream",
   url: "url",
+  util: "util",
   vm: "vm",
   zlib: "zlib",
 };

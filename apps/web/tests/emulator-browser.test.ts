@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import { createContext as nodeCreateContext, Script as NodeScript } from "node:vm";
 import { Buffer } from "../lib/emulator-browser/buffer.ts";
 import shimCryptoDefault, * as shimCrypto from "../lib/emulator-browser/crypto.ts";
+import * as shimUtil from "../lib/emulator-browser/util.ts";
 import { createContext, Script } from "../lib/emulator-browser/vm.ts";
 import * as shimZlib from "../lib/emulator-browser/zlib.ts";
 
@@ -122,4 +123,96 @@ test("crc32 and deflateSync match node's zlib for the PNG encoder", () => {
     assert.equal(shimZlib.crc32(data, 0x1234abcd), zlib.crc32(data, 0x1234abcd));
     assert.deepEqual(new Uint8Array(zlib.inflateSync(shimZlib.deflateSync(data))), data);
   }
+});
+
+test("util.deprecate returns the function's result and warns once per code like node", () => {
+  const warn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...parts: unknown[]) => void warnings.push(parts.join(" "));
+  try {
+    const double = shimUtil.deprecate((value: number) => value * 2, "double is deprecated", "TEST_DEP_CODE");
+    const increment = shimUtil.deprecate((value: number) => value + 1, "double is deprecated", "TEST_DEP_CODE");
+    assert.equal(double(2), 4);
+    assert.equal(double(3), 6);
+    assert.equal(increment(1), 2);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /TEST_DEP_CODE.*double is deprecated/);
+  } finally {
+    console.warn = warn;
+  }
+});
+
+const RSA_CERTIFICATE = `-----BEGIN CERTIFICATE-----
+MIIB1zCCAUCgAwIBAgIUCl1VXNAnN1ipqJEk6AAUo45rJOEwDQYJKoZIhvcNAQEL
+BQAwDjEMMAoGA1UEAwwDcnNhMB4XDTI2MTIwMTE2MjI0OFoXDTM2MTEyODE2MjI0
+OFowDjEMMAoGA1UEAwwDcnNhMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCs
+eYw7CSINzAH6nEXirlqMP1N+Q20UslegIm716daAdMsIGuCqw1Ih9Xddgzf3Ls34
+OA5DZ1gqvomGMMySSM+z7dlNnmyUV69ki9JWcMdZbnxtEi61g4NbN77F0VZNGlTb
+IT/YdD+NV6pasM9aG9pslVoRthdPdnm3mbyz7L/GUwIDAQABozIwMDAdBgNVHQ4E
+FgQUUcjfugMKpbTgVswvNDyVBSX9yrgwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG
+9w0BAQsFAAOBgQAF6x8Aip5AtKDLEZ3Ue3OSsxyteAxIroLF9Yxg9fwCldLxLLmf
+aRiPjnk76l43RoLkDy9VdGyc6LMmaP6vX/FT+8Ra0kwITcQrF7ZQUYUGEQwn5wZo
+yR4JB8JPg0VAfLWMh0KeKancvLBYouNhHjRBtuImxM56bE5m5UxWA3a8sA==
+-----END CERTIFICATE-----`;
+
+const EC_CERTIFICATE = `-----BEGIN CERTIFICATE-----
+MIIBTDCB9KADAgECAhRujrba+aUSjiy0KBoh4DeHXTzD+TAKBggqhkjOPQQDAjAN
+MQswCQYDVQQDDAJlYzAeFw0yNjEyMDExNjIyNDhaFw0zNjExMjgxNjIyNDhaMA0x
+CzAJBgNVBAMMAmVjMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4QkhW7G+s+tQ
+E2SBid54CCtRbsynmEdg+LGKzjlVC65Vwinv380nhu2JgiFkMsETF40OZFz+54JT
+EyguEQBeqKMyMDAwHQYDVR0OBBYEFNrApTQggANG39LunZtl3mEdafxDMA8GA1Ud
+EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgQP9p8oy++G9tu66f5P2QKy/i
+hjNVB1DCn4YGEJd/2j8CIBtnlFsw6BhC0P4Jx+LSvmXSnCJ7f2/hxA8Er2Z0BpOV
+-----END CERTIFICATE-----`;
+
+const DSA_CERTIFICATE = `-----BEGIN CERTIFICATE-----
+MIICsDCCAl6gAwIBAgIUCXRR0E4MLnXgMGsprA6tRUl9ZigwCwYJYIZIAWUDBAMC
+MA4xDDAKBgNVBAMMA2RzYTAeFw0yNjEyMDExNjIyNDhaFw0zNjExMjgxNjIyNDha
+MA4xDDAKBgNVBAMMA2RzYTCCAb4wggEzBgcqhkjOOAQBMIIBJgKBgQD7z3KtpDjZ
+iwGoxAx4r0Gj4qPILFc+02PuyY7c9wbubb/li4T4wqxF6VwJBuzGu7WcdWJIbbA0
+uVtvlHehdl/sP4l2FomFahi2t8eb0/WKzVApJpWFIqX/1KfbL8eOdGOhy2DZP5fM
+bIsXZbuU3A7G99ZnkOmCGuDSloNzdTj4VwIdALxRrjBXaCjOLz482EbmAuz5MJCy
+sZcuc2HC7N8CgYB+JOec7qAsI3Bu5yxIcO15MUqTWu84jEt2pHgE2OLpakK8q0rG
+jhspY/ExTrhxiya7SmCgXx08JvJ8N+opUO6qjPGUfFagnTIaySuAHwfY19Obmpv/
+6pqkArTQs0AgvY42Ca71czck3VM1wuyLaCpNscn/wdomkgmRmIZgmlGwZAOBhAAC
+gYBrDqolx+6mcuhcy+rZmWCzrJL7MLzbhp3hAi9Z6xuG1bSjKec3KMf/9ppkwYM1
++gLGGWJDje0CuGat2pELmh/JfdHNvgFlXlKrl7iEQf38lldODErLI7xv91UrJFnk
+LePAaxMpl9saCgdi44fAUAT3SkqEAoZ3Gfrzmh6+a3UJpaMyMDAwHQYDVR0OBBYE
+FGQLhImCSs/u2q3jbMsnRgtfIDaDMA8GA1UdEwEB/wQFMAMBAf8wCwYJYIZIAWUD
+BAMCAz8AMDwCHBQvhp8acYoE6U1GgubrjSnw69oWSeFrcTCLk3ECHEP/DvM+XKsV
+fFoU3NpEfiJZmfl94WGpwVuP7rw=
+-----END CERTIFICATE-----`;
+
+const ED25519_CERTIFICATE = `-----BEGIN CERTIFICATE-----
+MIIBDTCBwKADAgECAhRh9QloUrhZmW3CiQ7x8uO6sWZ3PjAFBgMrZXAwDTELMAkG
+A1UEAwwCZWQwHhcNMjYxMjAxMTYyMjQ4WhcNMzYxMTI4MTYyMjQ4WjANMQswCQYD
+VQQDDAJlZDAqMAUGAytlcAMhAKylfWt5YHnlVQ2EQOtlIb6dqZLtP2U0T/EtNUKK
+sYiCozIwMDAdBgNVHQ4EFgQUPr5U91PsnoaFVhfHjNmhiq1QQVMwDwYDVR0TAQH/
+BAUwAwEB/zAFBgMrZXADQQA8N0OGkXVfIdYRGh8Tg7l3wVnFFKbOrIrst+m80M7t
+08KlGBw6fs/mlztDSkHCg/8PU93bAFMmebT129zrZ7kF
+-----END CERTIFICATE-----`;
+
+test("X509Certificate reads a certificate's public key type like node, from PEM or DER", () => {
+  for (const pem of [RSA_CERTIFICATE, EC_CERTIFICATE, DSA_CERTIFICATE, ED25519_CERTIFICATE]) {
+    const expected = new crypto.X509Certificate(pem).publicKey.asymmetricKeyType;
+    assert.equal(new shimCrypto.X509Certificate(pem).publicKey.asymmetricKeyType, expected);
+    const der = new crypto.X509Certificate(pem).raw;
+    assert.equal(new shimCrypto.X509Certificate(new Uint8Array(der)).publicKey.asymmetricKeyType, expected);
+    assert.equal(new shimCrypto.X509Certificate(NodeBuffer.from(pem)).publicKey.asymmetricKeyType, expected);
+  }
+  assert.equal(shimCryptoDefault.X509Certificate, shimCrypto.X509Certificate);
+});
+
+test("X509Certificate refuses what node refuses as a certificate", () => {
+  const body = RSA_CERTIFICATE.split("\n").slice(1, -1).join("");
+  for (const input of [
+    "not a certificate",
+    "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+    `-----BEGIN CERTIFICATE-----\n${body.slice(0, 200)}\n-----END CERTIFICATE-----`,
+  ]) {
+    assert.throws(() => new crypto.X509Certificate(input), JSON.stringify(input));
+    assert.throws(() => new shimCrypto.X509Certificate(input), /not an X\.509 certificate/, JSON.stringify(input));
+  }
+  assert.throws(() => new crypto.X509Certificate(NodeBuffer.from("garbage")));
+  assert.throws(() => new shimCrypto.X509Certificate(new Uint8Array([1, 2, 3])), /not an X\.509 certificate/);
 });
