@@ -86,6 +86,12 @@ export interface ObjectTypeDefinition {
   kind: "object" | "interface";
   fields: Record<string, FieldDefinition>;
   implements?: string[];
+  /**
+   * Guards the whole object before any of its fields resolve. A mutation payload can hand out a node whose read
+   * permission is not the permission the mutation checked, so a type that query entrypoints gate uses this to gate the
+   * same node wherever it is reached from.
+   */
+  readable?: (ctx: ExecutionContext, parent: Record<string, unknown>) => boolean;
 }
 
 export interface UnionTypeDefinition {
@@ -612,8 +618,47 @@ interface SelectedField {
   definition: FieldDefinition | undefined;
 }
 
+/**
+ * Thrown inside the overlapping fields check once it has spent `MAX_FIELD_CONFLICT_COMPARISONS`. The check catches it
+ * and stops quietly, the same way it stops when a single field or pair count passes the limit.
+ */
+class FieldConflictBudgetExceeded extends Error {}
+
+/**
+ * Counts everything the overlapping fields check inspects: gathered fields, compared pairs, type wrappers, and every
+ * argument member and value node it walks. Counting argument nodes matters because argument trees are sized by the
+ * request body alone, so comparing two fields that carry large objects would otherwise cost work the budget never
+ * saw. Each member is visited once through an index, never scanned again per member.
+ */
+class FieldConflictBudget {
+  private used = 0;
+
+  /** Charges `units` inspections, throwing once the check has spent its budget. */
+  charge(units = 1): void {
+    this.used += units;
+    if (this.used > MAX_FIELD_CONFLICT_COMPARISONS) throw new FieldConflictBudgetExceeded();
+  }
+}
+
+/**
+ * Indexes argument or object members by name, charging each member as it is read. The first member with a name wins,
+ * so a repeated name compares the way a scan for the first match did.
+ */
+function memberValues(
+  members: ReadonlyArray<{ name: string; value: ValueNode }>,
+  budget: FieldConflictBudget,
+): Map<string, ValueNode> {
+  const index = new Map<string, ValueNode>();
+  for (const member of members) {
+    budget.charge();
+    if (!index.has(member.name)) index.set(member.name, member.value);
+  }
+  return index;
+}
+
 /** True when two argument values are written identically, comparing variables by name. */
-function sameValue(left: ValueNode, right: ValueNode): boolean {
+function sameValue(left: ValueNode, right: ValueNode, budget: FieldConflictBudget): boolean {
+  budget.charge();
   if (left.kind !== right.kind) return false;
   switch (left.kind) {
     case "variable":
@@ -622,14 +667,17 @@ function sameValue(left: ValueNode, right: ValueNode): boolean {
       return true;
     case "list": {
       const other = right as typeof left;
-      return left.values.length === other.values.length && left.values.every((v, i) => sameValue(v, other.values[i]!));
+      if (left.values.length !== other.values.length) return false;
+      return left.values.every((v, i) => sameValue(v, other.values[i]!, budget));
     }
     case "object": {
       const other = right as typeof left;
       if (left.fields.length !== other.fields.length) return false;
+      const index = memberValues(other.fields, budget);
       return left.fields.every((entry) => {
-        const match = other.fields.find((candidate) => candidate.name === entry.name);
-        return match !== undefined && sameValue(entry.value, match.value);
+        budget.charge();
+        const match = index.get(entry.name);
+        return match !== undefined && sameValue(entry.value, match, budget);
       });
     }
     default:
@@ -637,11 +685,13 @@ function sameValue(left: ValueNode, right: ValueNode): boolean {
   }
 }
 
-function sameArguments(left: ArgumentNode[], right: ArgumentNode[]): boolean {
+function sameArguments(left: ArgumentNode[], right: ArgumentNode[], budget: FieldConflictBudget): boolean {
   if (left.length !== right.length) return false;
+  const index = memberValues(right, budget);
   return left.every((argument) => {
-    const match = right.find((candidate) => candidate.name === argument.name);
-    return match !== undefined && sameValue(argument.value, match.value);
+    budget.charge();
+    const match = index.get(argument.name);
+    return match !== undefined && sameValue(argument.value, match, budget);
   });
 }
 
@@ -649,10 +699,11 @@ function sameArguments(left: ArgumentNode[], right: ArgumentNode[]): boolean {
  * True when two field types cannot share one response position: their list and non-null wrappers differ, or either is
  * a leaf type and the named types differ.
  */
-function typesConflict(schema: Schema, left: string, right: string): boolean {
+function typesConflict(schema: Schema, left: string, right: string, budget: FieldConflictBudget): boolean {
   let a = left;
   let b = right;
   for (;;) {
+    budget.charge();
     const aNonNull = a.endsWith("!");
     const bNonNull = b.endsWith("!");
     if (aNonNull !== bNonNull) return true;
@@ -690,8 +741,24 @@ function findFieldConflicts(
   selections: SelectionNode[],
   collector: ErrorCollector,
 ): void {
-  let comparisons = 0;
+  try {
+    checkFieldConflicts(schema, document, rootTypeName, selections, collector, new FieldConflictBudget());
+  } catch (error) {
+    // A document too large to check in budget keeps the conflicts found before the budget ran out, and the check
+    // stops there instead of holding the request open.
+    if (!(error instanceof FieldConflictBudgetExceeded)) throw error;
+  }
+}
 
+/** The overlapping fields check itself, charging every field, pair, type wrapper, and argument node it inspects. */
+function checkFieldConflicts(
+  schema: Schema,
+  document: DocumentNode,
+  rootTypeName: string,
+  selections: SelectionNode[],
+  collector: ErrorCollector,
+  budget: FieldConflictBudget,
+): void {
   const fieldDefinition = (typeName: string, name: string): FieldDefinition | undefined => {
     const fields =
       typeName === "Query"
@@ -712,7 +779,7 @@ function findFieldConflicts(
   const gather = (
     parentType: string,
     sources: Array<{ chain: string[]; nodes: SelectionNode[] }>,
-  ): Map<string, SelectedField[]> | null => {
+  ): Map<string, SelectedField[]> => {
     const groups = new Map<string, SelectedField[]>();
     const stack: Array<{ typeName: string; chain: string[]; nodes: SelectionNode[]; visited: Set<string> }> = [];
     for (const source of sources) {
@@ -721,9 +788,10 @@ function findFieldConflicts(
     while (stack.length > 0) {
       const { typeName, chain, nodes: current, visited } = stack.pop()!;
       for (const selection of current) {
+        // Every visited selection is charged, including the spreads that expand a fragment again, so a document
+        // that repeats one spread many times cannot multiply expansion work outside the budget.
+        budget.charge();
         if (selection.kind === "field") {
-          comparisons += 1;
-          if (comparisons > MAX_FIELD_CONFLICT_COMPARISONS) return null;
           const key = selection.alias ?? selection.name;
           const parentChain = [...chain, typeName];
           const entry: SelectedField = {
@@ -770,6 +838,7 @@ function findFieldConflicts(
   const mutuallyExclusive = (left: SelectedField, right: SelectedField): boolean => {
     const depth = Math.min(left.parentChain.length, right.parentChain.length);
     for (let index = 0; index < depth; index += 1) {
+      budget.charge();
       const leftType = left.parentChain[index]!;
       const rightType = right.parentChain[index]!;
       if (leftType !== rightType && isObjectType(leftType) && isObjectType(rightType)) return true;
@@ -783,11 +852,11 @@ function findFieldConflicts(
       if (left.node.name !== right.node.name) {
         return `"${truncatedIdentifier(left.node.name)}" and "${truncatedIdentifier(right.node.name)}" are different fields`;
       }
-      if (!sameArguments(left.node.arguments, right.node.arguments)) return "they have differing arguments";
+      if (!sameArguments(left.node.arguments, right.node.arguments, budget)) return "they have differing arguments";
     }
     const leftType = typeOf(left);
     const rightType = typeOf(right);
-    if (leftType && rightType && typesConflict(schema, leftType, rightType)) {
+    if (leftType && rightType && typesConflict(schema, leftType, rightType, budget)) {
       return `they return conflicting types "${leftType}" and "${rightType}"`;
     }
     return null;
@@ -799,7 +868,6 @@ function findFieldConflicts(
   while (stack.length > 0) {
     const { parentType, sources } = stack.pop()!;
     const groups = gather(parentType, sources);
-    if (!groups) return;
     for (const [key, group] of groups) {
       // Each field is compared with the first field seen for every distinct parent chain, including its own, which
       // covers the rule without comparing every pair of a large group.
@@ -807,8 +875,7 @@ function findFieldConflicts(
       let conflict: string | null = null;
       for (const entry of group) {
         for (const representative of representatives.values()) {
-          comparisons += 1;
-          if (comparisons > MAX_FIELD_CONFLICT_COMPARISONS) return;
+          budget.charge();
           conflict = conflictOf(representative, entry);
           if (conflict) break;
         }
@@ -1093,6 +1160,18 @@ async function executeSelectionSet(
 ): Promise<Record<string, unknown>> {
   accountResolvedNode(ctx, path);
   chargeResponseBytes(ctx, 2, path);
+  const objectDefinition =
+    typeName === "Query" || typeName === "Mutation" ? undefined : typeDefinition(schema, typeName);
+  // A type that requires a permission answers the same way wherever its node came from, so a node handed out by a
+  // mutation payload never resolves fields the caller could not read through a query entrypoint.
+  if (
+    objectDefinition &&
+    objectDefinition.kind === "object" &&
+    objectDefinition.readable &&
+    !objectDefinition.readable(ctx, parent as Record<string, unknown>)
+  ) {
+    throw new GraphQLExecutionError("Resource not accessible by this credential.", "FORBIDDEN", path);
+  }
   const fields = collectFields(schema, typeName, selections, document, ctx);
   const result = emptyRecord();
 
@@ -1101,10 +1180,9 @@ async function executeSelectionSet(
       ? schema.query
       : typeName === "Mutation"
         ? schema.mutation
-        : (() => {
-            const definition = typeDefinition(schema, typeName);
-            return definition && definition.kind === "object" ? definition.fields : null;
-          })();
+        : objectDefinition && objectDefinition.kind === "object"
+          ? objectDefinition.fields
+          : null;
 
   for (const [index, { node, responseKey }] of fields.entries()) {
     const fieldPath = [...path, responseKey];

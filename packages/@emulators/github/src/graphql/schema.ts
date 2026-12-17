@@ -282,6 +282,19 @@ function canReadContents(ctx: CallerContext, repo: GitHubRepo): boolean {
 }
 
 /**
+ * True when the caller may read a pull request's own metadata. Every query entrypoint that hands out a PullRequest node
+ * (`repository.pullRequest`, `repository.pullRequests`, and `node(id:)`) requires pull requests read first, and the
+ * PullRequest type applies the same check to the node itself. That covers a node a mutation payload returns: a comment
+ * on a pull request conversation accepts issues write alone, so `addComment` must not hand back reviews, commits, or
+ * other pull request metadata to a credential that cannot read them.
+ */
+function pullRequestReadable(ctx: CallerContext, parent: Record<string, unknown>): boolean {
+  const pr = parent.entity as GitHubPullRequest | undefined;
+  const repo = pr ? ctx.gh.repos.get(pr.repo_id) : undefined;
+  return Boolean(repo) && canReadRepoResource(ctx, repo!, ["pull_requests"]);
+}
+
+/**
  * The repository that stores a Commit node, but only when the caller may read it. A pull request commit is stored in
  * the head repository, which for a cross-repository pull request is a fork that may be private even when the pull
  * request is readable, so the same check that hides `PullRequest.headRepository` also guards the commit's own
@@ -1746,6 +1759,9 @@ const types: Record<string, TypeDefinition> = {
   PullRequest: {
     kind: "object",
     implements: ["Node"],
+    // The node the entrypoints gate, gated again where it is reached from: `addComment` returns a pull request the
+    // caller may have written to with issues write alone, which must not become a way to read it.
+    readable: pullRequestReadable,
     fields: {
       id: field("ID!"),
       databaseId: field("Int", (parent) => (parent.entity as GitHubPullRequest).id),

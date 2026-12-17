@@ -51,9 +51,11 @@ export function tokenize(source: string): Token[] {
 
   const locate = (): SourceLocation => ({ line, column: index - lineStart + 1 });
 
+  // `index` still points at the newline, so the next line starts one past it. Recording the newline itself would make
+  // every column on line 2 and later one too high.
   const advanceLine = () => {
     line += 1;
-    lineStart = index;
+    lineStart = index + 1;
   };
 
   while (index < source.length) {

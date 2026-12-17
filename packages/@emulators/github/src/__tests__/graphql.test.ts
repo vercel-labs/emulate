@@ -22,7 +22,7 @@ import type {
 } from "../graphql/executor.js";
 import { execute, MAX_RESOLVER_WORK, MAX_RESPONSE_BYTES, RESPONSE_ENVELOPE_BYTES } from "../graphql/executor.js";
 import { MAX_CLIENT_MUTATION_ID_BYTES } from "../graphql/mutations.js";
-import { parseDocument } from "../graphql/parser.js";
+import { parseDocument, tokenize } from "../graphql/parser.js";
 import type { FieldNode, InlineFragmentNode } from "../graphql/ast.js";
 
 const base = "http://localhost:4000";
@@ -60,7 +60,12 @@ interface GraphQLResponse {
   status: number;
   body: {
     data?: Record<string, unknown> | null;
-    errors?: Array<{ message: string; type?: string; path?: Array<string | number> }>;
+    errors?: Array<{
+      message: string;
+      type?: string;
+      path?: Array<string | number>;
+      locations?: Array<{ line: number; column: number }>;
+    }>;
     message?: string;
   };
 }
@@ -1098,6 +1103,20 @@ describe("POST /graphql queries", () => {
     expect(response.body.errors?.[0]?.message).toMatch(/^Syntax Error/);
   });
 
+  it("measures syntax error columns from the first character of each line", async () => {
+    // `login` starts line 3 right after four spaces, so its column is 5.
+    const login = tokenize("query {\n  viewer {\n    login\n  }\n}").find((token) => token.value === "login")!;
+    expect(login.location).toEqual({ line: 3, column: 5 });
+
+    // The stray parenthesis is the third character of line 4, so the error must report column 3, not 4.
+    const response = await graphql(app, "query {\n  viewer {\n    login\n  )\n}");
+    expect(response.status).toBe(200);
+    expect(response.body.data).toBeNull();
+    const error = response.body.errors![0]!;
+    expect(error.message).toMatch(/^Syntax Error/);
+    expect(error.locations).toEqual([{ line: 4, column: 3 }]);
+  });
+
   it("reports unknown fields as GraphQL errors", async () => {
     const response = await graphql(
       app,
@@ -2073,6 +2092,96 @@ describe("POST /graphql mutations", () => {
     expect(denied.body.data).toEqual({ addComment: null });
     expect(denied.body.errors).toHaveLength(1);
     expect(denied.body.errors![0]!.type).toBe("FORBIDDEN");
+  });
+
+  it("gates pull request data a mutation payload returns on pull requests read", async () => {
+    const created = createTestApp();
+    app = created.app;
+    const gh = getGitHubStore(created.store);
+    const secret = gh.repos.findOneBy("full_name", "octocat/secret")!;
+    const octocat = gh.users.findOneBy("login", "octocat")!;
+    const pr = await createPullRequestFrom(app, "octocat", "secret", "feature");
+
+    // A review is pull request data, and the pull request's commits are too, so both are readable only through the
+    // pull requests permission the query entrypoints require.
+    const review = await rest(app, `/repos/octocat/secret/pulls/${pr.number}/reviews`, {
+      method: "POST",
+      body: JSON.stringify({ body: "Looks good", event: "APPROVE" }),
+    });
+    expect(review.status).toBe(201);
+
+    const subject = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "secret") { pullRequest(number: ${pr.number}) { id } } }`,
+    );
+    expectNoErrors(subject);
+    const pullRequestId = (subject.body.data as Record<string, any>).repository.pullRequest.id as string;
+
+    const installation = {
+      installationId: 75,
+      appId: 580,
+      accountId: octocat.id,
+      accountType: "User" as const,
+      permissions: { metadata: "read", issues: "write" },
+      repositoryIds: [secret.id],
+      repositorySelection: "all" as const,
+    };
+    created.tokenMap.set("issues-write-token", { login: "octocat[bot]", id: 975, scopes: [], installation });
+    created.tokenMap.set("pull-requests-read-token", {
+      login: "octocat[bot]",
+      id: 976,
+      scopes: [],
+      installation: {
+        ...installation,
+        installationId: 76,
+        permissions: { metadata: "read", issues: "write", pull_requests: "read", contents: "read" },
+      },
+    });
+
+    const comment = (token: string) =>
+      graphql(
+        app,
+        `
+          mutation Comment($input: AddCommentInput!) {
+            addComment(input: $input) {
+              subject {
+                ... on PullRequest {
+                  reviews {
+                    totalCount
+                  }
+                  commits {
+                    totalCount
+                  }
+                }
+              }
+              commentEdge {
+                node {
+                  body
+                }
+              }
+            }
+          }
+        `,
+        { input: { subjectId: pullRequestId, body: "Issues write comment" } },
+        { token, operationName: "Comment" },
+      );
+
+    // Issues write alone may comment on a pull request conversation, as the REST issue comment route allows, but the
+    // pull request node it returns stays unreadable instead of handing back the reviews and commits.
+    const denied = await comment("issues-write-token");
+    expect((denied.body.data as Record<string, any>).addComment.subject).toBeNull();
+    expect(denied.body.errors).toHaveLength(1);
+    expect(denied.body.errors![0]!.type).toBe("FORBIDDEN");
+    expect((denied.body.data as Record<string, any>).addComment.commentEdge.node.body).toBe("Issues write comment");
+    const listed = await rest(app, `/repos/octocat/secret/issues/${pr.number}/comments`);
+    expect(((await listed.json()) as Array<{ body: string }>).map((row) => row.body)).toContain("Issues write comment");
+
+    // With pull requests read the same mutation returns the node and the data behind it.
+    const allowed = await comment("pull-requests-read-token");
+    expectNoErrors(allowed);
+    const payload = (allowed.body.data as Record<string, any>).addComment;
+    expect(payload.subject.reviews.totalCount).toBe(1);
+    expect(payload.subject.commits.totalCount).toBeGreaterThan(0);
   });
 });
 
@@ -6108,6 +6217,63 @@ describe("POST /graphql node and issue REST parity", () => {
     expect(closedPr.state).toBe("closed");
   });
 
+  it("refuses a pull request backing issue row as an addComment subject", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const pr = await createPullRequest(app);
+    const row = gh.issues
+      .findBy("repo_id", repo.id)
+      .find((candidate) => candidate.number === pr.number && candidate.is_pull_request)!;
+    expect(row).toBeTruthy();
+    const backingId = nodeId("Issue", row.id);
+    const commentsBefore = gh.comments.findBy("repo_id", repo.id).length;
+
+    const addComment = (subjectId: string, body: string) =>
+      graphql(
+        app,
+        `
+          mutation Comment($input: AddCommentInput!) {
+            addComment(input: $input) {
+              subject {
+                __typename
+              }
+              commentEdge {
+                node {
+                  body
+                }
+              }
+            }
+          }
+        `,
+        { input: { subjectId, body } },
+        { operationName: "Comment" },
+      );
+
+    // node(id:) resolves the backing row to null, so the mutation answers the same way instead of writing a comment the
+    // pull request conversation never lists as a pull request comment.
+    const refused = await addComment(backingId, "Backing row comment");
+    expect(refused.body.data).toEqual({ addComment: null });
+    expect(refused.body.errors).toHaveLength(1);
+    expect(refused.body.errors![0]!.type).toBe("NOT_FOUND");
+    expect(refused.body.errors![0]!.message).toContain("Could not resolve to a node with the global id");
+    expect(gh.comments.findBy("repo_id", repo.id).length).toBe(commentsBefore);
+    const listed = await rest(app, `/repos/octocat/hello-world/issues/${pr.number}/comments`);
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toEqual([]);
+
+    // The pull request's own node id is still a valid subject.
+    const subject = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { pullRequest(number: ${pr.number}) { id } } }`,
+    );
+    const pullRequestId = (subject.body.data as Record<string, any>).repository.pullRequest.id as string;
+    const accepted = await addComment(pullRequestId, "Pull request comment");
+    expectNoErrors(accepted);
+    const payload = (accepted.body.data as Record<string, any>).addComment;
+    expect(payload.subject.__typename).toBe("PullRequest");
+    expect(payload.commentEdge.node.body).toBe("Pull request comment");
+  });
+
   it("stamps the closer on closeIssue and clears it on reopenIssue", async () => {
     const issue = await createIssueRest(app, "Closer issue");
     const issueId = nodeId("Issue", issue.id);
@@ -7282,6 +7448,39 @@ describe("POST /graphql review regressions", () => {
       { id: "x" },
     );
     expectNoErrors(exclusive);
+  });
+
+  it("counts argument nodes against the field conflict comparison budget", async () => {
+    // Arguments are sized by the request body alone, so the overlapping fields check charges every member and value
+    // it walks. Two fields sharing a response key with identical large arguments stop the check once the budget is
+    // spent, so the conflicting pair further down is never reached. Without the charge, the check walks both argument
+    // trees in full and still reports that conflict.
+    const members = (count: number) => Array.from({ length: count }, (_, index) => `f${index}: ${index}`).join(", ");
+    const document = (count: number) => `
+      mutation {
+        m: createCommitOnBranch(input: { ${members(count)} }) {
+          clientMutationId
+        }
+        m: createCommitOnBranch(input: { ${members(count)} }) {
+          clientMutationId
+        }
+        z: createIssue(input: { repositoryId: "x", title: "t" }) {
+          clientMutationId
+        }
+        z: addComment(input: { subjectId: "x", body: "b" }) {
+          clientMutationId
+        }
+      }
+    `;
+
+    const conflicts = (response: GraphQLResponse) =>
+      (response.body.errors ?? []).filter((error) => error.message.includes("conflict")).length;
+
+    const small = await graphql(app, document(2));
+    expect(conflicts(small)).toBe(1);
+
+    const large = await graphql(app, document(21_000));
+    expect(conflicts(large)).toBe(0);
   });
 
   it("returns addComment's subject and a commentEdge cursor at the comment's position", async () => {

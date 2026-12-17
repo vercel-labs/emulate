@@ -600,7 +600,10 @@ function addComment(_parent: unknown, args: Record<string, unknown>, ctx: Execut
   if (decoded.type === "Issue") {
     const issue = ctx.gh.issues.get(decoded.numericId);
     const repo = issue ? ctx.gh.repos.get(issue.repo_id) : null;
-    if (!issue || !repo) {
+    // A pull request keeps a backing issue row under the pull request's number, but that row is not an Issue node:
+    // `node(id:)` resolves it to null and `closeIssue`/`reopenIssue` refuse it, so commenting on it is refused here too
+    // instead of writing a comment the pull request's conversation never shows as a pull request comment.
+    if (!issue || !repo || issue.is_pull_request) {
       throw new GraphQLExecutionError(
         `Could not resolve to a node with the global id of "${truncatedIdentifier(subjectId)}".`,
         "NOT_FOUND",
