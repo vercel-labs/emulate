@@ -279,6 +279,24 @@ describe("Google plugin integration", () => {
     expect(body.resultSizeEstimate).toBe(3);
   });
 
+  it("searches messages with Gmail's OR, braces, groups, negation and quoted values", async () => {
+    const search = async (query: string) => {
+      const res = await app.request(`${base}/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}`, {
+        headers: authHeaders(),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { messages?: Array<{ id: string }> };
+      return (body.messages ?? []).map((message) => message.id).sort();
+    };
+
+    expect(await search("{from:billing from:release}")).toEqual(["msg_invoice", "msg_release"]);
+    expect(await search("from:billing OR from:release")).toEqual(["msg_invoice", "msg_release"]);
+    expect(await search('subject:"support ticket" -from:testuser')).toEqual(["msg_support_1"]);
+    expect(await search("(from:billing OR from:release) is:unread")).toEqual(["msg_release"]);
+    expect(await search("-{from:billing from:support} in:inbox")).toEqual(["msg_release"]);
+    expect(await search("-(from:billing OR from:support) label:INBOX")).toEqual(["msg_release"]);
+  });
+
   it("returns message payloads in metadata and raw formats", async () => {
     const metadataRes = await app.request(
       `${base}/gmail/v1/users/me/messages/msg_release?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
