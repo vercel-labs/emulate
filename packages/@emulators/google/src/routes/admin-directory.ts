@@ -438,7 +438,7 @@ export function adminDirectoryRoutes({ app, store, baseUrl }: RouteContext): voi
     const result = page(c, members, 200, 200);
     return json(c, {
       kind: "admin#directory#members",
-      members: result.items.map(memberResource),
+      members: result.items.map((member) => memberResource(member)),
       ...(result.nextPageToken ? { nextPageToken: result.nextPageToken } : {}),
     });
   });
@@ -448,7 +448,7 @@ export function adminDirectoryRoutes({ app, store, baseUrl }: RouteContext): voi
     if (group instanceof Response) return group;
     const member = findMember(gs, group, c.req.param("memberKey") ?? "");
     if (!member) return memberMissing(c, c.req.param("memberKey") ?? "");
-    return json(c, memberResource(member));
+    return json(c, memberResource(member, true));
   });
 
   app.get(`${PREFIX}/groups/:groupKey/hasMember/:memberKey`, (c) => {
@@ -490,7 +490,7 @@ export function adminDirectoryRoutes({ app, store, baseUrl }: RouteContext): voi
       type: user ? "USER" : memberGroup ? "GROUP" : "EXTERNAL",
       delivery_settings: str(body.delivery_settings) ?? "ALL_MAIL",
     });
-    return json(c, memberResource(member));
+    return json(c, memberResource(member, true));
   });
 
   const updateMember = async (c: Context) => {
@@ -508,7 +508,7 @@ export function adminDirectoryRoutes({ app, store, baseUrl }: RouteContext): voi
     const delivery = str(body.delivery_settings);
     if (delivery !== undefined) changes.delivery_settings = delivery;
     const updated = gs.groupMembers.update(member.id, changes) ?? member;
-    return json(c, memberResource(updated));
+    return json(c, memberResource(updated, true));
   };
   app.put(`${PREFIX}/groups/:groupKey/members/:memberKey`, updateMember);
   app.patch(`${PREFIX}/groups/:groupKey/members/:memberKey`, updateMember);

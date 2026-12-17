@@ -350,6 +350,26 @@ describe("Google Admin SDK Directory API", () => {
     expect(await listed.json()).toMatchObject({ groups: [{ email: "nurses@example.com" }] });
   });
 
+  it("returns delivery settings from member insert, update and get, but not from list", async () => {
+    const { request, token } = fixture();
+    const auth = await token();
+    await request(`${directory}/groups`, auth, "POST", { email: "nurses@example.com" });
+    const members = `${directory}/groups/nurses@example.com/members`;
+
+    const added = await request(members, auth, "POST", { email: staff, delivery_settings: "DIGEST" });
+    expect(await added.json()).toMatchObject({ email: staff, delivery_settings: "DIGEST" });
+    expect(await (await request(`${members}/${staff}`, auth)).json()).toMatchObject({ delivery_settings: "DIGEST" });
+    const updated = await request(`${members}/${staff}`, auth, "PUT", { role: "MANAGER", delivery_settings: "DAILY" });
+    expect(await updated.json()).toMatchObject({ role: "MANAGER", delivery_settings: "DAILY" });
+    const patched = await request(`${members}/${staff}`, auth, "PATCH", { delivery_settings: "NONE" });
+    expect(await patched.json()).toMatchObject({ delivery_settings: "NONE" });
+    expect(await (await request(`${members}/${staff}`, auth)).json()).toMatchObject({ delivery_settings: "NONE" });
+
+    const listed = (await (await request(members, auth)).json()) as Record<string, any>;
+    expect(listed.members).toHaveLength(1);
+    expect(listed.members[0]).not.toHaveProperty("delivery_settings");
+  });
+
   it("requires a super administrator and the Directory scopes in strict mode", async () => {
     const { request, token } = fixture();
     const anonymous = await request(`${directory}/users?customer=my_customer`);

@@ -129,7 +129,12 @@ export function groupResource(gs: GoogleStore, group: GoogleGroup): Record<strin
   return { ...resource, etag: etagOf(resource) };
 }
 
-export function memberResource(member: GoogleGroupMember): Record<string, unknown> {
+/**
+ * `delivery_settings` "is only supported by insert, update, and get methods": members.list leaves it out
+ * (https://developers.google.com/workspace/admin/directory/v1/guides/manage-group-members). The etag covers it either
+ * way, so a member has the same etag in a list as in a get.
+ */
+export function memberResource(member: GoogleGroupMember, withDeliverySettings = false): Record<string, unknown> {
   const resource: Record<string, unknown> = {
     kind: "admin#directory#member",
     id: member.member_id,
@@ -138,7 +143,8 @@ export function memberResource(member: GoogleGroupMember): Record<string, unknow
     type: member.type,
     status: "ACTIVE",
   };
-  return { ...resource, etag: etagOf(resource) };
+  const etag = etagOf({ ...resource, delivery_settings: member.delivery_settings });
+  return { ...resource, ...(withDeliverySettings ? { delivery_settings: member.delivery_settings } : {}), etag };
 }
 
 /** Whether `group` is `ancestor` or contains it, directly or through nested groups. */
