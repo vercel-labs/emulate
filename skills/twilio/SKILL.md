@@ -84,7 +84,8 @@ Only an `active` account can send messages or place calls. A `suspended` or `clo
 - Use `POST /_twilio/simulate/verification-status` with `VerificationSid` or `To` to force local Verify state.
 - Use `POST /_twilio/simulate/inbound-message` to test inbound SMS webhooks.
 - Inbound SMS uses an assigned Messaging Service `inbound_request_url` before falling back to the phone number `sms_url`.
-- Use `POST /_twilio/simulate/message-status` to test outbound status callbacks.
+- Use `POST /_twilio/simulate/message-status` with `MessageSid` and `Status` to test outbound status callbacks.
+- Add `ErrorCode` (for example `30003`) with `Status` `failed` or `undelivered` to set the message `error_code` and send `ErrorCode` in the status callback. `error_message` is filled in for codes `30001` to `30008`, and an optional `ErrorMessage` sets it for any code. A later status that is not a failure clears both fields.
 
 ## Current Limits
 

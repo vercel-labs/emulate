@@ -13,6 +13,7 @@ import {
   dispatchTwilioWebhook,
   dispatchTwilioWebhookAsync,
   messageSegments,
+  messageStatusCallbackParams,
   normalizePhoneNumber,
   parseTwilioBody,
   requireTwilioAuth,
@@ -43,6 +44,17 @@ const MESSAGE_STATUSES: TwilioMessageStatus[] = [
   "received",
   "read",
 ];
+const FAILED_MESSAGE_STATUSES: TwilioMessageStatus[] = ["failed", "undelivered"];
+const MESSAGE_ERROR_MESSAGES: Record<number, string> = {
+  30001: "Queue overflow",
+  30002: "Account suspended",
+  30003: "Unreachable destination handset",
+  30004: "Message blocked",
+  30005: "Unknown destination handset",
+  30006: "Landline or unreachable carrier",
+  30007: "Message filtered",
+  30008: "Unknown error",
+};
 const CALL_STATUSES: TwilioCallStatus[] = [
   "queued",
   "ringing",
@@ -120,30 +132,44 @@ export function simulatorRoutes({ app, store }: RouteContext): void {
     if (!MESSAGE_STATUSES.includes(status as TwilioMessageStatus)) {
       return twilioError(c, 400, "Status is invalid", 20001);
     }
+    const failed = FAILED_MESSAGE_STATUSES.includes(status as TwilioMessageStatus);
+    const errorCode = bodyString(body, "ErrorCode");
+    const errorMessage = bodyString(body, "ErrorMessage");
+    if (errorCode !== undefined && !/^\d{1,6}$/.test(errorCode)) {
+      return twilioError(c, 400, "ErrorCode is invalid", 20001);
+    }
+    if ((errorCode !== undefined || errorMessage !== undefined) && !failed) {
+      return twilioError(c, 400, "ErrorCode and ErrorMessage require Status failed or undelivered", 20001);
+    }
     const message = ts.messages.findOneBy("sid", sid);
     if (!message || message.account_sid !== account.sid)
       return twilioError(c, 404, "The requested resource was not found", 20404);
+    const error = !failed
+      ? { error_code: null, error_message: null }
+      : errorCode === undefined
+        ? { error_code: message.error_code, error_message: errorMessage ?? message.error_message }
+        : {
+            error_code: Number(errorCode),
+            error_message: errorMessage ?? MESSAGE_ERROR_MESSAGES[Number(errorCode)] ?? null,
+          };
     const updated = ts.messages.update(message.id, {
       status: status as TwilioMessageStatus,
       date_sent: ["sent", "delivered"].includes(status) ? new Date().toISOString() : message.date_sent,
+      ...error,
     })!;
     // Simulated status changes line up behind earlier callbacks for the same message, so a simulated
     // `sent` can never overtake a still-pending `queued` callback. The response does not wait for the
     // delivery: a receiver may call this route from inside the message's own status callback, and
     // waiting there would block the very delivery that receiver is still answering.
-    dispatchTwilioWebhookAsync(ts, account, updated.sid, `message.${status}`, updated.status_callback, "POST", {
-      AccountSid: account.sid,
-      MessageSid: updated.sid,
-      SmsSid: updated.sid,
-      SmsStatus: updated.status,
-      MessageStatus: updated.status,
-      To: updated.to,
-      From: updated.from ?? "",
-      Body: updated.body ?? "",
-      NumMedia: updated.num_media,
-      NumSegments: updated.num_segments,
-      ApiVersion: updated.api_version,
-    });
+    dispatchTwilioWebhookAsync(
+      ts,
+      account,
+      updated.sid,
+      `message.${status}`,
+      updated.status_callback,
+      "POST",
+      messageStatusCallbackParams(account, updated),
+    );
     return c.json(formatMessage(updated));
   });
 

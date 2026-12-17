@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Context, ContentfulStatusCode, Store } from "@emulators/core";
-import type { TwilioAccount } from "./entities.js";
+import type { TwilioAccount, TwilioMessage } from "./entities.js";
 import { twilioStoreOwner, type TwilioStore } from "./store.js";
 
 export type TwilioBody = Record<string, string | string[]>;
@@ -141,6 +141,23 @@ export function normalizePhoneNumber(value: string | undefined): string | null {
 export function messageSegments(body: string | null): string {
   if (!body) return "0";
   return String(Math.max(1, Math.ceil(body.length / 160)));
+}
+
+export function messageStatusCallbackParams(account: TwilioAccount, message: TwilioMessage): Record<string, string> {
+  return {
+    AccountSid: account.sid,
+    MessageSid: message.sid,
+    SmsSid: message.sid,
+    SmsStatus: message.status,
+    MessageStatus: message.status,
+    To: message.to,
+    From: message.from ?? "",
+    Body: message.body ?? "",
+    NumMedia: message.num_media,
+    NumSegments: message.num_segments,
+    ApiVersion: message.api_version,
+    ...(message.error_code === null ? {} : { ErrorCode: String(message.error_code) }),
+  };
 }
 
 /**
