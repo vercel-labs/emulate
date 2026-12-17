@@ -62,6 +62,8 @@ describe("GitHub OAuth code bound to its client", () => {
     expect(res.body).toEqual({
       error: "bad_verification_code",
       error_description: "The code passed is incorrect or expired.",
+      error_uri:
+        "https://docs.github.com/apps/managing-oauth-apps/troubleshooting-oauth-app-access-token-request-errors/#bad-verification-code",
     });
   });
 
@@ -81,5 +83,28 @@ describe("GitHub OAuth code bound to its client", () => {
     expect((await exchange(app, portalCode, portal)).body.access_token).toMatch(/^gho_/);
     expect((await exchange(app, otherCode, other)).body.access_token).toMatch(/^gho_/);
     expect((await exchange(app, portalCode, portal)).body.error).toBe("bad_verification_code");
+  });
+});
+
+describe("GitHub OAuth token errors", () => {
+  it("answers an unknown client_id with 404 Not Found", async () => {
+    const app = createTestApp();
+    const code = await authorize(app, portal.client_id);
+    const res = await exchange(app, code, { client_id: "unknown-client", client_secret: portal.client_secret });
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "Not Found" });
+  });
+
+  it("answers a wrong client_secret with incorrect_client_credentials and its troubleshooting link", async () => {
+    const app = createTestApp();
+    const code = await authorize(app, portal.client_id);
+    const res = await exchange(app, code, { client_id: portal.client_id, client_secret: "wrong-secret" });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      error: "incorrect_client_credentials",
+      error_description: "The client_id and/or client_secret passed are incorrect.",
+      error_uri:
+        "https://docs.github.com/apps/managing-oauth-apps/troubleshooting-oauth-app-access-token-request-errors/#incorrect-client-credentials",
+    });
   });
 });
