@@ -128,8 +128,9 @@ export function tokenize(source: string): Token[] {
           }
           if (source[index] === "\n") {
             raw += "\n";
-            index += 1;
+            // `advanceLine` reads the newline's own index, so it runs before the index moves past it.
             advanceLine();
+            index += 1;
             continue;
           }
           raw += source[index];

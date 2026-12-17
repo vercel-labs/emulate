@@ -1108,6 +1108,13 @@ describe("POST /graphql queries", () => {
     const login = tokenize("query {\n  viewer {\n    login\n  }\n}").find((token) => token.value === "login")!;
     expect(login.location).toEqual({ line: 3, column: 5 });
 
+    // A multiline block string moves the line counter inside the token, so the column origin must still be the start
+    // of the line the closing quotes sit on: the parenthesis after them is the eighth character of line 4.
+    const afterBlockString = tokenize('query {\n  viewer {\n    bio(body: """\nline""")\n  }\n}').find(
+      (token) => token.value === ")",
+    )!;
+    expect(afterBlockString.location).toEqual({ line: 4, column: 8 });
+
     // The stray parenthesis is the third character of line 4, so the error must report column 3, not 4.
     const response = await graphql(app, "query {\n  viewer {\n    login\n  )\n}");
     expect(response.status).toBe(200);
