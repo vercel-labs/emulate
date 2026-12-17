@@ -173,7 +173,7 @@ A modal receiver must acknowledge within three seconds. An empty HTTP 200 closes
 ### OAuth
 - `GET /oauth/v2/authorize` — authorization (shows user picker)
 - `POST /oauth/v2/authorize/callback` — local user picker callback that creates the auth code
-- `POST /api/oauth.v2.access` — token exchange
+- `POST /api/oauth.v2.access` — token exchange (an install that requests only `user_scope` gets a user token and no bot token)
 
 ### Inspector
 - `GET /` — tabbed local inspector for conversations, messages, files, views, auth records, incoming webhooks, event subscriptions, and event deliveries
