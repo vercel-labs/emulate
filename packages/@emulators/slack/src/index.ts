@@ -524,6 +524,11 @@ export const slackPlugin: ServicePlugin = {
       }
       applySlackTokenAuth(c, store, token);
       await next();
+      // Slack reports the calling token's granted scopes on every Web API response.
+      const scopes = c.get("authScopes") ?? c.get("authUser")?.scopes;
+      if (c.req.path.startsWith("/api/") && token && c.get("authUser") && scopes) {
+        c.header("X-OAuth-Scopes", scopes.join(","));
+      }
     });
 
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
