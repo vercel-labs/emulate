@@ -50,7 +50,7 @@ function decodeSarif(encoded: string): void {
 
   let json: string;
   try {
-    json = gunzipSync(compressed, { maxOutputLength: MAX_DECOMPRESSED_BYTES }).toString("utf8");
+    json = Buffer.from(gunzipSync(compressed, { maxOutputLength: MAX_DECOMPRESSED_BYTES })).toString("utf8");
   } catch (error) {
     const code = (error as { code?: string }).code;
     if (code === "ERR_BUFFER_TOO_LARGE") {
@@ -76,6 +76,9 @@ function decodeSarif(encoded: string): void {
   const runs = sarif.runs;
   if (!Array.isArray(runs) || runs.length === 0) {
     throw invalidSarif("The SARIF document must contain at least one run.");
+  }
+  if (runs.some((run) => !run || typeof run !== "object" || Array.isArray(run))) {
+    throw invalidSarif("Every run in the SARIF document must be an object.");
   }
 }
 

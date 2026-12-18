@@ -123,3 +123,22 @@ test("crc32 and deflateSync match node's zlib for the PNG encoder", () => {
     assert.deepEqual(new Uint8Array(zlib.inflateSync(shimZlib.deflateSync(data))), data);
   }
 });
+
+test("gunzipSync reads gzip like node and refuses output past maxOutputLength", () => {
+  const document = JSON.stringify({ version: "2.1.0", runs: [{ tool: { driver: { name: "CodeQL" } } }] });
+  const compressed = new Uint8Array(zlib.gzipSync(Buffer.from(document)));
+  assert.equal(Buffer.from(shimZlib.gunzipSync(compressed)).toString("utf8"), document);
+  assert.equal(shimZlib.gunzipSync(compressed, { maxOutputLength: document.length }).length, document.length);
+
+  const bomb = new Uint8Array(zlib.gzipSync(NodeBuffer.alloc(8 * 1024 * 1024)));
+  const overCap = (error: RangeError & { code?: string }) => error.code === "ERR_BUFFER_TOO_LARGE";
+  assert.throws(() => shimZlib.gunzipSync(bomb, { maxOutputLength: 1024 }), overCap);
+  assert.throws(() => zlib.gunzipSync(bomb, { maxOutputLength: 1024 }), overCap);
+  assert.equal(
+    Buffer.from(shimZlib.gunzipSync(bomb, { maxOutputLength: bomb.byteLength * 2048 })).length,
+    8 * 1024 * 1024,
+  );
+
+  assert.throws(() => shimZlib.gunzipSync(new Uint8Array([1, 2, 3, 4])));
+  assert.throws(() => zlib.gunzipSync(NodeBuffer.from([1, 2, 3, 4])));
+});

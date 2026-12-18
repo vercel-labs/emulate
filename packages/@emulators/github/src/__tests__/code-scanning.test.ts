@@ -180,6 +180,14 @@ describe("GitHub code scanning SARIF uploads", () => {
         /at least one run/,
       ],
       [
+        gzipSync(Buffer.from(JSON.stringify({ version: "2.1.0", runs: [null] }), "utf8")).toString("base64"),
+        /Every run in the SARIF document must be an object/,
+      ],
+      [
+        gzipSync(Buffer.from(JSON.stringify({ version: "2.1.0", runs: ["run"] }), "utf8")).toString("base64"),
+        /Every run in the SARIF document must be an object/,
+      ],
+      [
         gzipSync(Buffer.from(JSON.stringify({ version: "2.0.0", runs: defaultSarif().runs }), "utf8")).toString(
           "base64",
         ),
