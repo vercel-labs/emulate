@@ -66,7 +66,10 @@ export class Collection<T extends Entity> {
   private autoId = 1;
   readonly fieldNames: string[];
 
-  constructor(private indexFields: (keyof T)[] = []) {
+  constructor(
+    private indexFields: (keyof T)[] = [],
+    private onWrite: () => void = () => {},
+  ) {
     this.fieldNames = indexFields.map(String).sort();
     for (const field of indexFields) {
       this.indexes.set(String(field), new Map());
@@ -92,7 +95,10 @@ export class Collection<T extends Entity> {
       if (value === undefined || value === null) continue;
       const indexMap = this.indexes.get(String(field))!;
       const key = String(value);
-      indexMap.get(key)?.delete(item.id);
+      const ids = indexMap.get(key);
+      if (!ids) continue;
+      ids.delete(item.id);
+      if (ids.size === 0) indexMap.delete(key);
     }
   }
 
@@ -111,6 +117,7 @@ export class Collection<T extends Entity> {
     } as unknown as T;
     this.items.set(id, item);
     this.addToIndex(item);
+    this.onWrite();
     return item;
   }
 
@@ -145,6 +152,7 @@ export class Collection<T extends Entity> {
     } as T;
     this.items.set(id, updated);
     this.addToIndex(updated);
+    this.onWrite();
     return updated;
   }
 
@@ -152,7 +160,9 @@ export class Collection<T extends Entity> {
     const existing = this.items.get(id);
     if (!existing) return false;
     this.removeFromIndex(existing);
-    return this.items.delete(id);
+    const deleted = this.items.delete(id);
+    if (deleted) this.onWrite();
+    return deleted;
   }
 
   all(): T[] {
@@ -198,6 +208,28 @@ export class Collection<T extends Entity> {
       indexMap.clear();
     }
     this.autoId = 1;
+    this.onWrite();
+  }
+
+  /**
+   * Deletes the oldest items beyond `max`, where oldest means inserted first, and
+   * drops index buckets that end up empty. Returns how many items were deleted.
+   */
+  trim(max: number): number {
+    if (!Number.isFinite(max) || max < 0) throw new RangeError("trim: max must be a non-negative number");
+    const excess = this.items.size - Math.floor(max);
+    if (excess <= 0) return 0;
+    let removed = 0;
+    for (const id of this.items.keys()) {
+      if (removed >= excess) break;
+      const item = this.items.get(id);
+      if (!item) continue;
+      this.removeFromIndex(item);
+      this.items.delete(id);
+      removed += 1;
+    }
+    if (removed > 0) this.onWrite();
+    return removed;
   }
 
   snapshot(): CollectionSnapshot<T> {
@@ -221,6 +253,76 @@ export class Collection<T extends Entity> {
 export class Store {
   private collections = new Map<string, Collection<any>>();
   private _data = new Map<string, unknown>();
+  private writeCount = 0;
+  private trackedContainers = new WeakSet<object>();
+  private _generation = 0;
+  private resetListeners = new Set<() => void>();
+  private backgroundWriteListeners = new Set<() => void>();
+
+  /** Counts every write: collection writes, `setData`, resets, restores, and changes to tracked Maps and Sets. */
+  get writes(): number {
+    return this.writeCount;
+  }
+
+  /** Monotonic counter incremented on reset and restore, excluded from snapshots. */
+  get generation(): number {
+    return this._generation;
+  }
+
+  /**
+   * Runs `listener` each time `reset()` or `restore()` replaces the store's state, after the new
+   * state is in place. Plugins use it to cancel background work that belongs to the old state.
+   * Returns a function that removes the listener.
+   *
+   * Every listener runs even when an earlier one throws. Listener errors are rethrown once all
+   * listeners have run, unless `restore()` itself failed, in which case its error wins.
+   */
+  onReset(listener: () => void): () => void {
+    this.resetListeners.add(listener);
+    return () => {
+      this.resetListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Runs `listener` each time a plugin reports, through `backgroundWriteSettled()`, that work it
+   * started outside request handling has finished writing. Hosts use it to persist writes that
+   * land after the request that scheduled them was answered. Returns a function that removes it.
+   */
+  onBackgroundWrite(listener: () => void): () => void {
+    this.backgroundWriteListeners.add(listener);
+    return () => {
+      this.backgroundWriteListeners.delete(listener);
+    };
+  }
+
+  /** Reports that background work settled, so hosts can save any writes it made. Listener errors are ignored. */
+  backgroundWriteSettled(): void {
+    for (const listener of [...this.backgroundWriteListeners]) {
+      try {
+        listener();
+      } catch {
+        // A host listener failure must not break the plugin's background work.
+      }
+    }
+  }
+
+  /** Runs every reset listener in isolation and returns the errors they threw. */
+  private runResetListeners(): unknown[] {
+    const errors: unknown[] = [];
+    for (const listener of [...this.resetListeners]) {
+      try {
+        listener();
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    return errors;
+  }
+
+  private notifyReset(): void {
+    throwListenerErrors(this.runResetListeners());
+  }
 
   collection<T extends Entity>(name: string, indexFields: (keyof T)[] = []): Collection<T> {
     const existing = this.collections.get(name);
@@ -235,7 +337,9 @@ export class Store {
       }
       return existing as Collection<T>;
     }
-    const col = new Collection<T>(indexFields);
+    const col = new Collection<T>(indexFields, () => {
+      this.writeCount++;
+    });
     this.collections.set(name, col);
     return col;
   }
@@ -245,14 +349,44 @@ export class Store {
   }
 
   setData<V>(key: string, value: V): void {
+    if (!this._data.has(key) || this._data.get(key) !== value) this.writeCount++;
     this._data.set(key, value);
+    this.track(value);
+  }
+
+  /** Counts changes to a Map or Set as store writes; other values are returned untouched. */
+  track<T>(container: T): T {
+    if (!(container instanceof Map || container instanceof Set) || this.trackedContainers.has(container)) {
+      return container;
+    }
+    this.trackedContainers.add(container);
+    const changes: Record<string, (...args: unknown[]) => boolean> = {
+      set: (key, value) => !container.has(key) || (container as Map<unknown, unknown>).get(key) !== value,
+      add: (value) => !container.has(value),
+      delete: (key) => container.has(key),
+      clear: () => container.size > 0,
+    };
+    const methods = container as unknown as Record<string, (...args: unknown[]) => unknown>;
+    for (const name of container instanceof Map ? ["set", "delete", "clear"] : ["add", "delete", "clear"]) {
+      const original = methods[name];
+      Object.defineProperty(container, name, {
+        value: (...args: unknown[]) => {
+          if (changes[name](...args)) this.writeCount++;
+          return original.apply(container, args);
+        },
+      });
+    }
+    return container;
   }
 
   reset(): void {
+    this._generation += 1;
     for (const collection of this.collections.values()) {
       collection.clear();
     }
     this._data.clear();
+    this.writeCount++;
+    this.notifyReset();
   }
 
   snapshot(): StoreSnapshot {
@@ -268,20 +402,41 @@ export class Store {
   }
 
   restore(snap: StoreSnapshot): void {
-    const snapshotNames = new Set(Object.keys(snap.collections));
-    for (const name of this.collections.keys()) {
-      if (!snapshotNames.has(name)) {
-        this.collections.delete(name);
+    this._generation += 1;
+    // Listeners run even when a malformed snapshot throws partway, since the old state is already gone.
+    // The snapshot's own error takes precedence over any listener error.
+    let restoreFailed = false;
+    let restoreError: unknown;
+    try {
+      const snapshotNames = new Set(Object.keys(snap.collections));
+      for (const name of this.collections.keys()) {
+        if (!snapshotNames.has(name)) {
+          this.collections.delete(name);
+        }
       }
+      for (const [name, colSnap] of Object.entries(snap.collections)) {
+        const indexFields = colSnap.indexFields as (keyof Entity)[];
+        const col = this.collection(name, indexFields);
+        col.restore(colSnap as CollectionSnapshot<any>);
+      }
+      this._data.clear();
+      for (const [key, value] of Object.entries(snap.data)) {
+        const restored = deserializeValue(value);
+        this._data.set(key, restored);
+        this.track(restored);
+      }
+      this.writeCount++;
+    } catch (err) {
+      restoreFailed = true;
+      restoreError = err;
     }
-    for (const [name, colSnap] of Object.entries(snap.collections)) {
-      const indexFields = colSnap.indexFields as (keyof Entity)[];
-      const col = this.collection(name, indexFields);
-      col.restore(colSnap as CollectionSnapshot<any>);
-    }
-    this._data.clear();
-    for (const [key, value] of Object.entries(snap.data)) {
-      this._data.set(key, deserializeValue(value));
-    }
+    const listenerErrors = this.runResetListeners();
+    if (restoreFailed) throw restoreError;
+    throwListenerErrors(listenerErrors);
   }
+}
+
+function throwListenerErrors(errors: unknown[]): void {
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, `${errors.length} store reset listeners failed`);
 }

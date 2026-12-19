@@ -13,7 +13,7 @@ const RETRY_REASONS = new Set([
 
 export function eventRetryRoutes({ app, store, webhooks }: RouteContext): void {
   app.post("/_slack/simulate/event-retry", async (c) => {
-    const token = slackRequestToken(c);
+    const token = await slackRequestToken(c);
     if (token && isSlackTokenRevoked(store, token)) return slackError(c, "token_revoked");
     if (!c.get("authUser")) return slackError(c, "not_authed");
 

@@ -1,8 +1,135 @@
 # Changelog
 
-## 0.13.1
+## 0.16.0
 
 <!-- release:start -->
+
+### New Features
+
+- Added the **Expo Push Service emulator** (`@emulators/expo`) (#480)
+- Added the **WebAuthn emulator** (`@emulators/webauthn`) with a virtual authenticator, a relying party service, CLI registration, and a browser inspector with a try-it page (#474, #475, #476)
+- Added the **Shopify Storefront API emulator** (`@emulators/shopify`) (#466)
+- Added **Anthropic `count_tokens` and Message Batches** endpoints to `@emulators/ai` (#459)
+- Added **OpenRouter API key management and lookup** to `@emulators/ai` (#469)
+- Added **portable shell steps** to `@emulators/ai` seeds: a `run` reply event calls the shell tool the request declares, so one seed fits clients that name that tool differently (#552)
+- Added **`onResult` branches** to `@emulators/ai` rules, which reply by the tool result's `status`, `exit`, or `outputContains` (#552)
+- Added **built-in answers** to `@emulators/ai` for the session title and permission requests a client makes for itself, with `ai.harness` overrides (#552)
+- Added the **Responses WebSocket** at `/v1/responses` to `@emulators/ai`, with one `response.create` frame per turn, and WebSocket upgrades to core (#553)
+- Added **Codex tool types** to `/v1/responses` in `@emulators/ai`: `custom` tools, `additional_tools` input items, and the hosted `web_search` and `tool_search` declarations (#553)
+- Added a **`reasoningField` rule option** to `@emulators/ai` that sets which Chat Completions field carries reasoning text (#526)
+- Added **GitHub** Actions secrets public key endpoints, Actions variables for repositories and organizations, SSH signing key endpoints, and repository tarball and zipball archive endpoints (#454, #460, #473, #492)
+- Added **Google Calendar** single-event GET, PATCH, and PUT, client IDs, strict scopes, incremental synchronization, and watch channels (#524, #530, #532)
+- Added **Gmail `users.getProfile`** for mailbox sync (#491)
+- Added **Outlook** mail folders, delta sync, `changeKey`, and raw MIME to the Microsoft emulator, and the optional `xms_edov` claim in ID tokens (#494, #462)
+- Added **Slack** Events API app subscriptions, `bots.info` metadata, `response_url_base`, `usergroups.*` endpoints, `users.conversations`, `search.messages`, and `search.all` (#493, #527, #528)
+- Added **S3 conditional request headers and byte ranges** to the AWS emulator (#465)
+- Added **Twilio available phone number search** (#470)
+- Added a **concurrent stdio transport** and 2026-07-28 protocol support to the MCP server (#468)
+- Added a **WebAuthn playground** to the docs site (#481)
+
+### Improvements
+
+- Included documented **Responses API** fields and deterministic obfuscation in `@emulators/ai` replies (#523)
+- Streamed **Gemini** replies with a terminal frame, usage details, and `thoughtSignature` (#525)
+- Accepted a form-encoded **Slack** token at the shared auth boundary (#522)
+- Included organization repositories in **GitHub** `GET /user/repos`, and pull requests in the issues list (#429)
+- Rewrote the **AI emulator docs** into tables and lists (#420)
+
+### Bug Fixes
+
+- Fixed `/v1/responses` in `@emulators/ai` to accept the **`namespace` tools** that Codex sends (#457)
+- Fixed `/v1/messages` in `@emulators/ai` to accept the **`role: "system"` turns** that Claude Code sends (#458)
+- Bounded **Message Batch results** by bytes in `@emulators/ai` (#471)
+- Fixed **Stripe webhook bodies** to be Event objects (#456)
+- Fixed **Slack Web API methods** to accept GET requests (#455)
+- Fixed **Slack** `parent_user_id`, attachment block actions, `alt_txt` uploads, and members paging (#467)
+- Fixed **Slack conversation history and replies** to honor `oldest`, `latest`, and `inclusive` (#521)
+- Pinned resolved **Slack event receiver addresses** and redacted nested message file shares (#498)
+- Fixed **core adapter state** to persist after any request that changes it (#472)
+- Fixed **HEAD requests** in core to omit response bodies (#520)
+- Fixed **GitHub App webhook delivery IDs** to use a GUID (#464)
+- Bounded **GitHub archive** path metadata, generated directories, and tree writer paths (#497)
+- Fixed **Linear entity webhook payloads** to include `actor.type` (#463)
+- Fixed **Twilio Messaging Service** `fallbackUrl` persistence and single-service number uniqueness (#513)
+- Fixed **Twilio Messaging Service sends** without `From` to return accepted (#519)
+- Fixed **Twilio callback signing** to strip the `#fragment`, and delivered status callbacks asynchronously (#514)
+- Fixed **Expo push recipients** to be counted before messages are expanded (#496)
+- Bounded **Shopify storefront** scalar inputs and enforced incremental response budgets (#499)
+- Bounded retained **Microsoft mail delta snapshots** globally and per mailbox (#500)
+- Fixed **Microsoft mail previews** to skip a tag's attributes in one step (#554)
+
+### Contributors
+
+- @Railly
+- @lahfir
+- @ctate
+
+<!-- release:end -->
+
+## 0.15.0
+
+### New Features
+
+- Added **OpenAI and xAI image generation** to `@emulators/ai` (`images/generations` and `images/edits`) with deterministic PNG, JPEG, WebP, GIF, and SVG output, streamed partial images, multipart and JSON edits, and task-based rule matching (#423)
+- Added **OpenAI and ElevenLabs audio** to `@emulators/ai`, covering OpenAI speech (file and SSE), transcriptions, translations, Chat Completions audio input and output, and ElevenLabs text to speech and speech to text (#424)
+- Added **OpenAI, xAI, and Veo video jobs** (Gemini API and Vertex AI) to `@emulators/ai` with a deterministic poll state machine, H.264 MP4 output, and `video` and `video_error` rule events (#425)
+- Added **decision models** to `@emulators/ai` for OpenAI, Gemini, TypeSafe (including zstd request bodies), OpenRouter, and Perplexity, with deterministic probabilities and scripted decision rules (#426)
+- Added **Gemini `generateContent` and `streamGenerateContent`** to `@emulators/ai` with text, function calling, structured output, thoughts, and `IMAGE` and `AUDIO` response modalities (#427)
+- Added the **AI Gateway protocol** (`/v4/ai` across language, image, speech, transcription, video, and decisions) and **Chat Completions image output** (`message.images`) to `@emulators/ai` (#434)
+- Added an **in-browser emulator playground** at `/playground` running all emulators in a service worker with request consoles and five interactive flows, plus a combined Next.js example app in `examples/playground` (#412)
+
+### Improvements
+
+- Added **`fallbackUser`** to framework adapter entries so embedded emulators can map unknown bearer tokens to a default user (#412)
+- Updated the **docs site** with the Vercel Labs header lockup and OG card generator using content-hashed image URLs (#440, #441, #442, #443)
+
+### Bug Fixes
+
+- Sandboxed **uploaded files** served by Vercel Blob, S3, Google Drive, and Slack via `c.file`, setting `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox` for HTML, XML, XSL, RDF, SVG, and untyped responses (#412)
+- Validated **OAuth callback redirect URIs** against registered clients in Apple, GitHub, Google, Slack, and Vercel, and restricted `form_post` actions and Stripe checkout cancel links to `http` and `https` URLs (#412)
+- Fixed **multipart field parsing** in `@emulators/ai` to append repeated fields in place instead of copying on each repeat (#439)
+
+### Contributors
+
+- @lahfir
+- @ctate
+
+## 0.14.0
+
+### New Features
+
+- Added the **AI emulator** (`@emulators/ai`) with an engine, SSE writer, seeded rules, attachment decoding, and Chat Completions, Responses, and Anthropic Messages codecs, so the OpenAI and Anthropic SDKs run against deterministic local endpoints (#339, #340, #341, #345)
+- Registered the **ai service** with data and control routes, an inspector, startup hints, and contract tests that drive the OpenAI and AI SDKs (#342)
+- Added an **external backend** option so the AWS emulator forwards S3, SQS, IAM, STS, and KMS to an AWS-compatible endpoint while Cognito and the inspector stay local (#411)
+- Added **STS web identity and KMS encryption** to the AWS emulator (#398)
+- Added **opt-in Stripe API key checks** (#390)
+- Matched **GitHub** visibility, OAuth revocation, and token handling to the real API (#388)
+- Matched **Okta** sign-in, session revocation, and token handling to the real API (#389)
+- Matched **Linear** webhook deliveries and the Agent Interaction API (#394)
+- Refused **Twilio** messages and calls from inactive accounts (#392)
+
+### Improvements
+
+- Added **opt-in service settings** to core so plugins can opt out of rate limiting, abort on client disconnect, and render their own error bodies; rate limits, auth errors, and unmatched routes now share one renderer (#338)
+- Rejected unknown **Slack** tokens in strict mode, added `auth.revoke`, and accepted `markdown_text` in chat writes (#391, #407)
+- Added a **MongoDB Atlas agent skill** (#395)
+- Improved **docs accessibility** and the chat input's `field-sizing` behavior (#356)
+- Type-checked with **tsc-ts** (#355)
+
+### Bug Fixes
+
+- Fixed **core route patterns** so trailing and inner `*` match as wildcards while a star inside a segment stays literal (#408)
+- Fixed **default base URLs** to advertise the listening host instead of localhost when a specific address is bound (#409)
+- Fixed **busy port detection** so an emulator no longer starts on a port it does not own (#410)
+- Redacted **AWS backend credentials** from the inspector and client-facing errors, and rejected URL userinfo at startup (#414)
+
+### Contributors
+
+- @lahfir
+- @ctate
+- @Railly
+
+## 0.13.1
 
 ### Improvements
 
@@ -12,8 +139,6 @@
 ### Contributors
 
 - @ctate
-
-<!-- release:end -->
 
 ## 0.13.0
 

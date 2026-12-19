@@ -9,7 +9,7 @@ export type JsonRpcMessage = {
   method?: string;
   params?: unknown;
   result?: unknown;
-  error?: { code: number; message: string };
+  error?: { code: number; message: string; data?: unknown };
 };
 
 export function createJsonRpcStream(readable: Readable, writable: Writable) {
@@ -18,6 +18,8 @@ export function createJsonRpcStream(readable: Readable, writable: Writable) {
     JsonRpcId,
     { resolve: (message: JsonRpcMessage) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
   >();
+  const buffered: JsonRpcMessage[] = [];
+  const listeners = new Set<(message: JsonRpcMessage) => void>();
   let nextId = 0;
   let closed: Error | undefined;
 
@@ -32,19 +34,27 @@ export function createJsonRpcStream(readable: Readable, writable: Writable) {
   }
 
   lines.on("line", (line) => {
+    let message: JsonRpcMessage;
     try {
       const value: unknown = JSON.parse(line);
-      if (!value || typeof value !== "object" || Array.isArray(value) || !("id" in value))
-        throw new Error("Invalid JSON-RPC response");
-      const response = value as JsonRpcMessage;
-      const request = waiting.get(response.id!);
-      if (!request) throw new Error(`Unexpected JSON-RPC response ${response.id}`);
-      clearTimeout(request.timer);
-      waiting.delete(response.id!);
-      request.resolve(response);
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid JSON-RPC message");
+      message = value as JsonRpcMessage;
     } catch (error) {
       fail(error instanceof Error ? error : new Error(String(error)));
+      return;
     }
+    if (!("id" in message)) {
+      for (const listener of listeners) listener(message);
+      return;
+    }
+    const request = waiting.get(message.id!);
+    if (!request) {
+      buffered.push(message);
+      return;
+    }
+    clearTimeout(request.timer);
+    waiting.delete(message.id!);
+    request.resolve(message);
   });
   lines.on("close", () => fail(new Error("JSON-RPC stream closed")));
   readable.on("error", fail);
@@ -52,6 +62,11 @@ export function createJsonRpcStream(readable: Readable, writable: Writable) {
   function response(id: JsonRpcId) {
     if (closed) return Promise.reject(closed);
     if (waiting.has(id)) return Promise.reject(new Error(`Already waiting for JSON-RPC response ${id}`));
+    const index = buffered.findIndex((message) => message.id === id);
+    if (index >= 0) {
+      const [message] = buffered.splice(index, 1);
+      return Promise.resolve(message!);
+    }
     return new Promise<JsonRpcMessage>((resolve, reject) => {
       const timer = setTimeout(() => {
         waiting.delete(id);
@@ -81,6 +96,10 @@ export function createJsonRpcStream(readable: Readable, writable: Writable) {
     },
     requestMessage,
     response,
+    onNotification(listener: (message: JsonRpcMessage) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     notification(method: string, params?: unknown) {
       write({ jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) });
     },

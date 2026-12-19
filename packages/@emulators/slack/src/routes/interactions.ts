@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { RouteContext } from "@emulators/core";
+import type { Context, RouteContext } from "@emulators/core";
 import type { SlackJsonObject, SlackMessage, SlackView } from "../entities.js";
 import { dispatchSlackEvent } from "../events.js";
 import {
+  findSlackThreadParent,
   formatSlackMessage,
   formatSlackView,
   generateTs,
@@ -13,6 +14,7 @@ import {
   slackBotMessageFields,
   slackError,
   slackOk,
+  slackResponseUrl,
 } from "../helpers.js";
 import { slackRequestHeaders } from "../signing.js";
 import { getSlackStore } from "../store.js";
@@ -91,25 +93,46 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
         .find((item) => item.ts === body.message_ts && item.target_user === user.user_id);
     if (!message) return slackError(c, "message_not_found");
     const ephemeral = "target_user" in message;
-    const candidates = (message.blocks ?? []).flatMap((block, index) => {
-      const elements =
-        block.type === "actions" && Array.isArray(block.elements)
-          ? block.elements
-          : block.type === "section"
-            ? [block.accessory]
-            : [];
-      return elements.filter(isObject).map((element) => ({ block, element, index }));
-    });
+    const actionCandidates = (blocks: unknown, attachmentId?: number) =>
+      (Array.isArray(blocks) ? blocks : []).flatMap((block, index) => {
+        if (!isObject(block)) return [];
+        const elements =
+          block.type === "actions" && Array.isArray(block.elements)
+            ? block.elements
+            : block.type === "section"
+              ? [block.accessory]
+              : [];
+        return elements.filter(isObject).map((element) => ({ block, element, index, attachmentId }));
+      });
+    const attachments = Array.isArray(message.attachments) ? message.attachments : [];
     const selectors = ["action_id", "text", "url"].filter((key) => typeof body[key] === "string" && body[key]);
     if (!selectors.length) return slackError(c, "invalid_arguments");
-    const matches = candidates.filter(({ element }) =>
-      selectors.every(
-        (key) => (key === "text" && isObject(element.text) ? element.text.text : element[key]) === body[key],
+    const selectCandidates = (candidates: ReturnType<typeof actionCandidates>) =>
+      candidates.filter(({ element }) =>
+        selectors.every(
+          (key) => (key === "text" && isObject(element.text) ? element.text.text : element[key]) === body[key],
+        ),
+      );
+    const topLevel = selectCandidates(actionCandidates(message.blocks));
+    const attachmentLevel = selectCandidates(
+      attachments.flatMap((attachment, index) =>
+        actionCandidates(isObject(attachment) ? attachment.blocks : undefined, index + 1),
       ),
     );
+    const blockId = typeof body.block_id === "string" && body.block_id ? body.block_id : undefined;
+    let matches: typeof topLevel;
+    if (blockId !== undefined) {
+      matches = [...topLevel, ...attachmentLevel].filter(
+        ({ block, index }) => (block.block_id ?? `block_${index}`) === blockId,
+      );
+    } else if (topLevel.length) {
+      matches = topLevel;
+    } else {
+      matches = attachmentLevel;
+    }
     if (!matches.length) return slackError(c, "action_not_found");
     if (matches.length > 1) return slackError(c, "ambiguous_action");
-    const { block, element, index } = matches[0]!;
+    const { block, element, index, attachmentId } = matches[0]!;
     if (element.type !== "button") return slackError(c, "unsupported_element");
     const owner =
       message.interaction_app_id ??
@@ -145,10 +168,19 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
       ...commonPayload(targetApp.app_id, user.user_id, channel.team_id),
       type: "block_actions",
       trigger_id: trigger.trigger_id,
-      container: { type: "message", message_ts: message.ts, channel_id: channel.channel_id, is_ephemeral: ephemeral },
+      container:
+        attachmentId === undefined
+          ? { type: "message", message_ts: message.ts, channel_id: channel.channel_id, is_ephemeral: ephemeral }
+          : {
+              type: "message_attachment",
+              message_ts: message.ts,
+              attachment_id: attachmentId,
+              channel_id: channel.channel_id,
+              is_ephemeral: ephemeral,
+            },
       channel: { id: channel.channel_id, name: channel.name },
       message: formatSlackMessage(message),
-      response_url: `${baseUrl.replace(/\/$/, "")}/_slack/response/${response.response_id}`,
+      response_url: slackResponseUrl(store, baseUrl, response.response_id),
       actions: [
         {
           type: "button",
@@ -286,7 +318,7 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
     return { response_action: action ?? "close" };
   }
 
-  app.post("/_slack/response/:id", async (c) => {
+  const handleResponse = async (c: Context) => {
     const body = await parseSlackBody(c);
     const response = ss().responseUrls.findOneBy("response_id", c.req.param("id"));
     if (!response) return slackError(c, "invalid_response_url", 404);
@@ -346,9 +378,12 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
           previous_message: formatSlackMessage(source),
         });
     } else if (hasContent) {
+      const ts = generateTs();
+      const threadTs = typeof body.thread_ts === "string" ? body.thread_ts : undefined;
+      const parent = findSlackThreadParent(store, response.channel_id, threadTs, ts);
       const message: Omit<SlackMessage, "id" | "created_at" | "updated_at"> = {
         ...rich.fields,
-        ts: generateTs(),
+        ts,
         channel_id: response.channel_id,
         user: response.bot_user_id,
         ...slackBotMessageFields(store, response.bot_id, channel.team_id, response.app_id),
@@ -359,7 +394,8 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
         reply_count: 0,
         reply_users: [],
         reactions: [],
-        ...(typeof body.thread_ts === "string" ? { thread_ts: body.thread_ts } : {}),
+        ...(threadTs !== undefined ? { thread_ts: threadTs } : {}),
+        ...(parent?.user ? { parent_user_id: parent.user } : {}),
       };
       if (inChannel) {
         const inserted = ss().messages.insert(message);
@@ -381,7 +417,9 @@ export function interactionRoutes({ app, store, baseUrl, webhooks }: RouteContex
       } else ss().ephemeralMessages.insert({ ...message, target_user: response.user_id });
     }
     return slackOk(c, {});
-  });
+  };
+  app.post("/_slack/response/:id", handleResponse);
+  app.post("/actions/:id", handleResponse);
 
   async function messageEvent(teamId: string, event: SlackJsonObject) {
     await dispatchSlackEvent(store, webhooks, teamId, event);

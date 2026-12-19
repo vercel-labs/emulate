@@ -188,6 +188,25 @@ describe("Slack app uninstall", () => {
     },
   );
 
+  it("rejects an unknown form token even when unknown tokens fall back to a user", async () => {
+    const setup = setupApp(true);
+    const ss = getSlackStore(setup.store);
+    const tokens = await install(setup);
+    const capture = captureFetchRequests();
+    registerSlackEventSubscription(setup.webhooks);
+
+    const response = await setup.app.request(`${base}/api/apps.uninstall`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ...credentials, token: "xoxb-unknown-form" }).toString(),
+    });
+
+    expect(await response.json()).toEqual({ ok: false, error: "invalid_auth" });
+    expect(ss.installations.findOneBy("app_id", appId)).toBeDefined();
+    expect(ss.tokens.findOneBy("token", tokens.user)).toBeDefined();
+    expect(capture.requests).toHaveLength(0);
+  });
+
   it.each(["application/json", "application/x-www-form-urlencoded"])(
     "accepts a user token in a %s POST body",
     async (contentType) => {

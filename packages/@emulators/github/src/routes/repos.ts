@@ -237,6 +237,13 @@ function deleteRepoCascade(gh: GitHubStore, repo: GitHubRepo) {
   }
 
   delByRepo(gh.secrets);
+  delByRepo(gh.variables);
+  for (const variable of gh.variables.all()) {
+    if (!variable.selected_repository_ids.includes(repoId)) continue;
+    gh.variables.update(variable.id, {
+      selected_repository_ids: variable.selected_repository_ids.filter((id) => id !== repoId),
+    });
+  }
   delByRepo(gh.checkRuns);
   delByRepo(gh.checkSuites);
 
@@ -844,12 +851,26 @@ export function reposRoutes({ app, store, webhooks, baseUrl }: RouteContext): vo
       throw new ApiError(422, "Repository already exists");
     }
 
+    const previousOwnerType = repo.owner_type;
+    const previousOwnerId = repo.owner_id;
+
     const updated = gh.repos.update(repo.id, {
       owner_id: newOwner.id,
       owner_type: newOwner.type === "User" ? "User" : "Organization",
       full_name: newFull,
     });
     if (!updated) throw notFoundResponse();
+
+    // A repository that leaves an organization no longer belongs to that organization's variable selections.
+    // Variable selections are the only org-level selections in this store; secrets have no repository list.
+    if (previousOwnerType === "Organization") {
+      for (const variable of gh.variables.all()) {
+        if (variable.org_id !== previousOwnerId || !variable.selected_repository_ids.includes(repo.id)) continue;
+        gh.variables.update(variable.id, {
+          selected_repository_ids: variable.selected_repository_ids.filter((id) => id !== repo.id),
+        });
+      }
+    }
 
     webhooks.dispatch(
       "repository",

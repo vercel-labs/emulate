@@ -818,7 +818,7 @@ describe("anthropic messages", () => {
   it("never repeats a request id across consecutive errors on the Messages path family", async () => {
     const ids: string[] = [];
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const response = await fetch(`${origin}/v1/messages/count_tokens`, { method: "POST" });
+      const response = await fetch(`${origin}/v1/messages/not_a_route`, { method: "POST" });
       expect(response.status).toBe(404);
       ids.push(response.headers.get("request-id") ?? "");
     }
@@ -827,7 +827,7 @@ describe("anthropic messages", () => {
   });
 
   it("gives a failed request and the next successful call different ids, matching their bodies", async () => {
-    const missing = await fetch(`${origin}/v1/messages/count_tokens`, { method: "POST" });
+    const missing = await fetch(`${origin}/v1/messages/not_a_route`, { method: "POST" });
     expect(missing.status).toBe(404);
     const missingBody = (await missing.json()) as { request_id: string };
     expect(missingBody.request_id).toBe(missing.headers.get("request-id"));
@@ -859,7 +859,7 @@ describe("anthropic messages", () => {
       status: number;
       type: string;
     }> = [
-      { method: "POST", path: "/v1/messages/count_tokens", status: 404, type: "not_found_error" },
+      { method: "POST", path: "/v1/messages/not_a_route", status: 404, type: "not_found_error" },
       { method: "GET", path: "/v1/messages", status: 404, type: "not_found_error" },
       { method: "DELETE", path: "/v1/messages", status: 404, type: "not_found_error" },
       { method: "POST", path: "/v1/messages/", status: 404, type: "not_found_error" },
@@ -1212,6 +1212,43 @@ describe("anthropic messages", () => {
       });
       expect(second.content).toEqual([{ type: "text", text: answer }]);
     });
+  });
+
+  it("accepts a system turn inside messages the way Claude Code sends it", async () => {
+    await setRules([
+      {
+        id: "list",
+        match: { textContains: "please list files" },
+        reply: [{ type: "text", text: "listed" }],
+      },
+    ]);
+
+    const response = await postMessages(
+      JSON.stringify({
+        model: "claude-sonnet-5-5",
+        max_tokens: 64,
+        system: "You are a coding agent.",
+        messages: [
+          { role: "user", content: "please list files" },
+          {
+            role: "system",
+            content: [{ type: "text", text: "# Environment\nPrimary working directory: /tmp/app" }],
+          },
+        ],
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ content: [{ type: "text", text: "listed" }] });
+    const call = await lastCall();
+    expect(call.messages).toEqual([
+      { role: "system", parts: [{ type: "text", text: "You are a coding agent." }] },
+      { role: "user", parts: [{ type: "text", text: "please list files" }] },
+      {
+        role: "system",
+        parts: [{ type: "text", text: "# Environment\nPrimary working directory: /tmp/app" }],
+      },
+    ]);
   });
 });
 

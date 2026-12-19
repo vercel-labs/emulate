@@ -342,7 +342,7 @@ export async function startCommand(options: StartOptions): Promise<void> {
     for (const preparedService of prepared) {
       const { svc, port, baseUrl } = preparedService;
       serviceUrls.push({ name: svc, url: baseUrl });
-      const { app, store, webhooks } = createPreparedServiceServer(preparedService, tokens);
+      const { app, store, webhooks, upgrade } = createPreparedServiceServer(preparedService, tokens);
       stores.push(store);
       seedPreparedService(preparedService, store, webhooks);
       await assertPortFree(options.host, port);
@@ -351,6 +351,7 @@ export async function startCommand(options: StartOptions): Promise<void> {
         port,
         hostname: options.host,
         abortOnClose: preparedService.loadedSvc.plugin.abortOnClose,
+        upgrade,
       });
       httpServers.push(httpServer);
     }
@@ -378,7 +379,7 @@ export async function startCommand(options: StartOptions): Promise<void> {
     for (const preparedService of prepared) {
       const { svc, port, baseUrl } = preparedService;
       serviceUrls.push({ name: svc, url: baseUrl });
-      const { app, store, webhooks } = createPreparedServiceServer(preparedService, tokens);
+      const { app, store, webhooks, upgrade } = createPreparedServiceServer(preparedService, tokens);
       stores.push(store);
       seedPreparedService(preparedService, store, webhooks);
       await assertPortFree(options.host, port);
@@ -387,6 +388,7 @@ export async function startCommand(options: StartOptions): Promise<void> {
         port,
         hostname: options.host,
         abortOnClose: preparedService.loadedSvc.plugin.abortOnClose,
+        upgrade,
       });
       httpServers.push(httpServer);
       await waitForServerListening(httpServer);

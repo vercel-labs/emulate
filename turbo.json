@@ -14,6 +14,16 @@
     "lint": {
       "dependsOn": ["^build"]
     },
+    "emulate#lint": {
+      "dependsOn": ["^build"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/oxlint-playground-plugin.mjs",
+        "$TURBO_ROOT$/apps/web/package.json",
+        "$TURBO_ROOT$/apps/web/lib/playground/services/**",
+        "$TURBO_ROOT$/apps/web/lib/playground/sw/worker.ts"
+      ]
+    },
     "test": {
       "dependsOn": ["^build"],
       "cache": false

@@ -1,9 +1,24 @@
 import type { Context, Hono } from "@emulators/core";
 import type { ServicePlugin, Store, WebhookDispatcher, TokenMap, AppEnv, RouteContext } from "@emulators/core";
 import { getSlackStore } from "./store.js";
-import { generateSlackId, isSlackStrictScopes, slackError } from "./helpers.js";
+import {
+  generateSlackId,
+  isSlackStrictScopes,
+  normalizeSlackBotEvents,
+  parseSlackOriginUrl,
+  parseSlackRequestUrl,
+  slackAllowedEventOrigins,
+  slackError,
+  SLACK_APP_SUBSCRIPTION_REPO_PREFIX,
+} from "./helpers.js";
 import { isSlackTokenInvalidated, isSlackTokenRevoked, slackRequestToken } from "./tokens.js";
-import type { SlackOAuthApp, SlackPresence, SlackTokenType, SlackUserProfile } from "./entities.js";
+import type {
+  SlackEventSubscription,
+  SlackOAuthApp,
+  SlackPresence,
+  SlackTokenType,
+  SlackUserProfile,
+} from "./entities.js";
 import { authRoutes } from "./routes/auth.js";
 import { appsRoutes } from "./routes/apps.js";
 import { chatRoutes } from "./routes/chat.js";
@@ -17,7 +32,16 @@ import { filesRoutes } from "./routes/files.js";
 import { pinsRoutes } from "./routes/pins.js";
 import { bookmarksRoutes } from "./routes/bookmarks.js";
 import { viewsRoutes } from "./routes/views.js";
+import { searchRoutes } from "./routes/search.js";
+import {
+  isEligibleUsergroupMember,
+  isUsergroupDisabled,
+  syncUsergroupMembersToDefaultChannels,
+  usergroupsRoutes,
+  validateUsergroupFields,
+} from "./routes/usergroups.js";
 import { eventRetryRoutes } from "./routes/event-retries.js";
+import { eventSubscriptionRoutes } from "./routes/event-subscriptions.js";
 import { interactionRoutes } from "./routes/interactions.js";
 import { slackRequestHeaders } from "./signing.js";
 import { inspectorRoutes } from "./routes/inspector.js";
@@ -51,6 +75,14 @@ export interface SlackSeedConfig {
   bots?: Array<{
     name: string;
   }>;
+  usergroups?: Array<{
+    name: string;
+    handle?: string;
+    description?: string;
+    users?: string[];
+    channels?: string[];
+    disabled?: boolean;
+  }>;
   oauth_apps?: Array<{
     app_id?: string;
     client_id: string;
@@ -63,6 +95,11 @@ export interface SlackSeedConfig {
     bot_user_id?: string;
     bot_name?: string;
     interactivity_url?: string;
+    event_subscriptions?: {
+      request_url: string;
+      bot_events?: string[] | string;
+      signing_secret?: string;
+    };
   }>;
   tokens?: Array<{
     token: string;
@@ -84,6 +121,8 @@ export interface SlackSeedConfig {
   strict_scopes?: boolean;
   signing_secret?: string;
   verification_token?: string;
+  response_url_base?: string;
+  event_subscription_allowed_origins?: string[];
   view_trigger_ttl_seconds?: number;
 }
 
@@ -116,7 +155,10 @@ const DEFAULT_SLACK_SCOPES = [
   "bookmarks:write",
   "reactions:read",
   "reactions:write",
+  "search:read",
   "team:read",
+  "usergroups:read",
+  "usergroups:write",
 ];
 
 function seedDefaults(store: Store, _baseUrl: string): void {
@@ -205,6 +247,16 @@ function seedDefaults(store: Store, _baseUrl: string): void {
 export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeedConfig): void {
   const ss = getSlackStore(store);
 
+  if (config.event_subscription_allowed_origins !== undefined) {
+    const origins: string[] = [];
+    for (const candidate of config.event_subscription_allowed_origins) {
+      const origin = parseSlackOriginUrl(candidate);
+      if (!origin) throw new Error("Slack event_subscription_allowed_origins must be absolute http(s) origins");
+      origins.push(origin);
+    }
+    store.setData("slack.event_subscription_allowed_origins", origins);
+  }
+
   if (config.team) {
     const existing = ss.teams.all()[0];
     if (existing) {
@@ -279,6 +331,36 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
     }
   }
 
+  if (config.usergroups) {
+    const creator = ss.users.all().find((user) => !user.deleted && !user.is_bot)?.user_id ?? "U000000001";
+    const now = Math.floor(Date.now() / 1000);
+    for (const ug of config.usergroups) {
+      const name = ug.name.trim();
+      const handle = (ug.handle ?? "").trim();
+      const channels = [...new Set((ug.channels ?? []).map((ref) => resolveSeedUsergroupChannel(ss, ug.name, ref)))];
+      const users = [...new Set((ug.users ?? []).map((ref) => resolveSeedUsergroupUser(ss, teamId, ug.name, ref)))];
+      const validationError = validateUsergroupFields(ss, { name, handle, channels });
+      if (validationError) throw new Error(`Slack seed usergroup "${ug.name}" is invalid: ${validationError}`);
+
+      const group = ss.usergroups.insert({
+        usergroup_id: generateSlackId("S"),
+        team_id: teamId,
+        name,
+        handle,
+        description: ug.description ?? "",
+        channels,
+        users,
+        date_create: now,
+        date_update: now,
+        date_delete: ug.disabled ? now : 0,
+        created_by: creator,
+        updated_by: creator,
+        deleted_by: ug.disabled ? creator : null,
+      });
+      if (!isUsergroupDisabled(group)) syncUsergroupMembersToDefaultChannels(ss, group.users, group.channels);
+    }
+  }
+
   if (config.bots) {
     for (const b of config.bots) {
       const existing = ss.bots.all().find((eb) => eb.name === b.name);
@@ -300,6 +382,11 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
         if (oa.interactivity_url !== undefined) {
           ss.oauthApps.update(existing.id, { interactivity_url: oa.interactivity_url });
         }
+        if (oa.event_subscriptions !== undefined) {
+          ss.oauthApps.update(existing.id, {
+            event_subscriptions: seedEventSubscription(store, oa.event_subscriptions),
+          });
+        }
         if (!existing.app_id) {
           ss.oauthApps.update(existing.id, { app_id: oa.app_id ?? generateSlackId("A") });
         }
@@ -318,6 +405,9 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
         bot_user_id: oa.bot_user_id,
         bot_name: oa.bot_name,
         interactivity_url: oa.interactivity_url,
+        ...(oa.event_subscriptions
+          ? { event_subscriptions: seedEventSubscription(store, oa.event_subscriptions) }
+          : {}),
       });
     }
 
@@ -377,6 +467,15 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
     store.setData("slack.signing_secret", config.signing_secret);
   }
 
+  if (config.response_url_base !== undefined) {
+    // The base replaces Slack's public hooks host, so a path, query, or fragment would corrupt response URLs.
+    const origin = parseSlackOriginUrl(config.response_url_base);
+    if (!origin) {
+      throw new Error("Slack response_url_base must be an absolute http(s) origin without a path, query, or fragment");
+    }
+    store.setData("slack.response_url_base", origin);
+  }
+
   if (config.verification_token !== undefined) {
     store.setData("slack.verification_token", config.verification_token);
   }
@@ -386,13 +485,24 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
   }
 }
 
+function slackWebApiAcceptsGet(method: string, path: string): boolean {
+  return method.toUpperCase() === "POST" && (path === "/api" || path.startsWith("/api/"));
+}
+
 export const slackPlugin: ServicePlugin = {
   name: "slack",
   register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
-    webhooks.setHeaderFactory(({ body }) => slackRequestHeaders(store, body));
+    webhooks.setHeaderFactory(({ body, subscription }) =>
+      slackRequestHeaders(
+        store,
+        body,
+        "application/json",
+        subscription.repo?.startsWith(SLACK_APP_SUBSCRIPTION_REPO_PREFIX) ? subscription.secret : undefined,
+      ),
+    );
 
     app.use("*", async (c, next) => {
-      const token = slackRequestToken(c);
+      const token = await slackRequestToken(c);
       if (c.req.path.startsWith("/api/") && token && isSlackTokenRevoked(store, token)) {
         return slackError(c, "token_revoked");
       }
@@ -412,34 +522,85 @@ export const slackPlugin: ServicePlugin = {
       ) {
         return slackError(c, "invalid_auth");
       }
-      applySlackTokenAuth(c, store);
+      applySlackTokenAuth(c, store, token);
       await next();
     });
 
     const ctx: RouteContext = { app, store, webhooks, baseUrl, tokenMap };
-    authRoutes(ctx);
-    appsRoutes(ctx);
-    chatRoutes(ctx);
-    conversationsRoutes(ctx);
-    usersRoutes(ctx);
-    reactionsRoutes(ctx);
-    teamRoutes(ctx);
-    oauthRoutes(ctx);
-    webhookRoutes(ctx);
-    filesRoutes(ctx);
-    pinsRoutes(ctx);
-    bookmarksRoutes(ctx);
-    viewsRoutes(ctx);
-    interactionRoutes(ctx);
-    eventRetryRoutes(ctx);
-    inspectorRoutes(ctx);
+    // Slack accepts Web API arguments as a GET query string, a POST body, or both.
+    // Mirror each /api POST route onto GET. Leave block-actions simulation and other non-API routes alone.
+    const originalOn = app.on;
+    app.on = ((
+      method: string,
+      path: string,
+      ...handlers: Parameters<Hono<AppEnv>["on"]> extends [string, string, ...infer Rest] ? Rest : never
+    ) => {
+      const registered = originalOn.call(app, method, path, ...handlers);
+      if (
+        slackWebApiAcceptsGet(method, path) &&
+        !app.routeTable.some((route) => route.method === "GET" && route.path === path)
+      ) {
+        originalOn.call(app, "GET", path, ...handlers);
+      }
+      return registered;
+    }) as Hono<AppEnv>["on"];
+    try {
+      authRoutes(ctx);
+      appsRoutes(ctx);
+      chatRoutes(ctx);
+      conversationsRoutes(ctx);
+      usersRoutes(ctx);
+      reactionsRoutes(ctx);
+      teamRoutes(ctx);
+      oauthRoutes(ctx);
+      webhookRoutes(ctx);
+      filesRoutes(ctx);
+      pinsRoutes(ctx);
+      bookmarksRoutes(ctx);
+      usergroupsRoutes(ctx);
+      viewsRoutes(ctx);
+      searchRoutes(ctx);
+      interactionRoutes(ctx);
+      eventRetryRoutes(ctx);
+      eventSubscriptionRoutes(ctx);
+      inspectorRoutes(ctx);
+    } finally {
+      app.on = originalOn;
+    }
   },
   seed(store: Store, baseUrl: string): void {
     seedDefaults(store, baseUrl);
   },
+  requestToken: slackRequestToken,
 };
 
 export default slackPlugin;
+
+function seedEventSubscription(
+  store: Store,
+  input: {
+    request_url: string;
+    bot_events?: string[] | string;
+    signing_secret?: string;
+  },
+): SlackEventSubscription {
+  const botEvents = normalizeSlackBotEvents(input.bot_events);
+  if (!botEvents) {
+    throw new Error("Slack event_subscriptions.bot_events must list subscription names without blank entries");
+  }
+  const requestUrl = parseSlackRequestUrl(input.request_url, slackAllowedEventOrigins(store));
+  if (!requestUrl) {
+    throw new Error(
+      "Slack event_subscriptions.request_url must be an absolute http(s) URL without credentials or metadata addresses",
+    );
+  }
+  const signingSecret = typeof input.signing_secret === "string" ? input.signing_secret.trim() : "";
+  return {
+    request_url: requestUrl,
+    bot_events: botEvents,
+    ...(signingSecret ? { signing_secret: signingSecret } : {}),
+  };
+}
 
 export function normalizeScopes(value: string[] | string | undefined, fallback: string[] = []): string[] {
   if (Array.isArray(value)) return value.map((scope) => scope.trim()).filter(Boolean);
@@ -452,8 +613,7 @@ export function normalizeScopes(value: string[] | string | undefined, fallback: 
   return [...fallback];
 }
 
-function applySlackTokenAuth(c: Context, store: Store): void {
-  const token = slackRequestToken(c);
+function applySlackTokenAuth(c: Context, store: Store, token: string | undefined): void {
   if (!token) return;
 
   const record = getSlackStore(store).tokens.findOneBy("token", token);
@@ -478,9 +638,21 @@ function seedOAuthInstallation(
   if (!app.app_id) ss.oauthApps.update(app.id, { app_id: appId });
 
   const botName = app.bot_name ?? slugifySlackBotName(app.name);
-  const existingBot =
-    (app.bot_id ? ss.bots.findOneBy("bot_id", app.bot_id) : undefined) ??
-    ss.bots.all().find((bot) => bot.name === botName);
+  const explicitBot = app.bot_id ? ss.bots.findOneBy("bot_id", app.bot_id) : undefined;
+  // Two apps never share a bot identity: an explicit id owned by another app is a configuration error.
+  if (explicitBot?.app_id && explicitBot.app_id !== appId) {
+    throw new Error(`Slack bot ${explicitBot.bot_id} already belongs to app ${explicitBot.app_id}`);
+  }
+  if (app.bot_user_id) {
+    const owner = ss.bots.all().find((bot) => bot.user_id === app.bot_user_id && bot.app_id && bot.app_id !== appId);
+    if (owner) throw new Error(`Slack bot user ${app.bot_user_id} already belongs to app ${owner.app_id}`);
+  }
+  // Display names only adopt unowned legacy bots, so same-name apps keep separate bots.
+  const legacyBot = ss.bots.all().find((bot) => bot.name === botName && !bot.app_id);
+  const existingBot = explicitBot ?? legacyBot;
+  if (existingBot?.user_id && app.bot_user_id && existingBot.user_id !== app.bot_user_id) {
+    throw new Error(`Slack bot ${existingBot.bot_id} already uses bot user ${existingBot.user_id}`);
+  }
   const botId = app.bot_id ?? existingBot?.bot_id ?? generateSlackId("B");
   const botUserId = app.bot_user_id ?? existingBot?.user_id ?? generateSlackId("U");
   const bot =
@@ -563,6 +735,29 @@ function seedOAuthInstallation(
 function resolveSeedTokenUserId(ss: ReturnType<typeof getSlackStore>, userRef: string | undefined): string | undefined {
   if (!userRef) return undefined;
   return ss.users.findOneBy("user_id", userRef)?.user_id ?? ss.users.findOneBy("name", userRef)?.user_id ?? userRef;
+}
+
+/** Resolves a seeded user group member by user ID or name, rejecting unknown, inactive, and ineligible users. */
+function resolveSeedUsergroupUser(
+  ss: ReturnType<typeof getSlackStore>,
+  teamId: string,
+  groupName: string,
+  ref: string,
+): string {
+  const user = ss.users.findOneBy("user_id", ref) ?? ss.users.findOneBy("name", ref);
+  if (!user) throw new Error(`Slack seed usergroup "${groupName}" references unknown user "${ref}"`);
+  if (user.deleted) throw new Error(`Slack seed usergroup "${groupName}" references inactive user "${ref}"`);
+  if (!isEligibleUsergroupMember(user, teamId)) {
+    throw new Error(`Slack seed usergroup "${groupName}" references ineligible user "${ref}"`);
+  }
+  return user.user_id;
+}
+
+/** Resolves a seeded user group default channel by channel ID or name, rejecting unknown channels. */
+function resolveSeedUsergroupChannel(ss: ReturnType<typeof getSlackStore>, groupName: string, ref: string): string {
+  const channel = ss.channels.findOneBy("channel_id", ref) ?? ss.channels.findOneBy("name", ref);
+  if (!channel) throw new Error(`Slack seed usergroup "${groupName}" references unknown channel "${ref}"`);
+  return channel.channel_id;
 }
 
 function slugifySlackBotName(value: string): string {
