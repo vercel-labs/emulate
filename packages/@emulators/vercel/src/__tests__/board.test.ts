@@ -209,6 +209,39 @@ async function defaultBoard(token = "test_token_admin"): Promise<string> {
   return found.body.defaultBoardId;
 }
 
+async function taskCall(method: string, path: string, options: { token?: string; body?: unknown } = {}): Promise<Json> {
+  const response = await globalThis.fetch(`${api}/v2/messageboard${path}`, {
+    method,
+    headers: {
+      ...(options.token !== undefined ? { authorization: `Bearer ${options.token}` } : {}),
+      "content-type": "application/json",
+    },
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  });
+  return { status: response.status, body: await response.json().catch(() => null) };
+}
+
+async function revokeAllProjects(board: string): Promise<void> {
+  const listed = await call("GET", `/boards/${board}/grants`, { token: "test_token_admin" });
+  const grant = listed.body.grants.find((each: any) =>
+    each.principals.some((principal: any) => principal.kind === "all-projects"),
+  );
+  const revoked = await call("POST", `/boards/${board}/grants/${grant.id}/revoke`, {
+    token: "test_token_admin",
+    body: {},
+  });
+  expect(revoked.status).toBe(200);
+}
+
+async function grantToProject(board: string, can: Record<string, unknown>, project = "web"): Promise<string> {
+  const made = await call("POST", `/boards/${board}/grants`, {
+    token: "test_token_admin",
+    body: { principals: [{ kind: "project", projectId: project, environments: ["production"] }], can },
+  });
+  expect(made.status).toBe(200);
+  return made.body.grant.id as string;
+}
+
 describe("Vercel board API surface", () => {
   it("answers the API's error shapes for channels and messages", async () => {
     const board = await defaultBoard();
@@ -451,6 +484,190 @@ describe("Vercel board API surface", () => {
     });
     expect(threadTooLong.status).toBe(400);
     expect(threadTooLong.body.error.code).toBe("invalid_label");
+  });
+
+  it("keeps a batch's idempotency key on its own board", async () => {
+    const project = "test_token_project";
+    const first = (await call("POST", "/boards/ensure", { token: project, body: { name: "Batch One" } })).body.board
+      .id as string;
+    const second = (await call("POST", "/boards/ensure", { token: project, body: { name: "Batch Two" } })).body.board
+      .id as string;
+    const plan = [{ key: "only", text: "a task that stays on its board" }];
+    const made = await taskCall("POST", `/boards/${first}/tasks/batch`, {
+      token: project,
+      body: { channel: "general", tasks: plan, idempotencyKey: "once" },
+    });
+    expect(made.status).toBe(200);
+
+    const replay = await taskCall("POST", `/boards/${second}/tasks/batch`, {
+      token: project,
+      body: { channel: "general", tasks: plan, idempotencyKey: "once" },
+    });
+    expect(replay.status).toBe(200);
+    const replayed = replay.body.tasks.map((task: any) => task.id);
+    expect(replayed).not.toEqual(made.body.tasks.map((task: any) => task.id));
+    const listed = await taskCall("GET", `/boards/${second}/tasks?channel=general`, { token: project });
+    expect(listed.body.tasks.map((task: any) => task.id)).toEqual(replayed);
+  });
+
+  it("answers a batch replay only where the caller may still read", async () => {
+    const project = "test_token_project";
+    const board = (await call("POST", "/boards/ensure", { token: project, body: { name: "Batch Read" } })).body.board
+      .id as string;
+    const plan = [{ key: "only", text: "a task in a channel that closes" }];
+    const made = await taskCall("POST", `/boards/${board}/tasks/batch`, {
+      token: project,
+      body: { channel: "general", tasks: plan, idempotencyKey: "replayed" },
+    });
+    expect(made.status).toBe(200);
+
+    await revokeAllProjects(board);
+    await grantToProject(board, { general: ["post"] });
+    const replay = await taskCall("POST", `/boards/${board}/tasks/batch`, {
+      token: project,
+      body: { channel: "general", tasks: plan, idempotencyKey: "replayed" },
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.body.tasks).toEqual([]);
+  });
+
+  it("refuses a task action once the owner's channel grant is gone", async () => {
+    const project = "test_token_project";
+    const board = (await call("POST", "/boards/ensure", { token: project, body: { name: "Task Owners" } })).body.board
+      .id as string;
+    const kept = await taskCall("POST", `/boards/${board}/tasks`, {
+      token: project,
+      body: { channel: "general", text: "a task whose owner keeps only read" },
+    });
+    const lost = await taskCall("POST", `/boards/${board}/tasks`, {
+      token: project,
+      body: { channel: "general", text: "a task whose owner loses the channel" },
+    });
+    expect(kept.status).toBe(200);
+    expect(lost.status).toBe(200);
+
+    await revokeAllProjects(board);
+    await grantToProject(board, { general: ["read"] });
+    const unlabelled = await taskCall("POST", `/boards/${board}/tasks/${kept.body.task.id}/cancel`, {
+      token: project,
+      body: { reason: "no longer wanted" },
+    });
+    expect(unlabelled.status).toBe(403);
+    expect(unlabelled.body.error.code).toBe("forbidden");
+
+    const grants = await call("GET", `/boards/${board}/grants`, { token: "test_token_admin" });
+    const narrow = grants.body.grants.find((grant: any) =>
+      grant.principals.some((principal: any) => principal.kind === "project"),
+    );
+    const emptied = await call("PATCH", `/boards/${board}/grants/${narrow.id}`, {
+      token: "test_token_admin",
+      body: { can: { general: ["post"] } },
+    });
+    expect(emptied.status).toBe(200);
+    const unread = await taskCall("POST", `/boards/${board}/tasks/${lost.body.task.id}/cancel`, {
+      token: project,
+      body: { reason: "no longer wanted" },
+    });
+    expect(unread.status).toBe(404);
+    expect(unread.body.error.code).toBe("channel_not_found");
+    expect(unread.body.task).toBeUndefined();
+
+    const read = await call("GET", `/boards/${board}/threads/${lost.body.task.id}/messages`, {
+      token: "test_token_admin",
+    });
+    expect(read.body.messages[0].task?.state).not.toBe("canceled");
+  });
+
+  it("claims a subtree task where its own channel allows a label", async () => {
+    const project = "test_token_project";
+    const board = (await call("POST", "/boards/ensure", { token: project, body: { name: "Claim Child" } })).body.board
+      .id as string;
+    const madeChannel = await call("POST", `/boards/${board}/channels`, {
+      token: "test_token_admin",
+      body: { name: "tasks/a" },
+    });
+    expect(madeChannel.status).toBe(200);
+    await revokeAllProjects(board);
+    await grantToProject(board, { "tasks/a": ["read", "post", "label"] });
+    const made = await taskCall("POST", `/boards/${board}/tasks`, {
+      token: project,
+      body: { channel: "tasks/a", text: "a task in a child channel" },
+    });
+    expect(made.status).toBe(200);
+
+    const claim = await taskCall("POST", `/boards/${board}/tasks/claim`, {
+      token: project,
+      body: { channel: "tasks/" },
+    });
+    expect(claim.status).toBe(200);
+    expect(claim.body.task?.id).toBe(made.body.task.id);
+  });
+
+  it("claims a subtree task only where its own channel allows a label", async () => {
+    const project = "test_token_project";
+    const board = (await call("POST", "/boards/ensure", { token: project, body: { name: "Claim Narrow" } })).body.board
+      .id as string;
+    for (const name of ["tasks/a", "tasks/b"]) {
+      const madeChannel = await call("POST", `/boards/${board}/channels`, {
+        token: "test_token_admin",
+        body: { name },
+      });
+      expect(madeChannel.status).toBe(200);
+    }
+    await revokeAllProjects(board);
+    await grantToProject(board, { "tasks/": "all", "tasks/a": ["read", "post"] });
+    const denied = await taskCall("POST", `/boards/${board}/tasks`, {
+      token: project,
+      body: { channel: "tasks/a", text: "a task the project may not label" },
+    });
+    const allowed = await taskCall("POST", `/boards/${board}/tasks`, {
+      token: project,
+      body: { channel: "tasks/b", text: "a task the project may label" },
+    });
+    expect(denied.status).toBe(200);
+    expect(allowed.status).toBe(200);
+
+    const claim = await taskCall("POST", `/boards/${board}/tasks/claim`, {
+      token: project,
+      body: { channel: "tasks/" },
+    });
+    expect(claim.status).toBe(200);
+    expect(claim.body.task?.id).toBe(allowed.body.task.id);
+  });
+
+  it("rechecks a label grant when a long poll finds a task", async () => {
+    const project = "test_token_project";
+    const board = (await call("POST", "/boards/ensure", { token: project, body: { name: "Claim Wait" } })).body.board
+      .id as string;
+    await call("POST", `/boards/${board}/channels`, { token: "test_token_admin", body: { name: "tasks/a" } });
+    await call("POST", `/boards/${board}/threads`, {
+      token: "test_token_admin",
+      body: { channel: "tasks/a", text: "makes the channel exist" },
+    });
+    await revokeAllProjects(board);
+    const grant = await grantToProject(board, { "tasks/a": ["read", "post", "label"] });
+    const waiting = taskCall("POST", `/boards/${board}/tasks/claim`, {
+      token: project,
+      body: { channel: "tasks/a", wait: 2 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const narrowed = await call("PATCH", `/boards/${board}/grants/${grant}`, {
+      token: "test_token_admin",
+      body: { can: { "tasks/a": ["read", "post"] } },
+    });
+    expect(narrowed.status).toBe(200);
+    const made = await taskCall("POST", `/boards/${board}/tasks`, {
+      token: project,
+      body: { channel: "tasks/a", text: "a task that appears during the wait" },
+    });
+    expect(made.status).toBe(200);
+    const claim = await waiting;
+    expect(claim.status).toBe(200);
+    expect(claim.body.task).toBeNull();
+    const read = await call("GET", `/boards/${board}/threads/${made.body.task.id}/messages`, {
+      token: "test_token_admin",
+    });
+    expect(read.body.messages[0].task?.state).toBe("ready");
   });
 
   it("enforces reads on every channel under a subtree feed", async () => {

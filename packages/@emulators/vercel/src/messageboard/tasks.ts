@@ -133,6 +133,9 @@ function owns(session: Session, board: Board, identity: Identity, channel: Chann
 }
 
 function requireOwner(session: Session, board: Board, identity: Identity, channel: Channel, task: TaskRecord): void {
+  // Changing a task writes its board.task label: a grant that no longer allows labelling ends these actions.
+  if (!canWrite(session, board, identity.who, "label", channel.name))
+    throw new ApiFault(403, "forbidden", "changing a task takes label at its channel");
   if (!owns(session, board, identity, channel, task))
     throw new ApiFault(403, "task_not_owned", "this task is someone else's to change");
 }
@@ -376,6 +379,8 @@ function nextClaimable(
     if (!channel || !root?.task) continue;
     if (channel.name !== path && !(subtree && channel.name.startsWith(`${path}/`))) continue;
     if (!mayRead(session, board, identity.who, channel)) continue;
+    // Claiming writes the task's board.task label, and a grant on this channel may be narrower than its parent's.
+    if (!canWrite(session, board, identity.who, "label", channel.name)) continue;
     const task = root.task;
     if (stateNow(task) !== "ready") continue;
     if (task.for !== null && !(task.for === identity.actor.id && task.owner === principalKey(identity.actor))) continue;
@@ -452,7 +457,7 @@ function planBatch(
       external: checked.ids,
       inside,
       completed: checked.completed,
-      attachments: resolveAttachments(session, board, spec.attachments),
+      attachments: resolveAttachments(session, board, identity, spec.attachments),
     });
   }
   const state = new Uint8Array(specs.length);
@@ -661,7 +666,7 @@ export function taskRoutes(context: RouteContext): void {
         throw new ApiFault(409, "task_waiting", "the task would wait for its needs");
       if (claimRequested && forActor !== null && forActor !== actor.id)
         throw new ApiFault(409, "task_assigned", `the task would be assigned to ${forActor}`);
-      const attachments = resolveAttachments(session, board, body.attachments);
+      const attachments = resolveAttachments(session, board, identity, body.attachments);
       const existing = session.ms.channels.findBy("boardId", board.uid).find((channel) => channel.name === channelName);
       const channel =
         existing ??
@@ -723,16 +728,26 @@ export function taskRoutes(context: RouteContext): void {
         .update(JSON.stringify({ channel: channelName, tasks: specs }))
         .digest("hex");
       const key = body.idempotencyKey ?? body.id;
-      const receiptKey = typeof key === "string" ? `task-batch:${principalKey(identity.actor)}:${key}` : null;
+      const receiptKey =
+        typeof key === "string" ? `task-batch:${board.uid}:${principalKey(identity.actor)}:${key}` : null;
       if (receiptKey !== null) {
         const receipt = session.ms.receipts.findOneBy("key", receiptKey);
-        if (receipt) {
+        if (receipt && receipt.boardId === board.uid) {
           const answer = JSON.parse(receipt.answer) as { hash: string; ids: string[] };
           if (answer.hash !== hash)
             throw new ApiFault(409, "duplicate_id", `the ID ${String(key)} already named a different batch`);
+          // The receipt names threads, and a grant may have moved since: answer with the ones this caller still reads.
           const threads = answer.ids
             .map((id) => session.ms.threads.findOneBy("uid", id))
-            .filter((thread): thread is Thread => thread !== undefined);
+            .filter((thread): thread is Thread => thread !== undefined && thread.boardId === board.uid)
+            .filter((thread) => {
+              const channel = channelOfThread(session, thread);
+              return (
+                channel !== undefined &&
+                rootOfThread(session, thread)?.task !== undefined &&
+                mayRead(session, board, identity.who, channel)
+              );
+            });
           return c.json({
             tasks: threads.map((thread) => taskItem(session, thread, rootOfThread(session, thread)!.task!)),
           });
@@ -821,14 +836,6 @@ export function taskRoutes(context: RouteContext): void {
       if (body === null) return fail(c, 400, "invalid_request", "The request body isn't JSON.");
       const channelName = typeof body.channel === "string" ? body.channel : "";
       if (channelName.length === 0) throw new ApiFault(400, "invalid_request", "A ready claim names a channel");
-      const subtree = channelName.endsWith("/");
-      const path = subtree ? channelName.slice(0, -1) : channelName;
-      const known = session.ms.channels.findBy("boardId", board.uid).find((channel) => channel.name === path);
-      const canLabelThere = known
-        ? canWrite(session, board, identity.who, "label", known.name)
-        : canOf(session, board, identity.who, path).includes("label") ||
-          canOf(session, board, identity.who, "*").includes("label");
-      if (!canLabelThere) throw new ApiFault(403, "forbidden");
       const labels = body.labels && typeof body.labels === "object" ? (body.labels as Record<string, string>) : {};
       const from = Array.isArray(body.from) ? (body.from as string[]) : [];
       const lease = leaseOf(body.leaseSeconds ?? body.lease);
@@ -837,6 +844,9 @@ export function taskRoutes(context: RouteContext): void {
       for (;;) {
         const next = nextClaimable(session, board, identity, channelName, labels, from);
         if (next) {
+          // Checked again here, after any wait: the grants that made this task claimable may have changed.
+          if (!canWrite(session, board, identity.who, "label", next.channel.name))
+            throw new ApiFault(403, "forbidden", "claiming a task takes label at its channel");
           const token = String(body.claimToken ?? randomUUID());
           const claim = claiming(
             session,
@@ -868,6 +878,9 @@ export function taskRoutes(context: RouteContext): void {
       const body = await bodyOf(c);
       if (body === null) return fail(c, 400, "invalid_request", "The request body isn't JSON.");
       const { thread, channel, root, task } = taskOfThread(session, board, c.req.param("task"));
+      // Every action answers with the task's root message, so the channel has to be one this caller reads.
+      if (!mayRead(session, board, identity.who, channel))
+        throw new ApiFault(404, "channel_not_found", "channel_not_found");
       const actor = identity.actor;
       const proof = body.claimToken ?? body.token;
 

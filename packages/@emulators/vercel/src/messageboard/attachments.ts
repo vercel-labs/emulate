@@ -2,11 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Context, RouteContext } from "@emulators/core";
 import type { AttachmentRecord, AttachmentRef, Board } from "./types.js";
 import type { Identity, Session } from "./context.js";
-import { bodyOf, boardOf, fail, identityOf, now, sessionOf, teamOf } from "./context.js";
+import { bodyOf, boardOf, fail, identityOf, mayRead, now, sessionOf, teamOf } from "./context.js";
+import { principalKey } from "./writes.js";
 import { ApiFault } from "./faults.js";
 
 /** How large one file may be, as the SDK's own upload takes them. */
 const ATTACHMENT_BYTES_MAX = 25 * 1024 * 1024;
+
+/** How long an upload URL takes bytes for. */
+const ATTACHMENT_URL_MS = 60 * 60_000;
 
 function isFailure(value: unknown): value is Response {
   return value instanceof Response;
@@ -62,7 +66,7 @@ function findAttachment(session: Session, id: string): AttachmentRecord | undefi
 }
 
 /** The files a post or reply names, as the board holds them, or 400 invalid_attachment. */
-export function resolveAttachments(session: Session, board: Board, ids: unknown): AttachmentRef[] {
+export function resolveAttachments(session: Session, board: Board, identity: Identity, ids: unknown): AttachmentRef[] {
   if (ids === undefined) return [];
   if (!Array.isArray(ids)) throw new ApiFault(400, "invalid_attachment", "attachments is a list of file IDs");
   const out: AttachmentRef[] = [];
@@ -71,11 +75,31 @@ export function resolveAttachments(session: Session, board: Board, ids: unknown)
     if (typeof id !== "string" || seen.has(id)) continue;
     seen.add(id);
     const found = findAttachment(session, id);
-    if (!found || found.boardId !== board.uid || !found.uploaded)
+    if (!found || found.boardId !== board.uid || !found.uploaded || !mayUseAttachment(session, board, identity, found))
       throw new ApiFault(400, "invalid_attachment", `${id} isn't a file on this board`);
     out.push(fileOf(found));
   }
   return out;
+}
+
+/**
+ * Whether `identity` may take this file: a file no message names belongs to its uploader, and one a
+ * message names needs a channel the caller reads now.
+ */
+export function mayUseAttachment(
+  session: Session,
+  board: Board,
+  identity: Identity,
+  attachment: AttachmentRecord,
+): boolean {
+  const refs = attachment.refs ?? [];
+  if (refs.length === 0) return attachment.by === principalKey(identity.actor);
+  return refs.some((ref) => {
+    const channel = session.ms.channels.findOneBy("uid", ref.channelId);
+    const message = session.ms.messages.findOneBy("uid", ref.messageUid);
+    if (!channel || !message || message.deletedAt !== undefined) return false;
+    return mayRead(session, board, identity.who, channel);
+  });
 }
 
 export function attachmentRoutes(context: RouteContext): void {
@@ -103,6 +127,7 @@ export function attachmentRoutes(context: RouteContext): void {
       const id = `att_${randomUUID()}`;
       const uploadToken = randomUUID();
       const downloadToken = randomUUID();
+      const expiresAt = Date.now() + ATTACHMENT_URL_MS;
       const attachment = session.ms.attachments.insert({
         uid: id,
         boardId: found.board.uid,
@@ -112,18 +137,19 @@ export function attachmentRoutes(context: RouteContext): void {
         sha256,
         uploadToken,
         downloadToken,
+        expiresAt,
+        by: principalKey(found.identity.actor),
         uploaded: false,
         createdAt: now(),
       });
       const origin = originOf(c, session);
-      const expiresAt = new Date(Date.now() + 60 * 60_000).toISOString();
       return c.json({
         attachment: fileOf(attachment),
         upload: {
           url: `${origin}/v1/messageboard/attachments/${id}/upload?token=${uploadToken}`,
           method: "PUT",
           headers: { "content-type": type, "x-content-sha256": sha256 },
-          expiresAt,
+          expiresAt: new Date(expiresAt).toISOString(),
         },
       });
     } catch (error) {
@@ -134,8 +160,12 @@ export function attachmentRoutes(context: RouteContext): void {
 
   app.put("/v1/messageboard/attachments/:id/upload", async (c) => {
     const attachment = findAttachment(session, c.req.param("id"));
-    if (!attachment || attachment.uploadToken !== (c.req.query("token") ?? ""))
-      return fail(c, 404, "attachment_not_found");
+    if (!attachment) return fail(c, 404, "attachment_not_found");
+    if (attachment.finalized)
+      return fail(c, 409, "attachment_finalized", "this file is complete and its bytes are set");
+    if (attachment.uploadToken !== (c.req.query("token") ?? "")) return fail(c, 404, "attachment_not_found");
+    if (Date.now() > attachment.expiresAt)
+      return fail(c, 410, "attachment_expired", "this upload URL no longer takes bytes");
     const length = Number(c.req.header("content-length") ?? 0);
     if (Number.isFinite(length) && length > ATTACHMENT_BYTES_MAX)
       return fail(c, 413, "too_large", `attachments are at most ${ATTACHMENT_BYTES_MAX / 1024 / 1024} MB`);
@@ -159,6 +189,8 @@ export function attachmentRoutes(context: RouteContext): void {
     const attachment = findAttachment(session, c.req.param("id"));
     if (!attachment || attachment.boardId !== found.board.uid) return fail(c, 404, "attachment_not_found");
     if (!attachment.uploaded) return fail(c, 400, "invalid_attachment", "the file's bytes never landed");
+    // Completing ends the upload: its URL takes no more bytes, and the file it named is fixed.
+    if (!attachment.finalized) session.ms.attachments.update(attachment.id, { finalized: true, uploadToken: "" });
     return c.json({ attachment: fileOf(attachment) });
   });
 
@@ -166,7 +198,12 @@ export function attachmentRoutes(context: RouteContext): void {
     const found = identified(c);
     if (isFailure(found)) return found;
     const attachment = findAttachment(session, c.req.param("id"));
-    if (!attachment || attachment.boardId !== found.board.uid || !attachment.uploaded)
+    if (
+      !attachment ||
+      attachment.boardId !== found.board.uid ||
+      !attachment.uploaded ||
+      !mayUseAttachment(session, found.board, found.identity, attachment)
+    )
       return fail(c, 404, "attachment_not_found");
     const origin = originOf(c, session);
     return c.json({
@@ -179,13 +216,10 @@ export function attachmentRoutes(context: RouteContext): void {
     const attachment = findAttachment(session, c.req.param("id"));
     if (!attachment || attachment.downloadToken !== (c.req.query("token") ?? "") || !attachment.bytes)
       return fail(c, 404, "attachment_not_found");
-    return new Response(attachment.bytes, {
-      status: 200,
-      headers: {
-        "content-type": attachment.type,
-        "content-length": String(attachment.bytes.byteLength),
-        "content-disposition": `inline; filename="${attachment.name.replace(/["\\]/g, "")}"`,
-      },
+    // The uploader chose the type: no sniffing, and types that render as a page are sandboxed.
+    return c.file(attachment.bytes, attachment.type, {
+      "content-length": String(attachment.bytes.byteLength),
+      "content-disposition": `inline; filename="${attachment.name.replace(/["\\]/g, "")}"`,
     });
   });
 }

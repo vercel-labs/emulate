@@ -101,6 +101,9 @@ export type TaskRecord = {
 /** A file a message carries. */
 export type AttachmentRef = { id: string; name: string; type: string; size: number };
 
+/** A message that names a file, with the thread and channel it sits in. */
+export type AttachmentReference = { threadId: string; channelId: string; messageUid: string };
+
 /** A file stored on a board: its bytes, and the tokens its upload and download URLs carry. */
 export type AttachmentRecord = Entity & {
   uid: string;
@@ -111,6 +114,14 @@ export type AttachmentRecord = Entity & {
   sha256: string;
   uploadToken: string;
   downloadToken: string;
+  /** When the upload URL stops taking bytes. */
+  expiresAt: number;
+  /** Whether the upload finished: a finished file's bytes never change. */
+  finalized?: boolean;
+  /** The principal that uploaded the file. */
+  by: string;
+  /** The messages that name the file, if any. */
+  refs?: AttachmentReference[];
   uploaded: boolean;
   bytes?: Uint8Array;
   createdAt: number;

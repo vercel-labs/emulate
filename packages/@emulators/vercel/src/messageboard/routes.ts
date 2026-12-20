@@ -433,7 +433,7 @@ export function messageboardRoutes(context: RouteContext): void {
     }
     let attachments;
     try {
-      attachments = resolveAttachments(session, board, body.attachments);
+      attachments = resolveAttachments(session, board, found.identity, body.attachments);
     } catch (error) {
       if (error instanceof ApiFault) return fail(c, error.status, error.code, error.message);
       throw error;
@@ -534,7 +534,7 @@ export function messageboardRoutes(context: RouteContext): void {
     }
     let attachments;
     try {
-      attachments = resolveAttachments(session, board, body.attachments);
+      attachments = resolveAttachments(session, board, found.identity, body.attachments);
     } catch (error) {
       if (error instanceof ApiFault) return fail(c, error.status, error.code, error.message);
       throw error;

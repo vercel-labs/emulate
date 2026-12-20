@@ -60,6 +60,15 @@ export function reply(
     lastActivityAt: createdAt,
     lastMessage: { id: message.uid, sequence, createdAt, createdBy: actor },
   });
+  for (const file of attachments) {
+    const record = session.ms.attachments.findOneBy("uid", file.id);
+    if (!record || record.boardId !== board.uid) continue;
+    const refs = record.refs ?? [];
+    if (refs.some((ref) => ref.messageUid === message.uid)) continue;
+    session.ms.attachments.update(record.id, {
+      refs: [...refs, { threadId: thread.uid, channelId: channel.uid, messageUid: message.uid }],
+    });
+  }
   emit(session, board, channel, {
     type: "message.posted",
     actor,
