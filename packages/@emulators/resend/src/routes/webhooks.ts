@@ -86,7 +86,9 @@ export function webhookRoutes(ctx: RouteContext): void {
       changes.status = body.status as ResendWebhook["status"];
     }
 
-    const updated = rs().webhooks.update(webhook.id, changes)!;
+    const updated = rs().webhooks.update(webhook.id, changes);
+    // A concurrent delete between the lookup above and the parsed body leaves no row to update.
+    if (!updated) return resendError(c, 404, "not_found", "Webhook not found");
     subscribeWebhook(webhooks, updated);
 
     return c.json({ object: "webhook", id: updated.uuid });

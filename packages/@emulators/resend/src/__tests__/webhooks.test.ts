@@ -150,6 +150,35 @@ describe("Resend Webhooks API", () => {
     expect(((await res.json()) as { name: string }).name).toBe("validation_error");
     expect((await request(server, "PATCH", "/webhooks/missing", { status: "enabled" })).status).toBe(404);
   });
+
+  it("answers 404 when the webhook is deleted while the patch body is read", async () => {
+    const server = setup();
+    const created = (await (
+      await request(server, "POST", "/webhooks", { endpoint: `${receiverUrl}/hook`, events: ["email.sent"] })
+    ).json()) as { id: string };
+
+    // The handler looks the row up before it awaits the body, so the delete below lands between the two:
+    // pull runs only when the handler reads the body.
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const rs = getResendStore(server.store);
+        const row = rs.webhooks.findOneBy("uuid", created.id);
+        expect(row).toBeDefined();
+        rs.webhooks.delete(row!.id);
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ status: "disabled" })));
+        controller.close();
+      },
+    });
+    const res = await server.app.request(`${base}/webhooks/${created.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer re_test" },
+      body,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" });
+
+    expect(res.status).toBe(404);
+    expect(((await res.json()) as { name: string }).name).toBe("not_found");
+  });
 });
 
 describe("Resend webhook delivery", () => {
