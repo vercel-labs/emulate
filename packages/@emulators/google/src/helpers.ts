@@ -1094,11 +1094,75 @@ export function buildMessageQueryMatcher(
   userEmail: string,
   query: string,
 ): (message: GoogleMessage) => boolean {
-  const terms = query.match(/"[^"]+"|\S+/g) ?? [];
-  const predicates = terms.flatMap((term) => buildQueryPredicates(gs, userEmail, term));
+  const tokens = query.match(/[(){}]|[^\s(){}"]*"[^"]*"|[^\s(){}]+/g) ?? [];
+  const node = parseQueryGroup(gs, userEmail, tokens, { index: 0 }, null);
+  return (message) => matchesQueryNode(node, message);
+}
 
-  if (!predicates.length) return () => true;
-  return (message) => predicates.every((predicate) => predicate(message));
+type QueryNode =
+  | { kind: "term"; predicates: Array<(message: GoogleMessage) => boolean> }
+  | { kind: "all" | "any"; nodes: QueryNode[] }
+  | { kind: "not"; node: QueryNode };
+
+function matchesQueryNode(node: QueryNode, message: GoogleMessage): boolean {
+  switch (node.kind) {
+    case "term":
+      return node.predicates.every((predicate) => predicate(message));
+    case "all":
+      return node.nodes.every((child) => matchesQueryNode(child, message));
+    case "any":
+      return node.nodes.length === 0 || node.nodes.some((child) => matchesQueryNode(child, message));
+    case "not":
+      return !matchesQueryNode(node.node, message);
+  }
+}
+
+/**
+ * Gmail's search grammar: terms side by side all match, `OR` between them either, `{a b}` any of its terms, `(a b)`
+ * groups, and a leading `-` negates a term or a group.
+ */
+function parseQueryGroup(
+  gs: GoogleStore,
+  userEmail: string,
+  tokens: string[],
+  position: { index: number },
+  closing: ")" | "}" | null,
+): QueryNode {
+  const alternatives: QueryNode[][] = [[]];
+  while (position.index < tokens.length) {
+    const token = tokens[position.index++];
+    if (token === closing) break;
+    if (token === "OR" && closing !== "}") {
+      alternatives.push([]);
+      continue;
+    }
+    const operand = parseQueryOperand(gs, userEmail, tokens, position, token);
+    if (operand) alternatives[alternatives.length - 1].push(operand);
+  }
+  if (closing === "}") return { kind: "any", nodes: alternatives.flat() };
+  const groups = alternatives.filter((nodes) => nodes.length > 0).map((nodes): QueryNode => ({ kind: "all", nodes }));
+  return groups.length === 1 ? groups[0] : { kind: "any", nodes: groups };
+}
+
+function parseQueryOperand(
+  gs: GoogleStore,
+  userEmail: string,
+  tokens: string[],
+  position: { index: number },
+  token: string,
+): QueryNode | null {
+  if (token === "(") return parseQueryGroup(gs, userEmail, tokens, position, ")");
+  if (token === "{") return parseQueryGroup(gs, userEmail, tokens, position, "}");
+  if (token === ")" || token === "}") return null;
+  if (token.startsWith("-")) {
+    const negated =
+      token === "-"
+        ? parseQueryOperand(gs, userEmail, tokens, position, tokens[position.index++] ?? "")
+        : parseQueryOperand(gs, userEmail, tokens, position, token.slice(1));
+    return negated ? { kind: "not", node: negated } : null;
+  }
+  const predicates = buildQueryPredicates(gs, userEmail, token);
+  return predicates.length > 0 ? { kind: "term", predicates } : null;
 }
 
 export function buildRawMessage(message: {
@@ -1183,11 +1247,6 @@ function buildQueryPredicates(
 
   const lower = cleaned.toLowerCase();
   if (lower === "or" || lower === "and") return [];
-
-  if (lower.startsWith("-label:")) {
-    const labelQuery = cleaned.slice(7);
-    return [(message) => !messageMatchesLabelQuery(gs, userEmail, message, labelQuery)];
-  }
 
   if (lower.startsWith("label:")) {
     const labelQuery = cleaned.slice(6);
@@ -1536,7 +1595,8 @@ function cleanToken(token: string): string {
     .trim()
     .replace(/^[()]+/, "")
     .replace(/[()]+$/, "")
-    .replace(/^"(.*)"$/, "$1");
+    .replace(/^"(.*)"$/, "$1")
+    .replace(/^([a-z0-9_]+:)"(.*)"$/i, "$1$2");
 }
 
 function stripHtml(html: string): string {
