@@ -2,6 +2,7 @@ import { ai } from "./ai";
 import { apple } from "./apple";
 import { aws } from "./aws";
 import { clerk } from "./clerk";
+import { discord } from "./discord";
 import { expo } from "./expo";
 import { github } from "./github";
 import { google } from "./google";
@@ -26,6 +27,7 @@ export const consoleServices: ConsoleService[] = [
   apple,
   aws,
   clerk,
+  discord,
   expo,
   github,
   google,

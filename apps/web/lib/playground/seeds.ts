@@ -10,6 +10,7 @@ export const fallbackUsers: Record<string, AuthFallback> = {
   apple: { login: "testuser@icloud.com", id: 1, scopes: ["openid", "email", "name"] },
   aws: { login: "admin", id: 1, scopes: ["s3:*", "sqs:*", "iam:*", "sts:*"] },
   clerk: { login: "test@example.com", id: 1, scopes: [] },
+  discord: { login: "100000000000000002", id: 2, scopes: ["identify", "guilds", "bot"] },
   github: { login: "admin", id: 1, scopes: ["repo", "user", "admin:org", "admin:repo_hook"] },
   google: { login: "testuser@gmail.com", id: 1, scopes: ["openid", "email", "profile"] },
   linear: { login: "admin@linear.local", id: 1, scopes: [] },
