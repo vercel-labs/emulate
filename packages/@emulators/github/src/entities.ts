@@ -494,6 +494,16 @@ export interface GitHubCheckSuite extends Entity {
   app_id: number | null;
 }
 
+/** A SARIF analysis upload, identified by the id the code scanning API hands back to the uploader. */
+export interface GitHubCodeScanningSarif extends Entity {
+  sarif_id: string;
+  repo_id: number;
+  commit_sha: string;
+  ref: string;
+  uploaded_at: string;
+  processing_status: "pending" | "complete" | "failed";
+}
+
 export interface GitHubOAuthApp extends Entity {
   client_id: string;
   client_secret: string;

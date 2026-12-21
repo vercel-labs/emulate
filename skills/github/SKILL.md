@@ -586,6 +586,22 @@ Check-run lists by ref and suite support `page` and `per_page` (default 30, maxi
 
 Checks created with installation tokens include their GitHub App in API responses and webhooks. Suites are separated by App and commit, and `filter=latest` keeps the newest run for each App and check name. User-token checks return `app: null`; request-body `app_id` cannot set or change attribution.
 
+### Code scanning
+
+```bash
+# Upload an analysis: gzipped, base64 encoded SARIF 2.1.0
+curl -X POST http://localhost:4001/repos/octocat/hello-world/code-scanning/sarifs \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"commit_sha\": \"$SHA\", \"ref\": \"refs/heads/main\", \"sarif\": \"$(gzip -c results.sarif | base64 -w0)\"}"
+
+# Check the upload: processing_status, analyses_url, errors
+curl http://localhost:4001/repos/octocat/hello-world/code-scanning/sarifs/<sarif_id> \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+Uploads carry `commit_sha` (a full 40 character SHA), `ref`, and `sarif`. The emulator validates the base64, the gzip stream, the JSON, the declared SARIF version, and the run list, and answers `400` for a payload GitHub would refuse. There is no background worker, so an accepted analysis is complete when the upload returns and the first status check reports `complete`. Installation tokens need `security_events: write` to upload and `security_events: read` to check a status. Analyses, alerts, and the analyses list are not emulated, so `analyses_url` is shaped like GitHub's and points at a route the emulator does not serve.
+
 ### OAuth
 
 ```bash
