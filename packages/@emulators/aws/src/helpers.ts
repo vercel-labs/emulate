@@ -59,6 +59,18 @@ export function awsErrorXml(c: Context, code: string, message: string, status: C
   return c.text(xml, status, { "Content-Type": "application/xml" });
 }
 
+// S3 answers errors under an <Error> root (REST protocol), not the <ErrorResponse> wrapper of the query
+// protocol services (SQS, IAM), so S3 clients read the code where S3 puts it.
+export function s3ErrorXml(c: Context, code: string, message: string, status: ContentfulStatusCode = 400) {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+  <Code>${escapeXml(code)}</Code>
+  <Message>${escapeXml(message)}</Message>
+  <RequestId>${generateMessageId()}</RequestId>
+</Error>`;
+  return c.text(xml, status, { "Content-Type": "application/xml" });
+}
+
 export function escapeXml(str: string): string {
   return str
     .replace(/&/g, "&amp;")
