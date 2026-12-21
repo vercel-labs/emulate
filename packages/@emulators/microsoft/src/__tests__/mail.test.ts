@@ -874,6 +874,139 @@ describe("Microsoft Graph mail", () => {
     expect(delivered.map((message) => message.subject)).toEqual(["Draft subject"]);
   });
 
+  it("creates child folders and moves a message into one, out of the source folder's delta", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const created = await app.request(`${base}/v1.0/me/mailFolders/inbox/childFolders`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ displayName: "Handled" }),
+    });
+    expect(created.status).toBe(201);
+    const folder = (await created.json()) as { id: string; displayName: string; parentFolderId: string };
+    expect(folder.displayName).toBe("Handled");
+    const { body: inbox } = await getJson(app, "/v1.0/me/mailFolders/inbox", token);
+    expect(folder.parentFolderId).toBe(inbox.id);
+    const { body: children } = await getJson(app, "/v1.0/me/mailFolders/inbox/childFolders", token);
+    expect(children.value.map((child: { displayName: string }) => child.displayName)).toEqual(["Handled"]);
+
+    expect((await sendMail(app, token, { subject: "Move me", toRecipients: selfRecipient() })).status).toBe(202);
+    const { body: start } = await getJson(app, "/v1.0/me/mailFolders/inbox/messages/delta", token);
+    const message = start.value.find((entry: { subject: string }) => entry.subject === "Move me");
+
+    const moved = await app.request(`${base}/v1.0/me/messages/${message.id}/move`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ destinationId: folder.id }),
+    });
+    expect(moved.status).toBe(201);
+    expect(((await moved.json()) as { parentFolderId: string }).parentFolderId).toBe(folder.id);
+    const { body: handled } = await getJson(app, `/v1.0/me/mailFolders/${folder.id}/messages`, token);
+    expect(handled.value.map((entry: { subject: string }) => entry.subject)).toEqual(["Move me"]);
+    const { body: next } = await getJson(app, start["@odata.deltaLink"], token);
+    expect(next.value).toEqual([expect.objectContaining({ id: message.id, "@removed": { reason: "deleted" } })]);
+
+    const archived = await app.request(`${base}/v1.0/me/messages/${message.id}/move`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ destinationId: "archive" }),
+    });
+    expect(archived.status).toBe(201);
+    const missing = await app.request(`${base}/v1.0/me/messages/${message.id}/move`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({ destinationId: "no-such-folder" }),
+    });
+    expect(missing.status).toBe(404);
+  });
+
+  it("sends a base64 MIME message and refuses one that is not base64", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    const mime = [
+      "From: Test User <testuser@example.com>",
+      'To: "Test User" <testuser@example.com>, other@example.com',
+      "Subject: MIME hello",
+      "Message-ID: <mime-1@example.com>",
+      'Content-Type: multipart/alternative; boundary="b1"',
+      "",
+      "--b1",
+      "Content-Type: text/plain; charset=utf-8",
+      "Content-Transfer-Encoding: quoted-printable",
+      "",
+      "Hello =E2=9C=93",
+      "--b1--",
+      "",
+    ].join("\r\n");
+    const sent = await app.request(`${base}/v1.0/me/sendMail`, {
+      method: "POST",
+      headers: { ...authHeaders(token), "Content-Type": "text/plain" },
+      body: Buffer.from(mime).toString("base64"),
+    });
+    expect(sent.status).toBe(202);
+
+    const { body: sentItems } = await getJson(app, "/v1.0/me/mailFolders/sentitems/messages", token);
+    const message = sentItems.value.find((entry: { subject: string }) => entry.subject === "MIME hello");
+    expect(
+      message.toRecipients.map((recipient: { emailAddress: { address: string } }) => recipient.emailAddress.address),
+    ).toEqual(["testuser@example.com", "other@example.com"]);
+    expect(message.internetMessageId).toBe("<mime-1@example.com>");
+    expect(message.body.content).toBe("Hello \u2713");
+
+    const refused = await app.request(`${base}/v1.0/me/sendMail`, {
+      method: "POST",
+      headers: { ...authHeaders(token), "Content-Type": "text/plain" },
+      body: "not base64!",
+    });
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe(
+      "ErrorMimeContentInvalidBase64String",
+    );
+  });
+
+  it("answers a JSON batch request by request, with the batch's credentials", async () => {
+    const token = await accessTokenFor(app, "testuser@example.com");
+    expect((await sendMail(app, token, { subject: "Batch me", toRecipients: selfRecipient() })).status).toBe(202);
+    const { body: inbox } = await getJson(app, "/v1.0/me/mailFolders/inbox/messages", token);
+    const message = inbox.value.find((entry: { subject: string }) => entry.subject === "Batch me");
+
+    const res = await app.request(`${base}/v1.0/$batch`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({
+        requests: [
+          { id: "1", method: "GET", url: `/me/messages/${message.id}?$select=categories` },
+          {
+            id: "2",
+            method: "PATCH",
+            url: `/me/messages/${message.id}`,
+            body: { isRead: true },
+            headers: { "Content-Type": "application/json" },
+          },
+          { id: "3", method: "POST", url: `/me/messages/${message.id}/move`, body: { destinationId: "archive" } },
+          { id: "4", method: "GET", url: "/me/messages/missing" },
+        ],
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { responses: Array<{ id: string; status: number; body?: Record<string, any> }> };
+    expect(body.responses.map(({ id, status }) => ({ id, status }))).toEqual([
+      { id: "1", status: 200 },
+      { id: "2", status: 200 },
+      { id: "3", status: 201 },
+      { id: "4", status: 404 },
+    ]);
+    expect(body.responses[1].body?.isRead).toBe(true);
+    expect(body.responses[3].body?.error.code).toBe("ErrorItemNotFound");
+
+    const tooMany = await app.request(`${base}/v1.0/$batch`, {
+      method: "POST",
+      headers: authHeaders(token, true),
+      body: JSON.stringify({
+        requests: Array.from({ length: 21 }, (_, index) => ({ id: String(index), method: "GET", url: "/me" })),
+      }),
+    });
+    expect(tooMany.status).toBe(400);
+  });
+
   it("rejects sending a message that is not a draft", async () => {
     const token = await accessTokenFor(app, "testuser@example.com");
 
