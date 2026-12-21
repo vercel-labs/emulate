@@ -42,7 +42,7 @@ curl -X POST http://localhost:4003/api/auth.test \
 
 Requests without a token return `not_authed`. In relaxed scope mode, any non-empty unknown token maps to the first seeded user.
 
-Scope checks are relaxed by default for local development. Set `slack.strict_scopes: true` in seed config when you need supported Web API methods to return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `search:read`, `team:read`, `usergroups:read`, `usergroups:write`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
+Scope checks are relaxed by default for local development. Set `slack.strict_scopes: true` in seed config when you need supported Web API methods to return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `search:read`, `team:read`, `usergroups:read`, `usergroups:write`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. `openid.connect.userInfo` always requires a user token this emulator issued with the `openid` scope, and always returns only the claims that the token's `email` and `profile` scopes grant, whether or not strict mode is on. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
 
 ## Pointing Your App at the Emulator
 
@@ -67,7 +67,12 @@ const client = new WebClient(token, {
 | Real Slack URL | Emulator URL |
 |----------------|-------------|
 | `https://slack.com/oauth/v2/authorize` | `$SLACK_EMULATOR_URL/oauth/v2/authorize` |
+| `https://slack.com/openid/connect/authorize` | `$SLACK_EMULATOR_URL/openid/connect/authorize` |
+| `https://slack.com/.well-known/openid-configuration` | `$SLACK_EMULATOR_URL/.well-known/openid-configuration` |
+| `https://slack.com/openid/connect/keys` | `$SLACK_EMULATOR_URL/openid/connect/keys` |
 | `https://slack.com/api/oauth.v2.access` | `$SLACK_EMULATOR_URL/api/oauth.v2.access` |
+| `https://slack.com/api/openid.connect.token` | `$SLACK_EMULATOR_URL/api/openid.connect.token` |
+| `https://slack.com/api/openid.connect.userInfo` | `$SLACK_EMULATOR_URL/api/openid.connect.userInfo` |
 
 ### Auth.js / NextAuth.js
 
@@ -934,6 +939,17 @@ curl -X POST $BASE/api/reactions.add \
 5. Use `xoxb-` token to call Web API endpoints
 
 When `user_scope` is included in the authorize URL and callback, the exchange response includes `authed_user.access_token`, `authed_user.scope`, and `authed_user.token_type`.
+
+### Sign in with Slack (OpenID Connect)
+
+1. Read `$SLACK_EMULATOR_URL/.well-known/openid-configuration`, or point the client's issuer at `$SLACK_EMULATOR_URL`; `jwks_uri` is `$SLACK_EMULATOR_URL/openid/connect/keys`
+2. Redirect the user to `$SLACK_EMULATOR_URL/openid/connect/authorize?client_id=...&redirect_uri=...&scope=openid%20email%20profile&state=...&nonce=...&code_challenge=...&code_challenge_method=S256`
+3. The user picks a seeded user on the emulator's consent page
+4. The emulator redirects back with `?code=...&state=...`, or posts a `code` and `state` form when the request asked for `response_mode=form_post`
+5. Exchange the code at `POST /api/openid.connect.token` with `client_id` and `client_secret`, in the body or with HTTP Basic, not both, plus `redirect_uri` and, when PKCE was requested, `code_verifier`
+6. Read the identity from the `id_token` in the response, or call `POST /api/openid.connect.userInfo` with the `xoxp-` user token
+
+The flow requires a non-empty `client_id` and an explicit `openid` scope limited to `openid`, `email`, and `profile`. PKCE is optional: when the authorize request carries a `code_challenge`, the exchange must send the matching `code_verifier`. The `id_token` is RS256 signed with the key from `jwks_uri`, so a standard OpenID client verifies it and the `nonce` locally. Only the claims the granted scopes cover appear in the `id_token` and in `openid.connect.userInfo`. The exchange reads only the request body and the Authorization header, never the query string. This flow does not install the app and issues no bot token. Slack's legacy `identity.*` scopes are not simulated.
 
 ### CI Notifications via Webhook
 

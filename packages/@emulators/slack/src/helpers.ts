@@ -111,6 +111,26 @@ export function isSlackStrictScopes(store: Store): boolean {
   return store.getData<boolean>("slack.strict_scopes") === true;
 }
 
+/**
+ * Reads HTTP Basic client credentials, which the OAuth and OpenID token endpoints accept as the alternative to
+ * client_id and client_secret arguments in the body. The scheme is matched case-insensitively, as RFC 7235 requires.
+ */
+export function parseSlackBasicAuth(value: string | undefined): { clientId: string; clientSecret: string } | undefined {
+  const match = /^basic\s+/i.exec(value ?? "");
+  if (!match) return undefined;
+  try {
+    const decoded = Buffer.from(value!.slice(match[0].length), "base64").toString("utf8");
+    const separator = decoded.indexOf(":");
+    if (separator < 0) return undefined;
+    return {
+      clientId: decoded.slice(0, separator),
+      clientSecret: decoded.slice(separator + 1),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export function requireSlackScopes(c: Context, store: Store, requirements: SlackScopeRequirement[]) {
   if (!isSlackStrictScopes(store)) return undefined;
 
@@ -208,8 +228,15 @@ export function canReadSlackConversation(channel: SlackChannel, user: SlackUser 
   return !channel.is_private || isSlackChannelMember(channel, user, userId);
 }
 
-export async function parseSlackBody(c: Context): Promise<Record<string, unknown>> {
-  const query = Object.fromEntries(new URL(c.req.url).searchParams.entries());
+/**
+ * Reads Slack request arguments. Query arguments are part of the request unless a caller opts out with
+ * `includeQuery: false`, which an endpoint that must not accept credentials or codes in a URL uses.
+ */
+export async function parseSlackBody(
+  c: Context,
+  options: { includeQuery?: boolean } = {},
+): Promise<Record<string, unknown>> {
+  const query = options.includeQuery === false ? {} : Object.fromEntries(new URL(c.req.url).searchParams.entries());
   // Slack rejects a GET or HEAD body. Query arguments are the whole request.
   if (c.req.method === "GET" || c.req.method === "HEAD") return query;
 

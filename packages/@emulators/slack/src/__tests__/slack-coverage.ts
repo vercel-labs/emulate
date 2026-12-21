@@ -532,6 +532,42 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     notes: "Returns bot metadata when a bot is seeded.",
   },
   {
+    family: "openid.connect",
+    method: "openid.connect.authorize",
+    route: ["GET /openid/connect/authorize", "POST /openid/connect/authorize/callback"],
+    status: "supported",
+    testedBy: ["sign-in-with-slack.test.ts"],
+    notes:
+      "Renders the Sign in with Slack user picker and requires a non-empty client_id and an explicit openid scope limited to openid, email, and profile, response_type=code, and a registered redirect_uri or the app's single registered default. An optional PKCE code_challenge travels to the exchange, only human members can complete the sign-in, and the response is a query redirect or a form_post page. Team selection, prompt, and login_hint are not simulated.",
+  },
+  {
+    family: "openid.connect",
+    method: "openid.connect.discovery",
+    route: ["GET /.well-known/openid-configuration", "GET /openid/connect/keys"],
+    status: "supported",
+    testedBy: ["sign-in-with-slack.test.ts"],
+    notes:
+      "Publishes the local issuer, endpoints, supported scopes, response modes, and PKCE methods, and the RSA key the id_token is signed with. The key is generated once per process and its kid is the RFC 7638 thumbprint. Dynamic client registration is not simulated.",
+  },
+  {
+    family: "openid.connect",
+    method: "openid.connect.token",
+    route: "POST /api/openid.connect.token",
+    status: "supported",
+    testedBy: ["sign-in-with-slack.test.ts"],
+    notes:
+      "Exchanges a code for a user token and an RS256 id_token carrying the issuer, audience, nonce, at_hash, and the Slack claims the granted scopes cover. Takes exactly one client authentication method, body or HTTP Basic, reads nothing from the query string, binds the code to its client_id, enforces the original redirect_uri, and checks PKCE only when the authorize request supplied a challenge. Answers invalid_code, invalid_client_id, bad_client_secret, bad_redirect_uri, invalid_grant, invalid_request, unsupported_grant_type, and invalid_refresh_token. No refresh tokens are issued and the route is POST only.",
+  },
+  {
+    family: "openid.connect",
+    method: "openid.connect.userInfo",
+    route: ["GET /api/openid.connect.userInfo", "POST /api/openid.connect.userInfo"],
+    status: "supported",
+    testedBy: ["sign-in-with-slack.test.ts"],
+    notes:
+      "Returns sub, team, and user claims for a user token that carries openid, revealing email and profile claims only when those scopes were granted. Answers not_authed, invalid_auth for a token this emulator did not issue, not_allowed_token_type for any token that is not a user token, and missing_scope without openid.",
+  },
+  {
     family: "oauth",
     method: "oauth.v2.access",
     route: ["GET /api/oauth.v2.access", "POST /api/oauth.v2.access"],
