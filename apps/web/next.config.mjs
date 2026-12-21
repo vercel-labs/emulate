@@ -47,6 +47,7 @@ const oldDocsSlugs = [
   "mongoatlas",
   "resend",
   "stripe",
+  "clerk",
   "authentication",
   "architecture",
 ];

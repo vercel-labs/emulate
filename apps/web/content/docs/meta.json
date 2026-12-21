@@ -22,6 +22,7 @@
     "mongoatlas",
     "resend",
     "stripe",
+    "clerk",
     "ai",
     "expo",
     "webauthn",
