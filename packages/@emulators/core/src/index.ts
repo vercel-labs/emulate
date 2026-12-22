@@ -30,8 +30,12 @@ export {
   type ServeOptions,
 } from "./http.js";
 export { type ServicePlugin, type RouteContext, type RegisterOptions } from "./plugin.js";
+export { acceptWebSocket, isWebSocketUpgrade, type WebSocketConnection, type WebSocketUpgrade } from "./websocket.js";
 export {
   WebhookDispatcher,
+  parseCallbackHttpUrl,
+  parseCallbackOriginUrl,
+  createCallbackEgressPolicy,
   type WebhookSubscription,
   type WebhookDelivery,
   type WebhookHeaderContext,
@@ -43,6 +47,7 @@ export {
   type WebhookTransport,
   type WebhookTransportRequest,
   type WebhookTransportResponse,
+  type WebhookPinnedRequestOptions,
 } from "./webhooks.js";
 export {
   errorHandler,
@@ -57,6 +62,7 @@ export {
 } from "./middleware/error-handler.js";
 export {
   authMiddleware,
+  type RequestTokenReader,
   requireAuth,
   requireAppAuth,
   serializeTokenMap,

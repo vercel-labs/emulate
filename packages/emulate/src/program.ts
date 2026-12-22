@@ -98,6 +98,23 @@ AWS API coverage:
   aws.backend.url forwards S3, SQS, IAM, STS, and KMS to an AWS-compatible endpoint; Cognito stays local.
   The URL cannot include credentials.
 
+Google Calendar events:
+  Single events support GET, partial PATCH updates, and full PUT replacements; PUT requires start and end.
+  Creation accepts client IDs of 5 to 1024 base32hex characters, and a duplicate ID in one calendar returns 409.
+  Writes advance updated and etag; gzip bodies and POST with X-HTTP-Method-Override: PATCH are accepted.
+  Recurring event writes return 400 because recurrence expansion and the instances API are not supported.
+
+Google Calendar synchronization:
+  Event lists return updated and a final-page nextSyncToken; syncToken returns only changed events.
+  Tokens belong to one user and calendar, reject filter parameters with 400, and expire with 410.
+  The change log keeps 1,000 entries and 32 MiB per calendar, and a store reset expires every token.
+
+Google Calendar notifications:
+  Watch channels send a sync callback on registration and an exists callback after every committed write.
+  Callback addresses are validated and pinned. Remote callbacks need HTTPS, and loopback, private, link-local,
+  and metadata receivers are refused unless their exact origin is listed in google.calendar_watch_allowed_origins.
+  channels/stop needs the matching id and resourceId, and callback failures never undo an event write.
+
 Google Calendar discovery:
   GET /discovery/v1/apis/calendar/v3/rest returns the public discovery document for the emulated Calendar v3 surface.
 
@@ -122,6 +139,12 @@ Expo Push API coverage:
 AI API coverage:
   Serves OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent, unary and streamed.
   Rules script text, structured output, tool calls, reasoning, refusals, errors, and stream faults.
+  A reply event of type run names a command instead of a tool: the request's own shell tool runs it, with
+  arguments built from the schema that tool declares.
+  A rule may answer a tool result through onResult branches picked by status, exit status, or output text.
+  Session title and permission requests that a harness makes for itself get built-in answers.
+  ai.harness overrides or turns them off.
+  A text rule's reasoningField names where Chat Completions carries its reasoning text: reasoning_content or reasoning.
   Serves OpenAI and xAI image generations and edits with real, deterministic image files; match.task: image scopes rules.
   Serves OpenAI speech, transcription, translation, and Chat Completions audio, plus ElevenLabs speech and transcription.
   Serves OpenAI, xAI, and Veo video jobs; each status read advances a job from queued to in_progress to completed or failed.
@@ -135,6 +158,7 @@ AI API coverage:
   Set baseURL to http://localhost:<port>/v1 for the openai SDK, @ai-sdk/openai, and compatible providers,
   and to http://localhost:<port> for @anthropic-ai/sdk.
   Any model id and any API key are accepted; keys are never required, stored, or logged.
+  A WebSocket on .../responses answers the Responses frames Codex sends before it falls back to HTTP.
   Control calls, rules, and reset at /_ai/calls, /_ai/rules, and /_ai/reset; inspect at /.
   In a project config with services, the seed goes under services.<name>.seed, not a top-level ai block.
   Docs: https://emulate.dev/docs/ai
@@ -160,9 +184,14 @@ Shopify Storefront API coverage:
   Use 'npx emulate --service shopify --portless' for https://shopify.emulate.localhost with SDKs that require HTTPS.
   Docs: https://emulate.dev/docs/shopify
 
-Microsoft OAuth coverage:
+Microsoft OAuth, Outlook mail, Teams, and Bot Framework coverage:
   Refresh tokens are bound to the issuing client and require its client_id and client_secret, or client_secret_basic.
   Legacy refresh records without a stored client binding remain supported.
+  Outlook mail covers mailFolders, messages, drafts, sendMail, delta sync, and raw MIME under /v1.0/me and /v1.0/users/:userId.
+  Microsoft Graph Teams covers teams, channels, members, channel messages and replies, chats, subscriptions, and inspector.
+  Bot Framework v3 covers /v3/conversations, activities, members, incoming webhooks, and /_microsoft/simulate/* endpoints.
+  Set microsoft.strict_scopes: true in seed config to enforce issued tokens and Microsoft Graph/Bot Framework scopes.
+  Set microsoft.allowed_callback_hosts to allow local or specific hosts for Graph /v1.0/subscriptions and Bot Framework messaging_endpoint callbacks.
 
 Webhook signatures:
   Stripe webhook secrets produce a Stripe-Signature header for raw-body verification.
@@ -206,6 +235,11 @@ Slack app lifecycle:
 Slack message limits:
   Slack text fields are limited to 40,000 Unicode characters. Longer text is truncated safely,
   and successful Web API responses include message_truncated warning metadata.
+
+Slack user groups:
+  POST /api/usergroups.create, update, disable, enable, users.list, and users.update manage user groups.
+  Handles are unique among groups, active members, and channels; bots, guests, and external users cannot join.
+  Default channels gain group members automatically. Seed slack.usergroups[] with users and channels by name or ID.
 
 Slack channel privacy:
   POST /api/admin.conversations.convertToPrivate and convertToPublic accept channel_id.

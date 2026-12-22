@@ -7,7 +7,7 @@ import { AiRequestError } from "../errors.js";
 import { parseConfig } from "../rules.js";
 import { resetAiState } from "../state.js";
 import type { SseFrame } from "../sse.js";
-import type { FinishReason, Reply, ReplyEvent, Usage } from "../types.js";
+import type { FinishReason, ReasoningField, Reply, ReplyEvent, Usage } from "../types.js";
 
 interface ToolDelta {
   index: number;
@@ -20,6 +20,8 @@ interface ChunkDelta {
   role?: string;
   content?: string | null;
   refusal?: string;
+  reasoning_content?: string;
+  reasoning?: string;
   tool_calls?: ToolDelta[];
 }
 
@@ -55,6 +57,8 @@ interface CompletionBody {
       role: string;
       content: string | null;
       refusal: string | null;
+      reasoning_content?: string;
+      reasoning?: string;
       tool_calls?: { id: string; type: string; function: { name: string; arguments: string } }[];
     };
     finish_reason: string | null;
@@ -535,5 +539,104 @@ describe("chatCodec limits", () => {
 
     expect(body.choices[0].message.content).toBe("one ");
     expect(streamed).toBe("one ");
+  });
+});
+
+describe("chat codec reasoning field", () => {
+  const events: ReplyEvent[] = [
+    { type: "reasoning", text: "Check the order first." },
+    { type: "text", text: "It shipped." },
+  ];
+  const FIELDS: ReasoningField[] = ["reasoning_content", "reasoning"];
+
+  function replyWith(field?: ReasoningField): Reply {
+    return { events, finish: "stop", usage, ...(field === undefined ? {} : { reasoningField: field }) };
+  }
+
+  function other(field: ReasoningField): ReasoningField {
+    return field === "reasoning" ? "reasoning_content" : "reasoning";
+  }
+
+  function fieldOf(value: { reasoning_content?: string; reasoning?: string } | undefined, field: ReasoningField) {
+    return field === "reasoning_content" ? value?.reasoning_content : value?.reasoning;
+  }
+
+  function deltasOf(frames: SseFrame[]): ChunkDelta[] {
+    return frames
+      .filter((frame) => frame.data !== "[DONE]")
+      .flatMap((frame) => {
+        const delta = chunkOf(frame).choices[0]?.delta;
+        return delta === undefined ? [] : [delta];
+      });
+  }
+
+  it.each(FIELDS)("puts reasoning on the message in %s", (field) => {
+    const { ctx, decoded } = decodedOf();
+    const body = chatCodec.encodeJson(replyWith(field), decoded, ctx) as CompletionBody;
+    const message = body.choices[0]?.message;
+
+    expect({
+      reasoning: fieldOf(message, field),
+      other: fieldOf(message, other(field)),
+      content: message?.content,
+    }).toEqual({ reasoning: "Check the order first.", other: undefined, content: "It shipped." });
+  });
+
+  it.each(FIELDS)("streams reasoning deltas in %s before the text", (field) => {
+    const { ctx, decoded } = decodedOf({ ...baseBody, stream: true });
+    const deltas = deltasOf(chatCodec.streamFrames(replyWith(field), decoded, ctx));
+    const firstReasoning = deltas.findIndex((delta) => fieldOf(delta, field) !== undefined);
+    const firstText = deltas.findIndex((delta) => typeof delta.content === "string" && delta.content.length > 0);
+
+    expect({
+      reasoning: deltas.map((delta) => fieldOf(delta, field) ?? "").join(""),
+      text: deltas.map((delta) => delta.content ?? "").join(""),
+      beforeText: firstReasoning > 0 && firstReasoning < firstText,
+      otherField: deltas.some((delta) => fieldOf(delta, other(field)) !== undefined),
+    }).toEqual({ reasoning: "Check the order first.", text: "It shipped.", beforeText: true, otherField: false });
+  });
+
+  it("keeps content null when the reply carries only reasoning", () => {
+    const { ctx, decoded } = decodedOf();
+    const body = chatCodec.encodeJson(
+      {
+        events: [{ type: "reasoning", text: "Thinking." }],
+        finish: "stop",
+        usage,
+        reasoningField: "reasoning_content",
+      },
+      decoded,
+      ctx,
+    ) as CompletionBody;
+
+    expect({
+      content: body.choices[0]?.message.content,
+      reasoning: body.choices[0]?.message.reasoning_content,
+    }).toEqual({
+      content: null,
+      reasoning: "Thinking.",
+    });
+  });
+
+  it("leaves reasoning out when the rule sets no field", () => {
+    const { ctx, decoded } = decodedOf({ ...baseBody, stream: true });
+    const body = chatCodec.encodeJson(replyWith(), decoded, ctx) as CompletionBody;
+    const frames = chatCodec.streamFrames(replyWith(), decoded, ctx);
+
+    expect({
+      message: Object.keys(body.choices[0]?.message ?? {}).filter((key) => key.startsWith("reasoning")),
+      streamed: frames.some((frame) => JSON.stringify(frame.data).includes("Check the order")),
+      reasoningTokens: body.usage.completion_tokens_details.reasoning_tokens,
+    }).toEqual({ message: [], streamed: false, reasoningTokens: 1 });
+  });
+
+  it("keeps reasoning frames out of the content chunks a fault counts", () => {
+    const { ctx, decoded } = decodedOf({ ...baseBody, stream: true });
+    const contentFrames = (frames: SseFrame[]) => frames.filter((frame) => frame.content !== undefined).length;
+    const withField = chatCodec.streamFrames(replyWith("reasoning_content"), decoded, ctx);
+    const withoutField = chatCodec.streamFrames(replyWith(), decoded, ctx);
+
+    expect(contentFrames(withField)).toBe(contentFrames(withoutField));
+    expect(withField.length).toBeGreaterThan(withoutField.length);
   });
 });

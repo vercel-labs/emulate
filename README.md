@@ -47,6 +47,8 @@ Resend `POST /emails` and `POST /emails/batch` support 24-hour `Idempotency-Key`
 The AI service answers OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini generateContent requests with deterministic, rule-driven replies. Apps using the `openai` SDK, the Anthropic SDK, `@google/genai`, the Vercel AI SDK, or an OpenAI-compatible gateway can be tested offline without keys. It covers:
 
 - Text, streaming, structured output, tool loops, reasoning, refusals, stored responses, errors, disconnects, and stalls
+- Portable tool scripts: a `run` step calls the shell tool each client declares, and `onResult` replies branch on the tool result
+- Built-in answers for the session title and permission requests a harness makes for itself, with seeded overrides
 - Images: OpenAI and xAI generations and edits as real files, scripted by `task: image` rules
 - Audio: OpenAI speech, transcription, and Chat Completions audio, plus ElevenLabs speech and transcription, as real audio files and timed transcripts
 - Video: OpenAI, xAI, and Veo (Gemini API and Vertex AI) jobs, driven by an explicit poll-driven state machine that serves real H.264 MP4s
@@ -395,6 +397,12 @@ slack:
       topic: Random stuff
   bots:
     - name: my-bot
+  usergroups:
+    - name: Design
+      handle: design
+      description: Product designers
+      users: [developer]
+      channels: [general]
   oauth_apps:
     - client_id: "12345.67890"
       client_secret: example_client_secret
@@ -432,6 +440,8 @@ slack:
         - reactions:read
         - reactions:write
         - team:read
+        - usergroups:read
+        - usergroups:write
       user_scopes: [users:read, users.profile:read]
       bot_name: my-bot
   tokens:
@@ -467,6 +477,8 @@ slack:
         - reactions:read
         - reactions:write
         - team:read
+        - usergroups:read
+        - usergroups:write
   strict_scopes: false
 
 linear:
@@ -825,6 +837,13 @@ microsoft:
 
 Every endpoint below is fully stateful with Vercel-style JSON responses and cursor-based pagination.
 
+### OAuth
+
+- `GET /.well-known/openid-configuration` - OpenID configuration, with the device authorization endpoint
+- `POST /oauth/device_authorization` - start a device authorization grant (`device_code`, `user_code`, `verification_uri`, `expires_in`, `interval`)
+- `GET /oauth/device` - verification page; approve a code as a seeded user
+- `POST /login/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code` - poll the grant; answers `authorization_pending`, `slow_down`, `access_denied`, or `expired_token` until approved
+
 ### User & Teams
 - `GET /v2/user` - authenticated user
 - `PATCH /v2/user` - update user
@@ -915,6 +934,7 @@ Every endpoint below is fully stateful. Creates, updates, and deletes persist in
 ### Repositories
 - `GET /repos/:owner/:repo` - get repo
 - `GET /repositories/:id` - get repo by numeric ID
+- `GET /user/repos` - repos the authenticated user owns, collaborates on, or sees through an organization membership
 - `POST /user/repos` - create user repo
 - `POST /orgs/:org/repos` - create org repo
 - `PATCH /repos/:owner/:repo` - update repo
@@ -940,7 +960,7 @@ Every endpoint below is fully stateful. Creates, updates, and deletes persist in
 - `GET /repos/:owner/:repo/compare/:base...:head` - compare two refs
 
 ### Issues
-- `GET /repos/:owner/:repo/issues` - list (filter by state, labels, assignee, milestone, creator, since)
+- `GET /repos/:owner/:repo/issues` - list issues and pull requests (filter by state, labels, assignee, milestone, creator, since); a pull request carries `pull_request`
 - `POST /repos/:owner/:repo/issues` - create
 - `GET /repos/:owner/:repo/issues/:number` - get
 - `PATCH /repos/:owner/:repo/issues/:number` - update (state transitions, events)
@@ -1025,6 +1045,12 @@ Check-run lists by ref and suite support `page` and `per_page` (default 30, maxi
 
 Checks created with installation tokens include their GitHub App in API responses and webhooks. Suites are separated by App and commit, and `filter=latest` keeps the newest run for each App and check name. User-token checks return `app: null`; request-body `app_id` cannot set or change attribution.
 
+### Code scanning
+- `POST /repos/:owner/:repo/code-scanning/sarifs` - upload an analysis as gzipped, base64 encoded SARIF 2.1.0 and receive an upload id
+- `GET /repos/:owner/:repo/code-scanning/sarifs/:sarif_id` - `processing_status`, `analyses_url`, and `errors` for an upload
+
+Uploads carry `commit_sha` (a full 40 character SHA), `ref`, and `sarif`. The emulator validates the base64, the gzip stream, the JSON, the declared SARIF version, and the run list, and answers `400` for a payload GitHub would refuse. There is no background worker, so an accepted analysis is complete when the upload returns and the first status check reports `complete`. Installation tokens need `security_events: write` to upload and `security_events: read` to check a status. Analyses, alerts, and the analyses list are not emulated, so `analyses_url` is shaped like GitHub's and points at a route the emulator does not serve.
+
 ### Misc
 - `GET /rate_limit` - rate limit status
 - `GET /meta` - server metadata
@@ -1040,6 +1066,12 @@ OAuth 2.0, OpenID Connect, and mutable Google Workspace-style surfaces for local
 Google ID tokens are RS256-signed JWTs. The discovery document advertises RS256, and `/oauth2/v3/certs` returns the matching RSA public key used to verify issued tokens.
 
 Google authentication is permissive by default for local bearer-token workflows. Set `google.strict_scopes: true` in seed config to require emulator-issued, unexpired access tokens on Gmail, Calendar, Drive, and userinfo routes. Invalid credentials return `401 UNAUTHENTICATED`; missing method scopes return `403` with `insufficientPermissions`. Strict mode distinguishes read, write, send, settings, and metadata scopes, and userinfo includes only granted identity claims. Revoking an access or refresh token invalidates the linked access and refresh credentials. Discovery, signing keys, and the sign-in page remain public. This mode checks method scopes; resource-specific grants such as `drive.file` and Gmail add-on scopes are not modeled.
+
+Calendar events support single-event reads, partial `PATCH` updates, and full `PUT` replacements. A field omitted from `PATCH` keeps its value, while `PUT` replaces the whole event and requires `start` and `end`. Creation accepts a client event ID of 5 to 1024 base32hex characters, a duplicate ID in the same calendar returns 409, and event writes advance `updated` and `etag`. Gzip request bodies up to 2 MiB are decoded, and `POST` with `X-HTTP-Method-Override: PATCH` updates an event. Recurring event writes return 400.
+
+Event lists return `updated` and a final-page `nextSyncToken`. Send `syncToken` to receive only the events that changed since then, including a minimal `{ id, status: "cancelled" }` record for each deleted event. A sync token belongs to one user and calendar, so replaying it anywhere else returns 410 `fullSyncRequired`. Tokens cannot be combined with `iCalUID`, `orderBy`, `privateExtendedProperty`, `q`, `sharedExtendedProperty`, `timeMin`, `timeMax`, `updatedMin`, or `showDeleted=false`, which return 400. The change log keeps at most 1,000 entries and 32 MiB per calendar; a change that no longer fits expires older tokens with 410 so clients fall back to a full sync. Reset expires every token.
+
+Calendar watch channels push changes to a local callback. `POST /calendar/v3/calendars/:calendarId/events/watch` accepts a channel `id` of up to 64 characters, `type` `web_hook` or `webhook`, an `address`, an optional `token` of up to 256 characters, and an optional `expiration` in milliseconds or `params.ttl` in seconds, capped at seven days. Registration returns an `api#channel` and sends one `sync` notification; every committed create, update, or delete then sends an `exists` notification with `X-Goog-Channel-ID`, `X-Goog-Message-Number`, `X-Goog-Resource-ID`, `X-Goog-Resource-State`, `X-Goog-Resource-URI`, and the expiration or token headers when set. Callback addresses must be absolute URLs without embedded credentials. Remote callbacks require HTTPS, and loopback, private, carrier-grade NAT, link-local, unique-local, and metadata addresses are refused by default. To reach a local or private receiver, list its exact `scheme://host:port` origin in `google.calendar_watch_allowed_origins`; the emulator re-checks that allowlist on every delivery, so removing an origin stops later notifications. Delivery waits for the receiver with a five second timeout and no retries, and a failure is recorded without undoing the write. `POST /calendar/v3/channels/stop` requires the matching `id` and `resourceId` and ends delivery.
 
 - `GET /o/oauth2/v2/auth` - authorization endpoint
 - `POST /oauth2/token` - token exchange
@@ -1063,7 +1095,7 @@ Google authentication is permissive by default for local bearer-token workflows.
 - `GET /gmail/v1/users/:userId/settings/filters`, `POST /gmail/v1/users/:userId/settings/filters`, `DELETE /gmail/v1/users/:userId/settings/filters/:id`
 - `GET /gmail/v1/users/:userId/settings/forwardingAddresses`, `GET /gmail/v1/users/:userId/settings/sendAs`
 - `GET /discovery/v1/apis/calendar/v3/rest` — public Calendar v3 REST discovery document
-- `GET /calendar/v3/users/:userId/calendarList`, `GET /calendar/v3/calendars/:calendarId/events`, `POST /calendar/v3/calendars/:calendarId/events`, `DELETE /calendar/v3/calendars/:calendarId/events/:eventId`, `POST /calendar/v3/freeBusy`
+- `GET /calendar/v3/users/:userId/calendarList`, `GET /calendar/v3/calendars/:calendarId/events`, `GET /calendar/v3/calendars/:calendarId/events/:eventId`, `POST /calendar/v3/calendars/:calendarId/events`, `PATCH /calendar/v3/calendars/:calendarId/events/:eventId`, `PUT /calendar/v3/calendars/:calendarId/events/:eventId`, `DELETE /calendar/v3/calendars/:calendarId/events/:eventId`, `POST /calendar/v3/calendars/:calendarId/events/watch`, `POST /calendar/v3/channels/stop`, `POST /calendar/v3/freeBusy`
 - `GET /drive/v3/files`, `GET /drive/v3/files/:fileId`, `POST /drive/v3/files`, `PATCH /drive/v3/files/:fileId`, `PUT /drive/v3/files/:fileId`, `POST /upload/drive/v3/files`
 
 ## Slack API
@@ -1076,7 +1108,11 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 
 `chat.postMessage`, `chat.postEphemeral`, `chat.update`, and `chat.scheduleMessage` accept `markdown_text` in place of `text`. The emulator stores the Markdown source as the message `text` and adds no blocks, since Slack doesn't document how it reads such a message back. Sending `markdown_text` with a non-empty `text` or with `blocks` returns `markdown_text_conflict`, and an empty `markdown_text` counts as no text. Slack's 12,000-character limit for `markdown_text` is not enforced.
 
+`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and always returns the parent message.
+
 ### Auth & Chat
+Slack accepts the token as an `Authorization: Bearer <token>` header, or as a `token` parameter in an `application/x-www-form-urlencoded` request body. Slack does not accept a token in the query string, and a JSON request must send it in the header. For compatibility, the emulator also accepts a `token` argument for `auth.revoke` and `apps.uninstall` in a JSON body or the query string.
+
 - `POST /api/auth.test` - test authentication
 - `POST /api/auth.revoke` - revoke the calling token (`test=1` checks without revoking); later Web API calls with it return `invalid_auth`. Revoking a bot token keeps the app installed but deactivates the bot user and removes it from its channels, so it gets no more `app_mention` events until the app is installed again
 - `POST /api/chat.postMessage` - post message with text or rich payload fields (supports threads via `thread_ts` and DM user IDs)
@@ -1096,8 +1132,8 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 - `POST /api/conversations.archive` / `conversations.unarchive` - archive/restore channel
 - `POST /api/conversations.rename` - rename channel
 - `POST /api/conversations.setTopic` / `conversations.setPurpose` - update topic/purpose
-- `POST /api/conversations.history` - channel history with rich message fields
-- `POST /api/conversations.replies` - thread replies with rich message fields
+- `POST /api/conversations.history` - channel history with rich message fields, bounded by `oldest` and `latest` (exclusive unless `inclusive` is set)
+- `POST /api/conversations.replies` - thread replies with rich message fields, bounded by `oldest` and `latest` on the replies (the parent message is always returned)
 - `POST /api/conversations.join` / `conversations.leave` - join/leave
 - `POST /api/conversations.invite` / `conversations.kick` - manage membership
 - `POST /api/conversations.open` / `conversations.close` - open/close DMs and MPIMs
@@ -1108,11 +1144,25 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 - `POST /api/users.list` - list users (cursor pagination)
 - `POST /api/users.info` - get user info
 - `POST /api/users.lookupByEmail` - lookup by email
+- `POST /api/users.conversations` - list the conversations a user belongs to (cursor pagination, `types`, `exclude_archived`, optional `user`)
 - `GET /api/users.profile.get` / `POST /api/users.profile.get` - get user profile fields
 - `POST /api/users.profile.set` - update profile fields, status, and custom fields
 - `GET /api/users.getPresence` / `POST /api/users.getPresence` - get active or away presence
 - `POST /api/users.setPresence` - set the authed user to away or automatic presence
 - `POST /api/reactions.add` / `reactions.remove` / `reactions.get` - manage reactions
+
+### Search
+- `POST /api/search.messages` - search message text, block text, and attachment text in conversations the caller can read, with quoted phrases and the `in:`, `from:`, `before:`, `after:`, and `on:` modifiers
+- `POST /api/search.all` - the `search.messages` results with empty `files` and `posts` results, since files are not searched
+
+Search requires a user token, and bot tokens return `not_allowed_token_type`. Terms match at word boundaries, and a trailing `*` matches any word with that prefix. Search accepts `sort` (`score` or `timestamp`), `sort_dir`, `count` (default 20, maximum 100), and `page` (maximum 100). `in:<@USER_ID>` limits results to the direct message with that user. Other Slack modifiers, such as `has:` and `is:`, are matched as plain text instead of filters, `highlight` is ignored, and private conversations, DMs, and MPIMs are searched only when the caller is a member.
+
+### User groups
+- `GET /api/usergroups.list` / `POST /api/usergroups.list` - list user groups (`include_users`, `include_count`, `include_disabled`)
+- `POST /api/usergroups.create` / `usergroups.update` - create a group or change its name, `handle`, description, and default `channels`
+- `POST /api/usergroups.disable` / `usergroups.enable` - disable or re-enable a group
+- `GET /api/usergroups.users.list` / `POST /api/usergroups.users.list` - read a group's members
+- `POST /api/usergroups.users.update` - replace a group's members
 
 ### Files
 - `POST /api/files.getUploadURLExternal` - create a local external upload session
@@ -1272,9 +1322,9 @@ App event receivers are reached only at validated addresses. A `request_url` hos
 
 To test bot handlers, invite an installed app's `bot_user_id` with `conversations.invite`, subscribe to `app_mention`, then post text containing `<@BOT_USER_ID>` with `chat.postMessage`. Channel mentions produce one callback per mentioned app, with outer `api_app_id`, inner `event_ts`, and the original message and thread identity. DMs and MPIMs use `message` events.
 
-Slack scope checks are relaxed by default so local tests can use simple bearer tokens. Set `slack.strict_scopes: true` in seed config to make supported Web API methods return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `team:read`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
+Slack scope checks are relaxed by default so local tests can use simple bearer tokens. Set `slack.strict_scopes: true` in seed config to make supported Web API methods return Slack-style `missing_scope` errors with `needed` and `provided` fields. Strict mode checks `chat:write`, `channels:read`, `channels:history`, `channels:join`, `channels:manage`, `channels:write`, `groups:read`, `groups:history`, `groups:write`, `im:read`, `im:history`, `im:write`, `mpim:read`, `mpim:history`, `mpim:write`, `users:read`, `users:read.email`, `users.profile:read`, `users.profile:write`, `users:write`, `files:read`, `files:write`, `pins:read`, `pins:write`, `bookmarks:read`, `bookmarks:write`, `reactions:read`, `reactions:write`, `search:read`, `team:read`, `usergroups:read`, `usergroups:write`, and `admin.conversations:write`. Slack lists no method-specific scopes for `views.publish`, `views.open`, `views.update`, or `views.push`, so the emulator requires auth but does not add strict-scope checks for those methods. Strict mode also rejects tokens the emulator did not issue: a token that does not come from seed config, server options, or an OAuth exchange returns `invalid_auth` instead of acting as the default user.
 
-Current Slack limits: Slack Connect invitation and approval flows, per-workspace channel settings, other Enterprise Grid admin APIs, Audit Logs API, SCIM, Legal Holds, Socket Mode, slash commands, shortcuts, and interaction types other than button actions and modal submissions, user groups, reminders, stars, calls, canvases, lists, functions, workflows, chat streaming, legacy `files.upload`, exact rate limiting, and paid-plan behavior are not implemented.
+Current Slack limits: Slack Connect invitation and approval flows, per-workspace channel settings, other Enterprise Grid admin APIs, Audit Logs API, SCIM, Legal Holds, Socket Mode, slash commands, shortcuts, and interaction types other than button actions and modal submissions, reminders, stars, calls, canvases, lists, functions, workflows, chat streaming, legacy `files.upload`, exact rate limiting, and paid-plan behavior are not implemented.
 
 ## Resend API
 
@@ -1429,6 +1479,22 @@ globalThis.AI_SDK_DEFAULT_PROVIDER = createGateway({ baseURL: "http://localhost:
 const result = await generateText({ model: "anthropic/claude-sonnet-5", prompt: "Hi" });
 ```
 
+### Coding agents
+
+Each line below points a coding agent at an AI service on port `4014`. Any model id works, and replies echo the id the agent asked for.
+
+- Codex CLI 0.178: `CODEX_API_KEY=test codex -c 'openai_base_url="http://localhost:4014/v1"'`. Codex opens a WebSocket at `/v1/responses` before it sends a turn, and the emulator answers it, so the session runs on one connection with no HTTP fallback. Codex ignores `OPENAI_BASE_URL`, and a custom `model_providers` entry with `wire_api = "responses"` uses HTTP only.
+- Claude Code: `ANTHROPIC_BASE_URL=http://localhost:4014 ANTHROPIC_API_KEY=test claude`. The Messages route serves it.
+- fx: add `"providers": {"emulate": {"base_url": "http://localhost:4014/v1", "protocol": "openai-responses", "auth": {"type": "none"}}}` to `~/.fx/settings.json`, then run `fx --provider emulate --model gpt-5.5`.
+- pi: add a provider to `~/.pi/agent/models.json` with `baseUrl` `http://localhost:4014/v1`, `api` `openai-responses`, and `apiKey` `test`, then run `pi --provider emulate --model gpt-5.5`.
+- OpenCode: add `"provider": {"emulate": {"npm": "@ai-sdk/openai-compatible", "name": "emulate", "options": {"baseURL": "http://localhost:4014/v1", "apiKey": "test"}, "models": {"gpt-5.5": {}}}}` to `~/.config/opencode/opencode.json`, then run `opencode run "your prompt"`.
+
+The Responses WebSocket carries one `response.create` frame per turn on `/v1/responses`. Each reply arrives as the event objects a streamed HTTP reply carries, ending at `response.completed`, and an error arrives as `{"type": "error", "status": ..., "error": {...}}`. A frame with `generate: false` is a warmup: it is validated, answered with an empty response, and it leaves rule budgets for the turns that follow. Over the WebSocket, replies carry opaque response ids, the route applies the same Host and Origin rule as the HTTP data routes so a page on another site cannot open it, and a reply kept for `previous_response_id` replay stays bound to the connection that produced it.
+
+### Gemini
+
+Text streams follow Gemini's shape with `usageMetadata` on every event, a turn's function calls in one event, and `finishReason` on a final empty-text event that carries `thoughtSignature` only when the reply made no function call.
+
 ### Routes
 
 | Method | Path                                | Purpose                                                                |
@@ -1442,6 +1508,7 @@ const result = await generateText({ model: "anthropic/claude-sonnet-5", prompt: 
 | GET    | `/v1/messages/batches/{id}/results` | Batch results as JSONL                                                 |
 | GET    | `/v1/responses/{id}`                | Retrieve a stored response                                             |
 | DELETE | `/v1/responses/{id}`                | Delete a stored response                                               |
+| WS     | `/v1/responses`                     | Responses over a WebSocket, one `response.create` frame per turn       |
 | GET    | `/v1/models`                        | List configured and previously requested model ids                     |
 | GET    | `/_ai/calls`                        | Recorded calls                                                         |
 | DELETE | `/_ai/calls`                        | Clear the call record                                                  |
@@ -1451,6 +1518,7 @@ const result = await generateText({ model: "anthropic/claude-sonnet-5", prompt: 
 | GET    | `/`                                 | Read-only inspector with Calls and Rules tabs                          |
 
 - Any path prefix works, such as `/api/v1`. Unsupported data paths default to a native OpenAI 404 naming the supported paths.
+- `/v1/responses` replies carry the documented Responses object fields, including `store`, `image.context_compression`, `input_transformations`, `tool_usage`, `service_tier`, `text.verbosity`, a model-dependent `reasoning.context`, and `phase` on assistant messages.
 - Messages client tools accept an optional `input_schema`. Hosted tool types return a 400.
 - Errors on `/v1/messages` use Anthropic's envelope. Unsupported paths under `/v1/messages`, and any request with an `anthropic-version` header outside that family, return `not_found_error` in that envelope.
 
@@ -1486,6 +1554,7 @@ ai:
 - Rules run in order, and the first match wins. Matchers are `task` (`text` by default, or `image`, `speech`, `transcription`, `video`, or `decision`), `model`, `format`, `stream`, `textContains`, `tool`, `hasToolResult`, and `file`.
 - Each rule sets one of `reply` (`text`, `object`, `tool_call`, `reasoning`, `refusal`, or `image`, `audio`, `video`, `decision` on their tasks), `variants` (shuffled by `ai.random.seed`, with retries taking the next entry), or `error`. `times` caps how often a rule fires, including errors and retries.
 - `timing.ttftMs` and `timing.chunkDelayMs` default to `0`. `fault` disconnects or stalls a stream after a counted number of chunks and requires `match: { stream: true }`.
+- `reasoningField` (`reasoning` for OpenRouter, Groq, Ollama, and current vLLM, or `reasoning_content` for DeepSeek, Fireworks, xAI, and older vLLM) carries a text rule's `reasoning` text in Chat Completions; without it Chat replies report only reasoning tokens.
 - With no matching rule, defaults echo the latest user text, generate schema-valid objects, or build a forced tool call. Image requests get deterministic images, speech requests get silence, audio gets `This is a deterministic transcript of <file name>.`, video jobs complete on the second status read with a gray MP4, and decisions get deterministic probabilities. Set `strict: true` to return a native 400 with the missing rule as YAML and JSON.
 - Control routes and the inspector are same-origin only (requests without `Origin` are allowed). Data routes allow requests without `Origin`, same-origin requests, and loopback browser origins; other websites get 403.
 - Keys, auth headers, URL credentials, and file bytes are never recorded. Responses are stored by default; `store: false` skips storage.
@@ -1627,19 +1696,38 @@ Sign in with Apple emulation with authorization code flow, PKCE support, RS256 I
 - `POST /auth/token` - token exchange (authorization code and refresh token grants)
 - `POST /auth/revoke` - token revocation
 
-## Microsoft Entra ID
+## Microsoft Entra ID and Teams
 
-Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0 and OpenID Connect emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, and OIDC discovery.
+Microsoft Entra ID (Azure AD) v2.0 OAuth 2.0, OpenID Connect, Microsoft Graph Teams, and Bot Framework v3 emulation with authorization code flow, PKCE, client credentials, client-bound refresh tokens, RS256 ID tokens, Teams channels/chats/messages, Graph change notifications, incoming webhooks, activity simulators, and an inspector UI.
+
+### OAuth and OIDC
 
 - `GET /.well-known/openid-configuration` - OIDC discovery document
 - `GET /:tenant/v2.0/.well-known/openid-configuration` - tenant-scoped OIDC discovery
-- `GET /discovery/v2.0/keys` - JSON Web Key Set (JWKS)
-- `GET /oauth2/v2.0/authorize` - authorization endpoint (shows user picker)
-- `POST /oauth2/v2.0/token` - token exchange (authorization code, refresh token, client credentials)
+- `GET /v1/.well-known/openidconfiguration` and `GET /botframework/v1/.well-known/openidconfiguration` - Bot Framework OpenID metadata
+- `GET /discovery/v2.0/keys` and `GET /v1/.well-known/keys` - JSON Web Key Set (JWKS)
+- `GET /oauth2/v2.0/authorize` and `GET /:tenant/oauth2/v2.0/authorize` - authorization endpoint (shows user picker)
+- `POST /oauth2/v2.0/token` and `POST /:tenant/oauth2/v2.0/token` - token exchange (authorization code, refresh token, client credentials)
 - `GET /oidc/userinfo` - OpenID Connect user info
-- `GET /v1.0/me` - Microsoft Graph user profile
+- `GET /v1.0/me`, `GET /v1.0/users`, `GET /v1.0/users/:id` - Microsoft Graph user profiles
 - `GET /oauth2/v2.0/logout` - end session / logout
 - `POST /oauth2/v2.0/revoke` - token revocation
+
+`grant_type=client_credentials` accepts a single `/.default` scope: `https://graph.microsoft.com/.default`, `https://api.botframework.com/.default`, or `.default`. Any other scope or multiple scopes return `400 invalid_scope`. Graph application tokens carry the `app_roles` configured on the matching `oauth_clients` entry.
+
+### Microsoft Teams Graph, Bot Framework, and Webhooks
+
+- `GET /v1.0/me/joinedTeams`, `GET /v1.0/users/:userId/joinedTeams`, `GET/POST /v1.0/teams` (`POST` returns `202` with `Location` operation polling), `GET/PATCH /v1.0/teams/:teamId`, `GET /v1.0/teams/:teamId/operations/:operationId`, `GET/POST /v1.0/teams/:teamId/members`, `DELETE /v1.0/teams/:teamId/members/:membershipId` - teams and memberships
+- `GET/POST /v1.0/teams/:teamId/channels`, `GET/PATCH/DELETE /v1.0/teams/:teamId/channels/:channelId`, `GET/POST /v1.0/teams/:teamId/channels/:channelId/members`, `DELETE /v1.0/teams/:teamId/channels/:channelId/members/:membershipId` - channels and private/shared memberships
+- `GET/POST /v1.0/teams/:teamId/channels/:channelId/messages`, `GET/PATCH /v1.0/teams/:teamId/channels/:channelId/messages/:messageId`, `POST .../messages/:messageId/softDelete`, `GET/POST .../messages/:messageId/replies`, `GET/PATCH .../replies/:replyId`, `POST .../replies/:replyId/softDelete` - channel messages and thread replies (also accepts OData `('id')` paths). Message `POST` and `softDelete` are delegated-only (`403 ErrorAccessDenied` for application tokens); delegated `PATCH` updates content (`204 No Content`), application `PATCH` updates only `policyViolation` (`200 OK`)
+- `GET /v1.0/me/chats`, `GET/POST /v1.0/chats`, `GET/PATCH /v1.0/chats/:chatId`, `GET/POST /v1.0/chats/:chatId/members`, `DELETE /v1.0/chats/:chatId/members/:membershipId`, `GET/POST /v1.0/chats/:chatId/messages`, `GET/PATCH /v1.0/chats/:chatId/messages/:messageId`, `POST .../softDelete` - 1:1 and group chats (delegated tokens reach only chats they belong to; application tokens reach any chat). Chat message `POST` and `softDelete` are delegated-only, with `softDelete` also at `POST /v1.0/users/:userId/chats/:chatId/messages/:messageId/softDelete` and `POST /v1.0/me/chats/:chatId/messages/:messageId/softDelete`; delegated `PATCH` updates content (`204 No Content`), application `PATCH` updates only `policyViolation` (`200 OK`)
+- `GET/POST /v1.0/subscriptions`, `PATCH/DELETE /v1.0/subscriptions/:id` - Graph change notifications with `validationToken` handshake. Supports `teams/getAllMessages`, `teams/:teamId/channels/:channelId/messages` (roots and replies), `chats/getAllMessages`, `chats/:chatId/messages`, and `users/:userId/chats/getAllMessages`; other resources return `400 InvalidRequest`. Duplicate active subscriptions return `409 Conflict`, and `includeResourceData: true` requires `encryptionCertificate` and `encryptionCertificateId`
+- `POST /v3/conversations`, `POST /v3/conversations/:conversationId/activities`, `POST/PUT/DELETE /v3/conversations/:conversationId/activities/:activityId`, `GET /v3/conversations/:conversationId/members` - Bot Framework v3 Connector API
+- `POST /webhooks/teams/:webhookId` - channel incoming webhooks
+- `POST /_microsoft/simulate/message`, `POST /_microsoft/simulate/invoke`, `POST /_microsoft/simulate/reaction` - inbound Teams activity simulators
+- `GET /` - Microsoft Inspector UI
+
+`POST /v3/conversations` creates a 1:1 bot DM, or targets a Teams channel when `channelData.channel.id` is set (returning `<channelId>;messageid=<activityId>` with an initial `activity`, or `<channelId>` without one). Proactive group chat creation returns `400 BadRequest`; seed `bot_app_id` on an existing group chat to emulate an installed bot there. Incoming webhooks are opt-in via `microsoft.incoming_webhooks` or channel `incoming_webhooks` (omitting `id` generates a random `wh_<32 hex>` capability ID). The `POST /_microsoft/simulate/*` routes resolve or create a persisted conversation whose `conversation_id` works with `/v3/conversations/...`; non-bot OAuth client application tokens require `Emulate.Simulator.Write` in `app_roles` (and delegated tokens require the `Emulate.Simulator.Write` scope under `strict_scopes: true`). Set `microsoft.allowed_callback_hosts` for Graph `/v1.0/subscriptions` and Bot Framework `messaging_endpoint` callbacks (responses capped at 64 KiB). Deleting a channel cascades to messages, replies, members, incoming webhooks, and subscriptions. The public read-only inspector at `GET /` redacts incoming webhook IDs/URLs, URL credentials/queries, and subscription `clientState`.
 
 Refresh token requests must include the `client_id` and `client_secret` of the client that received the token. Refresh tokens rotate after successful use. Legacy refresh records without a stored client binding remain supported.
 
@@ -2008,7 +2096,7 @@ packages/
     ai/             # OpenAI Responses, Chat Completions, and Anthropic Messages
     webauthn/       # WebAuthn relying party and virtual authenticator
     apple/          # Apple Sign In / OIDC
-    microsoft/      # Microsoft Entra ID OAuth 2.0 / OIDC + Graph /me
+    microsoft/      # Microsoft Entra ID OAuth 2.0 / OIDC + Teams Graph & Bot Framework
     aws/            # AWS S3, SQS, IAM, STS
 apps/
   web/              # Documentation site (Next.js)
@@ -2030,7 +2118,7 @@ Tokens are configured in the seed config and map to users. Pass them as `Authori
 
 **Google**: Standard OAuth 2.0 authorization code flow with RS256-signed OIDC ID tokens. The discovery document advertises RS256 and `/oauth2/v3/certs` returns the RSA public key used to verify issued tokens. Configure clients in the seed config.
 
-**Slack**: All Web API endpoints require `Authorization: Bearer <token>`. Seeded OAuth apps create local installation records, and OAuth v2 flow with user picker UI creates scoped bot tokens. Optional strict scope mode returns `missing_scope` when a token lacks a required method scope.
+**Slack**: Slack accepts the token as an `Authorization: Bearer <token>` header, or as a `token` parameter in an `application/x-www-form-urlencoded` request body. Slack does not accept a token in the query string, and a JSON request must send it in the header. For compatibility, the emulator also accepts a `token` argument for `auth.revoke` and `apps.uninstall` in a JSON body or the query string. Seeded OAuth apps create local installation records, and OAuth v2 flow with user picker UI creates scoped bot tokens. Optional strict scope mode returns `missing_scope` when a token lacks a required method scope.
 
 **Linear**: GraphQL accepts `Authorization: Bearer <token>` or a bare personal API key value. Seeded Linear tokens map to users or app actors, OAuth apps support local authorization code and client credentials flows, and optional strict scope mode checks supported GraphQL operations.
 
@@ -2040,6 +2128,6 @@ Tokens are configured in the seed config and map to users. Pass them as `Authori
 
 **Apple**: OIDC authorization code flow with RS256 ID tokens. On first auth per user/client pair, a `user` JSON blob is included.
 
-**Microsoft**: OIDC authorization code flow with PKCE support. Also supports client credentials grants. Microsoft Graph `/v1.0/me` available.
+**Microsoft**: OIDC authorization code flow with PKCE support, client credentials grants for OAuth clients and Teams bots, Microsoft Graph `/v1.0/me`, `/v1.0/users`, Teams channels/chats/messages/subscriptions, Bot Framework v3, incoming webhooks, and optional `microsoft.strict_scopes: true`.
 
 **AWS**: Bearer tokens or IAM access key credentials. Default key pair always seeded: `AKIAIOSFODNN7EXAMPLE` / `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`.

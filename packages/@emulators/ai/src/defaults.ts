@@ -105,22 +105,39 @@ function adjacentNumber(value: number, direction: 1 | -1): number {
   return view.getFloat64(0);
 }
 
+/**
+ * The work one request may spend generating values: schema visits, output characters, and pattern-check time. A caller
+ * that samples several schemas for one request passes the same budget to every call, so fields cannot add up past it.
+ */
+export interface SampleBudget {
+  remaining: number;
+  characters: number;
+  patternMillis: number;
+}
+
+/** A fresh budget for one request. */
+export function sampleBudget(): SampleBudget {
+  return { remaining: 4096, characters: 262144, patternMillis: 0 };
+}
+
 /** Generate a deterministic value for the supported schema subset, or throw a path-specific client error. */
-export function sampleSchema(schema: JsonSchema, seed: string | number, path = "schema"): Json {
+export function sampleSchema(
+  schema: JsonSchema,
+  seed: string | number,
+  path = "schema",
+  budget: SampleBudget = sampleBudget(),
+): Json {
   function asSchema(value: Json | undefined, at: string): JsonSchema {
     if (typeof value !== "boolean" && !record(value)) fail(at, "expected a schema");
     return value;
   }
 
-  let remaining = 4096;
   let aborted: AiRequestError | undefined;
-  let patternMillis = 0;
-  let characters = 262144;
   const seedLimit = 64;
   const seedText = Array.from(String(seed) || "sample").slice(0, seedLimit);
 
   function spend(at: string): void {
-    if (--remaining < 0) fail(at, "generation exceeds the bounded schema size or recursion depth");
+    if (--budget.remaining < 0) fail(at, "generation exceeds the bounded schema size or recursion depth");
   }
 
   function resolve(ref: Json, at: string): JsonSchema {
@@ -232,7 +249,7 @@ export function sampleSchema(schema: JsonSchema, seed: string | number, path = "
   /** Tests a string against a client pattern, charging a fixed cost per check to the work budget. A timed-out check, or pattern checks totaling more than PATTERN_BUDGET_MS, aborts the whole sampling. Valid patterns take microseconds, so the ceiling only bounds pathological ones. */
   function patternMatches(pattern: Json, value: string, at: string): boolean {
     if (typeof pattern !== "string") fail(`${at}.pattern`, "expected a regular expression");
-    remaining -= PATTERN_CHECK_COST - 1;
+    budget.remaining -= PATTERN_CHECK_COST - 1;
     spend(`${at}.pattern`);
     let result: unknown;
     let timedOut = false;
@@ -243,8 +260,8 @@ export function sampleSchema(schema: JsonSchema, seed: string | number, path = "
     } catch {
       timedOut = true;
     }
-    patternMillis += performance.now() - started;
-    if (timedOut || patternMillis > PATTERN_BUDGET_MS) {
+    budget.patternMillis += performance.now() - started;
+    if (timedOut || budget.patternMillis > PATTERN_BUDGET_MS) {
       aborted = new AiRequestError(
         `Cannot generate a default for ${at}.pattern: the regular expression exceeds the time limit. Add an explicit reply rule.`,
         `${at}.pattern`,
@@ -442,7 +459,7 @@ export function sampleSchema(schema: JsonSchema, seed: string | number, path = "
     let sampled = false;
     let firstError: AiRequestError | undefined;
     const attempt = (schema: JsonSchema, where: string): Json | undefined => {
-      const before = characters;
+      const before = budget.characters;
       try {
         const value = sample(schema, where, depth + 1);
         sampled = true;
@@ -451,7 +468,7 @@ export function sampleSchema(schema: JsonSchema, seed: string | number, path = "
       } catch (error) {
         if (!(error instanceof AiRequestError) || error === aborted) throw error;
         firstError ??= error;
-        characters = before;
+        budget.characters = before;
       }
       return undefined;
     };
@@ -487,15 +504,15 @@ export function sampleSchema(schema: JsonSchema, seed: string | number, path = "
     if (node === true) return null;
     if (Object.hasOwn(node, "const")) {
       if (!matches(node.const, node, 0, at)) fail(at, "const does not satisfy the schema");
-      characters -= JSON.stringify(node.const).length;
-      if (characters < 0) fail(at, "sample exceeds the bounded output size");
+      budget.characters -= JSON.stringify(node.const).length;
+      if (budget.characters < 0) fail(at, "sample exceeds the bounded output size");
       return structuredClone(node.const);
     }
     if (Array.isArray(node.enum)) {
       const candidate = node.enum.find((value) => matches(value, node, 0, at));
       if (candidate === undefined) fail(at, "no enum value satisfies the schema");
-      characters -= JSON.stringify(candidate).length;
-      if (characters < 0) fail(at, "sample exceeds the bounded output size");
+      budget.characters -= JSON.stringify(candidate).length;
+      if (budget.characters < 0) fail(at, "sample exceeds the bounded output size");
       return structuredClone(candidate);
     }
     if ((node.nullable === true || depth > 8) && matches(null, node)) return null;
@@ -525,7 +542,7 @@ export function sampleSchema(schema: JsonSchema, seed: string | number, path = "
         }
         case "array": {
           const count = typeof node.minItems === "number" ? node.minItems : 0;
-          if (count > remaining) fail(`${at}.minItems`, "array exceeds the bounded output size");
+          if (count > budget.remaining) fail(`${at}.minItems`, "array exceeds the bounded output size");
           value = Array.from({ length: count }, (_, index) =>
             sample((node.items ?? true) as JsonSchema, `${at}.items[${index}]`, depth + 1),
           );
@@ -534,8 +551,8 @@ export function sampleSchema(schema: JsonSchema, seed: string | number, path = "
         case "string": {
           const known = typeof node.format === "string" ? formatSamples[node.format] : undefined;
           if (known !== undefined) {
-            characters -= known.length;
-            if (characters < 0) fail(at, "sample exceeds the bounded output size");
+            budget.characters -= known.length;
+            if (budget.characters < 0) fail(at, "sample exceeds the bounded output size");
             value = known;
             break;
           }
@@ -545,8 +562,8 @@ export function sampleSchema(schema: JsonSchema, seed: string | number, path = "
           const min = typeof node.minLength === "number" ? node.minLength : 0;
           const max = typeof node.maxLength === "number" ? node.maxLength : 65536;
           const length = Math.max(min, Math.min(seedText.length, max));
-          characters -= length;
-          if (length > 65536 || characters < 0) fail(at, "string exceeds the bounded output size");
+          budget.characters -= length;
+          if (length > 65536 || budget.characters < 0) fail(at, "string exceeds the bounded output size");
           value = Array.from({ length }, (_, index) => seedText[index % seedText.length]).join("");
           break;
         }

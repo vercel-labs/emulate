@@ -22,6 +22,7 @@ import type {
   JsonSchema,
   Message,
   OutputSpec,
+  ReasoningField,
   Reply,
   ReplyEvent,
   ToolChoice,
@@ -41,6 +42,12 @@ interface ChatExtras {
   /** The spoken format when the request asked for audio output. */
   audio?: AudioFormat;
 }
+
+/** A Chat Completions message that may also carry an OpenAI-compatible provider's reasoning field. */
+type ChatMessage = ChatCompletionMessage & Partial<Record<ReasoningField, string>>;
+
+/** A streamed delta that may also carry an OpenAI-compatible provider's reasoning field. */
+type ChatDelta = ChatCompletionChunk.Choice.Delta & Partial<Record<ReasoningField, string>>;
 
 const AUDIO_OUTPUT_FORMATS: Record<string, AudioFormat> = {
   wav: "wav",
@@ -503,12 +510,16 @@ function textOf(events: ReplyEvent[]): { text: string; refusal: string } {
   return { text, refusal };
 }
 
+function reasoningOf(events: ReplyEvent[]): string {
+  return events.flatMap((event) => (event.type === "reasoning" ? [event.text] : [])).join("");
+}
+
 function encodeJson(reply: Reply, decoded: Decoded, ctx: CodecContext): ChatCompletion {
   const { text, refusal } = textOf(reply.events);
   const toolCalls = toolCallsOf(reply.events);
   const { audio } = decoded.extras as unknown as ChatExtras;
   const spoken = audio && text.length > 0 ? spokenAudio(audio, text, ctx) : undefined;
-  const message: ChatCompletionMessage = {
+  const message: ChatMessage = {
     role: "assistant",
     content: text.length > 0 && !spoken ? text : null,
     refusal: refusal.length > 0 ? refusal : null,
@@ -516,6 +527,10 @@ function encodeJson(reply: Reply, decoded: Decoded, ctx: CodecContext): ChatComp
     ...(spoken ? { audio: spoken } : {}),
     ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
   };
+  const reasoning = reasoningOf(reply.events);
+  if (reply.reasoningField !== undefined && reasoning.length > 0) {
+    message[reply.reasoningField] = reasoning;
+  }
   const body: ChatCompletion = {
     id: ctx.makeId("chatcmpl").replace("_", "-"),
     object: "chat.completion",
@@ -565,8 +580,16 @@ function streamFrames(reply: Reply, decoded: Decoded, ctx: CodecContext): SseFra
   let toolIndex = 0;
   for (const event of reply.events) {
     switch (event.type) {
-      case "reasoning":
+      case "reasoning": {
+        const field = reply.reasoningField;
+        if (field === undefined || event.text.length === 0) break;
+        for (const piece of textChunks(event.text)) {
+          const delta: ChatDelta = {};
+          delta[field] = piece;
+          frames.push({ data: chunk(id, model, delta, null, includeUsage) });
+        }
         break;
+      }
       case "text":
       case "object": {
         const text = event.type === "text" ? event.text : JSON.stringify(event.value);

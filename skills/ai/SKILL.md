@@ -42,6 +42,24 @@ await anthropic.messages.create({ model: "claude-x", max_tokens: 16, messages: [
 - API keys are never required or logged, and generation routes accept any key. Any model id is accepted and echoed back, including `provider/model` slugs.
 - Use a placeholder API key if your SDK requires one, such as `OPENAI_API_KEY=test`.
 
+## Coding agents
+
+Point an agent at an AI service on port `4014` the same way as an SDK. Any model id works.
+
+```bash
+# Codex CLI 0.178, over the Responses WebSocket
+CODEX_API_KEY=test codex -c 'openai_base_url="http://localhost:4014/v1"'
+
+# Claude Code, over the Messages route
+ANTHROPIC_BASE_URL=http://localhost:4014 ANTHROPIC_API_KEY=test claude
+```
+
+- Codex opens a WebSocket at `/v1/responses` first, and the emulator answers it, so a session runs on one connection with no HTTP fallback. Codex ignores `OPENAI_BASE_URL`.
+- The WebSocket carries one `response.create` frame per turn, and each reply arrives as the event objects a streamed HTTP reply carries, ending at `response.completed`. An error arrives as `{"type": "error", "status": ..., "error": {...}}`.
+- A frame with `generate: false` is a warmup: it is validated, answered with an empty response, and it leaves rule budgets for the turns after it, so seed a rule for the first real turn rather than the warmup.
+- WebSocket replies carry opaque ids, the route applies the HTTP routes' Host and Origin rule, and a reply kept for `previous_response_id` stays bound to the connection that made it.
+- fx, pi, and OpenCode take a base URL through their own config files. See [AI Responses](https://emulate.dev/docs/ai).
+
 ## Routes
 
 The emulator matches routes by path suffix, so any prefix works (such as `/v1` or `/api/v1`). An unsupported data path such as `/v1/embeddings` returns a native 404 naming the supported data paths.
@@ -49,6 +67,7 @@ The emulator matches routes by path suffix, so any prefix works (such as `/v1` o
 | Method   | Path                                                             | Behavior                                        |
 | -------- | ---------------------------------------------------------------- | ----------------------------------------------- |
 | `POST`   | `/v1/responses`                                                  | OpenAI Responses                                |
+| `WS`     | `/v1/responses`                                                  | Responses over a WebSocket, one frame per turn  |
 | `POST`   | `/v1/chat/completions`                                           | OpenAI Chat Completions                         |
 | `POST`   | `/v1/messages`                                                   | Anthropic Messages                              |
 | `POST`   | `/v1/messages/count_tokens`                                      | Anthropic input token count                     |
@@ -98,6 +117,8 @@ When no rule matches:
 | Supported schema           | Deterministic, schema-valid object                      |
 | Forced tool choice         | Tool call with arguments generated from its schema      |
 | Tool result                | `Received the result of <tool or call id>.`             |
+| Session title request      | A one-line title taken from the conversation            |
+| Permission request         | `allow`                                                 |
 
 ## Schema validation and generation
 
@@ -130,7 +151,8 @@ ai:
 
 If the project config uses a `services:` map, put this seed under `services.<name>.seed` without the `ai:` wrapper. A top-level `ai:` block starts a separate service.
 
-- Set exactly one of `reply`, `variants`, or `error` per rule.
+- Set exactly one of `reply`, `variants`, `onResult`, or `error` per rule.
+- `reasoningField` (`reasoning_content` or `reasoning`) sends a text rule's `reasoning` text in that Chat Completions field; omit it to report only reasoning tokens.
 - `times` counts matches, including errors, faults, and retries. Exhausted rules are skipped; omit `times` for no limit.
 
 ### Matchers
@@ -155,6 +177,7 @@ If the project config uses a `services:` map, put this seed under `services.<nam
 | `text`        | `text`                              | Assistant text                                                          |
 | `object`      | `value`                             | JSON text                                                               |
 | `tool_call`   | `name`, `arguments`, optional `id`  | Tool call; omit `id` to generate one                                    |
+| `run`         | `command`, optional `tool`, `arguments` | Shell step; calls the shell tool the request declares               |
 | `reasoning`   | `text`                              | See [Reasoning](#reasoning)                                             |
 | `refusal`     | `text`                              | Native refusal shape                                                    |
 | `image`       | optional `data`, `revisedPrompt`    | `task: image`; `data` is base64 file bytes, otherwise a rendered image  |
@@ -164,6 +187,33 @@ If the project config uses a `services:` map, put this seed under `services.<nam
 | `decision`    | `answers`                           | `task: decision`; answers keyed by question id, `null` for a refusal    |
 
 Use a JSON object for `tool_call.arguments`, not a JSON string.
+
+A `run` event names a command instead of a tool. The emulator calls the shell tool the request declares and builds its arguments from that tool's schema, so one seed drives harnesses that name the tool differently:
+
+```yaml
+    - id: run-tests
+      match: { textContains: run the tests }
+      reply: [{ type: run, command: npm test }]
+```
+
+- The command goes in the tool's required command parameter (`command`, `cmd`, `script`, and similar names). Every other required parameter is filled from its schema.
+- Set `tool` when a request declares more than one shell tool, and `arguments` to add parameters the tool declares.
+- A request without a tool that takes a command fails with a 400 that lists the declared tools.
+
+`onResult` answers by the tool result the request carries. Each branch holds `reply` or `error` plus the overrides a variant takes, and the first branch whose conditions hold answers:
+
+```yaml
+    - id: after-tests
+      match: { hasToolResult: true }
+      onResult:
+        - when: { status: fail }
+          reply: [{ type: run, command: npm test -- --runInBand }]
+        - reply: [{ type: text, text: The tests pass. }]
+```
+
+- Conditions: `status` (`pass`, `fail`, `error`, or `blocked`), `exit`, and `outputContains`. Every condition a branch sets must hold.
+- A branch without `when` answers every result, so list it last.
+- `fail` comes from a nonzero exit status in the result text (`Exit code 3`, `Command exited with code 3`, `exit_code: 2`, or a JSON field such as `{"exit_code":2}`). Only the first and last 8192 characters of a result are read. `blocked` comes from a result marked as an error that reports a refused call, such as a denied permission.
 
 ### Finish and request limits
 
@@ -206,12 +256,32 @@ Use a JSON object for `tool_call.arguments`, not a JSON string.
 - `ai.random.seed` shuffles each rule's cycle. The same seed and match order give the same sequence, with each entry used once per cycle.
 - Each rule counts its own matches. Startup, reset, and `PUT /_ai/rules` restart the sequence.
 
+### Harness side requests
+
+A harness also asks for a session title, or for a verdict on whether a tool call may run. The emulator answers both, so neither echoes the prompt back.
+
+- A title request is a text request that declares no tools and asks for a title. The reply is the first line of the conversation, cut to 60 characters, without markup lines or role labels.
+- A permission request asks whether a call is allowed, permitted, or safe. The reply is `allow`.
+- Rules answer first, so a matching rule overrides both. The answers also apply with `strict: true`.
+- `ai.harness.title` and `ai.harness.permission` each take `enabled` (default `true`) and a `reply` list of `text` events.
+- A side request that asks for structured output or forces a tool call keeps that shape, so neither built-in answer applies.
+
+```yaml
+ai:
+  harness:
+    title:
+      reply: [{ type: text, text: Checkout flow }]
+    permission:
+      enabled: false
+```
+
 ## Provider surfaces
 
 ### Gemini
 
 - `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent` serve `@google/genai` and `@ai-sdk/google`.
 - Text, streaming, function calls, structured output, and thoughts use the same rules as the OpenAI routes. Match `format: gemini` to target them.
+- Text streams follow Gemini's shape: `usageMetadata` (with `promptTokensDetails` and the requested `serviceTier`) on every event, a turn's function calls in one event, and `finishReason` on a final empty-text event that is signed when the reply made no function call.
 - `responseModalities: ["TEXT", "IMAGE"]` answers with PNG `inlineData` (image rules may include `text` events). `["AUDIO"]` answers with 24 kHz L16 speech.
 
 ```typescript
@@ -430,6 +500,7 @@ curl -X PUT http://localhost:4014/_ai/rules \
 - `POST /_ai/reset` or `reset()` restores seeded rules and budgets, clears calls and stored responses, and cancels active streams. The HTTP route returns `{ "reset": true }`.
 - Responses stores the most recent 1000 replies and resolves `previous_response_id` and `item_reference` before matching. `store: false` skips storage but still records the call.
 - Unknown references continue with empty context and appear as unresolved in the call record. A tool call without a matching `function_call_output` returns 400 unless its referenced history is missing.
+- Every reply carries the documented response object, including `store`, `image.context_compression`, `input_transformations`, `tool_usage`, `service_tier` and a model-dependent `reasoning.context` (`all_turns` from `gpt-5.6`, `current_turn` before). Streamed deltas carry a deterministic `obfuscation` pad unless the request sets `stream_options.include_obfuscation: false`.
 
 ## Recipes
 
@@ -528,17 +599,20 @@ To return a specific object, add this rule under `ai.rules` before starting (or 
 
 ### Reasoning
 
-Responses returns a reasoning summary; Messages returns signed `thinking` before text or tool calls. Chat reports only `reasoning_tokens` in usage.
+Responses returns a reasoning summary; Messages returns signed `thinking` before text or tool calls. Chat Completions sends the same text in the rule's `reasoningField`, `reasoning_content` or `reasoning`, and reports only `reasoning_tokens` in usage without one.
 
 Add this rule under `ai.rules` before starting (or install it with `PUT /_ai/rules`), then send a prompt containing `explain`:
 
 ```yaml
 - id: think-first
   match: { textContains: explain }
+  reasoningField: reasoning_content
   reply:
     - { type: reasoning, text: The user wants a short explanation. }
     - { type: text, text: Here is the explanation. }
 ```
+
+`reasoningField` names the field an OpenAI-compatible provider uses: `reasoning` for OpenRouter, Groq, Ollama, and current vLLM, or `reasoning_content` for DeepSeek, Fireworks, xAI, and older vLLM.
 
 ```bash
 curl -s http://localhost:4014/v1/responses \

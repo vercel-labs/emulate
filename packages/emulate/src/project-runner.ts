@@ -6,7 +6,8 @@ import {
   type CustomRuntime,
   type PersistenceAdapter,
 } from "@emulators/core";
-import type { Server } from "node:http";
+import type { IncomingMessage, Server } from "node:http";
+import type { Duplex } from "node:stream";
 import { loadConfig, type LoadedConfig } from "./config-loader.js";
 import {
   prepareStartServices,
@@ -55,6 +56,7 @@ export async function prepareProject(
     fetch: (req: Request) => Response | Promise<Response>;
     port: number;
     abortOnClose?: boolean;
+    upgrade?: (request: IncomingMessage, socket: Duplex, head: Buffer) => void;
   }> = [];
   const activations: Array<() => Promise<void>> = [];
   const metadata: RunMetadata = {
@@ -139,7 +141,12 @@ export async function prepareProject(
         if (secrets.length)
           metadata.retained[service.name] = { emulator: service.emulator, input, config: item.svcSeedConfig!, secrets };
         metadata.secrets.push(...secrets);
-        prepared.push({ fetch: runtime.app.fetch, port, abortOnClose: item.loadedSvc.plugin.abortOnClose });
+        prepared.push({
+          fetch: runtime.app.fetch,
+          port,
+          abortOnClose: item.loadedSvc.plugin.abortOnClose,
+          upgrade: runtime.upgrade,
+        });
         metadata.services.push({ name: service.name, port, url: baseUrl, source: service.source });
       } else {
         const persistence =

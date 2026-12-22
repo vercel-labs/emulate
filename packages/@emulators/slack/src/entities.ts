@@ -42,13 +42,13 @@ export interface SlackUser extends Entity {
   user_id: string;
   team_id: string;
   is_stranger?: boolean;
+  is_restricted?: boolean;
+  is_ultra_restricted?: boolean;
   name: string;
   real_name: string;
   email: string;
   is_admin: boolean;
   is_owner?: boolean;
-  is_restricted?: boolean;
-  is_ultra_restricted?: boolean;
   is_bot: boolean;
   deleted: boolean;
   profile: SlackUserProfile;
@@ -380,4 +380,20 @@ export interface SlackInteractionDelivery extends Entity {
   payload: SlackJsonObject;
   status_code: number | null;
   success: boolean;
+}
+
+export interface SlackUsergroup extends Entity {
+  usergroup_id: string;
+  team_id: string;
+  name: string;
+  handle: string;
+  description: string;
+  channels: string[];
+  users: string[];
+  date_create: number;
+  date_update: number;
+  date_delete: number;
+  created_by: string;
+  updated_by: string;
+  deleted_by: string | null;
 }

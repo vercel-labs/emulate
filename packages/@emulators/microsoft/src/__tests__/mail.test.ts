@@ -1087,7 +1087,7 @@ describe("Microsoft Graph mail", () => {
   it("grants client credentials tokens only the mail app roles registered on the client", async () => {
     const ms = getMicrosoftStore(store);
     const user = ms.users.findOneBy("email", "testuser@example.com")!;
-    const requested = "https://graph.microsoft.com/Mail.ReadWrite https://graph.microsoft.com/Mail.Send";
+    const requested = "https://graph.microsoft.com/.default";
 
     const sendAsToken = (token: string) =>
       app.request(`${base}/v1.0/users/${user.oid}/sendMail`, {
@@ -1478,16 +1478,20 @@ describe("Microsoft Graph mail body previews", () => {
     const astral = previewBody("html", "x".repeat(254) + "😀 rest");
     expect(astral).toBe("x".repeat(254));
     expect(previewBody("html", `<SCRIPT>var x = 1 < 2;</SCRIPT>After`)).toBe("After");
+    expect(previewBody("html", `<script type="text/javascript">alert(1)</script>Visible`)).toBe("Visible");
+    expect(previewBody("html", `<script/>Visible`)).toBe("Visible");
   });
 
   it("builds a preview for pathological unclosed markup without quadratic work", () => {
     const body = "<a ".repeat(100_000);
 
-    const started = performance.now();
+    const started = process.cpuUsage();
     const preview = previewBody("html", body);
-    const elapsed = performance.now() - started;
+    const cpu = process.cpuUsage(started);
+    const elapsedCpuMs = (cpu.user + cpu.system) / 1000;
 
     expect(preview).toBe("");
-    expect(elapsed).toBeLessThan(50);
+    expect(previewBody("html", `${"<a ".repeat(30_000)}>visible`)).toBe("");
+    expect(elapsedCpuMs).toBeLessThan(50);
   });
 });

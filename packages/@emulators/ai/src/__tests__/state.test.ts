@@ -65,6 +65,7 @@ describe("getAiState", () => {
       random: { seed: 1 },
       models: [],
       rules: [],
+      harness: { title: { enabled: true }, permission: { enabled: true } },
     });
     expect(state.budgets.size).toBe(0);
     expect(state.variantHits.size).toBe(0);

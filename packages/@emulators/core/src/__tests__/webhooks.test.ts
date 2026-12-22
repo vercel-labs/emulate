@@ -1,8 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createHmac } from "crypto";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { WebhookDispatcher } from "../webhooks.js";
+import {
+  WebhookDispatcher,
+  createCallbackEgressPolicy,
+  parseCallbackHttpUrl,
+  parseCallbackOriginUrl,
+} from "../webhooks.js";
 
 describe("WebhookDispatcher", () => {
   describe("register", () => {
@@ -740,5 +745,257 @@ describe("WebhookDispatcher egress policies", () => {
     } finally {
       await close(server);
     }
+  });
+});
+
+describe("callback egress policies", () => {
+  it("accepts only absolute HTTP(S) URLs without credentials", () => {
+    expect(parseCallbackHttpUrl("http://127.0.0.1:8080/hook")?.hostname).toBe("127.0.0.1");
+    expect(parseCallbackHttpUrl(" https://callback.example/path ")?.origin).toBe("https://callback.example");
+    expect(parseCallbackHttpUrl("file:///tmp/hook")).toBeUndefined();
+    expect(parseCallbackHttpUrl("ftp://callback.example/hook")).toBeUndefined();
+    expect(parseCallbackHttpUrl("http://user:pass@callback.example/hook")).toBeUndefined();
+    expect(parseCallbackHttpUrl("not a url")).toBeUndefined();
+    expect(parseCallbackHttpUrl(undefined)).toBeUndefined();
+    expect(parseCallbackHttpUrl("")).toBeUndefined();
+  });
+
+  it("blocks loopback, metadata, private, link-local, unique-local, and mapped addresses by default", () => {
+    const policy = createCallbackEgressPolicy();
+    const target = new URL("http://receiver.example/hook");
+    for (const address of [
+      "127.0.0.1",
+      "127.4.5.6",
+      "::1",
+      "::ffff:127.0.0.1",
+      "localhost",
+      "169.254.169.254",
+      "metadata.google.internal",
+      "0.0.0.0",
+      "10.1.2.3",
+      "172.20.0.1",
+      "192.168.0.5",
+      "100.64.0.1",
+      "255.255.255.255",
+      "224.0.0.1",
+      "fe80::1",
+      "fd00:ec2::254",
+      "ff02::1",
+      "::",
+      "::ffff:10.1.2.3",
+      "::ffff:169.254.169.254",
+    ]) {
+      expect(policy.allowsAddress(target, address), address).toBe(false);
+    }
+    expect(policy.allowsAddress(target, "203.0.113.10")).toBe(true);
+    expect(policy.allowsAddress(target, "2001:db8::1")).toBe(true);
+  });
+
+  it("denies loopback callback origins unless the exact origin is allowlisted", () => {
+    const policy = createCallbackEgressPolicy();
+    for (const url of [
+      "http://127.0.0.1:3000/hook",
+      "https://127.0.0.1/hook",
+      "http://localhost:3000/hook",
+      "https://localhost/hook",
+      "https://[::1]:3000/hook",
+      "https://[::ffff:127.0.0.1]:3000/hook",
+    ]) {
+      const target = new URL(url);
+      expect(policy.allowsAddress(target, "127.0.0.1"), url).toBe(false);
+      expect(policy.allowsAddress(target, "::1"), url).toBe(false);
+    }
+  });
+
+  it("permits only the allowlisted origin with its own scheme, host, and port", () => {
+    const policy = createCallbackEgressPolicy(["HTTP://127.0.0.1:3000"]);
+    expect(policy.allowsAddress(new URL("http://127.0.0.1:3000/hook"), "127.0.0.1")).toBe(true);
+    expect(policy.allowsAddress(new URL("http://127.0.0.1:3001/hook"), "127.0.0.1")).toBe(false);
+    expect(policy.allowsAddress(new URL("https://127.0.0.1:3000/hook"), "127.0.0.1")).toBe(false);
+    expect(policy.allowsAddress(new URL("http://localhost:3000/hook"), "127.0.0.1")).toBe(false);
+  });
+
+  it("accepts only exact callback origins", () => {
+    expect(parseCallbackOriginUrl("http://127.0.0.1:8080")).toBe("http://127.0.0.1:8080");
+    expect(parseCallbackOriginUrl("HTTPS://Callback.Example")).toBe("https://callback.example");
+    expect(parseCallbackOriginUrl("https://callback.example/")).toBe("https://callback.example");
+    expect(parseCallbackOriginUrl("https://callback.example/hook")).toBeUndefined();
+    expect(parseCallbackOriginUrl("https://callback.example?retry=1")).toBeUndefined();
+    expect(parseCallbackOriginUrl("https://callback.example#fragment")).toBeUndefined();
+    expect(parseCallbackOriginUrl("https://user:pass@callback.example")).toBeUndefined();
+    expect(parseCallbackOriginUrl("ftp://callback.example")).toBeUndefined();
+    expect(parseCallbackOriginUrl(undefined)).toBeUndefined();
+  });
+
+  it("lets an allowlisted origin reach a private address", () => {
+    const policy = createCallbackEgressPolicy(["http://trusted.internal:8080"]);
+    expect(policy.allowsAddress(new URL("http://trusted.internal:8080/hook"), "10.1.2.3")).toBe(true);
+    expect(policy.allowsAddress(new URL("http://trusted.internal:9090/hook"), "10.1.2.3")).toBe(false);
+  });
+});
+
+describe("WebhookDispatcher sendPinned", () => {
+  async function listen(server: Server): Promise<number> {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    return (server.address() as AddressInfo).port;
+  }
+
+  async function close(server: Server): Promise<void> {
+    if (!server.listening) return;
+    const closed = new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    server.closeAllConnections();
+    await closed;
+  }
+
+  it("delivers to the pinned address with the given headers and no GitHub headers", async () => {
+    const received: Array<{ headers: IncomingHttpHeaders; body: string }> = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        received.push({ headers: req.headers, body });
+        res.writeHead(204).end();
+      });
+    });
+    const port = await listen(server);
+    try {
+      const dispatcher = new WebhookDispatcher({ resolver: async () => [{ address: "127.0.0.1", family: 4 }] });
+      const response = await dispatcher.sendPinned({
+        url: new URL(`http://127.0.0.1:${port}/callback`),
+        headers: { "X-Goog-Channel-ID": "channel-1" },
+        policy: createCallbackEgressPolicy([`http://127.0.0.1:${port}`]),
+        redirect: "manual",
+        timeoutMs: 2000,
+      });
+
+      expect(response.status).toBe(204);
+      expect(received).toHaveLength(1);
+      expect(received[0]!.headers).toMatchObject({ "x-goog-channel-id": "channel-1" });
+      expect(received[0]!.headers).not.toHaveProperty("x-github-event");
+      expect(received[0]!.body).toBe("");
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("does not follow a redirect when the policy is manual", async () => {
+    const received: string[] = [];
+    const server = createServer((req, res) => {
+      received.push(String(req.url));
+      res.writeHead(302, { Location: "/elsewhere" }).end();
+    });
+    const port = await listen(server);
+    try {
+      const dispatcher = new WebhookDispatcher({ resolver: async () => [{ address: "127.0.0.1", family: 4 }] });
+      const response = await dispatcher.sendPinned({
+        url: new URL(`http://127.0.0.1:${port}/callback`),
+        headers: {},
+        policy: createCallbackEgressPolicy([`http://127.0.0.1:${port}`]),
+        redirect: "manual",
+      });
+
+      expect(response).toMatchObject({ status: 302, ok: false });
+      expect(received).toEqual(["/callback"]);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("refuses a name that resolves to a metadata address", async () => {
+    let connections = 0;
+    const server = createServer((_req, res) => {
+      connections++;
+      res.writeHead(200).end("ok");
+    });
+    const port = await listen(server);
+    try {
+      const dispatcher = new WebhookDispatcher({
+        resolver: async () => [{ address: "169.254.169.254", family: 4 }],
+      });
+      await expect(
+        dispatcher.sendPinned({
+          url: new URL(`http://metadata.google.internal:${port}/latest/meta-data`),
+          headers: {},
+          policy: createCallbackEgressPolicy(),
+        }),
+      ).rejects.toThrow(/blocked egress/);
+      expect(connections).toBe(0);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("refuses a public name that resolves to loopback", async () => {
+    const dispatcher = new WebhookDispatcher({ resolver: async () => [{ address: "127.0.0.1", family: 4 }] });
+    await expect(
+      dispatcher.sendPinned({
+        url: new URL("http://receiver.example/hook"),
+        headers: {},
+        policy: createCallbackEgressPolicy(),
+      }),
+    ).rejects.toThrow(/blocked egress/);
+  });
+
+  it("refuses a loopback origin unless it is allowlisted", async () => {
+    let connections = 0;
+    const server = createServer((_req, res) => {
+      connections++;
+      res.writeHead(200).end("ok");
+    });
+    const port = await listen(server);
+    try {
+      const dispatcher = new WebhookDispatcher();
+      await expect(
+        dispatcher.sendPinned({
+          url: new URL(`http://127.0.0.1:${port}/callback`),
+          headers: {},
+          policy: createCallbackEgressPolicy(),
+        }),
+      ).rejects.toThrow(/blocked egress/);
+      expect(connections).toBe(0);
+
+      const allowed = await dispatcher.sendPinned({
+        url: new URL(`http://127.0.0.1:${port}/callback`),
+        headers: {},
+        policy: createCallbackEgressPolicy([`http://127.0.0.1:${port}`]),
+      });
+      expect(allowed.status).toBe(200);
+      expect(connections).toBe(1);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it("stops waiting for a stalled resolver when the timeout expires", async () => {
+    const dispatcher = new WebhookDispatcher({ resolver: () => new Promise<never>(() => {}) });
+    const started = Date.now();
+    await expect(
+      dispatcher.sendPinned({
+        url: new URL("http://127.0.0.1:9/hook"),
+        headers: {},
+        policy: createCallbackEgressPolicy(),
+        timeoutMs: 50,
+      }),
+    ).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("gives up on a stalled blocked-address lookup when the signal aborts", async () => {
+    const dispatcher = new WebhookDispatcher({ resolver: () => new Promise<never>(() => {}) });
+    const started = Date.now();
+    await expect(
+      dispatcher.findBlockedAddress(
+        new URL("http://receiver.example/hook"),
+        createCallbackEgressPolicy(),
+        AbortSignal.timeout(50),
+      ),
+    ).resolves.toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });

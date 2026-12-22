@@ -1,17 +1,21 @@
 import type { Store } from "@emulators/core";
 import { defaultEvents, estimateUsage, eventText, eventTokens, strictMissFailure, toolCallPrefix } from "./defaults.js";
-import { matchRule, ruleEvents, variantIndex } from "./rules.js";
+import { harnessReply } from "./harness.js";
+import { matchRule, resultBranch, ruleEvents, variantIndex } from "./rules.js";
 import { getAiState, nextId, type AiState } from "./state.js";
+import { currentTurn } from "./turn.js";
 import type {
   AIRequest,
   FinishReason,
   HttpFailure,
   Outcome,
+  ReasoningField,
   Reply,
   ReplyEvent,
   Rule,
   RuleReplyEvent,
   RuleSnapshot,
+  RuleVariant,
   StreamFault,
   Timing,
 } from "./types.js";
@@ -111,12 +115,18 @@ function finishOf(events: ReplyEvent[], ending: Ending, override?: FinishReason)
 }
 
 /** Builds the reply for a set of events after the request's limits; a rule may override the finish reason. */
-function replyOf(request: AIRequest, events: ReplyEvent[], finish?: FinishReason): Reply {
+function replyOf(
+  request: AIRequest,
+  events: ReplyEvent[],
+  finish?: FinishReason,
+  reasoningField?: ReasoningField,
+): Reply {
   const limited = applyLimits(request, events);
   const reply: Reply = {
     events: limited.events,
     finish: finishOf(limited.events, limited.ending, finish),
     usage: estimateUsage(request, limited.events),
+    ...(reasoningField === undefined ? {} : { reasoningField }),
   };
   return limited.ending.kind === "stop_sequence" ? { ...reply, stopSequence: limited.ending.sequence } : reply;
 }
@@ -131,21 +141,31 @@ function applyVariant(rule: Rule, state: AiState): Rule {
   const hits = state.variantHits;
   const hit = hits.get(rule.id) ?? 0;
   hits.set(rule.id, hit + 1);
-  const variant = variants[variantIndex(state.config.random.seed, rule.id, hit, variants.length)];
-  if (!variant) return rule;
+  return composeRule(rule, variants[variantIndex(state.config.random.seed, rule.id, hit, variants.length)]);
+}
 
-  const finish = variant.finish ?? rule.finish;
-  const fault = variant.fault ?? rule.fault;
-  const timing = rule.timing || variant.timing ? { ...rule.timing, ...variant.timing } : undefined;
+/** Folds the branch that answers this request's tool result over the rule-level defaults. */
+function applyBranch(rule: Rule, request: AIRequest): Rule {
+  if (!rule.onResult) return rule;
+  return composeRule(rule, resultBranch(rule, currentTurn(request)));
+}
+
+/** One hit's body over the rule-level delivery fields, with the rule's identity and reasoning setting kept. */
+function composeRule(rule: Rule, body: RuleVariant | undefined): Rule {
+  if (!body) return rule;
+  const finish = body.finish ?? rule.finish;
+  const fault = body.fault ?? rule.fault;
+  const timing = rule.timing || body.timing ? { ...rule.timing, ...body.timing } : undefined;
   return {
     id: rule.id,
     match: rule.match,
     ...(rule.times === undefined ? {} : { times: rule.times }),
-    ...(variant.reply === undefined ? {} : { reply: variant.reply }),
-    ...(variant.error === undefined ? {} : { error: variant.error }),
+    ...(body.reply === undefined ? {} : { reply: body.reply }),
+    ...(body.error === undefined ? {} : { error: body.error }),
     ...(finish === undefined ? {} : { finish }),
     ...(timing === undefined ? {} : { timing }),
     ...(fault === undefined ? {} : { fault }),
+    ...(rule.reasoningField === undefined ? {} : { reasoningField: rule.reasoningField }),
   };
 }
 
@@ -154,8 +174,8 @@ function idFactory(state: AiState): (prefix: string) => string {
 }
 
 /**
- * Decides one request: the first matching rule under budget, else a default or the strict-mode failure.
- * Throws the client error for a tool choice that forces a tool the request never declared.
+ * Decides one request: the first matching rule under budget, else a built-in harness answer, a default,
+ * or the strict-mode failure. Throws the client error for a tool choice that forces a tool the request never declared.
  */
 export function decide(store: Store, request: AIRequest): Outcome {
   const state = getAiState(store);
@@ -164,7 +184,7 @@ export function decide(store: Store, request: AIRequest): Outcome {
 
   if ("rule" in match) {
     const { snapshot } = match;
-    const rule = applyVariant(match.rule, state);
+    const rule = applyBranch(applyVariant(match.rule, state), request);
     if (rule.error) return { kind: "error", matched: snapshot, failure: rule.error };
 
     return {
@@ -174,9 +194,20 @@ export function decide(store: Store, request: AIRequest): Outcome {
       ...(rule.fault ? { fault: rule.fault } : {}),
       reply: replyOf(
         request,
-        ruleEvents(rule, () => makeId(toolCallPrefix(request))),
+        ruleEvents(rule, request, () => makeId(toolCallPrefix(request))),
         rule.finish,
+        rule.reasoningField,
       ),
+    };
+  }
+
+  const harness = harnessReply(request, state.config.harness);
+  if (harness) {
+    return {
+      kind: "reply",
+      matched: { default: harness.kind },
+      timing: { ...state.config.timing },
+      reply: replyOf(request, harness.events),
     };
   }
 
