@@ -8,6 +8,7 @@ import {
   bodyString,
   bodyStrings,
   dispatchTwilioWebhookAsync,
+  isFailedMessageStatus,
   messageSegments,
   messageStatusCallbackParams,
   normalizePhoneNumber,
@@ -104,6 +105,7 @@ export function messageRoutes({ app, store }: RouteContext): void {
       status: requestedStatus ?? message.status,
       date_sent:
         requestedStatus === "sent" || requestedStatus === "delivered" ? new Date().toISOString() : message.date_sent,
+      ...(requestedStatus && !isFailedMessageStatus(requestedStatus) ? { error_code: null, error_message: null } : {}),
     })!;
     const account = ts.accounts.findOneBy("sid", updated.account_sid)!;
     if (requestedStatus) queueMessageCallback(account, requestedStatus, updated);

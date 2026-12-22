@@ -136,6 +136,41 @@ describe("Twilio message error codes", () => {
     expect(deliveries.at(-1)?.request_body).not.toHaveProperty("ErrorCode");
   });
 
+  it.each(["delivered", "sent", "canceled"])(
+    "clears the error when the Messages API updates the message to %s",
+    async (status) => {
+      const sid = await createMessage();
+      await simulate({ MessageSid: sid, Status: "undelivered", ErrorCode: "30003" });
+      const { body } = await post(`/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`, {
+        Status: status,
+      });
+      expect(body.status).toBe(status);
+      expect(body.error_code).toBeNull();
+      expect(body.error_message).toBeNull();
+
+      const deliveries = await callbacks();
+      expect(deliveries.at(-1)?.request_body.MessageStatus).toBe(status);
+      expect(deliveries.at(-1)?.request_body).not.toHaveProperty("ErrorCode");
+    },
+  );
+
+  it("keeps the error when the Messages API updates the body or sets a failure status", async () => {
+    const sid = await createMessage();
+    await simulate({ MessageSid: sid, Status: "undelivered", ErrorCode: "30003" });
+    const url = `/2010-04-01/Accounts/${DEFAULT_ACCOUNT_SID}/Messages/${sid}.json`;
+
+    const redacted = await post(url, { Body: "" });
+    expect(redacted.body.error_code).toBe(30003);
+
+    const failed = await post(url, { Status: "failed" });
+    expect(failed.body.error_code).toBe(30003);
+    expect(failed.body.error_message).toBe("Unreachable destination handset");
+
+    const deliveries = await callbacks();
+    expect(deliveries.at(-1)?.request_body.MessageStatus).toBe("failed");
+    expect(deliveries.at(-1)?.request_body.ErrorCode).toBe("30003");
+  });
+
   it.each([
     ["an ErrorCode with a status that is not a failure", { Status: "delivered", ErrorCode: "30003" }],
     ["an ErrorMessage with a status that is not a failure", { Status: "sent", ErrorMessage: "nope" }],

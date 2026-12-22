@@ -12,6 +12,7 @@ import {
   bodyString,
   dispatchTwilioWebhook,
   dispatchTwilioWebhookAsync,
+  isFailedMessageStatus,
   messageSegments,
   messageStatusCallbackParams,
   normalizePhoneNumber,
@@ -44,7 +45,6 @@ const MESSAGE_STATUSES: TwilioMessageStatus[] = [
   "received",
   "read",
 ];
-const FAILED_MESSAGE_STATUSES: TwilioMessageStatus[] = ["failed", "undelivered"];
 const MESSAGE_ERROR_MESSAGES: Record<number, string> = {
   30001: "Queue overflow",
   30002: "Account suspended",
@@ -132,7 +132,7 @@ export function simulatorRoutes({ app, store }: RouteContext): void {
     if (!MESSAGE_STATUSES.includes(status as TwilioMessageStatus)) {
       return twilioError(c, 400, "Status is invalid", 20001);
     }
-    const failed = FAILED_MESSAGE_STATUSES.includes(status as TwilioMessageStatus);
+    const failed = isFailedMessageStatus(status as TwilioMessageStatus);
     const errorCode = bodyString(body, "ErrorCode");
     const errorMessage = bodyString(body, "ErrorMessage");
     if (errorCode !== undefined && !/^\d{1,6}$/.test(errorCode)) {
