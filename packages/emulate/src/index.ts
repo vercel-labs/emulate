@@ -4,7 +4,7 @@ import { createProgram } from "./program.js";
 const program = createProgram();
 program
   .command("mcp")
-  .description("Start the MCP server over stdio")
+  .description("Start the MCP server over stdio, supporting protocol 2026-07-28 and legacy versions")
   .action(async () => {
     await (await import("./mcp.js")).startMcpServer();
   });

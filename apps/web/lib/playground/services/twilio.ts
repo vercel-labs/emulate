@@ -379,11 +379,11 @@ export const twilio: ConsoleService = {
         {
           label: "Add service number",
           description:
-            "Assigns the seeded number to the seeded messaging service. It is already assigned, so the existing assignment comes back.",
+            "Assigns the number added by Add phone number to the seeded messaging service. A number belongs to one service, so adding one that is already assigned answers 409 with error 21710.",
           method: "POST",
           path: `${MESSAGING}/PhoneNumbers`,
           headers: FORM,
-          body: "PhoneNumber=%2B15551234567",
+          body: "PhoneNumberSid={{phone_number_sid}}",
           captures: { messaging_assignment_sid: "sid" },
         },
         {

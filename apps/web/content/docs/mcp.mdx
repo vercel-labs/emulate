@@ -77,6 +77,18 @@ Cancellation cannot undo writes already issued by a custom persistence adapter.
 
 Inputs follow the CLI flags in camelCase: `--base-url` becomes `baseUrl`. Value flags take strings, including `port`; switches take booleans. Your client may prefix tool names with `emulate`.
 
+## Concurrency and cancellation
+
+Each connection runs `stop` immediately, runs `list` alongside a pending start, and queues the remaining commands in order. Calls beyond 32 in flight fail with error code `-32000` until earlier calls finish; `stop` is always accepted.
+
+Send `notifications/cancelled` with the request id to cancel a call. A queued call never starts, and a running call stops its child process. Cancelled requests get no response. When a call includes `_meta.progressToken`, the server sends `notifications/progress` about once a second with a `Waiting to run <tool>` or `Running <tool> (<seconds>s)` message. Progress messages never include child output.
+
+## Protocol versions
+
+The server supports `2026-07-28` and the legacy versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`. Requests that include `_meta` with `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` use the modern protocol. `server/discover` returns the supported versions, the tools capability, instructions, and a one hour cache TTL. Modern `tools/list` results include `ttlMs` (5 minutes) and `cacheScope: "public"`, and modern results carry `resultType` and server info metadata.
+
+Metadata-free requests work before `initialize` and during a legacy session. After a modern request, metadata-free requests fail with `-32602` except `ping`, until the client calls `initialize` to negotiate a legacy version. Each line must stay within 4 MiB; larger frames get `-32600` and are discarded up to the next newline.
+
 ## CLI and MCP
 
 Tools and their inputs come from the shared CLI definitions, so supported commands and options appear automatically. Unsupported command forms fail discovery. The `mcp` command, help, and version flags are excluded.

@@ -1,14 +1,19 @@
 import type { Context, RouteContext } from "@emulators/core";
-import type { SlackChannel, SlackFile, SlackFileShare, SlackMessage, SlackUser } from "../entities.js";
+import type { SlackChannel, SlackMessage, SlackUser } from "../entities.js";
 import { dispatchSlackEvent, resolveSlackEventTeamId } from "../events.js";
 import { isSlackConnectChannel } from "../connect.js";
 import { getSlackStore } from "../store.js";
 import { slackRequestToken } from "../tokens.js";
 import {
+  canReadSlackConversation,
+  findSlackChannelMember,
   formatSlackMessage,
+  formatSlackMessageForAuth,
   generateSlackId,
   generateTs,
+  getSlackAuthUser,
   getSlackConversationOpenState,
+  isSlackChannelMember,
   parseSlackBody,
   requireSlackScopes,
   setSlackConversationOpenState,
@@ -17,7 +22,9 @@ import {
   slackConversationReadScope,
   slackConversationWriteScope,
   slackError,
+  slackMemberAliases,
   slackOk,
+  slackTsMicros,
 } from "../helpers.js";
 
 export function conversationsRoutes(ctx: RouteContext): void {
@@ -27,55 +34,12 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const shared = isSlackConnectChannel(store, channel);
     return { ...formatConversation(channel, viewer, viewerName), is_ext_shared: shared, is_shared: shared };
   };
-  const getAuthSlackUser = (authUser: { login: string }) =>
-    ss().users.findOneBy("user_id", authUser.login) ?? ss().users.findOneBy("name", authUser.login);
+  const getAuthSlackUser = (authUser: { login: string }) => getSlackAuthUser(store, authUser);
   const getAuthUserId = (authUser: { login: string }) => getAuthSlackUser(authUser)?.user_id ?? authUser.login;
-  const memberAliases = (user: SlackUser | undefined, userId: string) =>
-    new Set([userId, user?.name].filter((value): value is string => Boolean(value)));
-  const getChannelMemberKey = (channel: SlackChannel, user: SlackUser | undefined, userId: string) => {
-    const aliases = memberAliases(user, userId);
-    return channel.members.find((member) => aliases.has(member));
-  };
-  const isChannelMember = (channel: SlackChannel, user: SlackUser | undefined, userId: string) =>
-    getChannelMemberKey(channel, user, userId) !== undefined;
-  const canReadConversation = (channel: SlackChannel, user: SlackUser | undefined, userId: string) =>
-    !channel.is_private || isChannelMember(channel, user, userId);
-  const visibleFileChannelIds = (file: SlackFile, authUser: { login: string }) => {
-    const authSlackUser = getAuthSlackUser(authUser);
-    const authUserId = authSlackUser?.user_id ?? authUser.login;
-    return fileChannels(file).filter((channelId) => {
-      const channel = ss().channels.findOneBy("channel_id", channelId);
-      return channel ? canReadConversation(channel, authSlackUser, authUserId) : false;
-    });
-  };
-  const visibleFileForAuth = (file: SlackFile, authUser: { login: string }): SlackFile => {
-    const visibleIds = new Set(visibleFileChannelIds(file, authUser));
-    const publicShares = filterVisibleShares(file.shares.public, visibleIds);
-    const privateShares = filterVisibleShares(file.shares.private, visibleIds);
-    const shares: SlackFile["shares"] = {};
-    if (publicShares) shares.public = publicShares;
-    if (privateShares) shares.private = privateShares;
-
-    return {
-      ...file,
-      channels: file.channels.filter((channelId) => visibleIds.has(channelId)),
-      groups: file.groups.filter((channelId) => visibleIds.has(channelId)),
-      ims: file.ims.filter((channelId) => visibleIds.has(channelId)),
-      shares,
-    };
-  };
-  const formatSlackMessageForAuth = (msg: SlackMessage, authUser: { login: string }) =>
-    formatSlackMessage({
-      ...msg,
-      ...(msg.files
-        ? {
-            files: msg.files
-              .map((file) => ss().files.findOneBy("file_id", file.file_id) ?? file)
-              .filter((file) => !file.deleted)
-              .map((file) => visibleFileForAuth(file, authUser)),
-          }
-        : {}),
-    });
+  const memberAliases = slackMemberAliases;
+  const getChannelMemberKey = findSlackChannelMember;
+  const isChannelMember = isSlackChannelMember;
+  const canReadConversation = canReadSlackConversation;
   const dispatchConversationEvent = async (
     c: Context,
     channel: SlackChannel,
@@ -152,7 +116,7 @@ export function conversationsRoutes(ctx: RouteContext): void {
       const authUser = c.get("authUser");
       if (!authUser) return slackError(c, "not_authed");
 
-      const token = slackRequestToken(c);
+      const token = await slackRequestToken(c);
       const tokenRecord = token ? ss().tokens.findOneBy("token", token) : undefined;
       const user = getAuthSlackUser(authUser);
       const isUserToken = tokenRecord ? tokenRecord.token_type === "user" : token?.startsWith("xoxp-");
@@ -242,6 +206,54 @@ export function conversationsRoutes(ctx: RouteContext): void {
 
     return slackOk(c, {
       channels: page.map((ch) => formatChannel(ch, authUserId, authSlackUser?.name)),
+      response_metadata: { next_cursor: nextCursor },
+    });
+  });
+
+  app.post("/api/users.conversations", async (c) => {
+    const authUser = c.get("authUser");
+    if (!authUser) return slackError(c, "not_authed");
+
+    const body = await parseSlackBody(c);
+    const limit = Math.min(Math.max(Math.trunc(Number(body.limit)) || 100, 1), 999);
+    const cursor = typeof body.cursor === "string" ? body.cursor : "";
+    const excludeArchived = isTruthySlackBoolean(body.exclude_archived);
+    const types = parseConversationTypes(body.types);
+    if ([...types].some((type) => !SLACK_CONVERSATION_TYPES.has(type))) return slackError(c, "invalid_types");
+    const scopeError = requireSlackScopes(c, store, readScopesForConversationTypes(types));
+    if (scopeError) return scopeError;
+    const authSlackUser = getAuthSlackUser(authUser);
+    const authUserId = getAuthUserId(authUser);
+
+    const requestedUser = typeof body.user === "string" ? body.user : "";
+    const targetUser = requestedUser
+      ? (ss().users.findOneBy("user_id", requestedUser) ?? ss().users.findOneBy("name", requestedUser))
+      : authSlackUser;
+    if (requestedUser && !targetUser) return slackError(c, "user_not_found");
+    const targetUserId = targetUser?.user_id ?? authUserId;
+
+    const conversations = ss()
+      .channels.all()
+      .filter((ch) => matchesConversationTypes(ch, types))
+      .filter((ch) => isChannelMember(ch, targetUser, targetUserId))
+      .filter((ch) => canReadConversation(ch, authSlackUser, authUserId))
+      .filter((ch) => !excludeArchived || !ch.is_archived);
+
+    const startIndex = cursor ? conversations.findIndex((ch) => ch.channel_id === cursor) : 0;
+    if (startIndex < 0) return slackError(c, "invalid_cursor");
+
+    const page = conversations.slice(startIndex, startIndex + limit);
+    const nextCursor = startIndex + limit < conversations.length ? conversations[startIndex + limit].channel_id : "";
+
+    return slackOk(c, {
+      channels: page.map((ch) => {
+        const {
+          is_member: _isMember,
+          num_members: _numMembers,
+          ...channel
+        } = formatChannel(ch, authUserId, authSlackUser?.name);
+        return channel;
+      }),
       response_metadata: { next_cursor: nextCursor },
     });
   });
@@ -526,10 +538,14 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const authUserId = getAuthUserId(authUser);
     if (!canReadConversation(ch, authSlackUser, authUserId)) return slackError(c, "not_in_channel");
 
+    const range = parseSlackTimeRange(body);
+    if (!range.ok) return slackError(c, range.error);
+
     // Get top-level messages (no thread_ts or thread_ts === ts)
     const allMessages = ss()
       .messages.findBy("channel_id", channel)
       .filter((m) => !m.thread_ts || m.thread_ts === m.ts)
+      .filter((m) => range.contains(m.ts))
       .sort((a, b) => (b.ts > a.ts ? 1 : -1));
 
     let startIndex = 0;
@@ -543,8 +559,11 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const nextCursor = hasMore ? allMessages[startIndex + limit].ts : "";
 
     return slackOk(c, {
-      messages: page.map((message) => formatSlackMessageForAuth(message, authUser)),
+      messages: page.map((message) => formatSlackMessageForAuth(store, message, authUser)),
       has_more: hasMore,
+      pin_count: ss().pins.findBy("channel_id", channel).length,
+      channel_actions_ts: null,
+      channel_actions_count: 0,
       response_metadata: { next_cursor: nextCursor },
     });
   });
@@ -567,13 +586,16 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const authUserId = getAuthUserId(authUser);
     if (!canReadConversation(ch, authSlackUser, authUserId)) return slackError(c, "not_in_channel");
 
+    const range = parseSlackTimeRange(body);
+    if (!range.ok) return slackError(c, range.error);
+
     const allMessages = ss()
       .messages.findBy("channel_id", channel)
-      .filter((m) => m.ts === ts || m.thread_ts === ts)
+      .filter((m) => m.ts === ts || (m.thread_ts === ts && range.contains(m.ts)))
       .sort((a, b) => (a.ts > b.ts ? 1 : -1));
 
     return slackOk(c, {
-      messages: allMessages.map((message) => formatSlackMessageForAuth(message, authUser)),
+      messages: allMessages.map((message) => formatSlackMessageForAuth(store, message, authUser)),
       has_more: false,
     });
   });
@@ -906,9 +928,20 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const authUserId = getAuthUserId(authUser);
     if (!canReadConversation(ch, authSlackUser, authUserId)) return slackError(c, "not_in_channel");
 
+    const limit = Math.min(Math.max(Math.trunc(Number(body.limit)) || 100, 1), 1000);
+    if (body.cursor !== undefined && body.cursor !== null && typeof body.cursor !== "string")
+      return slackError(c, "invalid_cursor");
+    const cursor = typeof body.cursor === "string" ? body.cursor : "";
+    let start = 0;
+    if (cursor) {
+      const index = ch.members.indexOf(cursor);
+      if (index < 0) return slackError(c, "invalid_cursor");
+      start = index;
+    }
+
     return slackOk(c, {
-      members: ch.members,
-      response_metadata: { next_cursor: "" },
+      members: ch.members.slice(start, start + limit),
+      response_metadata: { next_cursor: ch.members[start + limit] ?? "" },
     });
   });
 }
@@ -923,7 +956,7 @@ function formatConversation(ch: SlackChannel, viewer?: string, viewerName?: stri
     name: ch.name,
     name_normalized: ch.name,
     is_channel: ch.is_channel,
-    is_group: ch.is_private && !ch.is_im && !ch.is_mpim,
+    is_group: Boolean(ch.is_mpim) || (ch.is_private && !ch.is_im),
     is_im: ch.is_im ?? false,
     is_mpim: ch.is_mpim ?? false,
     is_private: ch.is_private,
@@ -963,6 +996,40 @@ function isTruthySlackBoolean(value: unknown): boolean {
   return normalized === "true" || normalized === "1";
 }
 
+function slackTsBound(value: unknown): { ok: true; micros: bigint | undefined } | { ok: false } {
+  if (value === undefined || value === null || value === "") return { ok: true, micros: undefined };
+  if (typeof value !== "string" && typeof value !== "number") return { ok: false };
+  const micros = slackTsMicros(String(value));
+  if (micros === undefined) return { ok: false };
+  return { ok: true, micros: micros === 0n ? undefined : micros };
+}
+
+/**
+ * Reads `oldest`, `latest`, and `inclusive` into a predicate over integer microseconds, so bounds compare exactly
+ * instead of through floating point. Zero or empty bounds are unbounded, and each bound is exclusive unless
+ * `inclusive` is set.
+ */
+function parseSlackTimeRange(
+  body: Record<string, unknown>,
+): { ok: true; contains: (ts: string) => boolean } | { ok: false; error: "invalid_ts_oldest" | "invalid_ts_latest" } {
+  const oldest = slackTsBound(body.oldest);
+  if (!oldest.ok) return { ok: false, error: "invalid_ts_oldest" };
+  const latest = slackTsBound(body.latest);
+  if (!latest.ok) return { ok: false, error: "invalid_ts_latest" };
+  const inclusive = isTruthySlackBoolean(body.inclusive);
+
+  return {
+    ok: true,
+    contains: (ts) => {
+      const micros = slackTsMicros(ts);
+      if (micros === undefined) return true;
+      if (oldest.micros !== undefined && (inclusive ? micros < oldest.micros : micros <= oldest.micros)) return false;
+      if (latest.micros !== undefined && (inclusive ? micros > latest.micros : micros >= latest.micros)) return false;
+      return true;
+    },
+  };
+}
+
 function isGeneralChannel(ch: SlackChannel): boolean {
   return ch.channel_id === "C000000001" || ch.name === "general";
 }
@@ -986,6 +1053,8 @@ function conversationEventPrefix(ch: SlackChannel): "channel" | "group" {
 function conversationNoun(ch: SlackChannel): "channel" | "group" {
   return ch.is_private ? "group" : "channel";
 }
+
+const SLACK_CONVERSATION_TYPES = new Set(["public_channel", "private_channel", "mpim", "im"]);
 
 function parseConversationTypes(value: unknown): Set<string> {
   const raw = typeof value === "string" && value.length > 0 ? value : "public_channel";
@@ -1038,15 +1107,6 @@ function findConversationByMembers(
 
 function findNamedChannel(channels: SlackChannel[], name: string): SlackChannel | undefined {
   return channels.find((ch) => !ch.is_im && !ch.is_mpim && ch.name === name);
-}
-
-function fileChannels(file: SlackFile): string[] {
-  return [...file.channels, ...file.groups, ...file.ims];
-}
-
-function filterVisibleShares(shares: Record<string, SlackFileShare[]> | undefined, visibleIds: Set<string>) {
-  const entries = Object.entries(shares ?? {}).filter(([channelId]) => visibleIds.has(channelId));
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 function channelTypeLetter(ch: SlackChannel): "C" | "D" | "G" {

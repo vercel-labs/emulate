@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, rmSync, readFileSync, statSync, readdirSync, mkdirSync } from "node:fs";
+import { existsSync, rmSync, readFileSync, statSync, readdirSync, mkdirSync, mkdtempSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { Collection, Store, type Entity, serializeValue, deserializeValue } from "../store.js";
@@ -212,10 +212,16 @@ describe("Store snapshot/restore", () => {
 });
 
 describe("filePersistence", () => {
-  const tmpPath = join(tmpdir(), `emulate-test-${Date.now()}.json`);
+  let directory: string;
+  let tmpPath: string;
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), "emulate-persistence-"));
+    tmpPath = join(directory, "state.json");
+  });
 
   afterEach(() => {
-    rmSync(tmpPath, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true });
   });
 
   it("save writes and load reads a JSON file", async () => {
@@ -232,17 +238,15 @@ describe("filePersistence", () => {
   });
 
   it("load returns null for nonexistent file", async () => {
-    const adapter = filePersistence(join(tmpdir(), "does-not-exist.json"));
+    const adapter = filePersistence(tmpPath);
     expect(await adapter.load()).toBeNull();
   });
 
   it("save creates parent directories", async () => {
-    const dir = join(tmpdir(), `emulate-nested-${Date.now()}`);
-    const nested = join(dir, "deep", "state.json");
+    const nested = join(directory, "deep", "state.json");
     const adapter = filePersistence(nested);
     await adapter.save("{}");
     expect(existsSync(nested)).toBe(true);
-    rmSync(dir, { recursive: true, force: true });
   });
 
   it("initialize atomically selects one value and leaves no temporary files", async () => {

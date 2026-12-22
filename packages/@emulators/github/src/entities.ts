@@ -21,6 +21,14 @@ export interface GitHubUser extends Entity {
   following: number;
 }
 
+/** A user's public SSH signing key, stored separately from SSH authentication keys. */
+export interface GitHubSshSigningKey extends Entity {
+  user_id: number;
+  fingerprint: string;
+  key: string;
+  title: string;
+}
+
 export interface GitHubOrg extends Entity {
   login: string;
   node_id: string;
@@ -434,6 +442,15 @@ export interface GitHubSecret extends Entity {
   visibility: "all" | "private" | "selected";
 }
 
+export interface GitHubVariable extends Entity {
+  repo_id: number | null;
+  org_id: number | null;
+  name: string;
+  value: string;
+  visibility: "all" | "private" | "selected";
+  selected_repository_ids: number[];
+}
+
 export interface GitHubCheckAnnotation {
   path: string;
   start_line: number;
@@ -475,6 +492,16 @@ export interface GitHubCheckSuite extends Entity {
   before: string;
   after: string;
   app_id: number | null;
+}
+
+/** A SARIF analysis upload, identified by the id the code scanning API hands back to the uploader. */
+export interface GitHubCodeScanningSarif extends Entity {
+  sarif_id: string;
+  repo_id: number;
+  commit_sha: string;
+  ref: string;
+  uploaded_at: string;
+  processing_status: "pending" | "complete" | "failed";
 }
 
 export interface GitHubOAuthApp extends Entity {

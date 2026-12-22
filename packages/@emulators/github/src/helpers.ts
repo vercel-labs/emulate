@@ -1,4 +1,4 @@
-import { randomBytes } from "crypto";
+import { randomBytes, randomUUID } from "crypto";
 import type {
   GitHubUser,
   GitHubOrg,
@@ -27,6 +27,7 @@ import type {
   GitHubTree,
   GitHubApp,
 } from "./entities.js";
+import type { WebhookDispatcher } from "@emulators/core";
 import type { GitHubStore } from "./store.js";
 
 export function generateNodeId(type: string, id: number): string {
@@ -35,6 +36,44 @@ export function generateNodeId(type: string, id: number): string {
 
 export function generateSha(): string {
   return randomBytes(20).toString("hex");
+}
+
+// Delivery ids restart at 1 for every dispatcher and again after a reset, so a GUID derived from the id alone
+// repeats across emulator instances and resets. Each delivery instead gets one random UUID, tracked per dispatcher
+// so the X-GitHub-Delivery header and the deliveries API guid stay identical while instances and resets diverge.
+const deliveryGuids = new WeakMap<WebhookDispatcher, Map<number, string>>();
+
+function deliveryGuidsFor(webhooks: WebhookDispatcher): Map<number, string> {
+  let guids = deliveryGuids.get(webhooks);
+  if (!guids) {
+    guids = new Map();
+    deliveryGuids.set(webhooks, guids);
+  }
+  return guids;
+}
+
+// Called once per delivery while its headers are built. A fresh UUID also covers reused ids after a dispatcher
+// reset, and a redelivery is a new delivery record that gets its own GUID just as GitHub does.
+export function createWebhookDeliveryGuid(webhooks: WebhookDispatcher, deliveryId: number): string {
+  const guids = deliveryGuidsFor(webhooks);
+  const guid = randomUUID();
+  guids.set(deliveryId, guid);
+  // The dispatcher keeps only the most recent 1000 deliveries, so older GUIDs are unreachable. Bound the map too.
+  if (guids.size > 1000) {
+    for (const id of guids.keys()) {
+      if (guids.size <= 1000) break;
+      guids.delete(id);
+    }
+  }
+  return guid;
+}
+
+export function webhookDeliveryGuid(webhooks: WebhookDispatcher, deliveryId: number): string {
+  const guids = deliveryGuidsFor(webhooks);
+  const existing = guids.get(deliveryId);
+  if (existing) return existing;
+  // Deliveries always record their GUID while sending, so this only covers a delivery that never reached headers.
+  return createWebhookDeliveryGuid(webhooks, deliveryId);
 }
 
 export function timestamp(): string {
@@ -352,6 +391,9 @@ export function formatIssue(issue: GitHubIssue, store: GitHubStore, baseUrl: str
 
   const milestone = issue.milestone_id ? store.milestones.get(issue.milestone_id) : null;
   const closedBy = issue.closed_by_id ? store.users.get(issue.closed_by_id) : null;
+  const pull = issue.is_pull_request
+    ? store.pullRequests.findBy("repo_id", issue.repo_id).find((row) => row.number === issue.number)
+    : undefined;
 
   return {
     url: `${repoUrl}/issues/${issue.number}`,
@@ -383,6 +425,17 @@ export function formatIssue(issue: GitHubIssue, store: GitHubStore, baseUrl: str
     timeline_url: `${repoUrl}/issues/${issue.number}/timeline`,
     performed_via_github_app: null,
     author_association: computeAuthorAssociation(store, issue.user_id, issue.repo_id),
+    ...(issue.is_pull_request
+      ? {
+          pull_request: {
+            url: `${repoUrl}/pulls/${issue.number}`,
+            html_url: `${baseUrl}/${repo.full_name}/pull/${issue.number}`,
+            diff_url: `${baseUrl}/${repo.full_name}/pull/${issue.number}.diff`,
+            patch_url: `${baseUrl}/${repo.full_name}/pull/${issue.number}.patch`,
+            merged_at: pull?.merged_at ?? null,
+          },
+        }
+      : {}),
   };
 }
 

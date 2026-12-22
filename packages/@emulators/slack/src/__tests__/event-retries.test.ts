@@ -145,6 +145,60 @@ describe("Slack event retries", () => {
     }
   });
 
+  it("does not follow a redirect when it retries an event", async () => {
+    const redirected: string[] = [];
+    const target = createServer((req, res) => {
+      redirected.push(String(req.url));
+      res.writeHead(200).end();
+    });
+    const receiver = createServer((_req, res) => {
+      const { port } = target.address() as AddressInfo;
+      res.writeHead(302, { Location: `http://127.0.0.1:${port}/relocated` }).end();
+    });
+    const listen = (server: typeof receiver) =>
+      new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+    let emulator: Awaited<ReturnType<typeof startSlackTestEmulator>> | undefined;
+    try {
+      await listen(target);
+      await listen(receiver);
+      const receiverUrl = `http://127.0.0.1:${(receiver.address() as AddressInfo).port}`;
+      emulator = await startSlackTestEmulator((setup) => {
+        setup.webhooks.register({ owner: "slack", url: receiverUrl, events: ["message"], active: true });
+      });
+      const channel = getSlackStore(emulator.store).channels.findOneBy("name", "general")!.channel_id;
+      await fetch(`${emulator.url}/api/chat.postMessage`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ channel, text: "Bounce me" }),
+      });
+      const [original] = emulator.webhooks.getDeliveries();
+      expect(original).toMatchObject({ status_code: 302, success: false, redirect: "manual" });
+      expect(redirected).toEqual([]);
+
+      const response = await fetch(`${emulator.url}/_slack/simulate/event-retry`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          event_id: (original!.payload as { event_id: string }).event_id,
+          reason: "http_error",
+        }),
+      });
+      expect(await response.json()).toMatchObject({ ok: true, retry_num: 1, success: false, status_code: 302 });
+      expect(redirected).toEqual([]);
+      expect(emulator.webhooks.getDeliveries().map((delivery) => delivery.status_code)).toEqual([302, 302]);
+    } finally {
+      await emulator?.close();
+      for (const server of [receiver, target]) {
+        if (server.listening) {
+          await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+        }
+      }
+    }
+  });
+
   it("increments per event and targets only its latest recorded recipient", async () => {
     const setup = createSlackTestApp();
     const capture = captureFetchRequests();

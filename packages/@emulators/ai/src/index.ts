@@ -1,8 +1,8 @@
 import type { AppEnv, ContentfulStatusCode, Context, ServicePlugin, Store } from "@emulators/core";
-import { aiErrorBody, registerAiRoutes, setAiSeed, SUPPORTED_DATA_PATHS } from "./dispatch.js";
+import { aiErrorBody, registerAiRoutes, registerAiSocket, setAiSeed, SUPPORTED_DATA_PATHS } from "./dispatch.js";
 import { AiRequestError } from "./errors.js";
 import { parseConfig } from "./rules.js";
-import type { AiConfig, Rule } from "./types.js";
+import type { AiConfig, AiApiKeySeed, Rule, RuleReplyEvent } from "./types.js";
 
 export type * from "./types.js";
 export { AiRequestError, AiConfigError } from "./errors.js";
@@ -16,6 +16,13 @@ export interface AiSeedConfig {
   random?: Partial<AiConfig["random"]>;
   models?: AiConfig["models"];
   rules?: Array<Omit<Rule, "match"> & { match?: Rule["match"] }>;
+  keys?: AiApiKeySeed[];
+  managementKey?: string;
+  /** Built-in answers to harness side requests. Each one is on with a derived answer unless the seed turns it off. */
+  harness?: {
+    title?: { enabled?: boolean; reply?: RuleReplyEvent[] };
+    permission?: { enabled?: boolean; reply?: RuleReplyEvent[] };
+  };
 }
 
 /** Renders every AI error and unmatched path in the OpenAI error envelope. */
@@ -48,6 +55,9 @@ export const aiPlugin: ServicePlugin = {
   formatError,
   register(app, store, _webhooks, baseUrl, _tokenMap, options) {
     registerAiRoutes({ app, store, baseUrl, baseUrlDerived: options?.baseUrlDerived === true });
+  },
+  upgrade(upgrade, store, baseUrl) {
+    registerAiSocket(upgrade, store, baseUrl);
   },
   seed(store) {
     setAiSeed(store, parseConfig(undefined));

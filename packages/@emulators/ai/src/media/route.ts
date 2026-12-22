@@ -47,7 +47,7 @@ export interface MediaRoute {
   requestIdHeader?: string;
 }
 
-/** A read or housekeeping endpoint over stored media state, such as polling a job; it is answered without rules or a call record. */
+/** An endpoint over stored emulator state, such as polling a job or managing keys; it is answered without rules or a call record. */
 export interface StateRoute {
   matches(method: string, path: string): boolean;
   handle(

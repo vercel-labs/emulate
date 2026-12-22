@@ -56,6 +56,30 @@ export interface StripeCharge extends Entity {
   metadata: Record<string, string>;
 }
 
+export interface StripeEventPayload {
+  id: string;
+  object: "event";
+  api_version: string;
+  created: number;
+  data: {
+    object: unknown;
+    previous_attributes?: Record<string, unknown>;
+  };
+  livemode: false;
+  pending_webhooks: number;
+  request: {
+    id: string | null;
+    idempotency_key: string | null;
+  };
+  type: string;
+}
+
+export interface StripeEvent extends Entity {
+  stripe_id: string;
+  type: string;
+  payload: StripeEventPayload;
+}
+
 export interface StripeCheckoutSession extends Entity {
   stripe_id: string;
   mode: "payment" | "setup" | "subscription";

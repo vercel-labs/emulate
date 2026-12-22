@@ -33,6 +33,9 @@ All services listen on IPv4 loopback (`127.0.0.1`) by default:
 | Linear    | 4012        |
 | Twilio    | 4013        |
 | AI        | 4014        |
+| Expo      | 4015        |
+| WebAuthn  | 4016        |
+| Shopify   | 4017        |
 
 ## CLI
 
@@ -78,7 +81,7 @@ The port can also be set via `EMULATE_PORT` or `PORT` environment variables.
 
 For access from a container or another machine, use `npx emulate start --host 0.0.0.0`. Set `--base-url` to a URL reachable by those clients when using OAuth redirects or other advertised URLs.
 
-To use the local stdio MCP server, run `npx emulate mcp` from the project root. The MCP client must launch it in the project directory so config and file paths resolve correctly. Results remove terminal escapes and redact URL credentials and sensitive query values while preserving clean URLs. See the [MCP server guide](https://emulate.dev/docs/mcp) for tool details.
+To use the local stdio MCP server, run `npx emulate mcp` from the project root. The MCP client must launch it in the project directory so config and file paths resolve correctly. The server supports protocol `2026-07-28` and legacy versions: `stop` runs immediately, `list` calls run alongside a pending start, other commands queue in order, and `notifications/cancelled` ends a queued or running call without a response. Results remove terminal escapes and redact URL credentials and sensitive query values while preserving clean URLs. See the [MCP server guide](https://emulate.dev/docs/mcp) for tool details.
 
 The generated-secrets destination must not exist. emulate removes inherited ACLs, verifies effective owner-only access, and publishes complete JSON before opening listeners or configuring portless. Handled startup failures remove the invocation-owned artifact. A hard termination can leave a complete artifact that must be removed manually after confirming no invocation is using it. Only service-generated values appear in the artifact. Linux requires `setfacl` and `getfacl` from the `acl` package. The flag fails closed when access controls cannot be verified and is not supported on Windows.
 
@@ -111,7 +114,7 @@ For GitHub App tests, inspect secret-free minted installation-token metadata at 
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `service` | *(required)* | `'vercel'`, `'github'`, `'google'`, `'slack'`, `'apple'`, `'microsoft'`, `'okta'`, `'aws'`, `'resend'`, `'stripe'`, `'mongoatlas'`, `'clerk'`, `'linear'`, `'twilio'`, or `'ai'` |
+| `service` | *(required)* | `'vercel'`, `'github'`, `'google'`, `'slack'`, `'apple'`, `'microsoft'`, `'okta'`, `'aws'`, `'resend'`, `'stripe'`, `'mongoatlas'`, `'clerk'`, `'linear'`, `'twilio'`, `'ai'`, or `'webauthn'` |
 | `port` | `4000` | Port for the HTTP server |
 | `hostname` | `127.0.0.1` | Listening address for built-in and custom emulators |
 | `seed` | none | Inline seed data (same shape as YAML config) |
@@ -444,6 +447,9 @@ ai:
         - type: tool_call
           name: get_weather
           arguments: { city: Paris }
+
+webauthn:
+  rp_id: localhost
 ```
 
 `slack.signing_secret` signs every outbound event subscription callback. Signed callbacks include `X-Slack-Request-Timestamp` and `X-Slack-Signature`, calculated as `v0=<HMAC-SHA256(secret, "v0:<timestamp>:<raw-body>")>` over the exact serialized callback body. Configure the receiver with the same secret and verify the unparsed request body. Callbacks are unsigned when the secret is absent or empty.
@@ -517,6 +523,8 @@ Then use these in your app to construct API and OAuth URLs. See each service's s
 
 For OpenAI-compatible AI clients, set `OPENAI_BASE_URL=http://localhost:4014/v1` and any `OPENAI_API_KEY`. See the **ai** skill (`skills/ai/SKILL.md`) for the Responses and Chat Completions setup, rules, and control routes.
 
+For WebAuthn, point the client at `http://localhost:4016`, never `127.0.0.1`, and keep the app's own origin, such as `http://localhost:3000`. See the **webauthn** skill (`skills/webauthn/SKILL.md`) for registration, sign-in, and the virtual authenticator.
+
 ## Framework Integration (Embedded Mode)
 
 The `@emulators/adapter-next` package embeds emulators directly into a Next.js app on the same origin. See the **next** skill (`skills/next/SKILL.md`) for full setup, Auth.js configuration, persistence, and font tracing details.
@@ -547,7 +555,7 @@ const kvAdapter: PersistenceAdapter = {
 }
 ```
 
-State is loaded on cold start and saved after every mutating request (POST, PUT, PATCH, DELETE). Saves are serialized to prevent race conditions. Generated GitHub App identities require `initialize` to atomically create the initial value or return the value another instance created first.
+State is loaded on cold start and saved after every request that changes state, whatever the HTTP method. Saves are serialized to prevent race conditions. Generated GitHub App identities require `initialize` to atomically create the initial value or return the value another instance created first.
 
 ## Architecture
 
@@ -565,6 +573,7 @@ packages/
     linear/          # Linear GraphQL API, OAuth, webhooks plugin
     twilio/          # Twilio Messaging, Verify, Voice, webhooks plugin
     ai/              # OpenAI, Anthropic, Gemini, media, video, and decision plugin
+    webauthn/        # WebAuthn relying party and virtual authenticator
     apple/           # Sign in with Apple / OIDC plugin
     microsoft/       # Microsoft Entra ID OAuth 2.0 / OIDC plugin
     aws/             # AWS S3, SQS, IAM, STS plugin

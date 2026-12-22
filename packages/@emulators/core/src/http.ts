@@ -7,6 +7,7 @@
 import { lookup } from "node:dns/promises";
 import { connect, isIP } from "node:net";
 import { createServer as createNodeServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
 
 type BodyInit = ConstructorParameters<typeof Response>[0];
 type HeadersInit = ConstructorParameters<typeof Headers>[0];
@@ -64,6 +65,8 @@ export interface ServeOptions {
   hostname?: string;
   /** Abort each request's signal and stop writing when the client closes the response before it finishes. */
   abortOnClose?: boolean;
+  /** Answers a WebSocket upgrade. Without one, every upgrade is refused. */
+  upgrade?: (request: IncomingMessage, socket: Duplex, head: Buffer) => void;
 }
 
 export interface CorsOptions {
@@ -173,6 +176,7 @@ export class Context<E = unknown, P extends string = string> {
     params: Record<string, string>,
     private readonly notFoundHandler: (c: Context<E>) => Response | Promise<Response>,
     strictJson = false,
+    private readonly stripHeadBody = true,
   ) {
     this.req = new HonoRequest<P>(request, params, strictJson);
   }
@@ -233,10 +237,13 @@ export class Context<E = unknown, P extends string = string> {
 
   finalize(response: Response): Response {
     const applied = this.appliedHeaders.get(response) ?? 0;
-    if (applied === this.headerOperations.length) return response;
+    const merge = applied !== this.headerOperations.length;
+    const drop = this.stripHeadBody && this.req.method === "HEAD" && response.body !== null;
+    if (!merge && !drop) return response;
     const headers = new Headers(response.headers);
-    mergeHeaders(headers, this.headerOperations.slice(applied));
-    return new Response(response.body, {
+    if (merge) mergeHeaders(headers, this.headerOperations.slice(applied));
+    if (drop) void response.body!.cancel().catch(() => {});
+    return new Response(drop ? null : response.body, {
       status: response.status,
       statusText: response.statusText,
       headers,
@@ -282,6 +289,13 @@ export function renderApiError(err: unknown, c: Context<any>): Response {
     { message, documentation_url: (c.get("docsUrl") as string | undefined) ?? "https://emulate.dev" },
     errorStatus(err) as ContentfulStatusCode,
   );
+}
+
+const rawHeadApps = new WeakSet<Hono<any>>();
+
+/** Marks an app whose runtime strips HEAD bodies itself after tracking the discarded stream. */
+export function preserveHeadBody(app: Hono<any>): void {
+  rawHeadApps.add(app);
 }
 
 export class Hono<E = unknown> {
@@ -377,7 +391,13 @@ export class Hono<E = unknown> {
     const path = url.pathname;
     const method = request.method.toUpperCase();
     const matched = this.match(method, path);
-    const context = new Context<E>(request, matched.params, this.notFoundHandler, this.options.strictJson);
+    const context = new Context<E>(
+      request,
+      matched.params,
+      this.notFoundHandler,
+      this.options.strictJson,
+      !rawHeadApps.has(this),
+    );
 
     try {
       const response = await this.dispatch(context, matched.handlers);
@@ -484,7 +504,7 @@ export function serve(options: ServeOptions): Server {
         return;
       }
       const message = err instanceof Error ? err.message : "Internal Server Error";
-      res.statusCode = err instanceof InvalidHostError ? 400 : 500;
+      res.statusCode = err instanceof BadRequestError ? 400 : 500;
       res.setHeader("Content-Type", "text/plain; charset=UTF-8");
       res.end(message);
     } finally {
@@ -495,6 +515,28 @@ export function serve(options: ServeOptions): Server {
     }
   });
   server.listen(port, options.hostname ?? "127.0.0.1");
+  const upgrade = options.upgrade;
+  /** Upgraded sockets leave the HTTP server's connection list, so shutdown closes them here. */
+  const upgraded = new Set<Duplex>();
+  server.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    if (!upgrade) {
+      socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    upgraded.add(socket);
+    socket.once("close", () => upgraded.delete(socket));
+    try {
+      upgrade(request, socket, head);
+    } catch {
+      socket.destroy();
+    }
+  });
+  const close = server.close.bind(server);
+  server.close = ((callback?: (error?: Error) => void) => {
+    for (const socket of upgraded) socket.destroy();
+    upgraded.clear();
+    return close(callback);
+  }) as typeof server.close;
   return server;
 }
 
@@ -629,7 +671,9 @@ function appendBodyValue<T>(target: Record<string, T | T[]>, key: string, value:
   }
 }
 
-class InvalidHostError extends Error {
+class BadRequestError extends Error {}
+
+class InvalidHostError extends BadRequestError {
   constructor() {
     super("Invalid Host header");
   }
@@ -645,9 +689,26 @@ function hostAuthority(host: string): string {
   return host;
 }
 
+function requestUrl(rawTarget: string, host: string): URL {
+  if (!rawTarget.startsWith("/") || rawTarget.startsWith("//") || rawTarget.startsWith("/\\")) {
+    throw new BadRequestError("Invalid request target");
+  }
+  const base = new URL(`http://${host}`);
+  let url: URL;
+  try {
+    url = new URL(rawTarget, base);
+  } catch {
+    throw new BadRequestError("Invalid request target");
+  }
+  if (url.origin !== base.origin) {
+    throw new BadRequestError("Invalid request target");
+  }
+  return url;
+}
+
 function nodeRequestToFetchRequest(req: IncomingMessage, signal?: AbortSignal): Request {
   const host = hostAuthority(req.headers.host ?? "localhost");
-  const url = new URL(req.url ?? "/", `http://${host}`);
+  const url = requestUrl(req.url ?? "/", host);
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (value == null) continue;
@@ -688,6 +749,7 @@ async function writeFetchResponse(
     res.setHeader("Set-Cookie", cookies);
   }
 
+  if (headOnly && response.body) void response.body.cancel().catch(() => {});
   if (headOnly || !response.body) {
     res.end();
     return;

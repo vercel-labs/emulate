@@ -130,7 +130,7 @@ GitHub App seeds may omit `private_key`. Retain the handler and call server-only
 ### How Persistence Works
 
 - **Cold start**: The adapter loads state from the persistence adapter. If found, it restores the full Store and token map (skipping seed). If not found, it seeds from config and saves the initial state.
-- **After mutating requests** (POST, PUT, PATCH, DELETE): State is saved. Saves are serialized via an internal queue to prevent race conditions.
+- **After state-changing requests** (any HTTP method): State is saved. Saves are serialized via an internal queue to prevent race conditions.
 - **No persistence configured**: Falls back to pure in-memory. Seed data re-initializes on every cold start.
 
 ## How It Works
@@ -139,7 +139,7 @@ GitHub App seeds may omit `private_key`. Retain the handler and call server-only
 2. **Parse**: service = `github`, rest = `/login/oauth/authorize`
 3. **Strip prefix**: A new `Request` is created with the stripped path and forwarded to the GitHub service app
 4. **Rewrite response**: HTML `action` and `href` attributes, CSS `url()` font references, and `Location` headers get the service prefix prepended
-5. **Persist**: After mutating requests, state is saved via the persistence adapter
+5. **Persist**: After any request that changes state, state is saved via the persistence adapter
 
 ## Limitations
 
