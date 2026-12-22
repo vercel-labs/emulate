@@ -1,6 +1,6 @@
 ---
 name: slack
-description: Emulated Slack API for local development and testing. Use when the user needs to interact with Slack API endpoints locally, test Slack integrations, emulate channels/messages/users/views, set up Slack OAuth flows, test incoming webhooks, or work with the Slack Web API without hitting the real Slack API. Triggers include "Slack API", "emulate Slack", "mock Slack", "test Slack OAuth", "Slack bot", "Slack views", "incoming webhook", "local Slack", or any task requiring a local Slack API.
+description: Emulated Slack API for local development and testing. Use when the user needs to interact with Slack API endpoints locally, test Slack integrations, emulate channels/messages/users/views, set up Slack OAuth flows or Sign in with Slack (OpenID Connect, OIDC), test incoming webhooks, or work with the Slack Web API without hitting the real Slack API. Triggers include "Slack API", "emulate Slack", "mock Slack", "test Slack OAuth", "Sign in with Slack", "Slack OpenID Connect", "Slack OIDC", "login with Slack", "Slack bot", "Slack views", "incoming webhook", "local Slack", or any task requiring a local Slack API.
 allowed-tools: Bash(npx emulate:*), Bash(curl:*)
 ---
 
@@ -943,13 +943,13 @@ When `user_scope` is included in the authorize URL and callback, the exchange re
 ### Sign in with Slack (OpenID Connect)
 
 1. Read `$SLACK_EMULATOR_URL/.well-known/openid-configuration`, or point the client's issuer at `$SLACK_EMULATOR_URL`; `jwks_uri` is `$SLACK_EMULATOR_URL/openid/connect/keys`
-2. Redirect the user to `$SLACK_EMULATOR_URL/openid/connect/authorize?client_id=...&redirect_uri=...&scope=openid%20email%20profile&state=...&nonce=...&code_challenge=...&code_challenge_method=S256`
-3. The user picks a seeded user on the emulator's consent page
+2. Redirect the user to `$SLACK_EMULATOR_URL/openid/connect/authorize?client_id=...&redirect_uri=...&scope=openid%20email%20profile&state=...&nonce=...&response_type=code&code_challenge=...&code_challenge_method=S256`
+3. The user picks a seeded user on the emulator's consent page. The picker submits `POST $SLACK_EMULATOR_URL/openid/connect/authorize/callback` with `user_id` and hidden `client_id`, `redirect_uri` (empty when the authorize request omitted it), `scope`, `state`, `nonce`, `response_type`, `response_mode`, `code_challenge`, and `code_challenge_method` fields, so an agent can post that form itself with `curl`
 4. The emulator redirects back with `?code=...&state=...`, or posts a `code` and `state` form when the request asked for `response_mode=form_post`
 5. Exchange the code at `POST /api/openid.connect.token` with `client_id` and `client_secret`, in the body or with HTTP Basic, not both, plus `redirect_uri` and, when PKCE was requested, `code_verifier`
 6. Read the identity from the `id_token` in the response, or call `POST /api/openid.connect.userInfo` with the `xoxp-` user token
 
-The flow requires a non-empty `client_id` and an explicit `openid` scope limited to `openid`, `email`, and `profile`. PKCE is optional: when the authorize request carries a `code_challenge`, the exchange must send the matching `code_verifier`. The `id_token` is RS256 signed with the key from `jwks_uri`, so a standard OpenID client verifies it and the `nonce` locally. Only the claims the granted scopes cover appear in the `id_token` and in `openid.connect.userInfo`. The exchange reads only the request body and the Authorization header, never the query string. This flow does not install the app and issues no bot token. Slack's legacy `identity.*` scopes are not simulated.
+The flow requires a non-empty `client_id`, `response_type=code`, and an explicit `openid` scope limited to `openid`, `email`, and `profile`. An app that registers no `redirect_uri` accepts none, the same answer `/oauth/v2/authorize` gives. PKCE is optional: when the authorize request carries a `code_challenge`, the exchange must send the matching `code_verifier`, and an empty `code_challenge_method` means `plain`. The `id_token` is RS256 signed with the key from `jwks_uri`, so a standard OpenID client verifies it and the `nonce` locally. Only the claims the granted scopes cover appear in the `id_token` and in `openid.connect.userInfo`, and a user token that also carries Slack API scopes still answers userInfo with only its OpenID claims. The exchange reads only the request body and the Authorization header, never the query string. This flow does not install the app and issues no bot token. Slack's legacy `identity.*` scopes are not simulated.
 
 ### CI Notifications via Webhook
 

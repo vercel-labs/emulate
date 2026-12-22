@@ -5,6 +5,7 @@ import {
   generateSlackId,
   isSlackStrictScopes,
   normalizeSlackBotEvents,
+  parseSlackBasicAuth,
   parseSlackOriginUrl,
   parseSlackRequestUrl,
   slackAllowedEventOrigins,
@@ -486,9 +487,13 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
   }
 }
 
+const SLACK_OPENID_TOKEN_PATH = "/api/openid.connect.token";
+/** The OAuth and OpenID token endpoints take HTTP Basic client credentials instead of a Slack token. */
+const SLACK_CLIENT_CREDENTIAL_PATHS = new Set(["/api/oauth.v2.access", SLACK_OPENID_TOKEN_PATH]);
+
 function slackWebApiAcceptsGet(method: string, path: string): boolean {
   // The OpenID code exchange stays POST only: a token must never be minted by a URL a crawler can follow.
-  if (path === "/api/openid.connect.token") return false;
+  if (path === SLACK_OPENID_TOKEN_PATH) return false;
   return method.toUpperCase() === "POST" && (path === "/api" || path.startsWith("/api/"));
 }
 
@@ -519,10 +524,7 @@ export const slackPlugin: ServicePlugin = {
         c.req.path.startsWith("/api/") &&
         token &&
         isSlackStrictScopes(store) &&
-        !(
-          (c.req.path === "/api/oauth.v2.access" || c.req.path === "/api/openid.connect.token") &&
-          /^Basic\s/i.test(c.req.header("Authorization") ?? "")
-        ) &&
+        !(SLACK_CLIENT_CREDENTIAL_PATHS.has(c.req.path) && parseSlackBasicAuth(c.req.header("Authorization"))) &&
         !getSlackStore(store).tokens.findOneBy("token", token) &&
         !tokenMap?.has(token)
       ) {

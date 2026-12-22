@@ -1,4 +1,5 @@
-import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "crypto";
+import { createHash, randomBytes } from "crypto";
+import { SignJWT, calculateJwkThumbprint, exportJWK, generateKeyPair, type CryptoKey, type JWK } from "jose";
 import type { RouteContext, Store } from "@emulators/core";
 import {
   bodyStr,
@@ -87,29 +88,153 @@ function parseResponseMode(value: string): ResponseMode | undefined {
   return value === "query" || value === "form_post" ? value : undefined;
 }
 
+/**
+ * The OpenID scopes a token's grant holds, which decide the claims it may read. A token that also carries Slack API
+ * scopes still answers as a sign-in token, and simply reveals nothing beyond its OpenID scopes.
+ */
+function grantedOpenIdScope(scopes: string[]): OpenIdScope {
+  const granted = scopes.filter((scope) => OPENID_SCOPES.includes(scope));
+  return { scopes: granted, email: granted.includes("email"), profile: granted.includes("profile") };
+}
+
 function parseCodeChallengeMethod(value: string): CodeChallengeMethod | undefined {
   if (value === "") return "plain";
   return value === "S256" || value === "plain" ? value : undefined;
 }
 
+type AuthorizeParams = {
+  clientId: string;
+  redirectUri: string;
+  scope: string;
+  responseType: string;
+  responseMode: string;
+  codeChallenge: string;
+  codeChallengeMethod: string;
+};
+
+type AuthorizeRequest = {
+  clientId: string;
+  requestedRedirectUri: string;
+  redirectUri: string;
+  redirectUriProvided: boolean;
+  scope: OpenIdScope;
+  responseMode: ResponseMode;
+  codeChallenge: string;
+  codeChallengeMethod: CodeChallengeMethod | undefined;
+};
+
+type AuthorizeParse = { request: AuthorizeRequest } | { error: { title: string; message: string } };
+
 /**
- * One redirect_uri policy for the authorize request, the consent callback, and the token exchange. A registered URI
- * matches itself or a subpath below it, which covers apps that add a callback route under a registered base.
+ * Validates an authorization request in one place, so the consent page and its callback cannot drift apart. The
+ * callback receives the same fields back from the picker form's hidden inputs and walks the same checks in the same
+ * order, with the same error copy.
  */
-function resolveRedirect(apps: SlackOAuthApp[], clientId: string, redirectUri: string): RedirectResolution {
-  let registered: string[] = [];
-  if (apps.length > 0) {
-    const app = apps.find((candidate) => candidate.client_id === clientId);
-    if (!app) {
-      return {
-        error: { title: "Application not found", message: `The client_id '${clientId}' is not registered.` },
-      };
-    }
-    registered = app.redirect_uris;
+function parseAuthorizeRequest(params: AuthorizeParams, apps: SlackOAuthApp[]): AuthorizeParse {
+  if (!params.clientId) {
+    return { error: { title: "Application not found", message: "Sign in with Slack requires a client_id." } };
   }
 
+  if (!params.responseType) {
+    return {
+      error: { title: "Unsupported response type", message: "Sign in with Slack requires response_type 'code'." },
+    };
+  }
+
+  if (params.responseType !== "code") {
+    return {
+      error: {
+        title: "Unsupported response type",
+        message: `Sign in with Slack answers response_type 'code', not '${params.responseType}'.`,
+      },
+    };
+  }
+
+  const scope = parseOpenIdScope(params.scope);
+  if (!scope) {
+    return {
+      error: {
+        title: "Invalid scope",
+        message: "Sign in with Slack requires an explicit openid scope and allows only openid, email, and profile.",
+      },
+    };
+  }
+
+  const responseMode = parseResponseMode(params.responseMode);
+  if (!responseMode) {
+    return {
+      error: {
+        title: "Unsupported response mode",
+        message: "Sign in with Slack answers response_mode 'query' or 'form_post'.",
+      },
+    };
+  }
+
+  // PKCE applies only when the request carries a challenge, as Slack documents code_verifier as required only
+  // for an authorization request that included code_challenge.
+  const codeChallengeMethod = params.codeChallenge ? parseCodeChallengeMethod(params.codeChallengeMethod) : undefined;
+  if (params.codeChallenge && !codeChallengeMethod) {
+    return {
+      error: {
+        title: "Unsupported code challenge method",
+        message: "Sign in with Slack supports the S256 and plain code challenge methods.",
+      },
+    };
+  }
+
+  const resolved = resolveRedirect(apps, params.clientId, params.redirectUri);
+  if ("error" in resolved) return { error: resolved.error };
+
+  return {
+    request: {
+      clientId: params.clientId,
+      requestedRedirectUri: params.redirectUri,
+      redirectUri: resolved.redirectUri,
+      redirectUriProvided: resolved.provided,
+      scope,
+      responseMode,
+      codeChallenge: params.codeChallenge,
+      codeChallengeMethod,
+    },
+  };
+}
+
+/**
+ * One redirect_uri policy for the authorize request, the consent callback, and the token exchange. A registered URI
+ * matches itself or a subpath below it, which covers apps that add a callback route under a registered base. An app
+ * that registers no URI accepts none, the same answer `/oauth/v2/authorize` gives, so a code never leaves for a
+ * destination the app did not declare.
+ */
+function resolveRedirect(apps: SlackOAuthApp[], clientId: string, redirectUri: string): RedirectResolution {
+  if (apps.length === 0) {
+    if (!redirectUri) {
+      return {
+        error: {
+          title: "Redirect URI missing",
+          message: "The redirect_uri is required because the app registers no redirect URI.",
+        },
+      };
+    }
+    if (!isWebUrl(redirectUri)) return notWebUrlRedirect();
+    return { redirectUri, provided: true };
+  }
+
+  const app = apps.find((candidate) => candidate.client_id === clientId);
+  if (!app) {
+    return {
+      error: { title: "Application not found", message: `The client_id '${clientId}' is not registered.` },
+    };
+  }
+  const registered = app.redirect_uris;
+
   if (!redirectUri) {
-    if (registered.length === 1) return { redirectUri: registered[0]!, provided: false };
+    if (registered.length === 1) {
+      // The sole registered URI is the default a client may rely on, so a seed config that registers something other
+      // than an absolute web URL is refused here rather than sent a code.
+      const only = registered[0]!;
+      if (!isWebUrl(only)) return invalidDefaultRedirect();
+      return { redirectUri: only, provided: false };
+    }
     return {
       error: {
         title: "Redirect URI missing",
@@ -121,22 +246,37 @@ function resolveRedirect(apps: SlackOAuthApp[], clientId: string, redirectUri: s
     };
   }
 
-  if (!isWebUrl(redirectUri)) {
-    return {
-      error: { title: "Redirect URI mismatch", message: "The redirect_uri must be an absolute http or https URL." },
-    };
-  }
-
-  if (registered.length > 0 && !matchesRegisteredRedirect(redirectUri, registered)) {
-    return {
-      error: {
-        title: "Redirect URI mismatch",
-        message: "The redirect_uri is not registered for this application.",
-      },
-    };
-  }
+  if (!isWebUrl(redirectUri)) return unregisteredRedirect();
+  if (!matchesRegisteredRedirect(redirectUri, registered)) return unregisteredRedirect();
 
   return { redirectUri, provided: true };
+}
+
+function notWebUrlRedirect(): RedirectResolution {
+  return {
+    error: {
+      title: "Redirect URI mismatch",
+      message: "The redirect_uri must be an absolute http or https URL.",
+    },
+  };
+}
+
+function invalidDefaultRedirect(): RedirectResolution {
+  return {
+    error: {
+      title: "Redirect URI mismatch",
+      message: "The app's registered redirect_uri is not an absolute http or https URL.",
+    },
+  };
+}
+
+function unregisteredRedirect(): RedirectResolution {
+  return {
+    error: {
+      title: "Redirect URI mismatch",
+      message: "The redirect_uri is not registered for this application.",
+    },
+  };
 }
 
 function isWebUrl(value: string): boolean {
@@ -206,31 +346,34 @@ function grantIdentity(identity: Record<string, unknown>, scope: OpenIdScope): R
   return granted;
 }
 
-type SigningKey = { privateKey: KeyObject; kid: string; jwk: Record<string, unknown> };
+type SigningKey = { privateKey: CryptoKey; kid: string; publicJwk: JWK };
 
-let signingKey: SigningKey | undefined;
+let signingKey: Promise<SigningKey> | undefined;
 
 /** One RSA key per process, so the id_token signature matches the key the JWKS endpoint publishes. */
-function getSigningKey(): SigningKey {
-  if (!signingKey) {
-    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-    const jwk = publicKey.export({ format: "jwk" }) as { kty: string; n: string; e: string };
-    const kid = createHash("sha256")
-      .update(JSON.stringify({ e: jwk.e, kty: jwk.kty, n: jwk.n }))
-      .digest("base64url");
-    signingKey = { privateKey, kid, jwk: { ...jwk, kid, alg: "RS256" } };
-  }
+function getSigningKey(): Promise<SigningKey> {
+  signingKey ??= (async () => {
+    const { privateKey, publicKey } = await generateKeyPair("RS256", { modulusLength: 2048 });
+    // The kid is the RFC 7638 thumbprint of the public key, which a client can recompute from the JWKS entry.
+    const kid = await calculateJwkThumbprint(publicKey, "sha256");
+    const publicJwk = await exportJWK(publicKey);
+    return { privateKey, kid, publicJwk: { ...publicJwk, kid, alg: "RS256", use: "sig" } };
+  })();
   return signingKey;
 }
 
-function base64UrlJson(value: unknown): string {
-  return Buffer.from(JSON.stringify(value)).toString("base64url");
-}
-
-function signIdToken(payload: Record<string, unknown>, key: SigningKey): string {
-  const signingInput = `${base64UrlJson({ alg: "RS256", kid: key.kid, typ: "JWT" })}.${base64UrlJson(payload)}`;
-  const signature = sign("RSA-SHA256", Buffer.from(signingInput), key.privateKey).toString("base64url");
-  return `${signingInput}.${signature}`;
+async function signIdToken(
+  claims: Record<string, unknown>,
+  key: SigningKey,
+  registration: { issuer: string; audience: string; issuedAt: number },
+): Promise<string> {
+  return new SignJWT(claims)
+    .setProtectedHeader({ alg: "RS256", kid: key.kid, typ: "JWT" })
+    .setIssuer(registration.issuer)
+    .setAudience(registration.audience)
+    .setIssuedAt(registration.issuedAt)
+    .setExpirationTime(registration.issuedAt + ID_TOKEN_TTL_SECONDS)
+    .sign(key.privateKey);
 }
 
 /** The at_hash of the OpenID spec: the left half of the SHA-256 hash of the access token, base64url encoded. */
@@ -269,82 +412,31 @@ export function openidRoutes({ app, store, baseUrl, tokenMap }: RouteContext): v
     }),
   );
 
-  app.get("/openid/connect/keys", (c) => c.json({ keys: [getSigningKey().jwk] }));
+  app.get("/openid/connect/keys", async (c) => c.json({ keys: [(await getSigningKey()).publicJwk] }));
 
   // openid.connect.authorize - The consent page of the Sign in with Slack flow
   app.get("/openid/connect/authorize", (c) => {
-    const client_id = c.req.query("client_id") ?? "";
-    const redirect_uri = c.req.query("redirect_uri") ?? "";
-    const scopeParam = c.req.query("scope") ?? "";
+    const parsed = parseAuthorizeRequest(
+      {
+        clientId: c.req.query("client_id") ?? "",
+        redirectUri: c.req.query("redirect_uri") ?? "",
+        scope: c.req.query("scope") ?? "",
+        responseType: c.req.query("response_type") ?? "",
+        responseMode: c.req.query("response_mode") ?? "",
+        codeChallenge: c.req.query("code_challenge") ?? "",
+        codeChallengeMethod: c.req.query("code_challenge_method") ?? "",
+      },
+      ss().oauthApps.all(),
+    );
+    if ("error" in parsed) {
+      return c.html(renderErrorPage(parsed.error.title, parsed.error.message, SERVICE_LABEL), 400);
+    }
+
+    const { clientId, requestedRedirectUri, scope, responseMode, codeChallenge, codeChallengeMethod } = parsed.request;
     const state = c.req.query("state") ?? "";
     const nonce = c.req.query("nonce") ?? "";
-    const response_type = c.req.query("response_type") ?? "code";
-    const response_mode = parseResponseMode(c.req.query("response_mode") ?? "");
-    const code_challenge = c.req.query("code_challenge") ?? "";
-    const code_challenge_method = code_challenge
-      ? parseCodeChallengeMethod(c.req.query("code_challenge_method") ?? "")
-      : undefined;
 
-    if (!client_id) {
-      return c.html(
-        renderErrorPage("Application not found", "Sign in with Slack requires a client_id.", SERVICE_LABEL),
-        400,
-      );
-    }
-
-    if (response_type !== "code") {
-      return c.html(
-        renderErrorPage(
-          "Unsupported response type",
-          `Sign in with Slack answers response_type 'code', not '${response_type}'.`,
-          SERVICE_LABEL,
-        ),
-        400,
-      );
-    }
-
-    const scope = parseOpenIdScope(scopeParam);
-    if (!scope) {
-      return c.html(
-        renderErrorPage(
-          "Invalid scope",
-          "Sign in with Slack requires an explicit openid scope and allows only openid, email, and profile.",
-          SERVICE_LABEL,
-        ),
-        400,
-      );
-    }
-
-    if (!response_mode) {
-      return c.html(
-        renderErrorPage(
-          "Unsupported response mode",
-          "Sign in with Slack answers response_mode 'query' or 'form_post'.",
-          SERVICE_LABEL,
-        ),
-        400,
-      );
-    }
-
-    // PKCE applies only when the request carries a challenge, as Slack documents code_verifier as required only
-    // for an authorization request that included code_challenge.
-    if (code_challenge && !code_challenge_method) {
-      return c.html(
-        renderErrorPage(
-          "Unsupported code challenge method",
-          "Sign in with Slack supports the S256 and plain code challenge methods.",
-          SERVICE_LABEL,
-        ),
-        400,
-      );
-    }
-
-    const resolved = resolveRedirect(ss().oauthApps.all(), client_id, redirect_uri);
-    if ("error" in resolved) {
-      return c.html(renderErrorPage(resolved.error.title, resolved.error.message, SERVICE_LABEL), 400);
-    }
-
-    const oauthApp = ss().oauthApps.findOneBy("client_id", client_id);
+    const oauthApp = ss().oauthApps.findOneBy("client_id", clientId);
     const subtitleText = oauthApp
       ? `Sign in to <strong>${escapeHtml(oauthApp.name)}</strong> with your Slack profile.`
       : "Choose a user to sign in with.";
@@ -364,14 +456,15 @@ export function openidRoutes({ app, store, baseUrl, tokenMap }: RouteContext): v
             user_id: user.user_id,
             // The request's own redirect_uri travels on, empty when it was omitted, so the callback can tell an
             // explicit choice from the app's default.
-            redirect_uri,
+            redirect_uri: requestedRedirectUri,
             scope: scope.scopes.join(" "),
             state,
             nonce,
-            client_id,
-            response_mode,
-            code_challenge,
-            code_challenge_method: code_challenge_method ?? "",
+            client_id: clientId,
+            response_type: "code",
+            response_mode: responseMode,
+            code_challenge: codeChallenge,
+            code_challenge_method: codeChallengeMethod ?? "",
           },
         }),
       )
@@ -385,62 +478,27 @@ export function openidRoutes({ app, store, baseUrl, tokenMap }: RouteContext): v
   // openid.connect.authorize callback - The picked user approves the request
   app.post("/openid/connect/authorize/callback", async (c) => {
     const body = await c.req.parseBody();
+    const parsed = parseAuthorizeRequest(
+      {
+        clientId: bodyStr(body.client_id),
+        redirectUri: bodyStr(body.redirect_uri),
+        scope: bodyStr(body.scope),
+        responseType: bodyStr(body.response_type),
+        responseMode: bodyStr(body.response_mode),
+        codeChallenge: bodyStr(body.code_challenge),
+        codeChallengeMethod: bodyStr(body.code_challenge_method),
+      },
+      ss().oauthApps.all(),
+    );
+    if ("error" in parsed) {
+      return c.html(renderErrorPage(parsed.error.title, parsed.error.message, SERVICE_LABEL), 400);
+    }
+
+    const { clientId, redirectUri, redirectUriProvided, scope, responseMode, codeChallenge, codeChallengeMethod } =
+      parsed.request;
     const userId = bodyStr(body.user_id);
-    const redirect_uri = bodyStr(body.redirect_uri);
-    const scope = parseOpenIdScope(bodyStr(body.scope));
     const state = bodyStr(body.state);
     const nonce = bodyStr(body.nonce);
-    const client_id = bodyStr(body.client_id);
-    const response_mode = parseResponseMode(bodyStr(body.response_mode));
-    const code_challenge = bodyStr(body.code_challenge);
-    const code_challenge_method = code_challenge
-      ? parseCodeChallengeMethod(bodyStr(body.code_challenge_method))
-      : undefined;
-
-    if (!client_id) {
-      return c.html(
-        renderErrorPage("Application not found", "Sign in with Slack requires a client_id.", SERVICE_LABEL),
-        400,
-      );
-    }
-
-    const resolved = resolveRedirect(ss().oauthApps.all(), client_id, redirect_uri);
-    if ("error" in resolved) {
-      return c.html(renderErrorPage(resolved.error.title, resolved.error.message, SERVICE_LABEL), 400);
-    }
-
-    if (!scope) {
-      return c.html(
-        renderErrorPage(
-          "Invalid scope",
-          "Sign in with Slack requires an explicit openid scope and allows only openid, email, and profile.",
-          SERVICE_LABEL,
-        ),
-        400,
-      );
-    }
-
-    if (!response_mode) {
-      return c.html(
-        renderErrorPage(
-          "Unsupported response mode",
-          "Sign in with Slack answers response_mode 'query' or 'form_post'.",
-          SERVICE_LABEL,
-        ),
-        400,
-      );
-    }
-
-    if (code_challenge && !code_challenge_method) {
-      return c.html(
-        renderErrorPage(
-          "Unsupported code challenge method",
-          "Sign in with Slack supports the S256 and plain code challenge methods.",
-          SERVICE_LABEL,
-        ),
-        400,
-      );
-    }
 
     // Only a human member can complete a sign-in, the same filter the consent page renders.
     const user = ss().users.findOneBy("user_id", userId);
@@ -456,23 +514,21 @@ export function openidRoutes({ app, store, baseUrl, tokenMap }: RouteContext): v
     getPendingCodes(store).set(code, {
       userId: user.user_id,
       scopes: scope.scopes,
-      redirectUri: resolved.redirectUri,
-      redirectUriProvided: resolved.provided,
-      clientId: client_id,
+      redirectUri,
+      redirectUriProvided,
+      clientId,
       nonce,
-      ...(code_challenge && code_challenge_method
-        ? { codeChallenge: code_challenge, codeChallengeMethod: code_challenge_method }
-        : {}),
+      ...(codeChallenge && codeChallengeMethod ? { codeChallenge, codeChallengeMethod } : {}),
       created_at: Date.now(),
     });
 
     debug("slack.openid", `[Slack openid callback] code=${code.slice(0, 8)}... user=${user.user_id}`);
 
-    if (response_mode === "form_post") {
-      return c.html(renderFormPostPage(resolved.redirectUri, { code, ...(state ? { state } : {}) }, SERVICE_LABEL));
+    if (responseMode === "form_post") {
+      return c.html(renderFormPostPage(redirectUri, { code, ...(state ? { state } : {}) }, SERVICE_LABEL));
     }
 
-    const redirect = new URL(resolved.redirectUri);
+    const redirect = new URL(redirectUri);
     redirect.searchParams.set("code", code);
     if (state) redirect.searchParams.set("state", state);
 
@@ -560,7 +616,7 @@ export function openidRoutes({ app, store, baseUrl, tokenMap }: RouteContext): v
     const accessToken = "xoxp-" + randomBytes(24).toString("base64url");
     const clientId = pending.clientId;
     const issuedAt = Math.floor(Date.now() / 1000);
-    const key = getSigningKey();
+    const key = await getSigningKey();
 
     ss().tokens.insert({
       token: accessToken,
@@ -574,19 +630,16 @@ export function openidRoutes({ app, store, baseUrl, tokenMap }: RouteContext): v
     });
     tokenMap?.set(accessToken, { login: user.user_id, id: user.id, scopes: granted.scopes });
 
-    const idToken = signIdToken(
+    const idToken = await signIdToken(
       {
-        iss: baseUrl,
         sub: user.user_id,
-        aud: clientId,
-        exp: issuedAt + ID_TOKEN_TTL_SECONDS,
-        iat: issuedAt,
         auth_time: issuedAt,
         at_hash: accessTokenHash(accessToken),
         ...(pending.nonce ? { nonce: pending.nonce } : {}),
         ...grantIdentity(openIdIdentity(user, team), granted),
       },
       key,
+      { issuer: baseUrl, audience: clientId, issuedAt },
     );
 
     debug("slack.openid", `[Slack openid token] issued a user token for ${user.name}`);
@@ -608,8 +661,9 @@ export function openidRoutes({ app, store, baseUrl, tokenMap }: RouteContext): v
     if (!record) return slackError(c, "invalid_auth");
     if (record.token_type !== "user") return slackError(c, "not_allowed_token_type");
 
-    const scope = parseOpenIdScope(record.scopes.join(" "));
-    if (!scope) {
+    // A token without openid cannot read identity. A token that also carries Slack API scopes still can, and only its
+    // OpenID scopes decide which claims it reveals.
+    if (!record.scopes.includes("openid")) {
       return c.json({
         ok: false,
         error: "missing_scope",
@@ -623,6 +677,6 @@ export function openidRoutes({ app, store, baseUrl, tokenMap }: RouteContext): v
 
     const team = ss().teams.findOneBy("team_id", user.team_id) ?? ss().teams.all()[0];
 
-    return slackOk(c, grantIdentity(openIdIdentity(user, team), scope));
+    return slackOk(c, grantIdentity(openIdIdentity(user, team), grantedOpenIdScope(record.scopes)));
   });
 }

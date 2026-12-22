@@ -538,7 +538,7 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     status: "supported",
     testedBy: ["sign-in-with-slack.test.ts"],
     notes:
-      "Renders the Sign in with Slack user picker and requires a non-empty client_id and an explicit openid scope limited to openid, email, and profile, response_type=code, and a registered redirect_uri or the app's single registered default. An optional PKCE code_challenge travels to the exchange, only human members can complete the sign-in, and the response is a query redirect or a form_post page. Team selection, prompt, and login_hint are not simulated.",
+      "Renders the Sign in with Slack user picker and requires a non-empty client_id and an explicit openid scope limited to openid, email, and profile, response_type=code, and a registered redirect_uri or the app's single registered default, while an app that registers no redirect_uri accepts none and a registered default that is not an absolute http or https URL is refused. An optional PKCE code_challenge travels to the exchange, with an empty code_challenge_method meaning plain, only human members can complete the sign-in, and the response is a query redirect or a form_post page. The picker posts every request field back to the callback, which applies the same checks in the same order. Team selection, prompt, and login_hint are not simulated.",
   },
   {
     family: "openid.connect",
@@ -565,7 +565,7 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     status: "supported",
     testedBy: ["sign-in-with-slack.test.ts"],
     notes:
-      "Returns sub, team, and user claims for a user token that carries openid, revealing email and profile claims only when those scopes were granted. Answers not_authed, invalid_auth for a token this emulator did not issue, not_allowed_token_type for any token that is not a user token, and missing_scope without openid.",
+      "Returns sub, team, and user claims for a user token that carries openid, revealing email and profile claims only when those scopes were granted. Slack API scopes on the same token are ignored, so it answers with its OpenID claims rather than missing_scope. Answers not_authed, invalid_auth for a token this emulator did not issue, not_allowed_token_type for any token that is not a user token, and missing_scope without openid.",
   },
   {
     family: "oauth",
