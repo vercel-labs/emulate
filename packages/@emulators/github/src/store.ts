@@ -101,7 +101,7 @@ export function getGitHubStore(store: Store): GitHubStore {
     ),
     labels: store.collection<GitHubLabel>("github.labels", ["repo_id"]),
     milestones: store.collection<GitHubMilestone>("github.milestones", ["repo_id", "number"], [["repo_id", "number"]]),
-    comments: store.collection<GitHubComment>("github.comments", ["repo_id"]),
+    comments: store.collection<GitHubComment>("github.comments", ["repo_id", "issue_number", "pull_number"]),
     reviews: store.collection<GitHubReview>("github.reviews", ["repo_id", "pull_number"]),
     issueEvents: store.collection<GitHubIssueEvent>("github.issue_events", ["repo_id", "issue_number"]),
     branches: store.collection<GitHubBranch>("github.branches", ["repo_id"]),

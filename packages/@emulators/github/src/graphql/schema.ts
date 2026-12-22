@@ -595,6 +595,8 @@ type CommitUserIndex = {
  */
 type NodeLookupCache = {
   nodes: Map<string, Record<string, unknown> | null>;
+  /** Raw node ids already decoded, including the ones that resolve to nothing, so a repeated id costs nothing again. */
+  rawNodeIds: Map<string, Record<string, unknown> | null>;
   commits: Map<string, GitHubCommit | undefined>;
   reachableCommits: Map<string, Set<string>>;
   commitIdsByPullRequest: Map<number, Set<number>>;
@@ -615,6 +617,7 @@ function nodeLookups(ctx: ExecutionContext): NodeLookupCache {
   if (existing) return existing;
   const created: NodeLookupCache = {
     nodes: new Map(),
+    rawNodeIds: new Map(),
     commits: new Map(),
     reachableCommits: new Map(),
     commitIdsByPullRequest: new Map(),
@@ -990,19 +993,31 @@ function parentIssueOfComment(ctx: ExecutionContext, comment: GitHubComment) {
 }
 
 function nodeById(ctx: ExecutionContext, id: string) {
-  const decoded = decodeNodeId(id);
-  if (!decoded) return null;
-  const { type, numericId } = decoded;
-
   const cache = nodeLookups(ctx);
-  const key = `${type}:${numericId}`;
-  if (cache.nodes.has(key)) return cache.nodes.get(key) ?? null;
+  // A raw id that was already decoded is answered from the cache, whether it resolved to a node or to nothing, so a
+  // repeated id is neither decoded nor charged again.
+  if (cache.rawNodeIds.has(id)) return cache.rawNodeIds.get(id) ?? null;
 
-  // Each distinct id costs one unit of resolver work, so a request that presents many ids cannot scan the store
-  // without bound, while a repeated id reuses the earlier result instead of paying for it again.
+  // The id is charged before it is decoded: decoding allocates, so every distinct id pays for itself even when it turns
+  // out to be malformed or names nothing.
   chargeResolverWork(ctx, 1);
+  const decoded = decodeNodeId(id);
+  if (!decoded) {
+    cache.rawNodeIds.set(id, null);
+    return null;
+  }
+
+  const { type, numericId } = decoded;
+  const key = `${type}:${numericId}`;
+  const known = cache.nodes.get(key);
+  if (known !== undefined) {
+    cache.rawNodeIds.set(id, known);
+    return known;
+  }
+
   const node = resolveNodeById(ctx, type, numericId);
   cache.nodes.set(key, node);
+  cache.rawNodeIds.set(id, node);
   return node;
 }
 

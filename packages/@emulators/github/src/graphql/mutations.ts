@@ -1,6 +1,13 @@
 import { ApiError } from "@emulators/core";
 import type { FieldDefinition, ObjectTypeDefinition } from "./executor.js";
-import { chargeResolverWork, GraphQLExecutionError, type ExecutionContext } from "./executor.js";
+import { chargeContentBytes, chargeResolverWork, GraphQLExecutionError, type ExecutionContext } from "./executor.js";
+import {
+  assertGeneratedPathBudget,
+  assertPathByteLimits,
+  assertPathDepthLimit,
+  hasInvalidPathSegment,
+  measurePath,
+} from "../path-limits.js";
 import type { GitHubComment, GitHubIssue, GitHubIssueEvent, GitHubRef, GitHubRepo, GitHubUser } from "../entities.js";
 import {
   assertBranchUpdateAllowed,
@@ -125,6 +132,12 @@ function optionalString(source: Record<string, unknown>, key: string): string | 
 /** Maximum accepted length of a mutation's `clientMutationId`, in bytes. */
 export const MAX_CLIENT_MUTATION_ID_BYTES = 1024;
 
+/**
+ * Maximum number of files one `createCommitOnBranch` call may add and remove together. The count is checked before any
+ * file is decoded, so an oversized batch is refused before it costs encoding work or touches the store.
+ */
+export const MAX_COMMIT_FILE_CHANGES = 1000;
+
 /** Reads and bounds `clientMutationId`, which every mutation echoes back into the response. */
 function clientMutationIdOf(input: Record<string, unknown>, ctx: ExecutionContext): string | null {
   if (ctx.invalidClientMutationIdEnum) {
@@ -207,6 +220,11 @@ function assertCommentWrite(ctx: ExecutionContext, repo: GitHubRepo, description
   return actor;
 }
 
+/**
+ * The shared tree limits are applied to the path text before anything splits it: one pass measures the full byte
+ * length, the longest component, and the depth, so a caller cannot hand the planner a path that no tree walk could
+ * expand, and no segment array or per component slice is built for a path that fails a limit.
+ */
 function safeRelativePath(raw: unknown): string {
   if (typeof raw !== "string" || raw.length === 0) {
     throw new GraphQLExecutionError("File path must be a non-empty string.", "UNPROCESSABLE");
@@ -217,29 +235,39 @@ function safeRelativePath(raw: unknown): string {
       "UNPROCESSABLE",
     );
   }
-  const segments = raw.split("/");
-  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+  if (hasInvalidPathSegment(raw)) {
     throw new GraphQLExecutionError(
       `Invalid file path "${truncatedIdentifier(raw)}": paths must not contain "." or ".." segments.`,
       "UNPROCESSABLE",
     );
   }
-  if (segments.some((segment) => segment.toLowerCase() === ".git")) {
+  if (/(^|\/)\.git(\/|$)/i.test(raw)) {
     throw new GraphQLExecutionError(
       `Invalid file path "${truncatedIdentifier(raw)}": paths must not contain a ".git" segment.`,
       "UNPROCESSABLE",
     );
   }
+  try {
+    const measured = measurePath(raw);
+    assertPathByteLimits(measured);
+    assertPathDepthLimit(measured);
+  } catch (error) {
+    if (error instanceof ApiError) throw new GraphQLExecutionError(error.message, "UNPROCESSABLE");
+    throw error;
+  }
   return raw;
 }
 
-function decodeBase64Contents(contents: unknown, path: string): Buffer {
+function decodeBase64Contents(ctx: ExecutionContext, contents: unknown, path: string): Buffer {
   if (typeof contents !== "string") {
     throw new GraphQLExecutionError(
       `File contents for "${truncatedIdentifier(path)}" must be a Base64 encoded string.`,
       "UNPROCESSABLE",
     );
   }
+  // The encoded length is charged before the decode allocates anything, so one value reused across many files is paid
+  // for on every use instead of only for the first.
+  chargeContentBytes(ctx, contents.length);
   const normalized = contents.replace(/\s/g, "");
   if (
     normalized.length % 4 === 1 ||
@@ -400,6 +428,12 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
   }
   const additions = Array.isArray(fileChanges?.additions) ? fileChanges.additions : [];
   const deletions = Array.isArray(fileChanges?.deletions) ? fileChanges.deletions : [];
+  if (additions.length + deletions.length > MAX_COMMIT_FILE_CHANGES) {
+    throw new GraphQLExecutionError(
+      `The file changes name ${additions.length + deletions.length} files, which exceeds the maximum allowed file count of ${MAX_COMMIT_FILE_CHANGES}.`,
+      "INVALID_ARGUMENT",
+    );
+  }
 
   const entries = new Map<string, TreeEntry>();
   const originalPaths = new Set<string>();
@@ -452,7 +486,7 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
       );
     }
     seenPaths.add(path);
-    const contents = decodeBase64Contents(record.contents, path);
+    const contents = decodeBase64Contents(ctx, record.contents, path);
     changedPaths.push(path);
     contentsByPath.set(path, contents);
     // Updating an existing entry keeps its mode, so an executable or symlink stays one, while a new file starts as a
@@ -460,6 +494,16 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
     const existing = entries.get(path);
     const mode = existing && existing.type === "blob" ? existing.mode : "100644";
     entries.set(path, { mode, type: "blob", sha: "", size: contents.byteLength });
+  }
+
+  // The whole set of paths the commit will hold, including every parent directory the planner generates for a flat
+  // name, is admitted against the shared writer budget before a blob is stored or a tree is built, so a request that
+  // names more entries than a tree walk could expand leaves nothing behind.
+  try {
+    assertGeneratedPathBudget(entries.keys());
+  } catch (error) {
+    if (error instanceof ApiError) throw new GraphQLExecutionError(error.message, "UNPROCESSABLE");
+    throw error;
   }
 
   // Adding or removing a workflow file needs the Workflows permission, exactly like the REST contents routes, and the
@@ -561,10 +605,14 @@ async function createCommitOnBranch(_parent: unknown, args: Record<string, unkno
 /**
  * The offset a new comment takes in its conversation's `comments` connection, which lists issue comments in id order,
  * so the returned edge cursor works with `comments(after:)` the way the connection's own cursors do. A new comment gets
- * the highest id, so its offset is the number of comments already in the conversation. The filter matches the
- * `Issue.comments` and `PullRequest.comments` resolvers. `addComment` reads this before it writes anything, and the
- * scan does not charge resolver work, so a large repository can never make the mutation fail after it has persisted
- * the comment, updated counters, and queued webhooks.
+ * the highest id, so its offset is the number of comments already in the conversation.
+ *
+ * The count comes from the conversation's own index rather than a scan of every comment in the repository, and the
+ * membership is the one the `Issue.comments` and `PullRequest.comments` connections use: an issue comment filed under
+ * the conversation number, or one attached to the pull request itself. Each row the count examines is charged, so a
+ * request that repeats the mutation cannot walk a large conversation for free, and nothing is charged for comments the
+ * conversation does not hold. `addComment` reads this before it writes anything, so an exhausted budget stops the
+ * mutation before it persists the comment, updates counters, or queues webhooks.
  */
 function nextConversationCommentIndex(
   ctx: ExecutionContext,
@@ -572,15 +620,20 @@ function nextConversationCommentIndex(
   number: number,
   pullRequest: boolean,
 ): number {
-  let index = 0;
-  for (const candidate of ctx.gh.comments.iterateBy("repo_id", repoId)) {
-    if (candidate.comment_type !== "issue") continue;
-    const inConversation = pullRequest
-      ? candidate.pull_number === number || (candidate.issue_number === number && candidate.pull_number === null)
-      : candidate.issue_number === number && candidate.pull_number === null;
-    if (inConversation) index += 1;
-  }
-  return index;
+  const counted = new Set<number>();
+  const visit = (candidates: Iterable<GitHubComment>): void => {
+    for (const candidate of candidates) {
+      chargeResolverWork(ctx, 1);
+      if (candidate.repo_id !== repoId || candidate.comment_type !== "issue") continue;
+      const inConversation = pullRequest
+        ? candidate.pull_number === number || (candidate.issue_number === number && candidate.pull_number === null)
+        : candidate.issue_number === number && candidate.pull_number === null;
+      if (inConversation) counted.add(candidate.id);
+    }
+  };
+  visit(ctx.gh.comments.iterateBy("issue_number", number));
+  if (pullRequest) visit(ctx.gh.comments.iterateBy("pull_number", number));
+  return counted.size;
 }
 
 function addComment(_parent: unknown, args: Record<string, unknown>, ctx: ExecutionContext) {

@@ -210,20 +210,41 @@ export function tokenize(source: string): Token[] {
 
 /** Applies the block string indentation rules from the GraphQL specification. */
 function dedentBlockString(raw: string): string {
-  const lines = raw.split("\n");
+  // A block string may arrive with CRLF or bare CR line terminators. The specification normalizes them before the
+  // indentation is measured, and only spaces and tabs count as indentation or as a blank line.
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
   let commonIndent: number | null = null;
-  for (const line of lines.slice(1)) {
-    const indent = line.match(/^[ \t]*/)?.[0].length ?? 0;
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    const indent = leadingIndentLength(line);
     if (indent === line.length) continue;
     if (commonIndent === null || indent < commonIndent) commonIndent = indent;
   }
-  const dedented =
-    commonIndent === null
-      ? lines
-      : lines.map((line, position) => (position === 0 ? line : line.slice(Math.min(commonIndent, line.length))));
-  while (dedented.length > 0 && dedented[0].trim() === "") dedented.shift();
-  while (dedented.length > 0 && dedented[dedented.length - 1].trim() === "") dedented.pop();
-  return dedented.join("\n");
+  const indent = commonIndent ?? 0;
+  // Finding the first and last line to keep by index removes the blank lines at each end in one pass. Shifting them off
+  // the front one at a time would copy the rest of the array for every line removed, which is quadratic in the number
+  // of leading blank lines.
+  let first = 0;
+  let last = lines.length;
+  while (first < last && leadingIndentLength(lines[first]!) === lines[first]!.length) first += 1;
+  while (last > first && leadingIndentLength(lines[last - 1]!) === lines[last - 1]!.length) last -= 1;
+  const kept: string[] = [];
+  for (let index = first; index < last; index += 1) {
+    const line = lines[index]!;
+    kept.push(index === 0 ? line : line.slice(Math.min(indent, line.length)));
+  }
+  return kept.join("\n");
+}
+
+/** Length of the spaces and tabs a line starts with; a line holding only those is blank. */
+function leadingIndentLength(line: string): number {
+  let length = 0;
+  while (length < line.length) {
+    const char = line[length];
+    if (char !== " " && char !== "\t") break;
+    length += 1;
+  }
+  return length;
 }
 
 class Parser {
@@ -307,7 +328,7 @@ class Parser {
         }
         this.next();
         const typeCondition = this.expectName().value;
-        this.parseDirectives();
+        this.refuseDirectives("a fragment definition");
         const selectionSet = this.parseSelectionSet();
         if (fragments.has(name)) {
           throw new GraphQLSyntaxError(`There can be only one fragment named "${name}"`, token.location);
@@ -320,7 +341,7 @@ class Parser {
         const operation = token.value;
         const nameToken = this.peek().kind === "name" ? this.next() : null;
         const variableDefinitions = this.atPunct("(") ? this.parseVariableDefinitions() : [];
-        this.parseDirectives();
+        this.refuseDirectives("an operation");
         operations.push({
           kind: "operation",
           operation,
@@ -354,7 +375,7 @@ class Parser {
         this.next();
         defaultValue = this.parseValue(true);
       }
-      this.parseDirectives();
+      this.refuseDirectives("a variable definition");
       definitions.push({ name, type, defaultValue });
     }
     this.expectPunct(")");
@@ -472,6 +493,18 @@ class Parser {
     return directives;
   }
 
+  /**
+   * Reads directives written where this server executes none, so the document is refused instead of having them
+   * silently dropped. `@skip` and `@include` apply to selections only.
+   */
+  private refuseDirectives(location: string): void {
+    const at = this.peek().location;
+    const directives = this.parseDirectives();
+    const first = directives[0];
+    if (!first) return;
+    throw new GraphQLSyntaxError(`Directive "@${truncatedIdentifier(first.name)}" cannot be used on ${location}.`, at);
+  }
+
   private parseValue(constant: boolean): ValueNode {
     const token = this.peek();
     if (token.kind === "punct") {
@@ -550,6 +583,9 @@ export interface QueryMetrics {
 
 const EMPTY_METRICS: QueryMetrics = { depth: 0, fieldCount: 0 };
 
+/** Operation metrics already measured, per document, so a second measurement of the same operation costs nothing. */
+const measuredOperations = new WeakMap<DocumentNode, Map<OperationDefinitionNode, QueryMetrics>>();
+
 export interface FragmentCycle {
   /** Fragment names along the cycle, starting and ending at the same fragment. */
   path: string[];
@@ -577,60 +613,84 @@ const MAX_CYCLE_PATH_NAMES = 8;
 /**
  * Finds fragment spread cycles, stopping after `maxCycles` so a document with many cycles cannot multiply the
  * diagnostics it produces.
+ *
+ * Every fragment is numbered once and the spreads are collected into one deduplicated adjacency list per fragment, so
+ * each edge is walked once however many times a document writes it, and a cycle is keyed by the numbers of its
+ * fragments instead of by their names.
  */
 export function findFragmentCycles(
   document: DocumentNode,
   maxCycles = MAX_DOCUMENT_VALIDATION_ERRORS,
 ): FragmentCycle[] {
+  const names = [...document.fragments.keys()];
+  const ids = new Map<string, number>();
+  for (const [index, name] of names.entries()) ids.set(name, index);
+
+  const adjacency = new Map<number, number[]>();
+  const edgesOf = (name: string): number[] => {
+    const id = ids.get(name);
+    const existing = id === undefined ? undefined : adjacency.get(id);
+    if (existing && id !== undefined) return existing;
+    const edges: number[] = [];
+    const seen = new Set<number>();
+    for (const spread of fragmentNamesSpreadBy(document.fragments.get(name)?.selectionSet ?? [])) {
+      const spreadId = ids.get(spread);
+      // A name no fragment defines contributes no edge here; the spread validation reports it separately.
+      if (spreadId === undefined || seen.has(spreadId)) continue;
+      seen.add(spreadId);
+      edges.push(spreadId);
+    }
+    if (id !== undefined) adjacency.set(id, edges);
+    return edges;
+  };
+
   const cycles: FragmentCycle[] = [];
   const signatures = new Set<string>();
-  const stack: string[] = [];
-  const onStack = new Set<string>();
-  const visited = new Set<string>();
+  const path: number[] = [];
+  const onStack = new Set<number>();
+  const visited = new Set<number>();
 
-  const record = (name: string) => {
+  const record = (repeated: number) => {
     if (cycles.length >= maxCycles) return;
-    const path = [...stack.slice(stack.indexOf(name)), name];
-    const signature = [...new Set(path)].sort().join("->");
+    const from = path.indexOf(repeated);
+    if (from < 0) return;
+    const cycle = path.slice(from);
+    const signature = [...new Set(cycle)].sort((left, right) => left - right).join(",");
     if (signatures.has(signature)) return;
     signatures.add(signature);
-    cycles.push({ path });
+    cycles.push({ path: [...cycle.map((id) => names[id]!), names[repeated]!] });
   };
 
   // An explicit stack keeps a chain of thousands of fragment spreads from overflowing the call stack.
-  for (const root of document.fragments.keys()) {
+  for (const [root, rootId] of ids) {
     if (cycles.length >= maxCycles) break;
-    if (visited.has(root)) continue;
-    const rootFragment = document.fragments.get(root);
-    if (!rootFragment) continue;
+    if (visited.has(rootId)) continue;
 
-    const frames: Array<{ name: string; spreads: string[]; index: number }> = [];
-    const enter = (name: string, fragment: FragmentDefinitionNode) => {
-      onStack.add(name);
-      stack.push(name);
-      frames.push({ name, spreads: fragmentNamesSpreadBy(fragment.selectionSet), index: 0 });
+    const frames: Array<{ id: number; edges: number[]; index: number }> = [];
+    const enter = (id: number) => {
+      onStack.add(id);
+      path.push(id);
+      frames.push({ id, edges: edgesOf(names[id]!), index: 0 });
     };
 
-    enter(root, rootFragment);
+    enter(rootId);
     while (frames.length > 0) {
       if (cycles.length >= maxCycles) break;
       const frame = frames[frames.length - 1]!;
-      if (frame.index >= frame.spreads.length) {
+      if (frame.index >= frame.edges.length) {
         frames.pop();
-        stack.pop();
-        onStack.delete(frame.name);
-        visited.add(frame.name);
+        path.pop();
+        onStack.delete(frame.id);
+        visited.add(frame.id);
         continue;
       }
-      const next = frame.spreads[frame.index++]!;
+      const next = frame.edges[frame.index++]!;
       if (onStack.has(next)) {
         record(next);
         continue;
       }
       if (visited.has(next)) continue;
-      const fragment = document.fragments.get(next);
-      if (!fragment) continue;
-      enter(next, fragment);
+      enter(next);
     }
   }
   return cycles;
@@ -658,6 +718,14 @@ export function measureOperation(
   operation: OperationDefinitionNode,
   maxFieldCount = Number.POSITIVE_INFINITY,
 ): QueryMetrics {
+  // The whole operation is measured once per request and then again while it executes, so the uncapped result is kept
+  // for the document. A capped measurement reports only that the limit was passed, so it is never cached.
+  const cacheable = maxFieldCount === Number.POSITIVE_INFINITY;
+  if (cacheable) {
+    const cached = measuredOperations.get(document)?.get(operation);
+    if (cached) return cached;
+  }
+
   const fragmentMetrics = new Map<string, QueryMetrics>();
 
   const metricsForSpread = (name: string): QueryMetrics => fragmentMetrics.get(name) ?? EMPTY_METRICS;
@@ -742,7 +810,16 @@ export function measureOperation(
     fragmentMetrics.set(name, measureSelections(fragment.selectionSet));
   }
 
-  return measureSelections(operation.selectionSet);
+  const metrics = measureSelections(operation.selectionSet);
+  if (cacheable) {
+    let perDocument = measuredOperations.get(document);
+    if (!perDocument) {
+      perDocument = new Map<OperationDefinitionNode, QueryMetrics>();
+      measuredOperations.set(document, perDocument);
+    }
+    perDocument.set(operation, metrics);
+  }
+  return metrics;
 }
 
 /** Maximum number of validation errors a document may report before the remaining errors are dropped. */

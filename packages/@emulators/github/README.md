@@ -147,7 +147,7 @@ npm install @emulators/github
 - Mutations: `createCommitOnBranch`, `addComment`, `createIssue`, `closeIssue`, `reopenIssue`
 - Variables, aliases, named and inline fragments, and `@skip`/`@include` are supported
 - Every request needs a token: without `Authorization: Bearer <token>` the endpoint returns `401 {"message":"Bad credentials"}`
-- Request bodies are capped at 1 MiB, queries at a depth of 12 and 2000 selected fields, and one request at 5000 resolved objects. Fragment cycles and documents nested deeper than 64 levels are rejected.
+- Request bodies are capped at 1 MiB, queries at a depth of 12 and 2000 selected fields, an operation at 100 declared variables and 200000 coerced input values, one request at 5000 resolved objects, and one `createCommitOnBranch` call at 1000 changed files. One request may process at most 8 MiB of encoded file content, counted on every use of a value. Mutations in one request run in order, so a budget a later mutation exhausts leaves the earlier ones applied. Fragment cycles and documents nested deeper than 64 levels are rejected, as are a variable declared twice, a directive or argument written twice in one place, a directive anywhere but a selection, and a directive argument that is not a Boolean.
 - `createCommitOnBranch` applies `fileChanges.additions` and `deletions` on top of `expectedHeadOid`, moves the branch, and sends a `push` webhook. A stale head returns an `errors[]` entry with type `STALE_DATA`, a missing repository or branch returns `NOT_FOUND`, and a credential without write access returns `FORBIDDEN`
 
 ```bash

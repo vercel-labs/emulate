@@ -38,6 +38,22 @@ export interface ExecutionContext {
   resolverWork?: number;
   /** Serialized response bytes emitted so far in this request, used to enforce {@link MAX_RESPONSE_BYTES}. */
   responseBytes?: number;
+  /** Input values coerced so far in this request, used to enforce {@link MAX_INPUT_WORK}. */
+  inputWork?: number;
+  /** Bytes of file content encoded or decoded so far in this request, used to enforce {@link MAX_CONTENT_BYTES}. */
+  contentBytes?: number;
+  /**
+   * Inclusion decisions already made, keyed by a selection's directive list. Variables do not change during a request,
+   * so a selection is decided once however many result objects carry it.
+   */
+  inclusionDecisions?: WeakMap<object, boolean>;
+  /** Fields already collected per selection set and object type, so a shared selection set expands once per request. */
+  collectedFields?: WeakMap<object, Map<string, CollectedField[]>>;
+  /**
+   * Arguments already coerced, keyed by their field node. A field node executes once per parent object, but its
+   * arguments do not depend on the parent, so the request coerces them once and each resolution reads its own copy.
+   */
+  fieldArguments?: WeakMap<object, Record<string, unknown>>;
   /** Variable definitions of the operation being executed, used to inspect variable defaults. */
   variableDefinitions?: VariableDefinitionNode[];
   /** Variables exactly as the client sent them, before defaults were applied. */
@@ -62,6 +78,26 @@ export const MAX_RESOLVER_WORK = 5000;
 
 /** Maximum serialized size of a single GraphQL response, in bytes. */
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Maximum bytes of file content a single request may decode or re-encode, counting each use of a value. Encoding work
+ * allocates, so a request that repeats one large value across many files stops here instead of allocating per use.
+ */
+export const MAX_CONTENT_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Maximum number of variable definitions one operation may declare. Duplicate declarations are rejected before any
+ * value is coerced, so this bound alone cannot be multiplied by repeating one supplied value.
+ */
+export const MAX_VARIABLE_DEFINITIONS = 100;
+
+/**
+ * Maximum input values a single request may coerce. One unit is charged per value node, per list element, and per
+ * object field read from a variable or the document, so a request that evaluates a large input value repeatedly, from
+ * many declarations, directive evaluations, or field arguments, stops at this limit instead of spending its whole body
+ * size in coercion work.
+ */
+export const MAX_INPUT_WORK = 200_000;
 
 /** Maximum total bytes of validation diagnostics collected for a single operation. */
 export const MAX_VALIDATION_ERROR_BYTES = 16 * 1024;
@@ -158,6 +194,8 @@ const REQUEST_ERROR_TYPES = new Set([
   "MAX_RESOLVER_WORK_EXCEEDED",
   "MAX_NODE_LIMIT_EXCEEDED",
   "MAX_RESPONSE_SIZE_EXCEEDED",
+  "MAX_INPUT_WORK_EXCEEDED",
+  "MAX_CONTENT_BYTES_EXCEEDED",
 ]);
 
 function isRequestError(error: unknown): boolean {
@@ -194,7 +232,8 @@ function emptyRecord(): Record<string, unknown> {
   return Object.create(null) as Record<string, unknown>;
 }
 
-function coerceValue(node: ValueNode, variables: Record<string, unknown>): unknown {
+function coerceValue(node: ValueNode, variables: Record<string, unknown>, ctx: ExecutionContext): unknown {
+  chargeInputWork(ctx);
   switch (node.kind) {
     case "variable":
       return Object.hasOwn(variables, node.name) ? variables[node.name] : undefined;
@@ -208,19 +247,40 @@ function coerceValue(node: ValueNode, variables: Record<string, unknown>): unkno
     case "enum":
       return node.value;
     case "list":
-      return node.values.map((value) => coerceValue(value, variables));
+      return node.values.map((value) => coerceValue(value, variables, ctx));
     case "object": {
       const result = emptyRecord();
-      for (const field of node.fields) result[field.name] = coerceValue(field.value, variables);
+      for (const field of node.fields) result[field.name] = coerceValue(field.value, variables, ctx);
       return result;
     }
   }
 }
 
-function coerceArguments(args: ArgumentNode[], variables: Record<string, unknown>): Record<string, unknown> {
+function coerceArguments(args: ArgumentNode[], ctx: ExecutionContext): Record<string, unknown> {
   const result = emptyRecord();
-  for (const arg of args) result[arg.name] = coerceValue(arg.value, variables);
+  for (const arg of args) result[arg.name] = coerceValue(arg.value, ctx.variables, ctx);
   return result;
+}
+
+/**
+ * The arguments of one field node, coerced once per request and copied per resolution. A field node runs once for
+ * every parent object, so without the cache a large argument value would be coerced again for each of them. The cache is
+ * keyed by the argument list, which merging two selections that share a response key carries over unchanged, so a
+ * merged field still reads the arguments already coerced for the selection it came from.
+ */
+function cachedFieldArguments(node: FieldNode, ctx: ExecutionContext): Record<string, unknown> {
+  const key: object = node.arguments;
+  let cache = ctx.fieldArguments;
+  if (!cache) {
+    cache = new WeakMap<object, Record<string, unknown>>();
+    ctx.fieldArguments = cache;
+  } else {
+    const cached = cache.get(key);
+    if (cached) return Object.assign(emptyRecord(), cached);
+  }
+  const coerced = coerceArguments(node.arguments, ctx);
+  cache.set(key, coerced);
+  return Object.assign(emptyRecord(), coerced);
 }
 
 /** The default value node of a variable the client did not provide, or null when it was provided or has no default. */
@@ -325,17 +385,40 @@ function collectVariableNames(document: DocumentNode, operation: OperationDefini
   return names;
 }
 
+/**
+ * Whether one selection is included, decided once per request. Every result object that carries the same selection set
+ * asks again, so the answer is cached on the request: the directive list is walked and its conditions coerced for the
+ * document, not for every object the selection applies to.
+ */
 function shouldInclude(
   node: { directives: Array<{ name: string; arguments: ArgumentNode[] }> },
   ctx: ExecutionContext,
 ): boolean {
+  const key = node.directives;
+  let cache = ctx.inclusionDecisions;
+  if (!cache) {
+    cache = new WeakMap<object, boolean>();
+    ctx.inclusionDecisions = cache;
+  } else {
+    const cached = cache.get(key);
+    if (cached !== undefined) return cached;
+  }
+
+  let included = true;
   for (const directive of node.directives) {
     if (directive.name !== "skip" && directive.name !== "include") continue;
-    const condition = coerceArguments(directive.arguments, ctx.variables).if;
-    if (directive.name === "skip" && condition === true) return false;
-    if (directive.name === "include" && condition !== true) return false;
+    const condition = coerceArguments(directive.arguments, ctx).if;
+    if (directive.name === "skip" && condition === true) {
+      included = false;
+      break;
+    }
+    if (directive.name === "include" && condition !== true) {
+      included = false;
+      break;
+    }
   }
-  return true;
+  cache.set(key, included);
+  return included;
 }
 
 interface CollectedField {
@@ -360,65 +443,90 @@ function collectFields(
   selections: SelectionNode[],
   document: DocumentNode,
   ctx: ExecutionContext,
-  visitedFragments: Set<string> = new Set(),
 ): CollectedField[] {
   const fields: CollectedField[] = [];
   const byResponseKey = new Map<string, CollectedField>();
+  // One visited set for this collection, which covers exactly one object type. A fragment contributes the same fields
+  // wherever it is spread for that type, so it is expanded once, and the fields keep the order of their first
+  // occurrence. The set is checked after the inclusion decision, so a spread that is skipped or excluded does not stop
+  // a later one from contributing its fields.
+  const expandedFragments = new Set<string>();
 
-  const walk = (nodes: SelectionNode[]) => {
-    interface Work {
-      nodes?: SelectionNode[];
-      leave?: string;
-      index: number;
+  interface Work {
+    nodes: SelectionNode[];
+    index: number;
+  }
+
+  const stack: Work[] = [{ nodes: selections, index: 0 }];
+  while (stack.length > 0) {
+    const work = stack[stack.length - 1]!;
+    if (work.index >= work.nodes.length) {
+      stack.pop();
+      continue;
+    }
+    const selection = work.nodes[work.index++]!;
+    if (!shouldInclude(selection, ctx)) continue;
+
+    if (selection.kind === "field") {
+      const responseKey = selection.alias ?? selection.name;
+      const existing = byResponseKey.get(responseKey);
+      if (existing) {
+        existing.node = mergeFieldSelection(existing.node, selection);
+        continue;
+      }
+      const collected: CollectedField = { node: selection, responseKey };
+      byResponseKey.set(responseKey, collected);
+      fields.push(collected);
+      continue;
     }
 
-    const stack: Work[] = [{ nodes, index: 0 }];
-    while (stack.length > 0) {
-      const work = stack[stack.length - 1]!;
-      if (work.leave !== undefined) {
-        stack.pop();
-        visitedFragments.delete(work.leave);
-        continue;
-      }
-      const current = work.nodes!;
-      if (work.index >= current.length) {
-        stack.pop();
-        continue;
-      }
-      const selection = current[work.index++]!;
-      if (!shouldInclude(selection, ctx)) continue;
-
-      if (selection.kind === "field") {
-        const responseKey = selection.alias ?? selection.name;
-        const existing = byResponseKey.get(responseKey);
-        if (existing) {
-          existing.node = mergeFieldSelection(existing.node, selection);
-          continue;
-        }
-        const collected: CollectedField = { node: selection, responseKey };
-        byResponseKey.set(responseKey, collected);
-        fields.push(collected);
-        continue;
-      }
-
-      if (selection.kind === "inline") {
-        if (selection.typeCondition && !typeConditionMatches(schema, selection.typeCondition, parentTypeName)) continue;
-        stack.push({ nodes: selection.selectionSet, index: 0 });
-        continue;
-      }
-
-      const fragment = document.fragments.get(selection.name);
-      if (!fragment) continue;
-      if (visitedFragments.has(selection.name)) continue;
-      if (!typeConditionMatches(schema, fragment.typeCondition, parentTypeName)) continue;
-      visitedFragments.add(selection.name);
-      stack.push({ leave: selection.name, index: 0 });
-      stack.push({ nodes: fragment.selectionSet, index: 0 });
+    if (selection.kind === "inline") {
+      if (selection.typeCondition && !typeConditionMatches(schema, selection.typeCondition, parentTypeName)) continue;
+      stack.push({ nodes: selection.selectionSet, index: 0 });
+      continue;
     }
-  };
 
-  walk(selections);
+    if (expandedFragments.has(selection.name)) continue;
+    const fragment = document.fragments.get(selection.name);
+    if (!fragment) continue;
+    if (!typeConditionMatches(schema, fragment.typeCondition, parentTypeName)) continue;
+    expandedFragments.add(selection.name);
+    stack.push({ nodes: fragment.selectionSet, index: 0 });
+  }
+
   return fields;
+}
+
+/**
+ * The fields one selection set collects for one object type. Every result object of that type reads the same list, so
+ * fragment expansion, directive decisions, and response-key merging are done once per request instead of once per
+ * object to which the selection applies.
+ */
+function collectedFieldsFor(
+  schema: Schema,
+  parentTypeName: string,
+  selections: SelectionNode[],
+  document: DocumentNode,
+  ctx: ExecutionContext,
+): CollectedField[] {
+  let cache = ctx.collectedFields;
+  if (!cache) {
+    cache = new WeakMap<object, Map<string, CollectedField[]>>();
+    ctx.collectedFields = cache;
+  } else {
+    const perType = cache.get(selections);
+    const cached = perType?.get(parentTypeName);
+    if (cached) return cached;
+  }
+
+  const collected = collectFields(schema, parentTypeName, selections, document, ctx);
+  let perType = cache.get(selections);
+  if (!perType) {
+    perType = new Map<string, CollectedField[]>();
+    cache.set(selections, perType);
+  }
+  perType.set(parentTypeName, collected);
+  return collected;
 }
 
 export interface ValidationError {
@@ -456,6 +564,7 @@ export function validateOperation(
   schema: Schema,
   document: DocumentNode,
   operation: OperationDefinitionNode,
+  variables?: Record<string, unknown>,
 ): ValidationError[] {
   const collector = createErrorCollector();
   const errors = collector.errors;
@@ -473,14 +582,22 @@ export function validateOperation(
   };
 
   const validateArguments = (field: FieldNode, definition: FieldDefinition, typeName: string) => {
-    const provided = new Set(field.arguments.map((arg) => arg.name));
+    const provided = new Set<string>();
     for (const arg of field.arguments) {
+      if (provided.has(arg.name)) {
+        collector.add(
+          `Argument "${truncatedIdentifier(arg.name)}" on field "${truncatedIdentifier(typeName)}.${truncatedIdentifier(field.name)}" can only be provided once.`,
+        );
+        continue;
+      }
+      provided.add(arg.name);
       if (!definition.args || !Object.hasOwn(definition.args, arg.name)) {
         collector.add(
           `Unknown argument "${truncatedIdentifier(arg.name)}" on field "${truncatedIdentifier(typeName)}.${truncatedIdentifier(field.name)}".`,
         );
       }
     }
+
     for (const [name, argDefinition] of Object.entries(definition.args ?? {})) {
       if (!provided.has(name) && isNonNull(argDefinition.type) && argDefinition.defaultValue === undefined) {
         collector.add(
@@ -490,23 +607,127 @@ export function validateOperation(
     }
   };
 
-  const walkSelections = (typeName: string, selections: SelectionNode[], visitedFragments: Set<string>): void => {
+  // The directives this server executes, with their argument types. A directive is validated against this table before
+  // any argument is coerced, so a document cannot smuggle arbitrary values into the executor through a directive.
+  const directiveDefinitions = new Map<string, Map<string, string>>([
+    ["include", new Map([["if", "Boolean!"]])],
+    ["skip", new Map([["if", "Boolean!"]])],
+  ]);
+
+  const declaredVariables = new Map<string, { type: string; defaultValue: ValueNode | null }>();
+  for (const definition of operation.variableDefinitions) {
+    if (!declaredVariables.has(definition.name)) {
+      declaredVariables.set(definition.name, {
+        type: definition.type.replace(/\s+/g, ""),
+        defaultValue: definition.defaultValue,
+      });
+    }
+  }
+
+  /**
+   * Reports what a directive argument cannot accept: a name the directive does not take, a value whose literal kind is
+   * not the argument's type, or a variable that can be null where the argument cannot. Reporting these before execution
+   * keeps the coercion of a directive argument to values the schema allows.
+   */
+  const validateDirectiveArgument = (directiveName: string, argument: ArgumentNode, type: string): void => {
+    const name = truncatedIdentifier(argument.name);
+    const directive = truncatedIdentifier(directiveName);
+    const value = argument.value;
+    const booleanArgument = type === "Boolean" || type === "Boolean!";
+    if (value.kind === "variable") {
+      const declared = declaredVariables.get(value.name);
+      if (!declared) return;
+      const variable = truncatedIdentifier(value.name);
+      const inner = isNonNull(declared.type) ? declared.type.slice(0, -1) : declared.type;
+      if (!booleanArgument || inner !== "Boolean") {
+        collector.add(
+          `Variable "$${variable}" of type "${truncatedIdentifier(declared.type)}" cannot be used for directive "@${directive}" argument "${name}" of type "${type}".`,
+        );
+        return;
+      }
+      // A nullable variable supplies null whenever the client omits it, and a non-null argument rejects null, so it may
+      // only stand in for one when its own default value is a boolean.
+      const hasNonNullDefault = declared.defaultValue !== null && declared.defaultValue.kind !== "null";
+      if (!isNonNull(declared.type) && !hasNonNullDefault) {
+        collector.add(
+          `Variable "$${variable}" of type "${truncatedIdentifier(declared.type)}" has no non-null default value, so it cannot be used for directive "@${directive}" argument "${name}" of type "${type}".`,
+        );
+        return;
+      }
+      // A client may still send null for the nullable variable itself, which the default does not replace. That value
+      // cannot stand in for a non-null argument either, so it is reported here, before any field runs.
+      if (!isNonNull(declared.type) && Object.hasOwn(variables ?? {}, value.name) && variables?.[value.name] === null) {
+        collector.add(
+          `Variable "$${variable}" resolved to null, which directive "@${directive}" argument "${name}" of type "${type}" does not accept.`,
+        );
+      }
+      return;
+    }
+    if (!booleanArgument) return;
+    if (value.kind === "boolean") return;
+    if (value.kind === "null" && !isNonNull(type)) return;
+    collector.add(
+      `Directive "@${directive}" argument "${name}" of type "${type}" expects a boolean value, but the document provides a value of another kind.`,
+    );
+  };
+
+  const validateDirectives = (selection: SelectionNode): void => {
+    const seen = new Set<string>();
+    for (const directive of selection.directives) {
+      const directiveName = truncatedIdentifier(directive.name);
+      if (seen.has(directive.name)) {
+        collector.add(`Directive "@${directiveName}" can only be used once on the same selection.`);
+        continue;
+      }
+      seen.add(directive.name);
+
+      const accepted = directiveDefinitions.get(directive.name);
+      if (!accepted) {
+        collector.add(`Unknown directive "@${directiveName}".`);
+        continue;
+      }
+
+      const provided = new Set<string>();
+      for (const argument of directive.arguments) {
+        if (provided.has(argument.name)) {
+          collector.add(
+            `Directive "@${directiveName}" argument "${truncatedIdentifier(argument.name)}" can only be provided once.`,
+          );
+          continue;
+        }
+        provided.add(argument.name);
+        const type = accepted.get(argument.name);
+        if (type === undefined) {
+          collector.add(`Unknown argument "${truncatedIdentifier(argument.name)}" on directive "@${directiveName}".`);
+          continue;
+        }
+        validateDirectiveArgument(directive.name, argument, type);
+      }
+      for (const [argumentName, type] of accepted) {
+        if (provided.has(argumentName)) continue;
+        collector.add(
+          `Directive "@${directiveName}" argument "${argumentName}" of type "${type}" is required, but it was not provided.`,
+        );
+      }
+    }
+  };
+
+  // A fragment definition is validated once per operation, however many spread sites reach it, so a document whose
+  // fragments form a large shared DAG cannot multiply its validation work. The set also stops a spread from being
+  // followed around a cycle.
+  const validatedFragments = new Set<string>();
+
+  const walkSelections = (typeName: string, selections: SelectionNode[]): void => {
     interface Work {
-      typeName?: string;
-      selections?: SelectionNode[];
-      leave?: string;
+      selections: SelectionNode[];
       index: number;
+      typeName?: string;
     }
 
     const stack: Work[] = [{ typeName, selections, index: 0 }];
     while (stack.length > 0) {
       const work = stack[stack.length - 1]!;
-      if (work.leave !== undefined) {
-        stack.pop();
-        visitedFragments.delete(work.leave);
-        continue;
-      }
-      const nodes = work.selections!;
+      const nodes = work.selections;
       if (work.index >= nodes.length) {
         stack.pop();
         continue;
@@ -514,6 +735,7 @@ export function validateOperation(
       const currentTypeName = work.typeName!;
       const fields = fieldsFor(currentTypeName);
       const selection = nodes[work.index++]!;
+      validateDirectives(selection);
 
       if (selection.kind === "inline") {
         if (selection.typeCondition) {
@@ -536,14 +758,13 @@ export function validateOperation(
           collector.add(`Unknown fragment "${truncatedIdentifier(selection.name)}".`);
           continue;
         }
-        if (visitedFragments.has(selection.name)) continue;
+        if (validatedFragments.has(selection.name)) continue;
         const conditionDefinition = typeDefinition(schema, fragment.typeCondition);
         if (!conditionDefinition) {
           collector.add(`Unknown type "${truncatedIdentifier(fragment.typeCondition)}".`);
           continue;
         }
-        visitedFragments.add(selection.name);
-        stack.push({ leave: selection.name, index: 0 });
+        validatedFragments.add(selection.name);
         stack.push({ typeName: fragment.typeCondition, selections: fragment.selectionSet, index: 0 });
         continue;
       }
@@ -597,7 +818,7 @@ export function validateOperation(
     errors.push({ message: "Subscriptions are not supported by this server." });
     return errors;
   }
-  walkSelections(rootTypeName, operation.selectionSet, new Set());
+  walkSelections(rootTypeName, operation.selectionSet);
   if (errors.length === 0) findFieldConflicts(schema, document, rootTypeName, operation.selectionSet, collector);
   return errors;
 }
@@ -744,9 +965,13 @@ function findFieldConflicts(
   try {
     checkFieldConflicts(schema, document, rootTypeName, selections, collector, new FieldConflictBudget());
   } catch (error) {
-    // A document too large to check in budget keeps the conflicts found before the budget ran out, and the check
-    // stops there instead of holding the request open.
     if (!(error instanceof FieldConflictBudgetExceeded)) throw error;
+    // The rule can only pass a document whose overlapping fields it has fully checked, so a document too large to
+    // check in budget is refused here instead of running with the check abandoned, which would let a conflicting pair
+    // through. Reporting it as a validation error stops the request before any resolver, mutation included, runs.
+    collector.add(
+      `Query spends more than ${MAX_FIELD_CONFLICT_COMPARISONS} comparisons checking overlapping fields, which exceeds the maximum allowed amount.`,
+    );
   }
 }
 
@@ -926,9 +1151,37 @@ export function chargeResolverWork(ctx: ExecutionContext, units: number, path?: 
   }
 }
 
+/**
+ * Charges input values coerced during this request against the request-wide budget, aborting once it is spent. The
+ * charge is cumulative, so a document that reads the same large input value from many places stops at the limit
+ * instead of multiplying its size by the number of places that read it.
+ */
+export function chargeInputWork(ctx: ExecutionContext, units = 1): void {
+  ctx.inputWork = (ctx.inputWork ?? 0) + units;
+  if (ctx.inputWork > MAX_INPUT_WORK) {
+    throw new GraphQLExecutionError(
+      `Request coerced more than ${MAX_INPUT_WORK} input values, which exceeds the maximum allowed input work.`,
+      "MAX_INPUT_WORK_EXCEEDED",
+    );
+  }
+}
+
+/**
+ * Charges file content work against the request budget, aborting once it is spent. The charge is cumulative, so a
+ * request that reuses one encoded value across many files stops at the limit instead of decoding it per use.
+ */
+export function chargeContentBytes(ctx: ExecutionContext, bytes: number): void {
+  ctx.contentBytes = (ctx.contentBytes ?? 0) + bytes;
+  if (ctx.contentBytes > MAX_CONTENT_BYTES) {
+    throw new GraphQLExecutionError(
+      `Request processed more than ${MAX_CONTENT_BYTES} bytes of file content, which exceeds the maximum allowed amount.`,
+      "MAX_CONTENT_BYTES_EXCEEDED",
+    );
+  }
+}
+
 /** Bytes reserved for the JSON envelope that wraps every response: `{"data":` and the closing `}`. */
 export const RESPONSE_ENVELOPE_BYTES = 9;
-
 /** Bytes still available in this request's response budget. */
 export function remainingResponseBytes(ctx: ExecutionContext): number {
   return Math.max(0, MAX_RESPONSE_BYTES - (ctx.responseBytes ?? 0));
@@ -1172,7 +1425,7 @@ async function executeSelectionSet(
   ) {
     throw new GraphQLExecutionError("Resource not accessible by this credential.", "FORBIDDEN", path);
   }
-  const fields = collectFields(schema, typeName, selections, document, ctx);
+  const fields = collectedFieldsFor(schema, typeName, selections, document, ctx);
   const result = emptyRecord();
 
   const definitions: Record<string, FieldDefinition> | null =
@@ -1204,7 +1457,7 @@ async function executeSelectionSet(
       );
     }
 
-    const args = coerceArguments(node.arguments, ctx.variables);
+    const args = cachedFieldArguments(node, ctx);
     for (const [name, argDefinition] of Object.entries(definition.args ?? {})) {
       if (Object.hasOwn(args, name)) args[name] = coerceArgumentToList(args[name], argDefinition.type);
       if (args[name] === undefined && argDefinition.defaultValue !== undefined) {
@@ -1277,13 +1530,14 @@ type CoercionResult = { ok: true; value: unknown } | { ok: false; message: strin
  * rejects null, a list type accepts a single item as a one-element list, and the built-in scalars accept only values
  * they can represent. Enums, input objects, and custom scalars pass through for the resolver to check.
  */
-function coerceVariableValue(value: unknown, type: string): CoercionResult {
+function coerceVariableValue(value: unknown, type: string, ctx: ExecutionContext): CoercionResult {
+  chargeInputWork(ctx);
   if (type.endsWith("!")) {
     const inner = type.slice(0, -1);
     if (value === null || value === undefined) {
       return { ok: false, message: `Expected non-nullable type "${type}" not to be null.` };
     }
-    return coerceVariableValue(value, inner);
+    return coerceVariableValue(value, inner, ctx);
   }
   if (value === null || value === undefined) return { ok: true, value: null };
 
@@ -1292,7 +1546,7 @@ function coerceVariableValue(value: unknown, type: string): CoercionResult {
     const values = Array.isArray(value) ? value : [value];
     const coerced: unknown[] = [];
     for (const [index, element] of values.entries()) {
-      const result = coerceVariableValue(element, item);
+      const result = coerceVariableValue(element, item, ctx);
       if (!result.ok) {
         return Array.isArray(value) ? { ok: false, message: `At index ${index}: ${result.message}` } : result;
       }
@@ -1333,7 +1587,33 @@ function coerceVariableValue(value: unknown, type: string): CoercionResult {
       if (typeof value === "number" && Number.isInteger(value)) return { ok: true, value: String(value) };
       return { ok: false, message: `ID cannot represent value: ${describeInputValue(value)}` };
     default:
+      // An input object or custom scalar arrives as JSON, and a resolver reads every member of it, so each member is
+      // charged as it is reached instead of the whole value costing a single unit.
+      if (typeof value === "object") chargeInputMembers(value as object, ctx);
       return { ok: true, value };
+  }
+}
+
+/**
+ * Charges every member of a JSON input value against the request input budget, walking nested arrays and objects. The
+ * walk stops as soon as the budget is spent, so an oversized or deeply nested value cannot cost more than the budget.
+ */
+function chargeInputMembers(value: object, ctx: ExecutionContext): void {
+  const stack: object[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (Array.isArray(current)) {
+      for (const member of current) {
+        chargeInputWork(ctx);
+        if (member !== null && typeof member === "object") stack.push(member as object);
+      }
+      continue;
+    }
+    for (const key of Object.keys(current)) {
+      chargeInputWork(ctx);
+      const member = (current as Record<string, unknown>)[key];
+      if (member !== null && typeof member === "object") stack.push(member as object);
+    }
   }
 }
 
@@ -1352,17 +1632,37 @@ function resolveVariables(
   document: DocumentNode,
   operation: OperationDefinitionNode,
   provided: Record<string, unknown>,
+  ctx: ExecutionContext,
 ): { variables: Record<string, unknown>; errors: ValidationError[] } {
   const variables = emptyRecord();
   const collector = createErrorCollector();
-  const declared = new Set(operation.variableDefinitions.map((definition) => definition.name));
+  const definitions = operation.variableDefinitions;
+  const declared = new Set<string>();
 
-  for (const definition of operation.variableDefinitions) {
+  if (definitions.length > MAX_VARIABLE_DEFINITIONS) {
+    collector.add(
+      `Query defines ${definitions.length} variables, which exceeds the maximum allowed variable count of ${MAX_VARIABLE_DEFINITIONS}.`,
+    );
+    return { variables, errors: collector.errors };
+  }
+
+  // Variable uniqueness is checked before any value is coerced. Each declaration is coerced on its own, so repeating
+  // one declaration would coerce the same supplied value once per repetition.
+  for (const definition of definitions) {
+    if (declared.has(definition.name)) {
+      collector.add(`There can be only one variable named "$${truncatedIdentifier(definition.name)}".`);
+      continue;
+    }
+    declared.add(definition.name);
+  }
+  if (collector.errors.length > 0) return { variables, errors: collector.errors };
+
+  for (const definition of definitions) {
     const value = Object.hasOwn(provided, definition.name) ? provided[definition.name] : undefined;
     if (value === undefined) {
       if (definition.defaultValue) {
-        const fallback = coerceValue(definition.defaultValue, emptyRecord());
-        const coerced = coerceVariableValue(fallback, definition.type.replace(/\s+/g, ""));
+        const fallback = coerceValue(definition.defaultValue, emptyRecord(), ctx);
+        const coerced = coerceVariableValue(fallback, definition.type.replace(/\s+/g, ""), ctx);
         if (!coerced.ok) {
           collector.add(
             `Variable "$${truncatedIdentifier(definition.name)}" has an invalid default value ${describeInputValue(fallback)}; ${coerced.message}`,
@@ -1377,7 +1677,7 @@ function resolveVariables(
       }
       continue;
     }
-    const coerced = coerceVariableValue(value, definition.type.replace(/\s+/g, ""));
+    const coerced = coerceVariableValue(value, definition.type.replace(/\s+/g, ""), ctx);
     if (!coerced.ok) {
       collector.add(
         `Variable "$${truncatedIdentifier(definition.name)}" got invalid value ${describeInputValue(value)}; ${coerced.message}`,
@@ -1427,7 +1727,16 @@ export async function execute({ schema, document, ctx, operationName }: ExecuteO
   }
 
   const rawVariables = ctx.variables;
-  const { variables, errors: variableErrors } = resolveVariables(document, operation, rawVariables);
+  ctx.inputWork = 0;
+  let resolvedVariables: { variables: Record<string, unknown>; errors: ValidationError[] };
+  try {
+    resolvedVariables = resolveVariables(document, operation, rawVariables, ctx);
+  } catch (error) {
+    // Variable coercion spends the request input budget, so a document that reads the same large value from many
+    // declarations stops here instead of running to completion.
+    return { data: null, errors: [toErrorPayload(error)] };
+  }
+  const { variables, errors: variableErrors } = resolvedVariables;
   if (variableErrors.length > 0) return { data: null, errors: variableErrors };
 
   ctx.variables = variables;
@@ -1437,8 +1746,11 @@ export async function execute({ schema, document, ctx, operationName }: ExecuteO
   ctx.resolvedNodes = 0;
   ctx.resolverWork = 0;
   ctx.responseBytes = 0;
+  ctx.fieldArguments = undefined;
+  ctx.inclusionDecisions = undefined;
+  ctx.collectedFields = undefined;
 
-  const validationErrors = validateOperation(schema, document, operation);
+  const validationErrors = validateOperation(schema, document, operation, ctx.variables);
   if (validationErrors.length > 0) return { data: null, errors: validationErrors };
 
   ctx.errors = [];

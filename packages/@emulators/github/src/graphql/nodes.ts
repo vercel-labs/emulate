@@ -31,8 +31,14 @@ export function encodeCursor(index: number): string {
   return Buffer.from(`cursor:${index}`).toString("base64");
 }
 
+/** Longest encoded cursor accepted. A cursor encodes a small offset, so it is far shorter than this. */
+export const MAX_CURSOR_LENGTH = 64;
+
 export function decodeCursor(cursor: string | null | undefined): number | null {
   if (!cursor) return null;
+  // The length is checked before the value is decoded, so an oversized cursor costs nothing and answers the way any
+  // other cursor this server did not issue does.
+  if (cursor.length > MAX_CURSOR_LENGTH) return null;
   const decoded = Buffer.from(cursor, "base64").toString("utf8");
   const match = /^cursor:(\d+)$/.exec(decoded);
   if (!match) return null;
@@ -274,8 +280,13 @@ export function ownerNode(gh: GitHubStore, ownerId: number, ownerType: "User" | 
  */
 const NODE_TYPE_ALIASES: Record<string, string> = { Org: "Organization" };
 
+/** Longest node id the decoder accepts, in characters. GitHub ids are far shorter, so a longer one is not one. */
+export const MAX_NODE_ID_LENGTH = 128;
+
 /** Decodes a node ID produced by `generateNodeId` back into its type and numeric ID. */
 export function decodeNodeId(id: string): { type: string; numericId: number } | null {
+  // The length is checked before the value is decoded, so an oversized id is refused without allocating its bytes.
+  if (id.length > MAX_NODE_ID_LENGTH) return null;
   let decoded: string;
   try {
     decoded = Buffer.from(id, "base64").toString("utf8");

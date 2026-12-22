@@ -20,9 +20,19 @@ import type {
   ObjectTypeDefinition,
   Schema,
 } from "../graphql/executor.js";
-import { execute, MAX_RESOLVER_WORK, MAX_RESPONSE_BYTES, RESPONSE_ENVELOPE_BYTES } from "../graphql/executor.js";
-import { MAX_CLIENT_MUTATION_ID_BYTES } from "../graphql/mutations.js";
-import { parseDocument, tokenize } from "../graphql/parser.js";
+import {
+  execute,
+  MAX_CONTENT_BYTES,
+  MAX_FIELD_CONFLICT_COMPARISONS,
+  MAX_INPUT_WORK,
+  MAX_RESOLVER_WORK,
+  MAX_RESPONSE_BYTES,
+  MAX_VARIABLE_DEFINITIONS,
+  RESPONSE_ENVELOPE_BYTES,
+} from "../graphql/executor.js";
+import { MAX_CLIENT_MUTATION_ID_BYTES, MAX_COMMIT_FILE_CHANGES } from "../graphql/mutations.js";
+import { findFragmentCycles, MAX_DOCUMENT_VALIDATION_ERRORS, parseDocument, tokenize } from "../graphql/parser.js";
+import { decodeNodeId, encodeCursor, MAX_NODE_ID_LENGTH } from "../graphql/nodes.js";
 import type { FieldNode, InlineFragmentNode } from "../graphql/ast.js";
 
 const base = "http://localhost:4000";
@@ -1374,6 +1384,121 @@ describe("POST /graphql createCommitOnBranch", () => {
       { operationName: "CreateCommit" },
     );
   }
+
+  it("rejects a batch with more file changes than the limit before writing anything", async () => {
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const additions = Array.from({ length: MAX_COMMIT_FILE_CHANGES + 1 }, (_, index) => ({
+      path: `bulk/file-${index}.txt`,
+      contents: Buffer.from("x\n", "utf8").toString("base64"),
+    }));
+
+    const response = await mutation({
+      branch: { repositoryNameWithOwner: "octocat/hello-world", branchName: "main" },
+      expectedHeadOid: head,
+      message: { headline: "Bulk" },
+      fileChanges: { additions },
+    });
+
+    expect((response.body.data as Record<string, any>).createCommitOnBranch).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe(
+      `The file changes name ${MAX_COMMIT_FILE_CHANGES + 1} files, which exceeds the maximum allowed file count of ${MAX_COMMIT_FILE_CHANGES}.`,
+    );
+    // Nothing was written: the branch still points at the commit it pointed at before the call.
+    const ref = await rest(app, "/repos/octocat/hello-world/git/ref/heads/main");
+    expect(((await ref.json()) as { object: { sha: string } }).object.sha).toBe(head);
+  });
+
+  it("stops repeating one Base64 value across many files", async () => {
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const blob = Buffer.alloc(200 * 1024, 0x61).toString("base64");
+    const uses = Math.ceil(MAX_CONTENT_BYTES / blob.length) + 1;
+    const additions = Array.from(
+      { length: uses },
+      (_, index) => `{ path: "reuse/file-${index}.txt", contents: $blob }`,
+    ).join(", ");
+
+    const response = await graphql(
+      app,
+      `
+        mutation Reuse($oid: GitObjectID!, $blob: String!) {
+          createCommitOnBranch(
+            input: {
+              branch: { repositoryNameWithOwner: "octocat/hello-world", branchName: "main" }
+              expectedHeadOid: $oid
+              message: { headline: "Reuse" }
+              fileChanges: { additions: [${additions}] }
+            }
+          ) {
+            commit {
+              oid
+            }
+          }
+        }
+      `,
+      { oid: head, blob },
+      { operationName: "Reuse" },
+    );
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.type).toBe("MAX_CONTENT_BYTES_EXCEEDED");
+    expect(response.body.errors?.[0]?.message).toBe(
+      `Request processed more than ${MAX_CONTENT_BYTES} bytes of file content, which exceeds the maximum allowed amount.`,
+    );
+  });
+
+  it("rejects a file path deeper than a tree walk can expand", async () => {
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const deep = `${Array.from({ length: 65 }, () => "d").join("/")}/file.txt`;
+
+    const response = await mutation({
+      branch: { repositoryNameWithOwner: "octocat/hello-world", branchName: "main" },
+      expectedHeadOid: head,
+      message: { headline: "Deep" },
+      fileChanges: { additions: [{ path: deep, contents: Buffer.from("x\n", "utf8").toString("base64") }] },
+    });
+
+    expect((response.body.data as Record<string, any>).createCommitOnBranch).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe("Tree path is deeper than 64 directories");
+  });
+
+  it("rejects a path component longer than a tree entry holds", async () => {
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+
+    const response = await mutation({
+      branch: { repositoryNameWithOwner: "octocat/hello-world", branchName: "main" },
+      expectedHeadOid: head,
+      message: { headline: "Wide" },
+      fileChanges: {
+        additions: [{ path: `${"a".repeat(256)}/file.txt`, contents: Buffer.from("x\n", "utf8").toString("base64") }],
+      },
+    });
+
+    expect((response.body.data as Record<string, any>).createCommitOnBranch).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe(
+      "Tree path component is 256 bytes, longer than the 255 a component holds",
+    );
+  });
+
+  it("rejects a path set whose generated directories exceed the entry budget", async () => {
+    const head = await branchHead(app, "octocat", "hello-world", "main");
+    const directories = Array.from({ length: 62 }, (_, index) => `d${index}`).join("/");
+    const additions = Array.from({ length: 200 }, (_, index) => ({
+      path: `f${index}/${directories}/file.txt`,
+      contents: Buffer.from("x\n", "utf8").toString("base64"),
+    }));
+
+    const response = await mutation({
+      branch: { repositoryNameWithOwner: "octocat/hello-world", branchName: "main" },
+      expectedHeadOid: head,
+      message: { headline: "Wide tree" },
+      fileChanges: { additions },
+    });
+
+    expect((response.body.data as Record<string, any>).createCommitOnBranch).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe("Git tree holds more than 10000 entries, so it cannot be written");
+    const ref = await rest(app, "/repos/octocat/hello-world/git/ref/heads/main");
+    expect(((await ref.json()) as { object: { sha: string } }).object.sha).toBe(head);
+  });
 
   it("commits additions and exposes them through the REST contents API", async () => {
     const head = await branchHead(app, "octocat", "hello-world", "main");
@@ -3933,6 +4058,375 @@ describe("POST /graphql hardening", () => {
     expect(distinctResponse.body.errors![0]!.type).toBe("MAX_RESOLVER_WORK_EXCEEDED");
     expect(distinctResponse.body.errors![0]!.message).toBe(
       `Request spent more than ${MAX_RESOLVER_WORK} resolver work units, which exceeds the maximum allowed amount.`,
+    );
+  });
+
+  it("trims blank lines at each end of a block string in one pass", () => {
+    const blankLines = 400_000;
+    const content = `${"\n".repeat(blankLines)}    first line\n    second line\n${"\n".repeat(blankLines)}`;
+    const started = performance.now();
+    const document = parseDocument(`query Block { search(query: """${content}""") { issueCount } }`);
+    const elapsed = performance.now() - started;
+
+    const field = document.operations[0]!.selectionSet[0] as FieldNode;
+    expect(field.name).toBe("search");
+    expect(field.arguments[0]!.value).toEqual({ kind: "string", value: "first line\nsecond line" });
+    // Removing leading blank lines one at a time copies the remaining line array once per removal, so a long run of
+    // blank lines turns trimming into minutes of work instead of one pass.
+    expect(elapsed).toBeLessThan(2000);
+  });
+
+  it("normalizes CRLF line terminators in a block string", () => {
+    const document = parseDocument('{ search(query: """\r\n   first\r\n   second\r\n""") { issueCount } }');
+    const field = document.operations[0]!.selectionSet[0] as FieldNode;
+
+    expect(field.arguments[0]!.value).toEqual({ kind: "string", value: "first\nsecond" });
+  });
+
+  it("treats only spaces and tabs as blank lines in a block string", () => {
+    const document = parseDocument('{ search(query: """\n\u00a0\ntext\n""") { issueCount } }');
+    const field = document.operations[0]!.selectionSet[0] as FieldNode;
+
+    expect(field.arguments[0]!.value).toEqual({ kind: "string", value: "\u00a0\ntext" });
+  });
+
+  it("rejects duplicate variable definitions before coercing their values", async () => {
+    const ids = Array.from({ length: 20_000 }, (_, index) => `${index + 1}`);
+    const declarations = Array.from({ length: MAX_VARIABLE_DEFINITIONS }, () => "$ids: [ID!]!").join(", ");
+    const query = `query Repeated(${declarations}) { nodes(ids: $ids) { __typename } }`;
+    const started = performance.now();
+    const response = await graphql(app, query, { ids }, { operationName: "Repeated" });
+    const elapsed = performance.now() - started;
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors).toEqual([{ message: 'There can be only one variable named "$ids".' }]);
+    // Each declaration would otherwise coerce the same supplied list again, multiplying the list length by the number
+    // of declarations.
+    expect(elapsed).toBeLessThan(1000);
+  });
+
+  it("bounds the number of variable definitions one operation may declare", async () => {
+    const declarations = Array.from(
+      { length: MAX_VARIABLE_DEFINITIONS + 1 },
+      (_, index) => `$ids${index}: [ID!]!`,
+    ).join(", ");
+    const response = await graphql(
+      app,
+      `query TooMany(${declarations}) { viewer { login } }`,
+      {},
+      {
+        operationName: "TooMany",
+      },
+    );
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors).toEqual([
+      {
+        message: `Query defines ${MAX_VARIABLE_DEFINITIONS + 1} variables, which exceeds the maximum allowed variable count of ${MAX_VARIABLE_DEFINITIONS}.`,
+      },
+    ]);
+  });
+
+  it("bounds the input work of many distinct variable definitions", async () => {
+    const ids = Array.from({ length: 2200 }, () => 0);
+    const declarations: string[] = [];
+    const variables: Record<string, unknown> = {};
+    for (let index = 0; index < MAX_VARIABLE_DEFINITIONS; index += 1) {
+      declarations.push(`$ids${index}: [ID!]!`);
+      variables[`ids${index}`] = ids;
+    }
+    expect(ids.length * MAX_VARIABLE_DEFINITIONS).toBeGreaterThan(MAX_INPUT_WORK);
+    const query = `query ManyInputs(${declarations.join(", ")}) { nodes(ids: $ids0) { __typename } }`;
+    const response = await graphql(app, query, variables, { operationName: "ManyInputs" });
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors).toHaveLength(1);
+    expect(response.body.errors![0]!.type).toBe("MAX_INPUT_WORK_EXCEEDED");
+    expect(response.body.errors![0]!.message).toBe(
+      `Request coerced more than ${MAX_INPUT_WORK} input values, which exceeds the maximum allowed input work.`,
+    );
+  });
+
+  it("charges node ids before decoding them, including malformed ids", async () => {
+    const ids = Array.from({ length: MAX_RESOLVER_WORK + 1 }, (_, index) => `not-a-node-id-${index}`);
+    const response = await graphql(
+      app,
+      "query ManyIds($ids: [ID!]!) { nodes(ids: $ids) { __typename } }",
+      { ids },
+      { operationName: "ManyIds" },
+    );
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.type).toBe("MAX_RESOLVER_WORK_EXCEEDED");
+  });
+
+  it("rejects an oversized node id before decoding it", () => {
+    const compact = Buffer.from("0:User1").toString("base64");
+
+    expect(decodeNodeId(compact)).toEqual({ type: "User", numericId: 1 });
+    // The encoded value still decodes to a valid id when padded, so only the length check keeps it from being read.
+    expect(decodeNodeId(`${compact}${" ".repeat(MAX_NODE_ID_LENGTH)}`)).toBeNull();
+  });
+
+  it("finds each fragment cycle once however many times an edge repeats", () => {
+    const fragments = Array.from({ length: 100 }, (_, index) => {
+      const next = index + 1 < 100 ? `...F${index + 1}` : "";
+      const back = index > 0 ? Array.from({ length: 1000 }, () => "...F0").join(" ") : "";
+      return `fragment F${index} on Item { v ${next} ${back} }`;
+    });
+    const document = parseDocument(`{ ...F0 }\n${fragments.join("\n")}`);
+
+    const started = performance.now();
+    const cycles = findFragmentCycles(document);
+    const elapsed = performance.now() - started;
+
+    expect(cycles).toHaveLength(MAX_DOCUMENT_VALIDATION_ERRORS);
+    expect(new Set(cycles.map((cycle) => [...new Set(cycle.path)].sort().join("->"))).size).toBe(cycles.length);
+    // Repeating an edge is deduplicated before the walk, so the cost follows the distinct edges instead of their count.
+    expect(elapsed).toBeLessThan(250);
+  });
+
+  it("keeps one large variable list inside the input budget", async () => {
+    const ids = Array.from({ length: 1000 }, (_, index) => `${index + 1}`);
+    const response = await graphql(
+      app,
+      "query OneList($ids: [ID!]!) { nodes(ids: $ids) { __typename } }",
+      { ids },
+      { operationName: "OneList" },
+    );
+
+    expectNoErrors(response);
+    expect((response.body.data as Record<string, any>).nodes).toHaveLength(ids.length);
+  });
+
+  it("rejects a directive argument the directive does not take", async () => {
+    const values = Array.from({ length: 2000 }, (_, index) => `${index}`).join(", ");
+    const response = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { issues(first: 3) { nodes { title @include(if: true, values: [${values}]) } } } }`,
+    );
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe('Unknown argument "values" on directive "@include".');
+  });
+
+  it("rejects a directive condition that is not a boolean", async () => {
+    const literal = await graphql(app, "{ viewer { login @include(if: 1) } }");
+    expect(literal.body.data).toBeNull();
+    expect(literal.body.errors?.[0]?.message).toBe(
+      'Directive "@include" argument "if" of type "Boolean!" expects a boolean value, but the document provides a value of another kind.',
+    );
+
+    const variable = await graphql(
+      app,
+      "query NotBoolean($flag: [ID!]!) { viewer { login @include(if: $flag) } }",
+      { flag: ["1"] },
+      { operationName: "NotBoolean" },
+    );
+    expect(variable.body.data).toBeNull();
+    expect(variable.body.errors?.[0]?.message).toBe(
+      'Variable "$flag" of type "[ID!]!" cannot be used for directive "@include" argument "if" of type "Boolean!".',
+    );
+  });
+
+  it("rejects a directive the server does not execute", async () => {
+    const response = await graphql(app, "{ viewer { login @deprecated } }");
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe('Unknown directive "@deprecated".');
+  });
+
+  it("rejects a directive name that matches a property of Object", async () => {
+    const response = await graphql(app, "{ viewer { login @constructor } }");
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe('Unknown directive "@constructor".');
+  });
+
+  it("rejects the same directive twice on one selection", async () => {
+    const response = await graphql(app, "{ viewer { login @include(if: true) @include(if: true) } }");
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe(
+      'Directive "@include" can only be used once on the same selection.',
+    );
+  });
+
+  it("rejects a directive argument provided twice", async () => {
+    const response = await graphql(app, "{ viewer { login @include(if: true, if: false) } }");
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe('Directive "@include" argument "if" can only be provided once.');
+  });
+
+  it("ignores a cursor longer than any this server issues", async () => {
+    for (const name of ["alpha", "beta", "gamma"]) {
+      const created = await rest(app, "/repos/octocat/hello-world/labels", {
+        method: "POST",
+        body: JSON.stringify({ name, color: "ededed" }),
+      });
+      expect(created.status).toBe(201);
+    }
+
+    const page = async (selection: string, variables: Record<string, unknown> = {}): Promise<string[]> => {
+      const response = await graphql(
+        app,
+        `query Page($after: String, $before: String) {
+          repository(owner: "octocat", name: "hello-world") {
+            labels(first: 10, ${selection}) {
+              nodes {
+                name
+              }
+            }
+          }
+        }`,
+        variables,
+        { operationName: "Page" },
+      );
+      expectNoErrors(response);
+      const nodes = (response.body.data as Record<string, any>).repository.labels.nodes as Array<{ name: string }>;
+      return nodes.map((label) => label.name);
+    };
+
+    const all = await page("");
+    expect(all).toEqual(["alpha", "beta", "gamma"]);
+
+    // An oversized cursor is ignored the way any cursor this server did not issue is: the page starts from the edge.
+    expect(await page("after: $after", { after: `${encodeCursor(1)}${" ".repeat(200)}` })).toEqual(all);
+    expect(await page("before: $before", { before: `${encodeCursor(2)}${" ".repeat(200)}` })).toEqual(all);
+
+    // A cursor the server did issue keeps its meaning.
+    expect(await page("after: $after", { after: encodeCursor(0) })).toEqual(["beta", "gamma"]);
+    expect(await page("before: $before", { before: encodeCursor(2) })).toEqual(["alpha", "beta"]);
+  });
+
+  it("rejects a field argument provided twice", async () => {
+    const response = await graphql(
+      app,
+      '{ repository(owner: "octocat", owner: "octocat", name: "hello-world") { nameWithOwner } }',
+    );
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe(
+      'Argument "owner" on field "Query.repository" can only be provided once.',
+    );
+  });
+
+  it("rejects a directive condition that can be null", async () => {
+    const literal = await graphql(app, "{ viewer { login @include(if: null) } }");
+    expect(literal.body.data).toBeNull();
+    expect(literal.body.errors?.[0]?.message).toBe(
+      'Directive "@include" argument "if" of type "Boolean!" expects a boolean value, but the document provides a value of another kind.',
+    );
+
+    // A nullable variable supplies null whenever the client omits it, so it cannot stand in for a non-null argument
+    // unless its own default is a boolean.
+    const nullable = await graphql(
+      app,
+      "query Nullable($flag: Boolean) { viewer { login @include(if: $flag) } }",
+      {},
+      { operationName: "Nullable" },
+    );
+    expect(nullable.body.data).toBeNull();
+    expect(nullable.body.errors?.[0]?.message).toBe(
+      'Variable "$flag" of type "Boolean" has no non-null default value, so it cannot be used for directive "@include" argument "if" of type "Boolean!".',
+    );
+
+    const defaulted = await graphql(
+      app,
+      "query Defaulted($flag: Boolean = true) { viewer { login @include(if: $flag) } }",
+      {},
+      { operationName: "Defaulted" },
+    );
+    expectNoErrors(defaulted);
+    expect((defaulted.body.data as Record<string, any>).viewer.login).toBe("octocat");
+  });
+
+  it("rejects a directive condition that resolves to null through a defaulted variable", async () => {
+    const query = "query Defaulted($flag: Boolean = true) { viewer { login @include(if: $flag) } }";
+
+    const omitted = await graphql(app, query, {}, { operationName: "Defaulted" });
+    expectNoErrors(omitted);
+    expect((omitted.body.data as Record<string, any>).viewer.login).toBe("octocat");
+
+    const truthy = await graphql(app, query, { flag: true }, { operationName: "Defaulted" });
+    expectNoErrors(truthy);
+    expect((truthy.body.data as Record<string, any>).viewer.login).toBe("octocat");
+
+    const falsy = await graphql(app, query, { flag: false }, { operationName: "Defaulted" });
+    expectNoErrors(falsy);
+    expect((falsy.body.data as Record<string, any>).viewer).toEqual({});
+
+    const explicitNull = await graphql(app, query, { flag: null }, { operationName: "Defaulted" });
+    expect(explicitNull.body.data).toBeNull();
+    expect(explicitNull.body.errors?.[0]?.message).toBe(
+      'Variable "$flag" resolved to null, which directive "@include" argument "if" of type "Boolean!" does not accept.',
+    );
+  });
+
+  it("rejects a null directive condition before a mutation executes", async () => {
+    const pr = await createPullRequest(app);
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const pullRequest = gh.pullRequests.findBy("repo_id", repo.id).find((row) => row.number === pr.number)!;
+    const subjectId = Buffer.from(`0:PullRequest${pullRequest.id}`).toString("base64").replace(/=+$/, "");
+
+    const response = await graphql(
+      app,
+      `
+        mutation Comment($flag: Boolean = true, $id: ID!) {
+          addComment(input: { subjectId: $id, body: "Never stored" }) @include(if: $flag) {
+            commentEdge {
+              node {
+                id
+              }
+            }
+          }
+        }
+      `,
+      { flag: null, id: subjectId },
+      { operationName: "Comment" },
+    );
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.message).toBe(
+      'Variable "$flag" resolved to null, which directive "@include" argument "if" of type "Boolean!" does not accept.',
+    );
+    const comments = (await (
+      await rest(app, `/repos/octocat/hello-world/issues/${pr.number}/comments`)
+    ).json()) as unknown[];
+    expect(comments).toEqual([]);
+  });
+
+  it("rejects directives on locations the server does not execute", async () => {
+    const onOperation = await graphql(
+      app,
+      "query OnOperation @include(if: true) { viewer { login } }",
+      {},
+      {
+        operationName: "OnOperation",
+      },
+    );
+    expect(onOperation.body.errors?.[0]?.message).toBe(
+      'Syntax Error: Directive "@include" cannot be used on an operation.',
+    );
+
+    const onFragment = await graphql(
+      app,
+      "{ ...Spread } fragment Spread on Query @skip(if: false) { viewer { login } }",
+    );
+    expect(onFragment.body.errors?.[0]?.message).toBe(
+      'Syntax Error: Directive "@skip" cannot be used on a fragment definition.',
+    );
+
+    const onVariable = await graphql(
+      app,
+      "query OnVariable($flag: Boolean! @include(if: true)) { viewer { login } }",
+      { flag: true },
+      { operationName: "OnVariable" },
+    );
+    expect(onVariable.body.errors?.[0]?.message).toBe(
+      'Syntax Error: Directive "@include" cannot be used on a variable definition.',
     );
   });
 
@@ -6923,6 +7417,133 @@ describe("GraphQL executor non-null propagation", () => {
     return { ctx, result };
   }
 
+  it("coerces a directive condition once per document node, not once per result object", async () => {
+    const runWith = async (count: number): Promise<number> => {
+      const items = Array.from({ length: count }, (_, index) => ({ __typename: "Item", id: `${index + 1}` }));
+      const schema: Schema = {
+        query: { items: { type: "[Item!]!", resolve: () => items } },
+        mutation: {},
+        types: { Item: { kind: "object", fields: { id: { type: "String!" } } } },
+      };
+
+      const ctx = { variables: { show: true }, actor: null } as unknown as ExecutionContext;
+      const result = await execute({
+        schema,
+        document: parseDocument("query Included($show: Boolean!) { items { id @include(if: $show) } }"),
+        ctx,
+      });
+
+      expect(result.errors).toEqual([]);
+      expect((result.data as Record<string, any>).items).toHaveLength(count);
+      return ctx.inputWork ?? 0;
+    };
+
+    // The selection set runs once per item. Its directive resolves once, so the input work it costs is the same for a
+    // short list and a long one, and it is charged at all.
+    const few = await runWith(2);
+    const many = await runWith(300);
+    expect(few).toBeGreaterThan(0);
+    expect(many).toBe(few);
+  });
+
+  it("keeps input work flat as the number of parent objects grows", async () => {
+    const ids = Array.from({ length: 40 }, (_, index) => `${index + 1}`);
+    const argList = `ids: [${ids.map((id) => `"${id}"`).join(", ")}]`;
+
+    const runWith = async (count: number): Promise<number> => {
+      const items = Array.from({ length: count }, (_, index) => ({ __typename: "Item", id: `${index + 1}` }));
+      const schema: Schema = {
+        query: { items: { type: "[Item!]!", resolve: () => items } },
+        mutation: {},
+        types: {
+          Item: {
+            kind: "object",
+            fields: {
+              id: { type: "String!" },
+              entries: {
+                type: "[Entry!]!",
+                args: { ids: { type: "[String!]!" } },
+                resolve: (_parent, args) => (args.ids as string[]).map((id) => ({ __typename: "Entry", value: id })),
+              },
+            },
+          },
+          Entry: { kind: "object", fields: { value: { type: "String!" } } },
+        },
+      };
+
+      const ctx = { variables: {}, actor: null } as unknown as ExecutionContext;
+      const result = await execute({
+        schema,
+        // Two selections share the response key `entries`, so they are merged into one field before it runs.
+        document: parseDocument(
+          `{ items { id entries(${argList}) @include(if: true) { value } entries(${argList}) @include(if: true) { value } } }`,
+        ),
+        ctx,
+      });
+
+      expect(result.errors).toEqual([]);
+      expect((result.data as Record<string, any>).items).toHaveLength(count);
+      return ctx.inputWork ?? 0;
+    };
+
+    // The merged field and its directives are evaluated once for the request, however many parent objects carry them.
+    const few = await runWith(2);
+    const many = await runWith(100);
+    expect(few).toBeGreaterThan(0);
+    expect(many).toBe(few);
+  });
+
+  it("expands a fragment once per collection however many times it is spread", async () => {
+    const subfields = ["b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
+    const schema: Schema = {
+      query: { items: { type: "[Item!]!", resolve: () => [{ __typename: "Item" }] } },
+      mutation: {},
+      types: {
+        Item: { kind: "object", fields: { a: { type: "A", resolve: () => ({ __typename: "A" }) } } },
+        A: {
+          kind: "object",
+          fields: Object.fromEntries(subfields.map((name) => [name, { type: "String", resolve: () => name }])),
+        },
+      },
+    };
+
+    const spreads = Array.from({ length: 4000 }, () => "...F").join(" ");
+    const document = parseDocument(`{ items { ${spreads} } } fragment F on Item { a { ${subfields.join(" ")} } }`);
+
+    const ctx = { variables: {}, actor: null } as unknown as ExecutionContext;
+    const started = performance.now();
+    const result = await execute({ schema, document, ctx });
+    const elapsed = performance.now() - started;
+
+    expect(result.errors).toEqual([]);
+    const [item] = (result.data as Record<string, any>).items as Array<Record<string, any>>;
+    expect(Object.keys(item!.a as Record<string, unknown>)).toEqual(subfields);
+    // The fragment is expanded once per collection, so the merged selection set does not grow with the spread count.
+    expect(elapsed).toBeLessThan(300);
+  });
+
+  it("charges every member of a JSON input object to the input budget", async () => {
+    const schema: Schema = {
+      query: {
+        echo: { type: "String", args: { input: { type: "EchoInput!" } }, resolve: () => "ok" },
+      },
+      mutation: {},
+      types: {},
+    };
+
+    const input = { a: 1, b: 2, c: { d: 3, e: 4 }, f: [5, 6, 7] };
+    const ctx = { variables: { input }, actor: null } as unknown as ExecutionContext;
+    const result = await execute({
+      schema,
+      document: parseDocument("query Echo($input: EchoInput!) { echo(input: $input) }"),
+      ctx,
+    });
+
+    expect(result.errors).toEqual([]);
+    // Two units for the non-null wrapper and its inner type, then one for each of the seven members reached.
+    expect(ctx.inputWork ?? 0).toBeGreaterThanOrEqual(9);
+  });
+
   it("nulls the response when a non-null root field resolves to undefined", async () => {
     const schema: Schema = {
       query: { alias: { type: "String!", resolve: () => undefined } },
@@ -7486,8 +8107,18 @@ describe("POST /graphql review regressions", () => {
     const small = await graphql(app, document(2));
     expect(conflicts(small)).toBe(1);
 
+    // The rule can only pass a document it has fully checked, so a document that spends the comparison budget is
+    // refused instead of running with the conflict it never reached.
     const large = await graphql(app, document(21_000));
-    expect(conflicts(large)).toBe(0);
+    expect(large.body.data).toBeNull();
+    expect(large.body.errors).toHaveLength(1);
+    expect(large.body.errors?.[0]?.message).toBe(
+      `Query spends more than ${MAX_FIELD_CONFLICT_COMPARISONS} comparisons checking overlapping fields, which exceeds the maximum allowed amount.`,
+    );
+    // Validation ran before any resolver: the issue the mutation would have created is not there.
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    expect(gh.issues.findBy("repo_id", repo.id).some((issue) => issue.title === "t")).toBe(false);
   });
 
   it("returns addComment's subject and a commentEdge cursor at the comment's position", async () => {
@@ -7641,6 +8272,61 @@ describe("POST /graphql review regressions", () => {
     const comments = (listed.body.data as Record<string, any>).repository.issue.comments;
     expect(comments.nodes).toEqual([{ body: "after the bulk" }]);
     expect(comments.edges[0].cursor).toBe(edge.cursor);
+  });
+
+  it("bounds the conversation scan addComment pays for", async () => {
+    const gh = getGitHubStore(store);
+    const repo = gh.repos.findOneBy("full_name", "octocat/hello-world")!;
+    const owner = gh.users.findOneBy("login", "octocat")!;
+    const busy = await createIssueRest(app, "Busy conversation");
+    for (let index = 0; index <= MAX_RESOLVER_WORK; index += 1) {
+      gh.comments.insert({
+        node_id: "",
+        repo_id: repo.id,
+        issue_number: busy.number,
+        pull_number: null,
+        commit_sha: null,
+        body: `bulk ${index}`,
+        user_id: owner.id,
+        in_reply_to_id: null,
+        path: null,
+        position: null,
+        line: null,
+        side: null,
+        subject_type: null,
+        comment_type: "issue",
+        review_id: null,
+      } as Parameters<typeof gh.comments.insert>[0]);
+    }
+
+    const query = await graphql(
+      app,
+      `{ repository(owner: "octocat", name: "hello-world") { issue(number: ${busy.number}) { id } } }`,
+    );
+    const issueId = (query.body.data as Record<string, any>).repository.issue.id as string;
+    const existing = gh.comments.findBy("issue_number", busy.number).length;
+
+    // Counting the conversation is charged row by row, so a conversation larger than one request may spend stops the
+    // mutation before it persists anything.
+    const response = await graphql(
+      app,
+      `
+        mutation ($input: AddCommentInput!) {
+          addComment(input: $input) {
+            commentEdge {
+              node {
+                id
+              }
+            }
+          }
+        }
+      `,
+      { input: { subjectId: issueId, body: "too late" } },
+    );
+
+    expect(response.body.data).toBeNull();
+    expect(response.body.errors?.[0]?.type).toBe("MAX_RESOLVER_WORK_EXCEEDED");
+    expect(gh.comments.findBy("issue_number", busy.number)).toHaveLength(existing);
   });
 
   it("resolves GitActor.user for a bot commit email with User fields", async () => {
