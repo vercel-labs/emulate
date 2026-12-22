@@ -36,6 +36,20 @@ openai.chat("anthropic/claude-sonnet-5");
 - Every generation response carries a deterministic request id: `x-request-id` on the OpenAI and Gemini routes and `request-id` on the Anthropic Messages route.
 - Point `@google/genai` at the origin with `httpOptions.baseUrl`, and `@ai-sdk/google` at `http://localhost:4014/v1beta`.
 
+## Coding agents
+
+Point a coding agent at an AI service on port `4014` the same way as an SDK. Any model id works, and replies echo the id the agent asked for.
+
+| Agent            | Setup                                                                                                                                                                                                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Codex CLI 0.178  | `CODEX_API_KEY=test codex -c 'openai_base_url="http://localhost:4014/v1"'`                                                                                                                                                                                               |
+| Claude Code      | `ANTHROPIC_BASE_URL=http://localhost:4014 ANTHROPIC_API_KEY=test claude`                                                                                                                                                                                                 |
+| fx               | Add `"providers": {"emulate": {"base_url": "http://localhost:4014/v1", "protocol": "openai-responses", "auth": {"type": "none"}}}` to `~/.fx/settings.json`, then run `fx --provider emulate --model gpt-5.5`                                                              |
+| pi               | Add a provider to `~/.pi/agent/models.json` with `baseUrl` `http://localhost:4014/v1`, `api` `openai-responses`, and `apiKey` `test`, then run `pi --provider emulate --model gpt-5.5`                                                                                     |
+| OpenCode         | Add `"provider": {"emulate": {"npm": "@ai-sdk/openai-compatible", "name": "emulate", "options": {"baseURL": "http://localhost:4014/v1", "apiKey": "test"}, "models": {"gpt-5.5": {}}}}` to `~/.config/opencode/opencode.json`, then run `opencode run "your prompt"`       |
+
+Codex opens a WebSocket at `/v1/responses` before it sends a turn, and the emulator answers it, so a session runs on one connection with no HTTP fallback. Codex ignores `OPENAI_BASE_URL`, and a custom `model_providers` entry with `wire_api = "responses"` uses HTTP only. The WebSocket carries one `response.create` frame per turn, and each reply arrives as the event objects a streamed HTTP reply carries, ending at `response.completed`. An error arrives as `{"type": "error", "status": ..., "error": {...}}`. A frame with `generate: false` is a warmup: it is validated, answered with an empty response, and it leaves rule budgets for the turns that follow. Over the WebSocket, replies carry opaque response ids, the route applies the same Host and Origin rule as the HTTP data routes so a page on another site cannot open it, and a reply kept for `previous_response_id` replay stays bound to the connection that produced it.
+
 ## Routes
 
 The format is read from the end of the path, so any prefix works (`/v1`, `/api/v1`).
@@ -394,13 +408,14 @@ services:
 | `times`          | Maximum matches before skipping; omit for unlimited                                                                                |
 | `reply`          | Ordered list of reply events                                                                                                       |
 | `variants`       | Multiple reply or error bodies cycled per call; each may override `finish`, `timing`, and `fault`                                  |
+| `onResult`       | Branches picked by the tool result the request carries. See [replies that follow a tool result](#replies-that-follow-a-tool-result) |
 | `finish`         | Overrides the finish reason (default for variants)                                                                                 |
 | `error`          | Returns an HTTP error instead of a reply                                                                                           |
 | `fault`          | Stalls or disconnects a stream (default for variants)                                                                              |
 | `timing`         | Per-rule `ttftMs` and `chunkDelayMs` (default for variants)                                                                        |
 | `reasoningField` | Where Chat Completions carries the rule's reasoning text: `reasoning_content` or `reasoning`; omit to report only reasoning tokens |
 
-- Every rule sets exactly one of `reply`, `variants`, or `error`. `finish`, `timing`, `fault`, and `reasoningField` apply only to `reply` and `variants`, and `reasoningField` applies only to text rules.
+- Every rule sets exactly one of `reply`, `variants`, `onResult`, or `error`. `finish`, `timing`, `fault`, and `reasoningField` apply only to `reply`, `variants`, and `onResult`, and `reasoningField` applies only to text rules.
 - `times` is spent on every match, including errors, faults, and SDK retries. `POST /_ai/reset` and `PUT /_ai/rules` restore full budgets.
 
 ### Matching
@@ -427,6 +442,7 @@ Every condition in `match` must hold.
 | `text`        | `text`                              | Assistant text                                                                                                                                                         |
 | `object`      | `value`                             | A JSON value for structured output                                                                                                                                     |
 | `tool_call`   | `name`, `arguments`, optional `id`  | A tool call; `arguments` must be a JSON object, and a string is rejected at startup and on `PUT`; the id is generated when omitted                                     |
+| `run`         | `command`, optional `tool`, `arguments` | A shell step that names no tool. See [portable shell steps](#portable-shell-steps)                                                                                 |
 | `reasoning`   | `text`                              | A reasoning summary in Responses and a signed `thinking` block in Messages; Chat sends it in the rule's `reasoningField` and reports only reasoning tokens without one |
 | `refusal`     | `text`                              | A refusal in the format's native shape                                                                                                                                 |
 | `image`       | optional `data`, `revisedPrompt`    | An image for `task: image` rules; `data` is base64 file bytes returned verbatim, and without it the emulator renders the image                                         |
@@ -528,6 +544,84 @@ ai:
 - Each rule tracks its own match count since startup, reset, or `PUT /_ai/rules`, so other rules do not shift its sequence.
 - Variants can hold `error` instead of `reply` and override rule-level `finish`, `timing`, and `fault`. SDK retries consume the next variant.
 
+### Portable shell steps
+
+A `run` event names a command instead of a tool. The emulator calls the shell tool the request itself declares and builds that call's arguments from the schema the tool declares. One seed then drives harnesses that name the tool differently.
+
+```yaml
+ai:
+  rules:
+    - id: run-tests
+      match: { textContains: run the tests }
+      reply:
+        - type: run
+          command: npm test
+```
+
+The emulator reads the request to pick the tool:
+
+- A tool with a parameter named `command`, `cmd`, `commandline`, `command_line`, `script`, `argv`, `args`, `input`, or `code`. A required parameter wins over an optional one, and an optional one counts only when the tool name reads as a shell. A string parameter receives the command line. A string array receives the command as a program and its arguments, `["sh", "-lc", command]`.
+- Remaining candidates are ranked by the command parameter's name, whether the tool name reads as a shell, and whether the description mentions running commands.
+
+Set `tool` when a request declares more than one shell tool:
+```yaml
+      reply:
+        - type: run
+          command: npm test
+          tool: exec_command
+```
+
+The call fills every required parameter of the chosen tool. The command parameter receives `command`. Parameters named `description`, `justification`, `summary`, `reason`, `purpose`, `explanation`, `note`, or `title` receive the first line of the command. Other required parameters receive a deterministic value generated from their schema. Optional parameters stay out unless `arguments` sets them. A tool that `tool` names and that declares no parameters at all receives `command`, since there is no schema to read.
+
+```yaml
+      reply:
+        - type: run
+          command: npm test
+          arguments: { workdir: /tmp/build }
+```
+
+A request fails with a 400 when it declares no tool that takes a command, when `tool` names a tool the request does not declare, or when `arguments` sets a parameter the tool does not declare. The error lists the declared tool names.
+
+### Replies that follow a tool result
+
+`onResult` answers by the tool result a request carries. Each branch holds `reply` or `error` plus the optional `finish`, `timing`, and `fault` a variant takes. The first branch whose conditions hold answers, so list a branch without `when` last as the fallback.
+
+```yaml
+ai:
+  rules:
+    - id: after-tests
+      match: { hasToolResult: true }
+      onResult:
+        - when: { status: pass }
+          reply: [{ type: text, text: The tests pass. }]
+        - when: { status: fail }
+          reply: [{ type: text, text: The tests fail. }]
+        - when: { status: blocked }
+          reply: [{ type: text, text: The run was blocked. }]
+        - reply: [{ type: text, text: No result to read. }]
+```
+
+Branches read the last tool result of the turn. The emulator assigns its status from the result text:
+
+| Status    | Meaning                                                                                                       |
+| --------- | ------------------------------------------------------------------------------------------------------------- |
+| `pass`    | The result reported exit status 0, or reported no failure                                                     |
+| `fail`    | The result reported a nonzero exit status                                                                     |
+| `error`   | The result is marked as an error without an exit status                                                       |
+| `blocked` | The result is marked as an error and reports a refused call, such as a denied permission or a required approval |
+
+Conditions in `when` must all hold:
+
+| Condition        | Matches when                                            |
+| ---------------- | ------------------------------------------------------- |
+| `status`         | The status above                                        |
+| `exit`           | The reported exit status equals the number              |
+| `outputContains` | The result text contains the string                     |
+
+Exit statuses are read from text such as `Exit code 3`, `Command exited with code 3`, `Process exited with code 1`, `exit_code: 2`, and JSON fields such as `{"exit_code":2}` or `{"exitCode":2}`, so harnesses that report them in their own words branch the same way. Only the first and last 8192 characters of a result are examined, and the emulator reads a result only when a rule branches on it. A rule with `onResult` fails with a 400 when its request carries no tool result, and so does a result no branch answers. Both errors name the rule.
+
+Branch replies may hold `run` steps, so a failed command can answer with the next command to try.
+
 ### Timing
 
 - Replies are instant by default (`ttftMs: 0`, `chunkDelayMs: 0`).
@@ -546,6 +640,27 @@ When no rule matches, the emulator returns a deterministic default:
 | JSON schema              | Deterministic, schema-valid object                  |
 | Forced tool choice       | Tool call with arguments generated from tool schema |
 | Tool result              | `Received the result of <tool or call id>.`         |
+| Session title request    | A one-line title taken from the conversation        |
+| Permission request       | `allow`                                             |
+
+### Harness side requests
+
+A harness also sends requests of its own: a short title for a session, or a verdict on whether a tool call may run. The emulator answers both, so these requests never echo their prompt back as the assistant's reply.
+
+The emulator recognizes them by their instructions. A title request is a text request that declares no tools and asks for a title. A permission request asks whether a call is allowed, permitted, or safe, or asks for a permission decision.
+
+`ai.harness` replaces an answer or turns one off:
+
+```yaml
+ai:
+  harness:
+    title:
+      reply: [{ type: text, text: Checkout flow }]
+    permission:
+      enabled: false
+```
+
+A title defaults to the first line of the conversation, cut to 60 characters, without markup lines or role labels. A permission answer defaults to `allow`. Each answer takes `enabled`, which defaults to `true`, and a `reply` list of `text` events. Rules answer first, so a matching rule overrides a built-in answer. The answers also apply with `ai.strict: true`, so a strict seed does not fail these requests. A side request that asks for structured output or forces a tool call keeps the shape it asked for, and the built-in answers stay out of its way.
 
 ### Strict mode
 
@@ -608,7 +723,7 @@ Responses are stored by default (up to the 1000 most recent; older ones are evic
 | -------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------ |
 | `GET`    | `/_ai/calls` | Recorded calls as a JSON array, oldest first                                                                                   |
 | `DELETE` | `/_ai/calls` | Clear calls; returns `{ "deleted": n }`                                                                                        |
-| `GET`    | `/_ai/rules` | Active config (`rules` with `remaining`, `strict`, `timing`, `random`, `models`)                                               |
+| `GET`    | `/_ai/rules` | Active config (`rules` with `remaining`, `strict`, `timing`, `random`, `models`, `harness`)                                               |
 | `PUT`    | `/_ai/rules` | Replace runtime config; returns the same shape as `GET`                                                                        |
 | `POST`   | `/_ai/reset` | Restore seeded rules, budgets, and keys, clear calls and stored responses; returns `{ "reset": true }`                         |
 
@@ -618,7 +733,7 @@ curl -X PUT http://localhost:4014/_ai/rules \
   -H 'content-type: application/json' --data @rules.json
 ```
 
-- `PUT /_ai/rules` replaces the full config (`rules`, `strict`, `timing`, `random`, `models`), resetting omitted fields to defaults and restoring every rule's full `times` budget.
+- `PUT /_ai/rules` replaces the full config (`rules`, `strict`, `timing`, `random`, `models`, `harness`), resetting omitted fields to defaults and restoring every rule's full `times` budget.
 - `keys` and `managementKey` are not part of that set. They are ignored in the body and stay as seeded, so writing back a `GET /_ai/rules` body cannot drop the management key.
 - `remaining` (`null` for unlimited), `port`, and `baseUrl` are ignored on `PUT`.
 - Invalid bodies return 400 with the failing path and leave previous rules active. Runtime changes never touch the seed file.

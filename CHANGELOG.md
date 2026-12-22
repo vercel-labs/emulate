@@ -1,8 +1,72 @@
 # Changelog
 
-## 0.15.0
+## 0.16.0
 
 <!-- release:start -->
+
+### New Features
+
+- Added the **Expo Push Service emulator** (`@emulators/expo`) (#480)
+- Added the **WebAuthn emulator** (`@emulators/webauthn`) with a virtual authenticator, a relying party service, CLI registration, and a browser inspector with a try-it page (#474, #475, #476)
+- Added the **Shopify Storefront API emulator** (`@emulators/shopify`) (#466)
+- Added **Anthropic `count_tokens` and Message Batches** endpoints to `@emulators/ai` (#459)
+- Added **OpenRouter API key management and lookup** to `@emulators/ai` (#469)
+- Added **portable shell steps** to `@emulators/ai` seeds: a `run` reply event calls the shell tool the request declares, so one seed fits clients that name that tool differently (#552)
+- Added **`onResult` branches** to `@emulators/ai` rules, which reply by the tool result's `status`, `exit`, or `outputContains` (#552)
+- Added **built-in answers** to `@emulators/ai` for the session title and permission requests a client makes for itself, with `ai.harness` overrides (#552)
+- Added the **Responses WebSocket** at `/v1/responses` to `@emulators/ai`, with one `response.create` frame per turn, and WebSocket upgrades to core (#553)
+- Added **Codex tool types** to `/v1/responses` in `@emulators/ai`: `custom` tools, `additional_tools` input items, and the hosted `web_search` and `tool_search` declarations (#553)
+- Added a **`reasoningField` rule option** to `@emulators/ai` that sets which Chat Completions field carries reasoning text (#526)
+- Added **GitHub** Actions secrets public key endpoints, Actions variables for repositories and organizations, SSH signing key endpoints, and repository tarball and zipball archive endpoints (#454, #460, #473, #492)
+- Added **Google Calendar** single-event GET, PATCH, and PUT, client IDs, strict scopes, incremental synchronization, and watch channels (#524, #530, #532)
+- Added **Gmail `users.getProfile`** for mailbox sync (#491)
+- Added **Outlook** mail folders, delta sync, `changeKey`, and raw MIME to the Microsoft emulator, and the optional `xms_edov` claim in ID tokens (#494, #462)
+- Added **Slack** Events API app subscriptions, `bots.info` metadata, `response_url_base`, `usergroups.*` endpoints, `users.conversations`, `search.messages`, and `search.all` (#493, #527, #528)
+- Added **S3 conditional request headers and byte ranges** to the AWS emulator (#465)
+- Added **Twilio available phone number search** (#470)
+- Added a **concurrent stdio transport** and 2026-07-28 protocol support to the MCP server (#468)
+- Added a **WebAuthn playground** to the docs site (#481)
+
+### Improvements
+
+- Included documented **Responses API** fields and deterministic obfuscation in `@emulators/ai` replies (#523)
+- Streamed **Gemini** replies with a terminal frame, usage details, and `thoughtSignature` (#525)
+- Accepted a form-encoded **Slack** token at the shared auth boundary (#522)
+- Included organization repositories in **GitHub** `GET /user/repos`, and pull requests in the issues list (#429)
+- Rewrote the **AI emulator docs** into tables and lists (#420)
+
+### Bug Fixes
+
+- Fixed `/v1/responses` in `@emulators/ai` to accept the **`namespace` tools** that Codex sends (#457)
+- Fixed `/v1/messages` in `@emulators/ai` to accept the **`role: "system"` turns** that Claude Code sends (#458)
+- Bounded **Message Batch results** by bytes in `@emulators/ai` (#471)
+- Fixed **Stripe webhook bodies** to be Event objects (#456)
+- Fixed **Slack Web API methods** to accept GET requests (#455)
+- Fixed **Slack** `parent_user_id`, attachment block actions, `alt_txt` uploads, and members paging (#467)
+- Fixed **Slack conversation history and replies** to honor `oldest`, `latest`, and `inclusive` (#521)
+- Pinned resolved **Slack event receiver addresses** and redacted nested message file shares (#498)
+- Fixed **core adapter state** to persist after any request that changes it (#472)
+- Fixed **HEAD requests** in core to omit response bodies (#520)
+- Fixed **GitHub App webhook delivery IDs** to use a GUID (#464)
+- Bounded **GitHub archive** path metadata, generated directories, and tree writer paths (#497)
+- Fixed **Linear entity webhook payloads** to include `actor.type` (#463)
+- Fixed **Twilio Messaging Service** `fallbackUrl` persistence and single-service number uniqueness (#513)
+- Fixed **Twilio Messaging Service sends** without `From` to return accepted (#519)
+- Fixed **Twilio callback signing** to strip the `#fragment`, and delivered status callbacks asynchronously (#514)
+- Fixed **Expo push recipients** to be counted before messages are expanded (#496)
+- Bounded **Shopify storefront** scalar inputs and enforced incremental response budgets (#499)
+- Bounded retained **Microsoft mail delta snapshots** globally and per mailbox (#500)
+- Fixed **Microsoft mail previews** to skip a tag's attributes in one step (#554)
+
+### Contributors
+
+- @Railly
+- @lahfir
+- @ctate
+
+<!-- release:end -->
+
+## 0.15.0
 
 ### New Features
 
@@ -29,8 +93,6 @@
 
 - @lahfir
 - @ctate
-
-<!-- release:end -->
 
 ## 0.14.0
 

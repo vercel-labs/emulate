@@ -7,7 +7,7 @@ import {
   accountFromParam,
   bodyString,
   bodyStrings,
-  dispatchTwilioWebhook,
+  dispatchTwilioWebhookAsync,
   messageSegments,
   normalizePhoneNumber,
   parseTwilioBody,
@@ -76,7 +76,9 @@ export function messageRoutes({ app, store }: RouteContext): void {
         uri: mediaUrl,
       });
     }
-    await dispatchMessageCallback(account, message.status, message);
+    // Twilio answers the create request before the first status callback settles, so a slow webhook
+    // receiver can't stall the send. The callback is queued and delivered in the background.
+    queueMessageCallback(account, message.status, message);
     return c.json(formatMessage(message), 201);
   });
 
@@ -103,7 +105,7 @@ export function messageRoutes({ app, store }: RouteContext): void {
         requestedStatus === "sent" || requestedStatus === "delivered" ? new Date().toISOString() : message.date_sent,
     })!;
     const account = ts.accounts.findOneBy("sid", updated.account_sid)!;
-    if (requestedStatus) await dispatchMessageCallback(account, requestedStatus, updated);
+    if (requestedStatus) queueMessageCallback(account, requestedStatus, updated);
     return c.json(formatMessage(updated));
   });
 
@@ -137,8 +139,8 @@ export function messageRoutes({ app, store }: RouteContext): void {
     return c.json(formatMedia(media));
   });
 
-  async function dispatchMessageCallback(account: TwilioAccount, status: TwilioMessageStatus, message: TwilioMessage) {
-    await dispatchTwilioWebhook(ts, account, `message.${status}`, message.status_callback, "POST", {
+  function messageCallbackParams(account: TwilioAccount, status: TwilioMessageStatus, message: TwilioMessage) {
+    return {
       AccountSid: account.sid,
       MessageSid: message.sid,
       SmsSid: message.sid,
@@ -150,7 +152,22 @@ export function messageRoutes({ app, store }: RouteContext): void {
       NumMedia: message.num_media,
       NumSegments: message.num_segments,
       ApiVersion: message.api_version,
-    });
+    };
+  }
+
+  function queueMessageCallback(account: TwilioAccount, status: TwilioMessageStatus, message: TwilioMessage) {
+    // Twilio answers create and update requests before the callback settles, and the queue keeps one
+    // message's callbacks in order, so a later `sent` can never overtake a still-pending `queued`
+    // one while a slow or unreachable receiver never holds up a response or another message.
+    dispatchTwilioWebhookAsync(
+      ts,
+      account,
+      message.sid,
+      `message.${status}`,
+      message.status_callback,
+      "POST",
+      messageCallbackParams(account, status, message),
+    );
   }
 
   function authenticatedAccount(c: Context) {

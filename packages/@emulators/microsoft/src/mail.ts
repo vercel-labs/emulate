@@ -1265,6 +1265,15 @@ export function previewBody(contentType: "text" | "html", content: string): stri
     if (code > 0xffff) index += 1;
 
     if (inTag) {
+      if (tagNameDone) {
+        const close = content.indexOf(">", index);
+        if (close === -1 || close >= limit) break;
+        if (close > index) {
+          tagSelfClosing = content.charCodeAt(close - 1) === 0x2f;
+          index = close - 1;
+          continue;
+        }
+      }
       if (ch === ">") {
         inTag = false;
         const name = tagName.toLowerCase();

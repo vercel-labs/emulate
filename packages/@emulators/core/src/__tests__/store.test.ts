@@ -286,6 +286,109 @@ describe("Store generation", () => {
   });
 });
 
+describe("Store reset listeners", () => {
+  it("runs after reset and restore, including a restore that throws, until removed", () => {
+    const store = new Store();
+    const users = store.collection<User>("users");
+    users.insert({ name: "alice" });
+    const seen: Array<{ generation: number; users: number }> = [];
+    const remove = store.onReset(() => {
+      let count = -1;
+      try {
+        count = users.all().length;
+      } catch {
+        // A malformed snapshot can leave the collection unreadable.
+      }
+      seen.push({ generation: store.generation, users: count });
+    });
+
+    store.reset();
+    users.insert({ name: "bob" });
+    store.restore(store.snapshot());
+    const malformed = {
+      collections: { users: { items: undefined, autoId: 1, indexFields: [] } },
+      data: {},
+    } as unknown as StoreSnapshot;
+    expect(() => store.restore(malformed)).toThrow();
+    // Listeners run once the state is replaced: empty after reset, the restored record after restore.
+    expect(seen.slice(0, 2)).toEqual([
+      { generation: 1, users: 0 },
+      { generation: 2, users: 1 },
+    ]);
+    expect(seen[2]?.generation).toBe(3);
+
+    remove();
+    store.reset();
+    expect(seen).toHaveLength(3);
+  });
+});
+
+describe("Store reset listener errors", () => {
+  it("runs every listener when one throws, then rethrows the listener error", () => {
+    const store = new Store();
+    const calls: string[] = [];
+    const boom = new Error("listener failed");
+    store.onReset(() => {
+      calls.push("first");
+      throw boom;
+    });
+    store.onReset(() => {
+      calls.push("second");
+    });
+
+    expect(() => store.reset()).toThrow(boom);
+    expect(calls).toEqual(["first", "second"]);
+
+    calls.length = 0;
+    expect(() => store.restore(store.snapshot())).toThrow(boom);
+    expect(calls).toEqual(["first", "second"]);
+  });
+
+  it("aggregates errors when several listeners throw", () => {
+    const store = new Store();
+    store.onReset(() => {
+      throw new Error("a");
+    });
+    store.onReset(() => {
+      throw new Error("b");
+    });
+    let caught: unknown;
+    try {
+      store.reset();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(AggregateError);
+    expect((caught as AggregateError).errors.map((e: Error) => e.message)).toEqual(["a", "b"]);
+  });
+
+  it("keeps the restore error when a listener also throws", () => {
+    const store = new Store();
+    store.collection<User>("users");
+    let laterRan = false;
+    store.onReset(() => {
+      throw new Error("listener failed");
+    });
+    store.onReset(() => {
+      laterRan = true;
+    });
+    const malformed = {
+      collections: { users: { items: undefined, autoId: 1, indexFields: [] } },
+      data: {},
+    } as unknown as StoreSnapshot;
+
+    let caught: unknown;
+    try {
+      store.restore(malformed);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).not.toBe("listener failed");
+    expect(laterRan).toBe(true);
+  });
+});
+
 describe("Store write counter", () => {
   it("counts collection writes and ignores reads", () => {
     const store = new Store();
