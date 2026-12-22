@@ -48,6 +48,61 @@ function getSessionMap(store: Store): Map<string, string> {
   return map;
 }
 
+/**
+ * The personal account signed in to this browser through the emulator's sign-in
+ * picker, identified by the `_emu_session` cookie.
+ */
+export function getBrowserSession(store: Store, c: Context<AppEnv>): { sessionId: string; login: string } | null {
+  const sessionId = parseCookies(c.req.header("Cookie") ?? "")["_emu_session"];
+  if (!sessionId) return null;
+  const login = getSessionMap(store).get(sessionId);
+  if (!login) return null;
+  return { sessionId, login };
+}
+
+/** The personal account signed in to a browser session, by its `_emu_session` id. */
+export function getBrowserSessionLogin(store: Store, sessionId: string): string | null {
+  return getSessionMap(store).get(sessionId) ?? null;
+}
+
+/** Signs the browser in to a personal account: a new `_emu_session` cookie for `login`. */
+export function openBrowserSession(store: Store, c: Context<AppEnv>, login: string): void {
+  const sessionId = randomBytes(24).toString("base64url");
+  getSessionMap(store).set(sessionId, login);
+  c.header("Set-Cookie", `_emu_session=${sessionId}; Path=/; HttpOnly; SameSite=Lax`);
+}
+
+/** The sign-in picker: one button per seeded user, posting its login and `hiddenFields` to `formAction`. */
+export function renderSignInPicker(
+  store: Store,
+  baseUrl: string,
+  subtitle: string,
+  formAction: string,
+  hiddenFields: Record<string, string>,
+): string {
+  const gh = getGitHubStore(store);
+  const users = [...gh.users.all()].sort((a, b) => a.login.localeCompare(b.login));
+
+  const userButtons = users
+    .map((u) => {
+      const brief = formatUser(u, baseUrl);
+      const full = formatUserFull(u, baseUrl);
+      return renderUserButton({
+        letter: (brief.login[0] ?? "?").toUpperCase(),
+        login: full.login,
+        name: full.name ?? undefined,
+        email: full.email ?? undefined,
+        formAction,
+        hiddenFields: { login: u.login, ...hiddenFields },
+      });
+    })
+    .join("\n");
+
+  const body = users.length === 0 ? '<p class="empty">No users in the emulator store.</p>' : userButtons;
+
+  return renderCardPage("Sign in to GitHub", subtitle, body, SERVICE_LABEL);
+}
+
 /** On read: drops entries older than {@link PENDING_CODE_TTL_MS}. */
 function getPendingCodeIfValid(store: Store, code: string): PendingCode | undefined {
   const map = getPendingCodes(store);
@@ -71,15 +126,10 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       const user = gh.users.findOneBy("login", authUser.login);
       if (user) return { login: user.login, id: user.id };
     }
-    const cookieHeader = c.req.header("Cookie") ?? "";
-    const cookies = parseCookies(cookieHeader);
-    const sessionId = cookies["_emu_session"];
-    if (sessionId) {
-      const login = getSessionMap(store).get(sessionId);
-      if (login) {
-        const user = gh.users.findOneBy("login", login);
-        if (user) return { login: user.login, id: user.id };
-      }
+    const session = getBrowserSession(store, c);
+    if (session) {
+      const user = gh.users.findOneBy("login", session.login);
+      if (user) return { login: user.login, id: user.id };
     }
     return null;
   }
@@ -118,36 +168,18 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       oauthAppForSubtitle = oauthApp;
     }
 
-    const users = [...gh.users.all()].sort((a, b) => a.login.localeCompare(b.login));
-
     const subtitleText = oauthAppForSubtitle
       ? `Authorize <strong>${escapeHtml(oauthAppForSubtitle.name)}</strong> to access your account.`
       : "Choose a seeded user to authorize this application.";
 
-    const userButtons = users
-      .map((u) => {
-        const brief = formatUser(u, baseUrl);
-        const full = formatUserFull(u, baseUrl);
-        return renderUserButton({
-          letter: (brief.login[0] ?? "?").toUpperCase(),
-          login: full.login,
-          name: full.name ?? undefined,
-          email: full.email ?? undefined,
-          formAction: "/login/oauth/callback",
-          hiddenFields: {
-            login: u.login,
-            redirect_uri,
-            scope,
-            state,
-            client_id,
-          },
-        });
-      })
-      .join("\n");
-
-    const body = users.length === 0 ? '<p class="empty">No users in the emulator store.</p>' : userButtons;
-
-    return c.html(renderCardPage("Sign in to GitHub", subtitleText, body, SERVICE_LABEL));
+    return c.html(
+      renderSignInPicker(store, baseUrl, subtitleText, "/login/oauth/callback", {
+        redirect_uri,
+        scope,
+        state,
+        client_id,
+      }),
+    );
   });
 
   // ---------- OAuth callback (user selection) ----------
@@ -177,9 +209,7 @@ export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): vo
       `[OAuth callback] generated code: ${code.slice(0, 8)}... for login=${login}, pendingCodes size: ${getPendingCodes(store).size}`,
     );
 
-    const sessionId = randomBytes(24).toString("base64url");
-    getSessionMap(store).set(sessionId, login);
-    c.header("Set-Cookie", `_emu_session=${sessionId}; Path=/; HttpOnly; SameSite=Lax`);
+    openBrowserSession(store, c, login);
 
     const sep = redirect_uri.includes("?") ? "&" : "?";
     const target = `${redirect_uri}${sep}code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`;
