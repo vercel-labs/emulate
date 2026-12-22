@@ -273,9 +273,23 @@ function frameReader(handlers: FrameHandlers) {
 
   return {
     push(chunk: Buffer): void {
+      // A stopped reader ignores and holds nothing, so a peer that keeps writing cannot grow this connection's buffers.
+      if (stopped) return;
       chunks.push(chunk);
       buffered += chunk.length;
       consume();
+    },
+    /** Stops the reader for good and drops everything it had not read yet. */
+    halt(): void {
+      stopped = true;
+      chunks = [];
+      first = 0;
+      offset = 0;
+      buffered = 0;
+      partial = [];
+      partialBytes = 0;
+      fragments = 0;
+      inMessage = false;
     },
   };
 }
@@ -294,6 +308,7 @@ export function acceptWebSocket(
 
   const messages: Array<(text: string) => void> = [];
   const closes: Array<() => void> = [];
+  const onData = (chunk: Buffer): void => reader.push(chunk);
   /** Messages that arrived before a handler was subscribed, such as one that came with the handshake. */
   const early: string[] = [];
   let open = true;
@@ -302,16 +317,34 @@ export function acceptWebSocket(
     if (open) socket.write(encodeFrame(opcode, payload));
   };
 
-  const end = (code: number): void => {
+  /** Runs the close handlers once, whichever side ended the connection. */
+  const settle = (): void => {
     if (!open) return;
-    write(OPCODE.close, closePayload(code, ""));
     open = false;
+    reader.halt();
     for (const handler of closes) handler();
-    socket.end();
   };
 
-  socket.on("error", () => end(CLOSE_NORMAL));
-  socket.on("close", () => end(CLOSE_NORMAL));
+  /**
+   * Ends the connection: stop reading, send the close frame, and tear the socket down once that frame flushes. A peer
+   * that keeps writing after its close reaches a closed socket instead of growing a buffer here.
+   */
+  const end = (code: number, reason = ""): void => {
+    if (!open) return;
+    const frame = encodeFrame(OPCODE.close, closePayload(code, reason));
+    open = false;
+    reader.halt();
+    socket.off("data", onData);
+    socket.end(frame);
+    socket.once("finish", () => socket.destroy());
+    for (const handler of closes) handler();
+  };
+
+  socket.on("error", () => {
+    settle();
+    socket.destroy();
+  });
+  socket.on("close", settle);
   socket.on("end", () => end(CLOSE_NORMAL));
 
   const reader = frameReader({
@@ -337,7 +370,7 @@ export function acceptWebSocket(
       "",
     ].join("\r\n"),
   );
-  socket.on("data", (chunk: Buffer) => reader.push(chunk));
+  socket.on("data", onData);
   // Bytes the client sent in the same packet as its handshake arrive with the upgrade, not on the socket.
   if (head !== undefined && head.length > 0) reader.push(head);
 

@@ -682,7 +682,8 @@ export function registerAiSocket(upgrade: WebSocketUpgrade, store: Store, baseUr
     // reset restarts the instance's ids, so an id kept before one may now name a newer connection's response.
     const state = getAiState(store);
     for (const [id, generation] of session.retained) {
-      if (isCurrentGeneration(state, { generation })) deleteStoredResponse({ store, state }, id);
+      if (isCurrentGeneration(state, { generation }))
+        deleteStoredResponse({ store, state }, id, { session: session.id });
     }
     session.retained.clear();
   });
