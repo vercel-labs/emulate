@@ -48,6 +48,7 @@ export interface SlackUser extends Entity {
   real_name: string;
   email: string;
   is_admin: boolean;
+  is_owner?: boolean;
   is_bot: boolean;
   deleted: boolean;
   profile: SlackUserProfile;
