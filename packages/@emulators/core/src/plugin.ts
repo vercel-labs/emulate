@@ -2,6 +2,7 @@ import type { Context, CorsOptions, Hono } from "./http.js";
 import type { Store } from "./store.js";
 import type { WebhookDispatcher } from "./webhooks.js";
 import type { TokenMap, AppEnv, RequestTokenReader } from "./middleware/auth.js";
+import type { WebSocketUpgrade } from "./websocket.js";
 
 export interface RouteContext {
   app: Hono<AppEnv>;
@@ -41,4 +42,15 @@ export interface ServicePlugin {
   cors?: false | CorsOptions;
   /** Set to true so serve() aborts the request signal and stops writing when a client closes a response early. */
   abortOnClose?: boolean;
+  /**
+   * Stops background work the plugin started outside request handling, such as queued webhook
+   * deliveries, and settles once that work has drained. Awaited by the emulator's close().
+   */
+  close?(store: Store): void | Promise<void>;
+  /**
+   * Answers a WebSocket upgrade. The shared server hands it every upgrade, and the plugin accepts the paths it serves
+   * and refuses the rest. A plugin must accept or refuse before it returns. Adapters that own their HTTP server never
+   * hand over an upgrade.
+   */
+  upgrade?(upgrade: WebSocketUpgrade, store: Store, baseUrl: string): void;
 }

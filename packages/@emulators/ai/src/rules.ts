@@ -1,6 +1,7 @@
-import { AiConfigError } from "./errors.js";
+import { AiConfigError, AiRequestError } from "./errors.js";
 import { parseApiKeySeeds } from "./keys.js";
-import { currentTurn, type Turn } from "./turn.js";
+import { runArguments, shellTool } from "./portable.js";
+import { currentTurn, turnResult, type Turn } from "./turn.js";
 import type {
   AIRequest,
   AiConfig,
@@ -8,17 +9,23 @@ import type {
   AiTask,
   FilePart,
   FinishReason,
+  HarnessAnswer,
+  HarnessAnswers,
   HttpFailure,
   Json,
   ReasoningField,
   ReplyEvent,
+  ResultCondition,
   Rule,
+  RuleBranch,
   RuleMatch,
   RuleReplyEvent,
   RuleVariant,
   RuleSnapshot,
   StreamFault,
   Timing,
+  ToolOutcome,
+  ToolStatus,
 } from "./types.js";
 
 /** Remaining firing budgets keyed by rule id; null means unlimited. */
@@ -44,9 +51,15 @@ const CONFIG_KEYS = new Set([
   "rules",
   "keys",
   "managementKey",
+  "harness",
 ]);
 const RANDOM_KEYS = new Set(["seed"]);
 const VARIANT_KEYS = new Set(["reply", "error", "finish", "timing", "fault"]);
+const HARNESS_KEYS = new Set(["title", "permission"]);
+const HARNESS_ANSWER_KEYS = new Set(["enabled", "reply"]);
+const BRANCH_KEYS = new Set([...VARIANT_KEYS, "when"]);
+const WHEN_KEYS = new Set(["status", "exit", "outputContains"]);
+const TOOL_STATUSES: ReadonlySet<string> = new Set(["pass", "fail", "error", "blocked"]);
 const TIMING_KEYS = new Set(["ttftMs", "chunkDelayMs"]);
 const MATCH_KEYS = new Set(["task", "model", "format", "stream", "textContains", "tool", "hasToolResult", "file"]);
 const RULE_KEYS = new Set([
@@ -55,6 +68,7 @@ const RULE_KEYS = new Set([
   "times",
   "reply",
   "variants",
+  "onResult",
   "finish",
   "error",
   "fault",
@@ -66,6 +80,7 @@ const FAULT_KEYS = new Set(["afterChunks", "kind", "stallMs"]);
 const TEXT_EVENT_KEYS = new Set(["type", "text"]);
 const OBJECT_EVENT_KEYS = new Set(["type", "value"]);
 const TOOL_CALL_EVENT_KEYS = new Set(["type", "name", "arguments", "id"]);
+const RUN_EVENT_KEYS = new Set(["type", "command", "tool", "arguments"]);
 const IMAGE_EVENT_KEYS = new Set(["type", "data", "revisedPrompt"]);
 const AUDIO_EVENT_KEYS = new Set(["type", "data"]);
 const VIDEO_EVENT_KEYS = new Set(["type", "data", "polls"]);
@@ -96,7 +111,7 @@ const FORMATS: ReadonlySet<string> = new Set([
 
 /** The reply event types each task can render. */
 const TASK_EVENTS: Record<AiTask, ReadonlySet<string>> = {
-  text: new Set(["reasoning", "text", "object", "tool_call", "refusal"]),
+  text: new Set(["reasoning", "text", "object", "tool_call", "run", "refusal"]),
   image: new Set(["image", "text"]),
   speech: new Set(["audio"]),
   transcription: new Set(["text"]),
@@ -110,7 +125,14 @@ const FAULT_KINDS: ReadonlySet<string> = new Set(["disconnect", "stall"]);
 /** Validate a seed `ai` block or a `PUT /_ai/rules` body into the canonical config, applying defaults. */
 export function parseConfig(raw: unknown): AiConfig {
   if (raw === undefined || raw === null) {
-    return { strict: false, timing: { ...DEFAULT_TIMING }, random: { seed: DEFAULT_SEED }, models: [], rules: [] };
+    return {
+      strict: false,
+      timing: { ...DEFAULT_TIMING },
+      random: { seed: DEFAULT_SEED },
+      models: [],
+      rules: [],
+      harness: defaultHarness(),
+    };
   }
 
   let configRaw: Record<string, unknown>;
@@ -156,9 +178,47 @@ export function parseConfig(raw: unknown): AiConfig {
     random,
     models,
     rules,
+    harness: parseHarness(configRaw.harness),
     ...(keys === undefined ? {} : { keys }),
     ...(managementKey === undefined ? {} : { managementKey }),
   };
+}
+
+/** Harness answers are on with their derived replies unless the seed turns them off or replaces them. */
+function defaultHarness(): HarnessAnswers {
+  return { title: { enabled: true }, permission: { enabled: true } };
+}
+
+function parseHarness(raw: unknown): HarnessAnswers {
+  const harness = defaultHarness();
+  if (raw === undefined || raw === null) return harness;
+  const obj = expectRecord(raw, "harness");
+  assertKnownKeys(obj, HARNESS_KEYS, "harness");
+  for (const kind of HARNESS_KEYS) {
+    const value = obj[kind];
+    if (value === undefined) continue;
+    const at = `harness.${kind}`;
+    const answer = expectRecord(value, at);
+    assertKnownKeys(answer, HARNESS_ANSWER_KEYS, at);
+    const parsed: HarnessAnswer = {
+      enabled: answer.enabled === undefined ? true : expectBoolean(answer.enabled, `${at}.enabled`),
+    };
+    if (answer.reply !== undefined) {
+      parsed.reply = assertTextReply(parseReply(answer.reply, `${at}.reply`), `${at}.reply`);
+    }
+    harness[kind as keyof HarnessAnswers] = parsed;
+  }
+  return harness;
+}
+
+/** Harness answers are one line of text, so a reply holding anything else fails at startup with its path. */
+function assertTextReply(reply: RuleReplyEvent[], path: string): RuleReplyEvent[] {
+  reply.forEach((event, index) => {
+    if (event.type !== "text") {
+      throw new AiConfigError("expected a text event; harness answers are text", `${path}[${index}].type`);
+    }
+  });
+  return reply;
 }
 
 /** Build the initial budgets from each rule's `times`; entries are null for unlimited rules. */
@@ -266,29 +326,72 @@ export function matchRule(config: AiConfig, budgets: RuleBudgets, request: AIReq
 }
 
 /** Turn a rule's authored reply into reply events, filling in tool call ids from `makeId`. */
-export function ruleEvents(rule: Rule, makeId: () => string): ReplyEvent[] {
+export function ruleEvents(rule: Rule, request: AIRequest, makeId: () => string): ReplyEvent[] {
   if (!rule.reply) return [];
-  return rule.reply.map((event): ReplyEvent => {
-    switch (event.type) {
-      case "reasoning":
-        return { type: "reasoning", text: event.text };
-      case "text":
-        return { type: "text", text: event.text };
-      case "object":
-        return { type: "object", value: event.value };
-      case "refusal":
-        return { type: "refusal", text: event.text };
-      case "tool_call":
-        return {
-          type: "tool_call",
-          id: event.id ?? makeId(),
-          name: event.name,
-          arguments: JSON.stringify(event.arguments),
-        };
-      default:
-        throw new Error("unknown reply event");
+  return rule.reply.map((event) => eventToReplyEvent(event, request, makeId));
+}
+
+/** One authored event as the wire event it produces; a run step becomes a call to the request's shell tool. */
+function eventToReplyEvent(event: RuleReplyEvent, request: AIRequest, makeId: () => string): ReplyEvent {
+  switch (event.type) {
+    case "reasoning":
+      return { type: "reasoning", text: event.text };
+    case "text":
+      return { type: "text", text: event.text };
+    case "object":
+      return { type: "object", value: event.value };
+    case "refusal":
+      return { type: "refusal", text: event.text };
+    case "tool_call":
+      return {
+        type: "tool_call",
+        id: event.id ?? makeId(),
+        name: event.name,
+        arguments: JSON.stringify(event.arguments),
+      };
+    case "run": {
+      const tool = shellTool(request, event.tool);
+      return {
+        type: "tool_call",
+        id: makeId(),
+        name: tool.name,
+        arguments: JSON.stringify(runArguments(tool, event.command, event.arguments)),
+      };
     }
-  });
+    default:
+      throw new Error("unknown reply event");
+  }
+}
+
+/** The first branch whose conditions the turn's tool result meets; a branch without `when` answers the rest. */
+export function resultBranch(rule: Rule, turn: Turn): RuleBranch | undefined {
+  const branches = rule.onResult;
+  if (!branches) return undefined;
+  const result = turnResult(turn);
+  if (!result) {
+    throw new AiRequestError(
+      `The rule "${rule.id}" answers a tool result, but this request carries none. Add "hasToolResult: true" to its match.`,
+      "messages",
+    );
+  }
+  const branch = branches.find((candidate) => branchMatches(candidate.when, result));
+  if (!branch) {
+    const exit = result.exit === undefined ? "" : `, exit ${result.exit}`;
+    throw new AiRequestError(
+      `No branch of the rule "${rule.id}" answers this tool result: status ${result.status}${exit}, output ${JSON.stringify(result.output.slice(0, 80))}. Add a branch without "when" to answer the results the others do not.`,
+      "messages",
+    );
+  }
+  return branch;
+}
+
+/** Whether a tool result meets a branch's conditions; a branch without conditions answers every result. */
+export function branchMatches(when: ResultCondition | undefined, result: ToolOutcome): boolean {
+  if (when === undefined) return true;
+  if (when.status !== undefined && when.status !== result.status) return false;
+  if (when.exit !== undefined && when.exit !== result.exit) return false;
+  if (when.outputContains !== undefined && !result.output.includes(when.outputContains)) return false;
+  return true;
 }
 
 /** List the active rules with their remaining budgets for the rules endpoint and inspector. */
@@ -396,29 +499,76 @@ function parseVariants(raw: unknown, path: string, stream: boolean): RuleVariant
     const at = `${path}[${index}]`;
     const obj = expectRecord(variant, at);
     assertKnownKeys(obj, VARIANT_KEYS, at);
-    const hasReply = obj.reply !== undefined;
-    const hasError = obj.error !== undefined;
-    if (hasReply === hasError) throw new AiConfigError("expected exactly one of reply or error", at);
-
-    const parsed: RuleVariant = hasError
-      ? { error: parseError(obj.error, `${at}.error`) }
-      : { reply: parseReply(obj.reply, `${at}.reply`, "a variant needs at least one event") };
-
-    if (obj.finish !== undefined) {
-      if (hasError) throw new AiConfigError("finish does not apply to an error variant", `${at}.finish`);
-      parsed.finish = parseFinish(obj.finish, `${at}.finish`);
-    }
-    if (obj.timing !== undefined) {
-      if (hasError) throw new AiConfigError("timing does not apply to an error variant", `${at}.timing`);
-      parsed.timing = parseTimingFields(obj.timing, `${at}.timing`);
-    }
-    if (obj.fault !== undefined) {
-      if (hasError) throw new AiConfigError("fault does not apply to an error variant", `${at}.fault`);
-      if (!stream) throw new AiConfigError("stream faults require match.stream: true", `${at}.fault`);
-      parsed.fault = parseFault(obj.fault, `${at}.fault`);
-    }
-    return parsed;
+    return parseVariantBody(obj, at, stream, "a variant needs at least one event");
   });
+}
+
+/** An `onResult` rule's branches, each a variant body plus the tool result it answers. */
+function parseBranches(raw: unknown, path: string, stream: boolean): RuleBranch[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new AiConfigError("expected a nonempty list of branches", path);
+  }
+  return raw.map((branch, index) => {
+    const at = `${path}[${index}]`;
+    const obj = expectRecord(branch, at);
+    assertKnownKeys(obj, BRANCH_KEYS, at);
+    const parsed = parseVariantBody(obj, at, stream, "a branch needs at least one event");
+    if (obj.when === undefined) return parsed;
+    return { ...parsed, when: parseCondition(obj.when, `${at}.when`) };
+  });
+}
+
+/** The conditions one branch of an `onResult` rule answers. */
+function parseCondition(raw: unknown, path: string): ResultCondition {
+  const obj = expectRecord(raw, path);
+  assertKnownKeys(obj, WHEN_KEYS, path);
+  if (Object.keys(obj).length === 0) {
+    throw new AiConfigError("expected at least one condition; leave out when to answer every result", path);
+  }
+  const when: ResultCondition = {};
+  if (obj.status !== undefined) {
+    const status = expectString(obj.status, `${path}.status`, true);
+    if (!TOOL_STATUSES.has(status)) {
+      throw new AiConfigError(`expected one of ${[...TOOL_STATUSES].join(", ")}`, `${path}.status`);
+    }
+    when.status = status as ToolStatus;
+  }
+  if (obj.exit !== undefined) when.exit = expectSafeInteger(obj.exit, `${path}.exit`, 0);
+  if (obj.outputContains !== undefined) {
+    when.outputContains = expectString(obj.outputContains, `${path}.outputContains`);
+  }
+  return when;
+}
+
+/** One variant or branch body: exactly one of reply or error, with the delivery overrides it allows. */
+function parseVariantBody(
+  obj: Record<string, unknown>,
+  at: string,
+  stream: boolean,
+  emptyMessage: string,
+): RuleVariant {
+  const hasReply = obj.reply !== undefined;
+  const hasError = obj.error !== undefined;
+  if (hasReply === hasError) throw new AiConfigError("expected exactly one of reply or error", at);
+
+  const parsed: RuleVariant = hasError
+    ? { error: parseError(obj.error, `${at}.error`) }
+    : { reply: parseReply(obj.reply, `${at}.reply`, emptyMessage) };
+
+  if (obj.finish !== undefined) {
+    if (hasError) throw new AiConfigError("finish does not apply to an error variant", `${at}.finish`);
+    parsed.finish = parseFinish(obj.finish, `${at}.finish`);
+  }
+  if (obj.timing !== undefined) {
+    if (hasError) throw new AiConfigError("timing does not apply to an error variant", `${at}.timing`);
+    parsed.timing = parseTimingFields(obj.timing, `${at}.timing`);
+  }
+  if (obj.fault !== undefined) {
+    if (hasError) throw new AiConfigError("fault does not apply to an error variant", `${at}.fault`);
+    if (!stream) throw new AiConfigError("stream faults require match.stream: true", `${at}.fault`);
+    parsed.fault = parseFault(obj.fault, `${at}.fault`);
+  }
+  return parsed;
 }
 
 function parseRule(raw: unknown, path: string): Rule {
@@ -433,22 +583,37 @@ function parseRule(raw: unknown, path: string): Rule {
 
   const hasReply = obj.reply !== undefined;
   const hasVariants = obj.variants !== undefined;
+  const hasOnResult = obj.onResult !== undefined;
   const hasError = obj.error !== undefined;
-  if (hasReply && hasError) throw new AiConfigError("reply and error are mutually exclusive", `${path}.reply`);
-  if (hasReply && hasVariants) throw new AiConfigError("reply and variants are mutually exclusive", `${path}.variants`);
-  if (hasVariants && hasError) throw new AiConfigError("variants and error are mutually exclusive", `${path}.variants`);
-  if (!hasReply && !hasVariants && !hasError) {
-    throw new AiConfigError("one of reply, variants, or error is required", path);
+  const bodies = [
+    hasReply ? "reply" : undefined,
+    hasVariants ? "variants" : undefined,
+    hasOnResult ? "onResult" : undefined,
+    hasError ? "error" : undefined,
+  ].filter((name): name is string => name !== undefined);
+  if (bodies.length > 1) {
+    throw new AiConfigError(`${bodies[0]} and ${bodies[1]} are mutually exclusive`, `${path}.${bodies[1]}`);
+  }
+  if (bodies.length === 0) {
+    throw new AiConfigError("one of reply, variants, onResult, or error is required", path);
   }
 
   if (hasReply) {
     rule.reply = parseReply(obj.reply, `${path}.reply`);
   } else if (hasVariants) {
     rule.variants = parseVariants(obj.variants, `${path}.variants`, match.stream === true);
+  } else if (hasOnResult) {
+    rule.onResult = parseBranches(obj.onResult, `${path}.onResult`, match.stream === true);
+    if (match.hasToolResult === false) {
+      throw new AiConfigError(
+        "onResult answers a tool result, so match.hasToolResult cannot be false",
+        `${path}.match.hasToolResult`,
+      );
+    }
   } else {
     rule.error = parseError(obj.error, `${path}.error`);
   }
-  const scripted = hasReply || hasVariants;
+  const scripted = hasReply || hasVariants || hasOnResult;
   assertTaskEvents(rule, path);
 
   if (obj.finish !== undefined) {
@@ -495,6 +660,7 @@ function assertTaskEvents(rule: Rule, path: string): void {
     });
   check(rule.reply, `${path}.reply`);
   rule.variants?.forEach((variant, index) => check(variant.reply, `${path}.variants[${index}].reply`));
+  rule.onResult?.forEach((branch, index) => check(branch.reply, `${path}.onResult[${index}].reply`));
 }
 
 function parseTask(value: unknown, path: string): AiTask {
@@ -594,6 +760,22 @@ function parseReplyEvent(raw: unknown, path: string): RuleReplyEvent {
         arguments: args,
         ...(obj.id === undefined ? {} : { id: expectString(obj.id, `${path}.id`, true) }),
       };
+    }
+    case "run": {
+      assertKnownKeys(obj, RUN_EVENT_KEYS, path);
+      const run: RuleReplyEvent = { type, command: expectString(obj.command, `${path}.command`, true) };
+      if (obj.tool !== undefined) run.tool = expectString(obj.tool, `${path}.tool`, true);
+      if (obj.arguments !== undefined) {
+        const args = expectJson(obj.arguments, `${path}.arguments`);
+        if (!isRecord(args)) {
+          throw new AiConfigError(
+            "expected a JSON object for tool arguments, not an encoded string; write the fields directly",
+            `${path}.arguments`,
+          );
+        }
+        run.arguments = args;
+      }
+      return run;
     }
     case "image":
       assertKnownKeys(obj, IMAGE_EVENT_KEYS, path);

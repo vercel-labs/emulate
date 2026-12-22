@@ -26,13 +26,23 @@ const variables: ConsoleVariable[] = [
     label: "User ID",
     hint: "Filled in when you run Get Graph profile. You can also paste an id.",
   },
+  {
+    name: "team_id",
+    label: "Team ID",
+    hint: "Filled in when you run List joined Teams. Defaults to the seeded Engineering team.",
+  },
+  {
+    name: "channel_id",
+    label: "Channel ID",
+    hint: "Filled in when you run List team channels.",
+  },
 ];
 
-/** Entra ID sign-in and Microsoft Graph, served by the Microsoft emulator. */
+/** Entra ID sign-in, Microsoft Graph, and Teams, served by the Microsoft emulator. */
 export const microsoft: ConsoleService = {
   name: "microsoft",
   label: "Microsoft",
-  description: "Entra ID sign-in, token endpoints, and Microsoft Graph profile lookups.",
+  description: "Entra ID sign-in, token endpoints, Microsoft Graph lookups, and Teams messaging.",
   variables,
   groups: [
     {
@@ -141,6 +151,42 @@ export const microsoft: ConsoleService = {
             "Looks up a user by object ID. Uses user_id, which Get Graph profile fills in, so run that first.",
           method: "GET",
           path: "/v1.0/users/{{user_id}}",
+          headers: BEARER,
+        },
+      ],
+    },
+    {
+      title: "Microsoft Teams",
+      presets: [
+        {
+          label: "List joined Teams",
+          description: "Lists Teams the signed-in user belongs to and captures the first team ID.",
+          method: "GET",
+          path: "/v1.0/me/joinedTeams",
+          headers: BEARER,
+          captures: { team_id: "value.0.id" },
+        },
+        {
+          label: "List team channels",
+          description: "Lists channels in team_id and captures the first channel ID.",
+          method: "GET",
+          path: "/v1.0/teams/{{team_id}}/channels",
+          headers: BEARER,
+          captures: { channel_id: "value.0.id" },
+        },
+        {
+          label: "Send channel message",
+          description: "Posts a message to the selected Teams channel.",
+          method: "POST",
+          path: "/v1.0/teams/{{team_id}}/channels/{{channel_id}}/messages",
+          headers: { ...BEARER, "Content-Type": "application/json" },
+          body: JSON.stringify({ body: { contentType: "text", content: "Hello from the emulate playground!" } }),
+        },
+        {
+          label: "List channel messages",
+          description: "Lists messages in the selected Teams channel.",
+          method: "GET",
+          path: "/v1.0/teams/{{team_id}}/channels/{{channel_id}}/messages",
           headers: BEARER,
         },
       ],

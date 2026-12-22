@@ -7,6 +7,7 @@
 import { lookup } from "node:dns/promises";
 import { connect, isIP } from "node:net";
 import { createServer as createNodeServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
 
 type BodyInit = ConstructorParameters<typeof Response>[0];
 type HeadersInit = ConstructorParameters<typeof Headers>[0];
@@ -64,6 +65,8 @@ export interface ServeOptions {
   hostname?: string;
   /** Abort each request's signal and stop writing when the client closes the response before it finishes. */
   abortOnClose?: boolean;
+  /** Answers a WebSocket upgrade. Without one, every upgrade is refused. */
+  upgrade?: (request: IncomingMessage, socket: Duplex, head: Buffer) => void;
 }
 
 export interface CorsOptions {
@@ -512,6 +515,28 @@ export function serve(options: ServeOptions): Server {
     }
   });
   server.listen(port, options.hostname ?? "127.0.0.1");
+  const upgrade = options.upgrade;
+  /** Upgraded sockets leave the HTTP server's connection list, so shutdown closes them here. */
+  const upgraded = new Set<Duplex>();
+  server.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    if (!upgrade) {
+      socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    upgraded.add(socket);
+    socket.once("close", () => upgraded.delete(socket));
+    try {
+      upgrade(request, socket, head);
+    } catch {
+      socket.destroy();
+    }
+  });
+  const close = server.close.bind(server);
+  server.close = ((callback?: (error?: Error) => void) => {
+    for (const socket of upgraded) socket.destroy();
+    upgraded.clear();
+    return close(callback);
+  }) as typeof server.close;
   return server;
 }
 

@@ -51,6 +51,21 @@ export interface Message {
   parts: InputPart[];
 }
 
+/** What a tool result shows: its outcome, the exit status it reported, and its text. */
+export interface ToolOutcome {
+  status: ToolStatus;
+  /** The exit status the result text reported, absent when the harness reported none. */
+  exit?: number;
+  /** The result text without surrounding whitespace. */
+  output: string;
+}
+
+/**
+ * The outcome of one tool result. `pass` and `fail` come from an exit status the result text reported,
+ * `blocked` from a harness that refused to run the call, and `error` from a call that failed without one.
+ */
+export type ToolStatus = "pass" | "fail" | "error" | "blocked";
+
 /** A function tool the client declared. */
 export interface ToolDefinition {
   name: string;
@@ -172,8 +187,39 @@ export type RuleReplyEvent =
   | { type: "text"; text: string }
   | { type: "object"; value: Json }
   | { type: "tool_call"; name: string; arguments: Json; id?: string }
+  | RunReplyEvent
   | { type: "refusal"; text: string }
   | MediaReplyEvent;
+
+/**
+ * A shell step that names no tool. The engine calls whichever tool the request declares for running commands
+ * and builds its arguments from that tool's schema, so one seed drives harnesses that name the tool differently.
+ */
+export interface RunReplyEvent {
+  type: "run";
+  /** The shell command to run. */
+  command: string;
+  /** The declared tool to call, for a request that declares more than one shell tool. */
+  tool?: string;
+  /** Extra arguments merged over the ones the tool schema requires. */
+  arguments?: Record<string, Json>;
+}
+
+/** Conditions a tool result must meet for its branch to answer; every supplied condition must hold. */
+export interface ResultCondition {
+  /** The outcome the emulator read from the result. */
+  status?: ToolStatus;
+  /** The exit status the result reported, exactly. */
+  exit?: number;
+  /** The result text contains the string. */
+  outputContains?: string;
+}
+
+/** One branch of an `onResult` rule: a variant body plus the tool result it answers. */
+export interface RuleBranch extends RuleVariant {
+  /** The result conditions this branch answers; a branch without them answers every result, so list it last. */
+  when?: ResultCondition;
+}
 
 /**
  * A media reply event for a non-text task. Omitted `data` is rendered by the emulator as a deterministic, decodable file;
@@ -195,7 +241,7 @@ export interface RuleVariant {
   fault?: StreamFault;
 }
 
-/** One validated rule. Exactly one of `reply`, `variants`, or `error` is set. */
+/** One validated rule. Exactly one of `reply`, `variants`, `onResult`, or `error` is set. */
 export interface Rule {
   id: string;
   match: RuleMatch;
@@ -203,12 +249,29 @@ export interface Rule {
   reply?: RuleReplyEvent[];
   /** Bodies picked in seeded order, so the same seed always yields the same sequence. */
   variants?: RuleVariant[];
+  /** Bodies picked by the tool result the request carries; the first branch whose conditions hold answers. */
+  onResult?: RuleBranch[];
   finish?: FinishReason;
   error?: HttpFailure;
   fault?: StreamFault;
   timing?: Partial<Timing>;
   /** Where Chat Completions puts this rule's reasoning text; omitted reports only reasoning tokens. */
   reasoningField?: ReasoningField;
+}
+
+/** A built-in answer to a harness side request: on unless `enabled` is false, with an optional reply body. */
+export interface HarnessAnswer {
+  enabled: boolean;
+  /** Events the emulator sends instead of its derived answer. */
+  reply?: RuleReplyEvent[];
+}
+
+/** Built-in answers to requests a harness makes for itself, such as naming a session or judging a call. */
+export interface HarnessAnswers {
+  /** Session and conversation title requests. */
+  title: HarnessAnswer;
+  /** Permission and auto-mode classifier requests. */
+  permission: HarnessAnswer;
 }
 
 /** The validated service configuration shared by seed config and the runtime rules endpoint. */
@@ -219,6 +282,8 @@ export interface AiConfig {
   random: { seed: number };
   models: string[];
   rules: Rule[];
+  /** Built-in answers to harness side requests; a rule that matches always answers first. */
+  harness: HarnessAnswers;
   /** Seeded OpenRouter API keys; a reset rebuilds the key store from these. */
   keys?: AiApiKeySeed[];
   /** Bearer token the OpenRouter key management routes require; unset keeps them permissive. */
@@ -257,7 +322,9 @@ export type DefaultKind =
   | "tool_result"
   | "attachments"
   | "echo"
-  | "generated";
+  | "generated"
+  | "harness_title"
+  | "harness_permission";
 
 /** What the engine decided for one request. */
 export type Outcome =
@@ -303,6 +370,11 @@ export interface StoredResponse {
   id: string;
   createdAt: number;
   model: string;
+  /**
+   * The connection that kept this response for its own replay, set only when the request did not ask to store it, so
+   * no other client can replay it with `previous_response_id`.
+   */
+  session?: string;
   instructions?: string;
   previousResponseId?: string;
   inputItems: Json[];
