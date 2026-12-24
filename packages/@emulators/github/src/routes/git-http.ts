@@ -14,7 +14,6 @@ import type {
 import {
   blobBytes,
   findOrCreateBlob,
-  flattenTree,
   gitCommitContent,
   gitIdentityDate,
   resolveCommitUser,
@@ -22,6 +21,7 @@ import {
 } from "../git-helpers.js";
 import { formatRepo, formatUser, generateNodeId, lookupRepo, timestamp } from "../helpers.js";
 import { getGitHubStore } from "../store.js";
+import { hasWebhookListeners } from "../webhook-targets.js";
 import type { GitHubStore } from "../store.js";
 import {
   assertAuthenticatedActor,
@@ -924,70 +924,143 @@ interface AppliedPush {
   forced: Set<string>;
 }
 
-/** The most commits one push event lists, as GitHub does. */
-const MAX_PUSH_EVENT_COMMITS = 2048;
+/** The most commits one push event lists for a ref, the newest ones, as GitHub's event listing does. */
+const MAX_PUSH_EVENT_COMMITS = 20;
+
+/**
+ * What building the events for one whole push may spend, however many refs it updates: commits listed, commits
+ * walked to find them, tree entries compared for file lists and paths listed. Past it, lists are cut short.
+ */
+interface EventBudget {
+  commits: number;
+  walkedCommits: number;
+  treeEntries: number;
+  paths: number;
+}
+
+const PUSH_EVENT_BUDGET: EventBudget = { commits: 200, walkedCommits: 50_000, treeEntries: 50_000, paths: 3_000 };
 
 function shortRefName(ref: string): string {
   return ref.replace(/^refs\/(heads|tags)\//, "");
 }
 
+interface EventIndex {
+  commits: Map<string, GitHubCommit>;
+  trees: Map<string, GitHubTree>;
+  tags: Map<string, GitHubTag>;
+  budget: EventBudget;
+  /** Commits each base reaches, walked once per push. */
+  reached: Map<string, Set<string> | undefined>;
+}
+
 /** The commit a ref points at, following an annotated tag to the commit it names. */
-function peeledCommit(gh: GitHubStore, repoId: number, sha: string): GitHubCommit | undefined {
+function peeledCommit(index: EventIndex, sha: string): GitHubCommit | undefined {
   let current = sha;
   for (let depth = 0; depth < 10; depth++) {
-    const commit = gh.commits.findBy("repo_id", repoId).find((candidate) => candidate.sha === current);
+    const commit = index.commits.get(current);
     if (commit) return commit;
-    const tag = gh.tags.findBy("repo_id", repoId).find((candidate) => candidate.sha === current);
+    const tag = index.tags.get(current);
     if (!tag) return undefined;
     current = tag.object_sha;
   }
   return undefined;
 }
 
-/** The paths a commit adds, removes and modifies against its first parent. */
-function commitFileChanges(gh: GitHubStore, repoId: number, commit: GitHubCommit, commits: Map<string, GitHubCommit>) {
-  const empty = { added: [] as string[], removed: [] as string[], modified: [] as string[] };
-  try {
-    const parent = commit.parent_shas[0] ? commits.get(commit.parent_shas[0]) : undefined;
-    const before = parent
-      ? flattenTree(gh, repoId, parent.tree_sha).blobs
-      : new Map<string, { sha: string; mode: string }>();
-    const after = flattenTree(gh, repoId, commit.tree_sha).blobs;
-    for (const [path, entry] of after) {
-      const previous = before.get(path);
-      if (!previous) empty.added.push(path);
-      else if (previous.sha !== entry.sha || previous.mode !== entry.mode) empty.modified.push(path);
-    }
-    for (const path of before.keys()) if (!after.has(path)) empty.removed.push(path);
-  } catch {
-    // A tree too large to walk is reported without its file lists rather than failing the push.
-  }
-  return empty;
+interface FileChanges {
+  added: string[];
+  removed: string[];
+  modified: string[];
 }
 
 /**
- * The commits a ref update brings in, oldest first: those the new value reaches and the old one does not. A new
- * branch is measured against the default branch, so it lists only the commits the default branch does not hold.
+ * Compares two trees by entry, descending only into subtrees whose digests differ, so the work follows what a
+ * commit changed rather than the size of the tree. Returns false once the budget is spent.
  */
-function introducedCommits(gh: GitHubStore, repo: GitHubRepo, change: PushCommand): GitHubCommit[] {
-  if (change.new === ZERO_SHA || !change.ref.startsWith("refs/heads/")) return [];
-  const commits = new Map(gh.commits.findBy("repo_id", repo.id).map((commit) => [commit.sha, commit]));
-  const base =
-    change.old !== ZERO_SHA
-      ? change.old
-      : change.ref === `refs/heads/${repo.default_branch}`
-        ? undefined
-        : gh.branches.findBy("repo_id", repo.id).find((branch) => branch.name === repo.default_branch)?.sha;
+function compareTrees(
+  index: EventIndex,
+  before: string | undefined,
+  after: string | undefined,
+  prefix: string,
+  out: FileChanges,
+): boolean {
+  if (before === after) return true;
+  const left = new Map((before ? (index.trees.get(before)?.tree ?? []) : []).map((entry) => [entry.path, entry]));
+  const right = new Map((after ? (index.trees.get(after)?.tree ?? []) : []).map((entry) => [entry.path, entry]));
+  const budget = index.budget;
+  const list = (bucket: string[], path: string): boolean => {
+    if (budget.paths <= 0) return false;
+    budget.paths--;
+    bucket.push(path);
+    return true;
+  };
 
-  const excluded = new Set<string>();
-  const stack = base ? [base] : [];
+  for (const name of new Set([...left.keys(), ...right.keys()])) {
+    if (budget.treeEntries <= 0) return false;
+    budget.treeEntries--;
+    const was = left.get(name);
+    const now = right.get(name);
+    if (was && now && was.sha === now.sha && was.mode === now.mode) continue;
+    const path = `${prefix}${name}`;
+    const wasTree = was?.type === "tree";
+    const nowTree = now?.type === "tree";
+    if (wasTree || nowTree) {
+      if (!compareTrees(index, wasTree ? was.sha : undefined, nowTree ? now.sha : undefined, `${path}/`, out)) {
+        return false;
+      }
+      if (was && !wasTree && !list(out.removed, path)) return false;
+      if (now && !nowTree && !list(out.added, path)) return false;
+      continue;
+    }
+    if (!was) {
+      if (!list(out.added, path)) return false;
+    } else if (!now) {
+      if (!list(out.removed, path)) return false;
+    } else if (!list(out.modified, path)) return false;
+  }
+  return true;
+}
+
+/** The paths a commit adds, removes and modifies against its first parent, cut short when the budget is spent. */
+function commitFileChanges(index: EventIndex, commit: GitHubCommit): FileChanges {
+  const out: FileChanges = { added: [], removed: [], modified: [] };
+  const parent = commit.parent_shas[0] ? index.commits.get(commit.parent_shas[0]) : undefined;
+  compareTrees(index, parent?.tree_sha, commit.tree_sha, "", out);
+  return out;
+}
+
+/** The commits a base reaches, or undefined when walking them would pass the budget. */
+function reachedFrom(index: EventIndex, base: string): Set<string> | undefined {
+  if (index.reached.has(base)) return index.reached.get(base);
+  const reached = new Set<string>();
+  const stack = [base];
+  let complete = true;
   while (stack.length) {
     const sha = stack.pop()!;
-    if (excluded.has(sha)) continue;
-    excluded.add(sha);
-    const commit = commits.get(sha);
+    if (reached.has(sha)) continue;
+    if (index.budget.walkedCommits <= 0) {
+      complete = false;
+      break;
+    }
+    index.budget.walkedCommits--;
+    reached.add(sha);
+    const commit = index.commits.get(sha);
     if (commit) stack.push(...commit.parent_shas);
   }
+  const result = complete ? reached : undefined;
+  index.reached.set(base, result);
+  return result;
+}
+
+/**
+ * The newest commits a ref update brings in, listed oldest first: those the new value reaches and the old one does
+ * not. A new branch is measured against the default branch, so it lists only the commits the default branch does
+ * not hold. The list is empty when walking the history for it would pass the budget.
+ */
+function introducedCommits(index: EventIndex, change: PushCommand, defaultSha: string | undefined): GitHubCommit[] {
+  if (change.new === ZERO_SHA || !change.ref.startsWith("refs/heads/")) return [];
+  const base = change.old !== ZERO_SHA ? change.old : defaultSha;
+  const excluded = base ? reachedFrom(index, base) : new Set<string>();
+  if (!excluded) return [];
 
   const found: GitHubCommit[] = [];
   const seen = new Set<string>();
@@ -995,20 +1068,27 @@ function introducedCommits(gh: GitHubStore, repo: GitHubRepo, change: PushComman
   while (pending.length) {
     const sha = pending.pop()!;
     if (seen.has(sha) || excluded.has(sha)) continue;
+    if (index.budget.walkedCommits <= 0) return [];
+    index.budget.walkedCommits--;
     seen.add(sha);
-    const commit = commits.get(sha);
+    const commit = index.commits.get(sha);
     if (!commit) continue;
     found.push(commit);
     pending.push(...commit.parent_shas);
   }
-  return found
+  const newest = found
     .sort((left, right) => left.committer_date.localeCompare(right.committer_date) || left.id - right.id)
     .slice(-MAX_PUSH_EVENT_COMMITS);
+  const kept = newest.slice(Math.max(0, newest.length - index.budget.commits));
+  index.budget.commits -= kept.length;
+  return kept;
 }
 
 /**
  * Sends the events a push to GitHub sends once its refs are recorded: `push` for every ref it changed, `create` for
  * every branch or tag it created and `delete` for every one it deleted, through the same dispatcher as the REST API.
+ * Nothing is built for an event nobody receives, and the commits and file lists of a push event share one budget
+ * for the whole push.
  */
 async function dispatchPushEvents(
   ctx: RouteContext,
@@ -1019,68 +1099,89 @@ async function dispatchPushEvents(
 ): Promise<void> {
   const repo = gh.repos.get(repoId);
   if (!repo || pushed.applied.length === 0) return;
-  const actor = assertAuthenticatedActor(gh, user);
   const { baseUrl, webhooks } = ctx;
   const owner = ownerLoginOf(gh, repo);
+  const listens = (event: string) => hasWebhookListeners(gh, webhooks, event, owner, repo.name);
+  const sendPush = listens("push");
+  const sendCreate = pushed.applied.some((change) => change.old === ZERO_SHA) && listens("create");
+  const sendDelete = pushed.applied.some((change) => change.new === ZERO_SHA) && listens("delete");
+  if (!sendPush && !sendCreate && !sendDelete) return;
+
+  const actor = assertAuthenticatedActor(gh, user);
   const repository = formatRepo(repo, gh, baseUrl);
   const sender = formatUser(actor, baseUrl);
   const htmlUrl = `${baseUrl}/${repo.full_name}`;
-  const commits = new Map(gh.commits.findBy("repo_id", repo.id).map((commit) => [commit.sha, commit]));
 
-  const describe = (commit: GitHubCommit) => ({
-    id: commit.sha,
-    tree_id: commit.tree_sha,
-    distinct: true,
-    message: commit.message,
-    timestamp: commit.committer_date,
-    url: `${htmlUrl}/commit/${commit.sha}`,
-    author: { name: commit.author_name, email: commit.author_email },
-    committer: { name: commit.committer_name, email: commit.committer_email },
-    ...commitFileChanges(gh, repo.id, commit, commits),
-  });
+  if (sendPush) {
+    const index: EventIndex = {
+      commits: new Map(gh.commits.findBy("repo_id", repo.id).map((commit) => [commit.sha, commit])),
+      trees: new Map(gh.trees.findBy("repo_id", repo.id).map((tree) => [tree.sha, tree])),
+      tags: new Map(gh.tags.findBy("repo_id", repo.id).map((tag) => [tag.sha, tag])),
+      budget: { ...PUSH_EVENT_BUDGET },
+      reached: new Map(),
+    };
+    const defaultSha = gh.branches
+      .findBy("repo_id", repo.id)
+      .find((branch) => branch.name === repo.default_branch)?.sha;
+    const describe = (commit: GitHubCommit) => ({
+      id: commit.sha,
+      tree_id: commit.tree_sha,
+      distinct: true,
+      message: commit.message,
+      timestamp: commit.committer_date,
+      url: `${htmlUrl}/commit/${commit.sha}`,
+      author: { name: commit.author_name, email: commit.author_email },
+      committer: { name: commit.committer_name, email: commit.committer_email },
+      ...commitFileChanges(index, commit),
+    });
 
-  for (const change of pushed.applied) {
-    const created = change.old === ZERO_SHA;
-    const deleted = change.new === ZERO_SHA;
-    const listed = introducedCommits(gh, repo, change).map(describe);
-    const head = deleted ? undefined : peeledCommit(gh, repo.id, change.new);
-    await webhooks.dispatch(
-      "push",
-      undefined,
-      {
-        ref: change.ref,
-        before: change.old,
-        after: change.new,
-        created,
-        deleted,
-        forced: pushed.forced.has(change.ref),
-        base_ref: null,
-        compare: `${htmlUrl}/compare/${change.old.slice(0, 12)}...${change.new.slice(0, 12)}`,
-        commits: listed,
-        head_commit: head ? (listed.find((commit) => commit.id === head.sha) ?? describe(head)) : null,
-        repository,
-        pusher: { name: actor.login, email: actor.email },
-        sender,
-      },
-      owner,
-      repo.name,
-    );
-    if (created || deleted) {
+    for (const change of pushed.applied) {
+      const deleted = change.new === ZERO_SHA;
+      const isDefault = change.ref === `refs/heads/${repo.default_branch}`;
+      const listed = introducedCommits(index, change, isDefault ? undefined : defaultSha).map(describe);
+      const head = deleted ? undefined : peeledCommit(index, change.new);
       await webhooks.dispatch(
-        created ? "create" : "delete",
+        "push",
         undefined,
         {
-          ref: shortRefName(change.ref),
-          ref_type: change.ref.startsWith("refs/tags/") ? "tag" : "branch",
-          ...(created ? { master_branch: repo.default_branch, description: repo.description } : {}),
-          pusher_type: "user",
+          ref: change.ref,
+          before: change.old,
+          after: change.new,
+          created: change.old === ZERO_SHA,
+          deleted,
+          forced: pushed.forced.has(change.ref),
+          base_ref: null,
+          compare: `${htmlUrl}/compare/${change.old.slice(0, 12)}...${change.new.slice(0, 12)}`,
+          commits: listed,
+          head_commit: head ? (listed.find((commit) => commit.id === head.sha) ?? describe(head)) : null,
           repository,
+          pusher: { name: actor.login, email: actor.email },
           sender,
         },
         owner,
         repo.name,
       );
     }
+  }
+
+  for (const change of pushed.applied) {
+    const created = change.old === ZERO_SHA;
+    const deleted = change.new === ZERO_SHA;
+    if ((created && !sendCreate) || (deleted && !sendDelete) || (!created && !deleted)) continue;
+    await webhooks.dispatch(
+      created ? "create" : "delete",
+      undefined,
+      {
+        ref: shortRefName(change.ref),
+        ref_type: change.ref.startsWith("refs/tags/") ? "tag" : "branch",
+        ...(created ? { master_branch: repo.default_branch, description: repo.description } : {}),
+        pusher_type: "user",
+        repository,
+        sender,
+      },
+      owner,
+      repo.name,
+    );
   }
 }
 

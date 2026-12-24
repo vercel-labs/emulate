@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { devNull, tmpdir } from "node:os";
@@ -944,6 +944,73 @@ describe.skipIf(!gitAvailable)("git smart HTTP", { timeout: 30_000 }, () => {
       });
       const removal = delivered.filter((delivery) => delivery.event === "push").at(-1)?.body;
       expect(removal).toMatchObject({ ref: "refs/heads/topic", deleted: true, head_commit: null, commits: [] });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("builds no push event when nothing receives one", async () => {
+    await startApp();
+    const dispatch = vi.spyOn(app.webhooks, "dispatch");
+    const { dir, result } = await clone("octocat", "hello-world", "test-token");
+    expect(result.code).toBe(0);
+    await commitFile(dir, "quiet.txt", "quiet\n", "Quiet commit");
+    expect((await runGit(["push", "origin", "main", "HEAD:refs/heads/quiet"], dir)).code).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("keeps the commits and file lists of one push's events within a shared budget", async () => {
+    await startApp();
+    const delivered: Array<Record<string, unknown>> = [];
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).startsWith("https://hooks.example/")) {
+          delivered.push(JSON.parse(String(init?.body)));
+          return new Response("ok", { status: 200 });
+        }
+        return realFetch(input, init);
+      }),
+    );
+    try {
+      app.webhooks.register({
+        url: "https://hooks.example/receiver",
+        events: ["push"],
+        active: true,
+        owner: "octocat",
+        repo: "hello-world",
+      });
+      const { dir, result } = await clone("octocat", "hello-world", "test-token");
+      expect(result.code).toBe(0);
+
+      // One directory of many files is added and removed again and again: a handful of objects, since every
+      // addition reuses the same tree, but thousands of paths per commit if every list were written out.
+      const big = join(dir, "big");
+      await runGit(["checkout", "-q", "-b", "wide"], dir);
+      for (let round = 0; round < 12; round++) {
+        await mkdir(big, { recursive: true });
+        await Promise.all(Array.from({ length: 3000 }, (_, index) => writeFile(join(big, `f${index}.txt`), "x\n")));
+        expect((await runGit(["add", "big"], dir)).code).toBe(0);
+        expect((await runGit(["commit", "-q", "-m", `Add big ${round}`], dir)).code).toBe(0);
+        expect((await runGit(["rm", "-q", "-r", "big"], dir)).code).toBe(0);
+        expect((await runGit(["commit", "-q", "-m", `Remove big ${round}`], dir)).code).toBe(0);
+      }
+      const push = await runGit(["push", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/wide"], dir);
+      expect(push.code, push.stderr).toBe(0);
+
+      expect(delivered).toHaveLength(2);
+      let paths = 0;
+      let commits = 0;
+      for (const payload of delivered) {
+        const listed = payload.commits as Array<{ added: string[]; removed: string[]; modified: string[] }>;
+        expect(listed.length).toBeLessThanOrEqual(20);
+        commits += listed.length;
+        for (const commit of listed) paths += commit.added.length + commit.removed.length + commit.modified.length;
+      }
+      expect(commits).toBeGreaterThan(0);
+      expect(paths).toBeGreaterThan(0);
+      expect(paths).toBeLessThanOrEqual(3000);
     } finally {
       vi.unstubAllGlobals();
     }

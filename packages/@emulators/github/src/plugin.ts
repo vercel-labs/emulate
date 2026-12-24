@@ -54,6 +54,7 @@ export interface GitHubPluginOptions {
   gitLimits?: Partial<GitTransportLimits>;
 }
 import { findOrCreateBlob, findOrCreateCommit, findOrCreateTree } from "./git-helpers.js";
+import { findInstallationsForRepo } from "./webhook-targets.js";
 
 export { getGitHubStore, type GitHubStore } from "./store.js";
 export * from "./entities.js";
@@ -573,37 +574,6 @@ export function seedFromConfig(store: Store, baseUrl: string, config: GitHubSeed
       }
     }
   }
-}
-
-function findInstallationsForRepo(
-  gh: GitHubStore,
-  ownerLogin: string,
-  repoName: string | undefined,
-  event: string,
-): GitHubAppInstallation[] {
-  const repoEntity = repoName ? gh.repos.findOneBy("full_name", `${ownerLogin}/${repoName}`) : null;
-  const ownerUser = gh.users.findOneBy("login", ownerLogin);
-  const ownerOrg = gh.orgs.findOneBy("login", ownerLogin);
-  const ownerId = repoEntity?.owner_id ?? ownerUser?.id ?? ownerOrg?.id;
-  const ownerType = repoEntity?.owner_type ?? (ownerUser ? "User" : ownerOrg ? "Organization" : undefined);
-  if (ownerId === undefined || ownerType === undefined) return [];
-
-  const results: GitHubAppInstallation[] = [];
-  for (const inst of gh.appInstallations.all()) {
-    if (inst.account_id !== ownerId || inst.account_type !== ownerType) continue;
-    if (inst.suspended_at) continue;
-
-    const ghApp = gh.apps.all().find((a) => a.app_id === inst.app_id);
-    if (!ghApp) continue;
-    if (!ghApp.events.includes(event) && !ghApp.events.includes("*")) continue;
-
-    if (repoEntity && inst.repository_selection === "selected") {
-      if (!inst.repository_ids.includes(repoEntity.id)) continue;
-    }
-
-    results.push(inst);
-  }
-  return results;
 }
 
 function enrichPayloadWithInstallation(payload: unknown, installation: GitHubAppInstallation): unknown {
