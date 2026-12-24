@@ -576,6 +576,7 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const body = await parseSlackBody(c);
     const channel = typeof body.channel === "string" ? body.channel : "";
     const ts = typeof body.ts === "string" ? body.ts : "";
+    const limit = Math.min(Math.max(Math.trunc(Number(body.limit)) || 1000, 1), 1000);
 
     if (!channel || !ts) return slackError(c, "channel_not_found");
     const ch = ss().channels.findOneBy("channel_id", channel);
@@ -594,9 +595,19 @@ export function conversationsRoutes(ctx: RouteContext): void {
       .filter((m) => m.ts === ts || (m.thread_ts === ts && range.contains(m.ts)))
       .sort((a, b) => (a.ts > b.ts ? 1 : -1));
 
+    if (body.cursor !== undefined && body.cursor !== null && typeof body.cursor !== "string")
+      return slackError(c, "invalid_cursor");
+    const cursor = typeof body.cursor === "string" ? body.cursor : "";
+    const startIndex = cursor ? allMessages.findIndex((message) => message.ts === cursor) : 0;
+    if (startIndex < 0) return slackError(c, "invalid_cursor");
+
+    const page = allMessages.slice(startIndex, startIndex + limit);
+    const nextCursor = allMessages[startIndex + limit]?.ts ?? "";
+
     return slackOk(c, {
-      messages: allMessages.map((message) => formatSlackMessageForAuth(store, message, authUser)),
-      has_more: false,
+      messages: page.map((message) => formatSlackMessageForAuth(store, message, authUser)),
+      has_more: nextCursor !== "",
+      response_metadata: { next_cursor: nextCursor },
     });
   });
 

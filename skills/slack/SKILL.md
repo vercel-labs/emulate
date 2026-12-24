@@ -324,7 +324,7 @@ curl -X POST http://localhost:4003/api/chat.meMessage \
 
 ### Conversations
 
-`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and always returns the parent message.
+`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and returns the parent message on the first page. Pass `limit` (default and maximum: 1000) and then the returned `response_metadata.next_cursor` as `cursor` to read older-to-newer pages without repeating the parent. Keep the same timestamp bounds for subsequent pages. An empty cursor and `has_more: false` mark the final page.
 
 ```bash
 # List channels (cursor pagination)
