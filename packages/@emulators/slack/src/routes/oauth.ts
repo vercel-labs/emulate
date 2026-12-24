@@ -27,6 +27,7 @@ type PendingCode = {
 
 const PENDING_CODE_TTL_MS = 10 * 60 * 1000;
 const SERVICE_LABEL = "Slack";
+const DEFAULT_BOT_SCOPES = ["chat:write", "channels:read"];
 
 function getPendingCodes(store: import("@emulators/core").Store): Map<string, PendingCode> {
   let map = store.getData<Map<string, PendingCode>>("slack.oauth.pendingCodes");
@@ -186,44 +187,61 @@ export function oauthRoutes({ app, store, tokenMap }: RouteContext): void {
       return c.json({ ok: false, error: "invalid_code" });
     }
 
-    const accessToken = "xoxb-" + randomBytes(20).toString("base64url");
     const userAccessToken = "xoxp-" + randomBytes(20).toString("base64url");
     const team = ss().teams.all()[0];
     const teamId = team?.team_id ?? "T000000001";
+    const appName = oauthApp?.name ?? "Slack App";
     const appId = ensureOAuthAppId(ss(), oauthApp, client_id || pending.clientId);
-    const requestedScopes = normalizeScopes(pending.scope, oauthApp?.scopes ?? ["chat:write", "channels:read"]);
+    // The `scope` list grants bot scopes, so only an install that asks for them gets a bot token. A request with no
+    // scopes at all keeps the app's configured bot scopes, while one that asks only for user scopes gets a user token.
+    const scopeParamScopes = pending.scope ? normalizeScopes(pending.scope, []) : [];
     const userScopes = pending.userScope ? normalizeScopes(pending.userScope, []) : [];
-    const bot = ensureBotForApp(ss(), oauthApp, appId, teamId);
+    const installsBot = scopeParamScopes.length > 0 || userScopes.length === 0;
+    const requestedBotScopes =
+      scopeParamScopes.length > 0 ? scopeParamScopes : [...(oauthApp?.scopes ?? DEFAULT_BOT_SCOPES)];
+    const requestedScopes = installsBot ? requestedBotScopes : [];
+    // Installing the bot creates or reactivates it, so only an install that grants a bot token may do that. A
+    // user-scope-only install reuses the bot the app already has, as it is, and reactivates nothing.
+    const grantedBot = installsBot ? ensureBotForApp(ss(), oauthApp, appId, teamId) : undefined;
+    const installationBot = grantedBot
+      ? { botId: grantedBot.bot.bot_id, botUserId: grantedBot.user.user_id }
+      : existingBotIdentity(ss(), oauthApp, appId);
+    const botAccessToken = grantedBot ? "xoxb-" + randomBytes(20).toString("base64url") : undefined;
     const installation = upsertInstallation(ss(), {
       appId,
       clientId: client_id || pending.clientId,
       teamId,
-      appName: oauthApp?.name ?? "Slack App",
+      appName,
       installerUserId: user.user_id,
-      bot,
-      scopes: requestedScopes,
+      botId: installationBot?.botId,
+      botUserId: installationBot?.botUserId,
+      botScopes: installsBot ? requestedScopes : undefined,
       userScopes,
     });
 
-    ss().tokens.insert({
-      token: accessToken,
-      token_type: "bot",
-      team_id: teamId,
-      user_id: bot.user.user_id,
-      scopes: requestedScopes,
-      app_id: appId,
-      client_id: client_id || pending.clientId,
-      installation_id: installation.installation_id,
-      bot_id: bot.bot.bot_id,
-      bot_user_id: bot.user.user_id,
-      authed_user_id: user.user_id,
-    });
-
-    if (tokenMap) {
-      tokenMap.set(accessToken, { login: bot.user.user_id, id: bot.user.id, scopes: requestedScopes });
+    if (grantedBot && botAccessToken) {
+      ss().tokens.insert({
+        token: botAccessToken,
+        token_type: "bot",
+        team_id: teamId,
+        user_id: grantedBot.user.user_id,
+        scopes: requestedScopes,
+        app_id: appId,
+        client_id: client_id || pending.clientId,
+        installation_id: installation.installation_id,
+        bot_id: grantedBot.bot.bot_id,
+        bot_user_id: grantedBot.user.user_id,
+        authed_user_id: user.user_id,
+      });
+      tokenMap?.set(botAccessToken, {
+        login: grantedBot.user.user_id,
+        id: grantedBot.user.id,
+        scopes: requestedScopes,
+      });
     }
 
     if (userScopes.length > 0) {
+      // A user token acts as the authorizing user, so Slack assigns it no bot identity and auth.test reports no bot_id.
       ss().tokens.insert({
         token: userAccessToken,
         token_type: "user",
@@ -233,21 +251,28 @@ export function oauthRoutes({ app, store, tokenMap }: RouteContext): void {
         app_id: appId,
         client_id: client_id || pending.clientId,
         installation_id: installation.installation_id,
-        bot_id: bot.bot.bot_id,
-        bot_user_id: bot.user.user_id,
         authed_user_id: user.user_id,
       });
       tokenMap?.set(userAccessToken, { login: user.user_id, id: user.id, scopes: userScopes });
     }
 
-    debug("slack.oauth", `[Slack token] issued token for ${oauthApp?.name ?? "Slack App"} as ${bot.user.name}`);
+    debug(
+      "slack.oauth",
+      grantedBot
+        ? `[Slack token] issued a bot token for ${appName} as ${grantedBot.user.name}`
+        : `[Slack token] issued a user token for ${appName} as ${user.name}`,
+    );
 
     return c.json({
       ok: true,
-      access_token: accessToken,
-      token_type: "bot",
-      scope: requestedScopes.join(","),
-      bot_user_id: bot.user.user_id,
+      ...(grantedBot && botAccessToken
+        ? {
+            access_token: botAccessToken,
+            token_type: "bot",
+            scope: requestedScopes.join(","),
+            bot_user_id: grantedBot.user.user_id,
+          }
+        : {}),
       app_id: appId,
       team: {
         id: teamId,
@@ -346,6 +371,26 @@ function ensureBotForApp(
   };
 }
 
+/**
+ * The bot an app already has, read without creating, reactivating, or updating anything. A user-scope-only install
+ * grants no bot token, so it neither installs the app's bot nor brings a revoked one back.
+ */
+function existingBotIdentity(
+  ss: SlackStore,
+  oauthApp: SlackOAuthApp | undefined,
+  appId: string,
+): { botId: string; botUserId: string } | undefined {
+  const bot =
+    (oauthApp?.bot_id ? ss.bots.findOneBy("bot_id", oauthApp.bot_id) : undefined) ??
+    ss.bots.all().find((item) => item.app_id === appId);
+  if (!bot) return undefined;
+
+  return {
+    botId: bot.bot_id,
+    botUserId: bot.user_id ?? oauthApp?.bot_user_id ?? generateSlackId("U"),
+  };
+}
+
 function upsertInstallation(
   ss: SlackStore,
   input: {
@@ -354,8 +399,9 @@ function upsertInstallation(
     teamId: string;
     appName: string;
     installerUserId: string;
-    bot: { bot: SlackBot; user: SlackUser };
-    scopes: string[];
+    botId?: string;
+    botUserId?: string;
+    botScopes?: string[];
     userScopes: string[];
   },
 ): SlackInstallation {
@@ -366,9 +412,10 @@ function upsertInstallation(
     team_id: input.teamId,
     app_name: input.appName,
     installer_user_id: input.installerUserId,
-    bot_id: input.bot.bot.bot_id,
-    bot_user_id: input.bot.user.user_id,
-    scopes: input.scopes,
+    bot_id: input.botId ?? existing?.bot_id ?? generateSlackId("B"),
+    bot_user_id: input.botUserId ?? existing?.bot_user_id ?? generateSlackId("U"),
+    // An exchange that grants no bot token adds nothing to the bot grant, so the bot scopes it records stay as they are.
+    scopes: input.botScopes ?? existing?.scopes ?? [],
     user_scopes: input.userScopes,
   };
 

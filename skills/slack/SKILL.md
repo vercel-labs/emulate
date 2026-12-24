@@ -938,7 +938,7 @@ curl -X POST $BASE/api/reactions.add \
 4. Exchange code for token via `POST /api/oauth.v2.access`
 5. Use `xoxb-` token to call Web API endpoints
 
-When `user_scope` is included in the authorize URL and callback, the exchange response includes `authed_user.access_token`, `authed_user.scope`, and `authed_user.token_type`.
+When `user_scope` is included in the authorize URL and callback, the exchange response includes `authed_user.access_token`, `authed_user.scope`, and `authed_user.token_type`. An install that requests only `user_scope` gets no bot token, so its response has no top-level `access_token`, `token_type`, `scope`, or `bot_user_id`; call the Web API with the `xoxp-` user token instead. `auth.test` with a user token reports no `bot_id`.
 
 ### Sign in with Slack (OpenID Connect)
 
