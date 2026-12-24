@@ -173,7 +173,7 @@ A modal receiver must acknowledge within three seconds. An empty HTTP 200 closes
 ### OAuth
 - `GET /oauth/v2/authorize` — authorization (shows user picker)
 - `POST /oauth/v2/authorize/callback` — local user picker callback that creates the auth code
-- `POST /api/oauth.v2.access` — token exchange
+- `POST /api/oauth.v2.access` — token exchange (an install that requests only `user_scope` gets a user token and no bot token)
 - `GET /.well-known/openid-configuration` - OpenID discovery for the local issuer
 - `GET /openid/connect/keys` - JWKS with the RSA key that signs `id_token`s
 - `GET /openid/connect/authorize` - Sign in with Slack consent page (shows user picker)
