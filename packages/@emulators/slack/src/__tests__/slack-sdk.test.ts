@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { WebClient } from "@slack/web-api";
+import { WebClient, type ConversationsRepliesResponse } from "@slack/web-api";
 import { getSlackStore } from "../index.js";
 import { SLACK_MESSAGE_TEXT_LIMIT } from "../helpers.js";
 import { slackTestToken, startSlackTestEmulator, type SlackTestEmulator } from "./helpers.js";
@@ -154,7 +154,8 @@ describe("Slack plugin - real @slack/web-api WebClient baseline", () => {
       ts: parent.ts!,
       limit: 2,
     })) {
-      const texts = (page.messages as { text: string }[]).map((message) => message.text);
+      const { messages = [] } = page as ConversationsRepliesResponse;
+      const texts = messages.map((message) => message.text ?? "");
       pages.push(texts);
     }
 
