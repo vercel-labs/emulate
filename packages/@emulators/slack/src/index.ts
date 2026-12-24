@@ -5,6 +5,7 @@ import {
   generateSlackId,
   isSlackStrictScopes,
   normalizeSlackBotEvents,
+  parseSlackBasicAuth,
   parseSlackOriginUrl,
   parseSlackRequestUrl,
   slackAllowedEventOrigins,
@@ -27,6 +28,7 @@ import { usersRoutes } from "./routes/users.js";
 import { reactionsRoutes } from "./routes/reactions.js";
 import { teamRoutes } from "./routes/team.js";
 import { oauthRoutes } from "./routes/oauth.js";
+import { openidRoutes } from "./routes/openid.js";
 import { webhookRoutes } from "./routes/webhooks.js";
 import { filesRoutes } from "./routes/files.js";
 import { pinsRoutes } from "./routes/pins.js";
@@ -485,7 +487,13 @@ export function seedFromConfig(store: Store, _baseUrl: string, config: SlackSeed
   }
 }
 
+const SLACK_OPENID_TOKEN_PATH = "/api/openid.connect.token";
+/** The OAuth and OpenID token endpoints take HTTP Basic client credentials instead of a Slack token. */
+const SLACK_CLIENT_CREDENTIAL_PATHS = new Set(["/api/oauth.v2.access", SLACK_OPENID_TOKEN_PATH]);
+
 function slackWebApiAcceptsGet(method: string, path: string): boolean {
+  // The OpenID code exchange stays POST only: a token must never be minted by a URL a crawler can follow.
+  if (path === SLACK_OPENID_TOKEN_PATH) return false;
   return method.toUpperCase() === "POST" && (path === "/api" || path.startsWith("/api/"));
 }
 
@@ -510,13 +518,13 @@ export const slackPlugin: ServicePlugin = {
       if (c.req.path.startsWith("/api/") && token && isSlackTokenInvalidated(store, token)) {
         return slackError(c, "invalid_auth");
       }
-      // In strict mode an unknown token is invalid credentials instead of the fallback user. oauth.v2.access takes
-      // HTTP Basic client credentials, not a Slack token, so it is not checked.
+      // In strict mode an unknown token is invalid credentials instead of the fallback user. The OAuth and OpenID
+      // token endpoints take HTTP Basic client credentials, not a Slack token, so a Basic header is not checked.
       if (
         c.req.path.startsWith("/api/") &&
         token &&
         isSlackStrictScopes(store) &&
-        !(c.req.path === "/api/oauth.v2.access" && /^Basic\s/i.test(c.req.header("Authorization") ?? "")) &&
+        !(SLACK_CLIENT_CREDENTIAL_PATHS.has(c.req.path) && parseSlackBasicAuth(c.req.header("Authorization"))) &&
         !getSlackStore(store).tokens.findOneBy("token", token) &&
         !tokenMap?.has(token)
       ) {
@@ -553,6 +561,7 @@ export const slackPlugin: ServicePlugin = {
       reactionsRoutes(ctx);
       teamRoutes(ctx);
       oauthRoutes(ctx);
+      openidRoutes(ctx);
       webhookRoutes(ctx);
       filesRoutes(ctx);
       pinsRoutes(ctx);
