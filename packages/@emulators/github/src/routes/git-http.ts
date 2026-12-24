@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { deflateSync } from "node:zlib";
+import { deflateSync, gunzipSync } from "node:zlib";
 import { ApiError, type AuthUser, type ContentfulStatusCode, type Context, type RouteContext } from "@emulators/core";
 import type {
   GitHubBranch,
@@ -14,12 +14,13 @@ import type {
 import {
   blobBytes,
   findOrCreateBlob,
+  flattenTree,
   gitCommitContent,
   gitIdentityDate,
   resolveCommitUser,
   treeContent,
 } from "../git-helpers.js";
-import { generateNodeId, lookupRepo, timestamp } from "../helpers.js";
+import { formatRepo, formatUser, generateNodeId, lookupRepo, timestamp } from "../helpers.js";
 import { getGitHubStore } from "../store.js";
 import type { GitHubStore } from "../store.js";
 import {
@@ -28,6 +29,7 @@ import {
   assertRepoContentsWrite,
   canReadRepoContents,
   conflictingRefName,
+  ownerLoginOf,
 } from "../route-helpers.js";
 
 /**
@@ -43,7 +45,28 @@ import {
  */
 
 const ZERO_SHA = "0".repeat(40);
-const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
+
+/** How much a git request may carry. Every bound is in bytes except the object count. */
+export interface GitTransportLimits {
+  /** The largest request body, as sent. */
+  maxRequestBytes: number;
+  /** The largest single object a push may bring in, once expanded. */
+  maxObjectBytes: number;
+  /** The most bytes a push may bring in across all of its new objects, once expanded. */
+  maxPushBytes: number;
+  /** The most new objects one push may bring in. */
+  maxPushObjects: number;
+}
+
+/** What an executor reports in stderr when it ends git because the output passed `maxOutputBytes`. */
+export const OUTPUT_LIMIT_MESSAGE = "git output passed its size limit";
+
+export const DEFAULT_GIT_TRANSPORT_LIMITS: GitTransportLimits = {
+  maxRequestBytes: 64 * 1024 * 1024,
+  maxObjectBytes: 50 * 1024 * 1024,
+  maxPushBytes: 128 * 1024 * 1024,
+  maxPushObjects: 200_000,
+};
 const FLUSH_PACKET = Buffer.from("0000");
 
 type GitService = "git-upload-pack" | "git-receive-pack";
@@ -53,6 +76,8 @@ export interface GitRunOptions {
   input?: Buffer;
   /** The protocol version the client asked for in its Git-Protocol header. */
   protocol?: string;
+  /** Ends git and fails the command once its output passes this many bytes, rather than buffering all of it. */
+  maxOutputBytes?: number;
 }
 
 export interface GitCommandResult {
@@ -73,6 +98,8 @@ export interface GitExecutor {
 interface RepositoryWorkspace {
   root: string;
   bareDir: string;
+  /** The commits and tags the mirror's refs pointed at before git ran, which a push's new objects are measured from. */
+  baseTips: string[];
 }
 
 interface Rejection {
@@ -313,7 +340,7 @@ async function writeRefs(
   objects: Set<string>,
   bareDir: string,
   executor: GitExecutor,
-): Promise<void> {
+): Promise<string[]> {
   const refs = new Map<string, string>();
   for (const row of gh.refs.findBy("repo_id", repo.id)) {
     if (!isMirroredRef(row.ref) || !objects.has(row.sha)) continue;
@@ -332,9 +359,15 @@ async function writeRefs(
       await executor.writeFile(path, Buffer.from(`${sha}\n`));
     }),
   );
+  return [...new Set(refs.values())];
 }
 
-async function createWorkspace(gh: GitHubStore, repo: GitHubRepo, executor: GitExecutor): Promise<RepositoryWorkspace> {
+async function createWorkspace(
+  gh: GitHubStore,
+  repo: GitHubRepo,
+  executor: GitExecutor,
+  limits: GitTransportLimits,
+): Promise<RepositoryWorkspace> {
   const root = await executor.createWorkspace();
   try {
     const bareDir = join(root, "repo.git");
@@ -346,13 +379,25 @@ async function createWorkspace(gh: GitHubStore, repo: GitHubRepo, executor: GitE
     await executor.writeFile(join(bareDir, "HEAD"), Buffer.from(`ref: refs/heads/${defaultBranch}\n`));
     await executor.writeFile(
       join(bareDir, "config"),
-      Buffer.from(["[core]", "\trepositoryformatversion = 0", "\tbare = true", "\tfilemode = true", ""].join("\n")),
+      Buffer.from(
+        [
+          "[core]",
+          "\trepositoryformatversion = 0",
+          "\tbare = true",
+          "\tfilemode = true",
+          // A pushed pack is kept as sent rather than expanded into loose objects, and git refuses a larger one.
+          "[receive]",
+          "\tunpackLimit = 1",
+          `\tmaxInputSize = ${limits.maxRequestBytes}`,
+          "",
+        ].join("\n"),
+      ),
     );
 
     const objects = collectObjects(gh, repo.id);
     const shas = await mapLimit(objects, 32, (object) => writeLooseObject(executor, objectsDir, object));
-    await writeRefs(gh, repo, new Set(shas), bareDir, executor);
-    return { root, bareDir };
+    const baseTips = await writeRefs(gh, repo, new Set(shas), bareDir, executor);
+    return { root, bareDir, baseTips };
   } catch (error) {
     await executor.removeTree(root);
     throw error;
@@ -574,13 +619,37 @@ function knownObjectShas(gh: GitHubStore, repoId: number): Set<string> {
   return shas;
 }
 
-/** Reads the objects a push left behind that the store does not hold yet, one cat-file stream for all of them. */
-async function importObjects(gh: GitHubStore, repoId: number, bareDir: string, executor: GitExecutor): Promise<void> {
-  const listing = await executor.run(["rev-list", "--objects", "--all"], bareDir);
+function pushTooLarge(message: string): Rejection {
+  return { status: 413, message };
+}
+
+/**
+ * Imports the objects a push brought in that the store does not hold yet. Only objects reachable from the pushed
+ * tips and not from the refs the mirror started with are read, and their expanded sizes are checked against the
+ * limits before any content is read, so a small pack that expands to a very large object is refused without
+ * being loaded.
+ */
+async function importObjects(
+  gh: GitHubStore,
+  repoId: number,
+  workspace: RepositoryWorkspace,
+  executor: GitExecutor,
+  tips: string[],
+  limits: GitTransportLimits,
+): Promise<Rejection | undefined> {
+  if (tips.length === 0) return undefined;
+  const { bareDir } = workspace;
+  const known = knownObjectShas(gh, repoId);
+  const lineBytes = 41;
+  const listing = await executor.run(["rev-list", "--objects", "--no-object-names", "--stdin"], bareDir, {
+    input: Buffer.from([...tips, "--not", ...workspace.baseTips, ""].join("\n")),
+    maxOutputBytes: (limits.maxPushObjects + known.size + 1) * lineBytes,
+  });
+  if (listing.code === null && listing.stderr.includes(OUTPUT_LIMIT_MESSAGE)) {
+    return pushTooLarge(`A push may bring in at most ${limits.maxPushObjects} new objects.`);
+  }
   if (listing.code !== 0) throw new Error(listing.stderr.trim() || "git rev-list failed");
 
-  const known = knownObjectShas(gh, repoId);
-  const rawShas = new Set(gh.rawGitObjects.findBy("repo_id", repoId).map((object) => object.sha));
   const pending: string[] = [];
   for (const line of listing.stdout.toString("utf8").split("\n")) {
     const sha = line.slice(0, 40);
@@ -588,13 +657,38 @@ async function importObjects(gh: GitHubStore, repoId: number, bareDir: string, e
     known.add(sha);
     pending.push(sha);
   }
-  if (pending.length === 0) return;
+  if (pending.length === 0) return undefined;
+  if (pending.length > limits.maxPushObjects) {
+    return pushTooLarge(`A push may bring in at most ${limits.maxPushObjects} new objects.`);
+  }
+
+  const input = Buffer.from(`${pending.join("\n")}\n`);
+  const check = await executor.run(["cat-file", "--batch-check"], bareDir, {
+    input,
+    maxOutputBytes: pending.length * 80,
+  });
+  if (check.code !== 0) throw new Error(check.stderr.trim() || "git cat-file failed");
+  let total = 0;
+  for (const line of check.stdout.toString("utf8").split("\n")) {
+    if (!line) continue;
+    const size = Number(line.split(" ")[2]);
+    if (!Number.isFinite(size)) throw new Error(`git cat-file could not read an object: ${line}`);
+    if (size > limits.maxObjectBytes) {
+      return pushTooLarge(`A pushed object may be at most ${limits.maxObjectBytes} bytes; one is ${size} bytes.`);
+    }
+    total += size;
+    if (total > limits.maxPushBytes) {
+      return pushTooLarge(`A push may bring in at most ${limits.maxPushBytes} bytes of objects.`);
+    }
+  }
 
   const batch = await executor.run(["cat-file", "--batch"], bareDir, {
-    input: Buffer.from(`${pending.join("\n")}\n`),
+    input,
+    maxOutputBytes: total + pending.length * 80,
   });
   if (batch.code !== 0) throw new Error(batch.stderr.trim() || "git cat-file failed");
 
+  const rawShas = new Set(gh.rawGitObjects.findBy("repo_id", repoId).map((object) => object.sha));
   const output = batch.stdout;
   let offset = 0;
   while (offset < output.length) {
@@ -609,6 +703,7 @@ async function importObjects(gh: GitHubStore, repoId: number, bareDir: string, e
     offset += size + 1;
     importObject(gh, repoId, rawShas, sha, type, content);
   }
+  return undefined;
 }
 
 function storeRefSha(gh: GitHubStore, repoId: number, ref: string): string {
@@ -779,10 +874,12 @@ async function applyPush(args: {
   executor: GitExecutor;
   workspace: RepositoryWorkspace;
   commands: PushCommand[];
-}): Promise<Rejection | undefined> {
+  limits: GitTransportLimits;
+}): Promise<Rejection | AppliedPush> {
   const { gh, repo, user, executor, workspace } = args;
+  const nothing: AppliedPush = { applied: [], forced: new Set() };
   const requested = args.commands.filter((command) => command.old !== command.new);
-  if (requested.length === 0) return undefined;
+  if (requested.length === 0) return nothing;
 
   // The command list was validated before git ran; persisting a ref runs the same check again.
   for (const change of requested) {
@@ -795,7 +892,7 @@ async function applyPush(args: {
   }
 
   const changes = await acceptedByGit(executor, workspace.bareDir, requested);
-  if (changes.length === 0) return undefined;
+  if (changes.length === 0) return nothing;
 
   const shapes = new Map<string, CommitShape>();
   for (const change of changes) {
@@ -806,7 +903,9 @@ async function applyPush(args: {
   const early = pushRejection(gh, repo.id, user, changes, shapes);
   if (early) return early;
 
-  await importObjects(gh, repo.id, workspace.bareDir, executor);
+  const tips = [...new Set(changes.filter((change) => change.new !== ZERO_SHA).map((change) => change.new))];
+  const tooLarge = await importObjects(gh, repo.id, workspace, executor, tips, args.limits);
+  if (tooLarge) return tooLarge;
 
   const late = pushRejection(gh, repo.id, user, changes, shapes);
   if (late) return late;
@@ -815,7 +914,198 @@ async function applyPush(args: {
     else applyRef(gh, repo.id, change.ref, change.new);
   }
   gh.repos.update(repo.id, { pushed_at: timestamp() });
+  const forced = new Set(changes.filter((change) => shapes.get(change.ref)?.force).map((change) => change.ref));
+  return { applied: changes, forced };
+}
+
+interface AppliedPush {
+  applied: PushCommand[];
+  /** The refs this push moved to a commit that does not descend from the one they held. */
+  forced: Set<string>;
+}
+
+/** The most commits one push event lists, as GitHub does. */
+const MAX_PUSH_EVENT_COMMITS = 2048;
+
+function shortRefName(ref: string): string {
+  return ref.replace(/^refs\/(heads|tags)\//, "");
+}
+
+/** The commit a ref points at, following an annotated tag to the commit it names. */
+function peeledCommit(gh: GitHubStore, repoId: number, sha: string): GitHubCommit | undefined {
+  let current = sha;
+  for (let depth = 0; depth < 10; depth++) {
+    const commit = gh.commits.findBy("repo_id", repoId).find((candidate) => candidate.sha === current);
+    if (commit) return commit;
+    const tag = gh.tags.findBy("repo_id", repoId).find((candidate) => candidate.sha === current);
+    if (!tag) return undefined;
+    current = tag.object_sha;
+  }
   return undefined;
+}
+
+/** The paths a commit adds, removes and modifies against its first parent. */
+function commitFileChanges(gh: GitHubStore, repoId: number, commit: GitHubCommit, commits: Map<string, GitHubCommit>) {
+  const empty = { added: [] as string[], removed: [] as string[], modified: [] as string[] };
+  try {
+    const parent = commit.parent_shas[0] ? commits.get(commit.parent_shas[0]) : undefined;
+    const before = parent
+      ? flattenTree(gh, repoId, parent.tree_sha).blobs
+      : new Map<string, { sha: string; mode: string }>();
+    const after = flattenTree(gh, repoId, commit.tree_sha).blobs;
+    for (const [path, entry] of after) {
+      const previous = before.get(path);
+      if (!previous) empty.added.push(path);
+      else if (previous.sha !== entry.sha || previous.mode !== entry.mode) empty.modified.push(path);
+    }
+    for (const path of before.keys()) if (!after.has(path)) empty.removed.push(path);
+  } catch {
+    // A tree too large to walk is reported without its file lists rather than failing the push.
+  }
+  return empty;
+}
+
+/**
+ * The commits a ref update brings in, oldest first: those the new value reaches and the old one does not. A new
+ * branch is measured against the default branch, so it lists only the commits the default branch does not hold.
+ */
+function introducedCommits(gh: GitHubStore, repo: GitHubRepo, change: PushCommand): GitHubCommit[] {
+  if (change.new === ZERO_SHA || !change.ref.startsWith("refs/heads/")) return [];
+  const commits = new Map(gh.commits.findBy("repo_id", repo.id).map((commit) => [commit.sha, commit]));
+  const base =
+    change.old !== ZERO_SHA
+      ? change.old
+      : change.ref === `refs/heads/${repo.default_branch}`
+        ? undefined
+        : gh.branches.findBy("repo_id", repo.id).find((branch) => branch.name === repo.default_branch)?.sha;
+
+  const excluded = new Set<string>();
+  const stack = base ? [base] : [];
+  while (stack.length) {
+    const sha = stack.pop()!;
+    if (excluded.has(sha)) continue;
+    excluded.add(sha);
+    const commit = commits.get(sha);
+    if (commit) stack.push(...commit.parent_shas);
+  }
+
+  const found: GitHubCommit[] = [];
+  const seen = new Set<string>();
+  const pending = [change.new];
+  while (pending.length) {
+    const sha = pending.pop()!;
+    if (seen.has(sha) || excluded.has(sha)) continue;
+    seen.add(sha);
+    const commit = commits.get(sha);
+    if (!commit) continue;
+    found.push(commit);
+    pending.push(...commit.parent_shas);
+  }
+  return found
+    .sort((left, right) => left.committer_date.localeCompare(right.committer_date) || left.id - right.id)
+    .slice(-MAX_PUSH_EVENT_COMMITS);
+}
+
+/**
+ * Sends the events a push to GitHub sends once its refs are recorded: `push` for every ref it changed, `create` for
+ * every branch or tag it created and `delete` for every one it deleted, through the same dispatcher as the REST API.
+ */
+async function dispatchPushEvents(
+  ctx: RouteContext,
+  gh: GitHubStore,
+  repoId: number,
+  user: AuthUser,
+  pushed: AppliedPush,
+): Promise<void> {
+  const repo = gh.repos.get(repoId);
+  if (!repo || pushed.applied.length === 0) return;
+  const actor = assertAuthenticatedActor(gh, user);
+  const { baseUrl, webhooks } = ctx;
+  const owner = ownerLoginOf(gh, repo);
+  const repository = formatRepo(repo, gh, baseUrl);
+  const sender = formatUser(actor, baseUrl);
+  const htmlUrl = `${baseUrl}/${repo.full_name}`;
+  const commits = new Map(gh.commits.findBy("repo_id", repo.id).map((commit) => [commit.sha, commit]));
+
+  const describe = (commit: GitHubCommit) => ({
+    id: commit.sha,
+    tree_id: commit.tree_sha,
+    distinct: true,
+    message: commit.message,
+    timestamp: commit.committer_date,
+    url: `${htmlUrl}/commit/${commit.sha}`,
+    author: { name: commit.author_name, email: commit.author_email },
+    committer: { name: commit.committer_name, email: commit.committer_email },
+    ...commitFileChanges(gh, repo.id, commit, commits),
+  });
+
+  for (const change of pushed.applied) {
+    const created = change.old === ZERO_SHA;
+    const deleted = change.new === ZERO_SHA;
+    const listed = introducedCommits(gh, repo, change).map(describe);
+    const head = deleted ? undefined : peeledCommit(gh, repo.id, change.new);
+    await webhooks.dispatch(
+      "push",
+      undefined,
+      {
+        ref: change.ref,
+        before: change.old,
+        after: change.new,
+        created,
+        deleted,
+        forced: pushed.forced.has(change.ref),
+        base_ref: null,
+        compare: `${htmlUrl}/compare/${change.old.slice(0, 12)}...${change.new.slice(0, 12)}`,
+        commits: listed,
+        head_commit: head ? (listed.find((commit) => commit.id === head.sha) ?? describe(head)) : null,
+        repository,
+        pusher: { name: actor.login, email: actor.email },
+        sender,
+      },
+      owner,
+      repo.name,
+    );
+    if (created || deleted) {
+      await webhooks.dispatch(
+        created ? "create" : "delete",
+        undefined,
+        {
+          ref: shortRefName(change.ref),
+          ref_type: change.ref.startsWith("refs/tags/") ? "tag" : "branch",
+          ...(created ? { master_branch: repo.default_branch, description: repo.description } : {}),
+          pusher_type: "user",
+          repository,
+          sender,
+        },
+        owner,
+        repo.name,
+      );
+    }
+  }
+}
+
+/**
+ * Reads a git request body. Git compresses a larger fetch request with gzip and says so in Content-Encoding, so
+ * such a body is inflated before git sees it, with the same cap on its inflated size as on the body as sent.
+ */
+async function readRequestBody(c: Context, limit: number): Promise<{ body: Buffer } | Rejection> {
+  const tooLarge: Rejection = { status: 413, message: "Request body is too large." };
+  const declared = Number(c.req.header("Content-Length") ?? "0");
+  if (Number.isFinite(declared) && declared > limit) return tooLarge;
+  const encoding = (c.req.header("Content-Encoding") ?? "").trim().toLowerCase();
+  if (encoding !== "" && encoding !== "identity" && encoding !== "gzip" && encoding !== "x-gzip") {
+    return { status: 415, message: `Unsupported content encoding: ${encoding}` };
+  }
+
+  const raw = await readBodyLimited(c, limit);
+  if (!raw) return tooLarge;
+  if (encoding !== "gzip" && encoding !== "x-gzip") return { body: raw };
+  try {
+    return { body: gunzipSync(raw, { maxOutputLength: limit }) };
+  } catch (error) {
+    if (error instanceof RangeError || (error as { code?: string }).code === "ERR_BUFFER_TOO_LARGE") return tooLarge;
+    return { status: 400, message: "The request body is not valid gzip." };
+  }
 }
 
 /** Reads the request body, refusing it as soon as it passes the cap instead of buffering it whole. */
@@ -905,6 +1195,7 @@ async function handleInfoRefs(
   c: Context,
   service: GitService,
   executor: GitExecutor,
+  limits: GitTransportLimits,
 ): Promise<Response> {
   const gh = getGitHubStore(ctx.store);
   const repo = targetRepo(ctx, c);
@@ -913,7 +1204,7 @@ async function handleInfoRefs(
   const rejection = authorize(gh, c.get("authUser"), repo, service);
   if (rejection) return gitText(c, rejection.status, rejection.message);
 
-  const workspace = await createWorkspace(gh, repo, executor);
+  const workspace = await createWorkspace(gh, repo, executor, limits);
   try {
     const result = await executor.run(
       [
@@ -937,7 +1228,12 @@ async function handleInfoRefs(
   }
 }
 
-async function handleUploadPack(ctx: RouteContext, c: Context, executor: GitExecutor): Promise<Response> {
+async function handleUploadPack(
+  ctx: RouteContext,
+  c: Context,
+  executor: GitExecutor,
+  limits: GitTransportLimits,
+): Promise<Response> {
   const gh = getGitHubStore(ctx.store);
   const repo = targetRepo(ctx, c);
   if (!repo) return gitText(c, 404, "Repository not found.");
@@ -949,10 +1245,11 @@ async function handleUploadPack(ctx: RouteContext, c: Context, executor: GitExec
   const contentType = (c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
   if (contentType !== expected) return gitText(c, 415, `Expected ${expected} as the request content type.`);
 
-  const body = await readBodyLimited(c, MAX_REQUEST_BYTES);
-  if (!body) return gitText(c, 413, "Request body is too large.");
+  const read = await readRequestBody(c, limits.maxRequestBytes);
+  if ("status" in read) return gitText(c, read.status, read.message);
+  const { body } = read;
 
-  const workspace = await createWorkspace(gh, repo, executor);
+  const workspace = await createWorkspace(gh, repo, executor, limits);
   try {
     const result = await executor.run(["upload-pack", "--stateless-rpc", workspace.bareDir], workspace.bareDir, {
       input: body,
@@ -968,7 +1265,12 @@ async function handleUploadPack(ctx: RouteContext, c: Context, executor: GitExec
   }
 }
 
-async function handleReceivePack(ctx: RouteContext, c: Context, executor: GitExecutor): Promise<Response> {
+async function handleReceivePack(
+  ctx: RouteContext,
+  c: Context,
+  executor: GitExecutor,
+  limits: GitTransportLimits,
+): Promise<Response> {
   const gh = getGitHubStore(ctx.store);
   const repo = targetRepo(ctx, c);
   if (!repo) return gitText(c, 404, "Repository not found.");
@@ -982,27 +1284,25 @@ async function handleReceivePack(ctx: RouteContext, c: Context, executor: GitExe
   const contentType = (c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
   if (contentType !== expected) return gitText(c, 415, `Expected ${expected} as the request content type.`);
 
-  const declared = Number(c.req.header("Content-Length") ?? "0");
-  if (Number.isFinite(declared) && declared > MAX_REQUEST_BYTES) {
-    return gitText(c, 413, "Request body is too large.");
-  }
-  const body = await readBodyLimited(c, MAX_REQUEST_BYTES);
-  if (!body) return gitText(c, 413, "Request body is too large.");
+  const read = await readRequestBody(c, limits.maxRequestBytes);
+  if ("status" in read) return gitText(c, read.status, read.message);
+  const { body } = read;
 
   const commands = parseReceiveCommands(body);
   if (!commands) return gitText(c, 400, "Malformed receive-pack request.");
   const unsupported = commands.find((command) => !isMirroredRef(command.ref));
   if (unsupported) return gitText(c, 422, `Unsupported ref name: ${unsupported.ref}`);
 
-  const workspace = await createWorkspace(gh, repo, executor);
+  const workspace = await createWorkspace(gh, repo, executor, limits);
   try {
     const result = await executor.run(["receive-pack", "--stateless-rpc", workspace.bareDir], workspace.bareDir, {
       input: body,
     });
     if (result.code !== 0) return gitText(c, 500, result.stderr.trim() || "git receive-pack failed");
 
-    const outcome = await applyPush({ gh, repo, user, executor, workspace, commands });
-    if (outcome) return gitText(c, outcome.status, outcome.message);
+    const outcome = await applyPush({ gh, repo, user, executor, workspace, commands, limits });
+    if ("status" in outcome) return gitText(c, outcome.status, outcome.message);
+    await dispatchPushEvents(ctx, gh, repo.id, user, outcome);
 
     return c.body(result.stdout, 200, {
       "Content-Type": "application/x-git-receive-pack-result",
@@ -1018,8 +1318,13 @@ async function handleReceivePack(ctx: RouteContext, c: Context, executor: GitExe
  * API's repository visibility rules, writes follow its contents write rules including archived repositories, and a
  * token may arrive as a Basic credential, which is how git sends it.
  */
-export function gitHttpRoutes(ctx: RouteContext, executor: GitExecutor | undefined): void {
+export function gitHttpRoutes(
+  ctx: RouteContext,
+  executor: GitExecutor | undefined,
+  limits: Partial<GitTransportLimits> = {},
+): void {
   if (!executor) return;
+  const bounds: GitTransportLimits = { ...DEFAULT_GIT_TRANSPORT_LIMITS, ...limits };
   const { app } = ctx;
 
   app.get("/:owner/:repo/info/refs", (c) => {
@@ -1027,9 +1332,9 @@ export function gitHttpRoutes(ctx: RouteContext, executor: GitExecutor | undefin
     if (service !== "git-upload-pack" && service !== "git-receive-pack") {
       return gitText(c, 400, "The dumb HTTP transport is not supported.");
     }
-    return handleInfoRefs(ctx, c, service, executor);
+    return handleInfoRefs(ctx, c, service, executor, bounds);
   });
 
-  app.post("/:owner/:repo/git-upload-pack", (c) => handleUploadPack(ctx, c, executor));
-  app.post("/:owner/:repo/git-receive-pack", (c) => handleReceivePack(ctx, c, executor));
+  app.post("/:owner/:repo/git-upload-pack", (c) => handleUploadPack(ctx, c, executor, bounds));
+  app.post("/:owner/:repo/git-receive-pack", (c) => handleReceivePack(ctx, c, executor, bounds));
 }

@@ -1010,6 +1010,8 @@ Every endpoint below is fully stateful. Creates, updates, and deletes persist in
 - Public repositories read without credentials; private repositories need a token, which git sends as a Basic password
 - A token may also arrive as a Bearer or token credential (for example through `http.extraHeader`); on the git paths an unknown non-Basic credential is refused with `401` rather than acting as the default user, and an unknown Basic credential is treated as anonymous
 - Two refs whose names nest, like `topic` and `topic/sub`, cannot both exist: a push or `POST /git/refs` that would create the second is refused, even when two pushes race
+- A push sends a `push` event for each ref it changes, with the commits it brings in, and `create` or `delete` events for branches and tags it creates or deletes
+- A request body may be at most 64 MB, after gzip is inflated, and a push may bring in at most 200,000 new objects, 50 MB for any one object and 128 MB in total once expanded; a larger push is refused with `413`
 - Pushes need `contents: write`, and a protected branch applies the same rules to a push as to the REST API: force pushes, deletions, required reviews, checks, signatures, and linear history
 - A push cannot delete the default branch, and its permissions, default branch and protection rules are read when its refs are recorded, so a change made while git unpacks the pack still applies
 - Runs the `git` binary from `PATH`; no extra dependency is installed

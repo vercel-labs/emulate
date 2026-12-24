@@ -2,7 +2,12 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
-import type { GitCommandResult, GitExecutor, GitRunOptions } from "./routes/git-http.js";
+import {
+  OUTPUT_LIMIT_MESSAGE,
+  type GitCommandResult,
+  type GitExecutor,
+  type GitRunOptions,
+} from "./routes/git-http.js";
 
 /**
  * The Node implementation of the git transport's environment work. Only a Node entry imports this module, so a
@@ -58,6 +63,8 @@ function runGit(args: string[], cwd: string, options: GitRunOptions = {}): Promi
 
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
+    let stdoutBytes = 0;
+    let overLimit = false;
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -68,7 +75,18 @@ function runGit(args: string[], cwd: string, options: GitRunOptions = {}): Promi
     // A git process that exits before reading all of its input closes the pipe, and a write error there must not
     // become an unhandled error event.
     child.stdin.on("error", () => {});
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (overLimit) return;
+      stdoutBytes += chunk.byteLength;
+      if (options.maxOutputBytes !== undefined && stdoutBytes > options.maxOutputBytes) {
+        // Stop collecting and end git, so a command whose output outgrows its bound never buffers all of it.
+        overLimit = true;
+        stdout.length = 0;
+        killTree(child);
+        return;
+      }
+      stdout.push(chunk);
+    });
     child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
     child.on("error", (error) => {
       clearTimeout(timer);
@@ -77,6 +95,10 @@ function runGit(args: string[], cwd: string, options: GitRunOptions = {}): Promi
     child.on("close", (code) => {
       clearTimeout(timer);
       const message = Buffer.concat(stderr).toString("utf8");
+      if (overLimit) {
+        resolve({ code: null, stdout: Buffer.alloc(0), stderr: `${message}\n${OUTPUT_LIMIT_MESSAGE}`.trim() });
+        return;
+      }
       resolve({
         code: timedOut ? null : code,
         stdout: Buffer.concat(stdout),

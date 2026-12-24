@@ -39,7 +39,20 @@ import { metaRoutes } from "./routes/meta.js";
 import { oauthRoutes } from "./routes/oauth.js";
 import { appsRoutes } from "./routes/apps.js";
 import { installationTokenRoutes } from "./routes/installation-tokens.js";
-import { credentialToken, gitHttpRoutes, isGitTransportRequest, type GitExecutor } from "./routes/git-http.js";
+import {
+  credentialToken,
+  gitHttpRoutes,
+  isGitTransportRequest,
+  type GitExecutor,
+  type GitTransportLimits,
+} from "./routes/git-http.js";
+
+export type { GitExecutor, GitTransportLimits } from "./routes/git-http.js";
+
+export interface GitHubPluginOptions {
+  /** Overrides the size limits of the git transport. */
+  gitLimits?: Partial<GitTransportLimits>;
+}
 import { findOrCreateBlob, findOrCreateCommit, findOrCreateTree } from "./git-helpers.js";
 
 export { getGitHubStore, type GitHubStore } from "./store.js";
@@ -648,7 +661,7 @@ async function deliverToAppWebhookUrls(
  * Builds the plugin. The git transport needs process and filesystem work only a Node entry can provide, so the
  * caller passes an executor there; without one the plugin serves the REST API and registers no git routes.
  */
-export function createGitHubPlugin(executor?: GitExecutor): ServicePlugin {
+export function createGitHubPlugin(executor?: GitExecutor, options: GitHubPluginOptions = {}): ServicePlugin {
   return {
     name: "github",
     register(app: Hono<AppEnv>, store: Store, webhooks: WebhookDispatcher, baseUrl: string, tokenMap?: TokenMap): void {
@@ -740,7 +753,7 @@ export function createGitHubPlugin(executor?: GitExecutor): ServicePlugin {
       reviewsRoutes(ctx);
       labelsAndMilestonesRoutes(ctx);
       branchesAndGitRoutes(ctx);
-      gitHttpRoutes(ctx, executor);
+      gitHttpRoutes(ctx, executor, options.gitLimits);
       orgsAndTeamsRoutes(ctx);
       releasesRoutes(ctx);
       webhooksRoutes(ctx);

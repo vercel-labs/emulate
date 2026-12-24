@@ -1,5 +1,7 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { Server } from "node:http";
@@ -7,10 +9,10 @@ import type { AddressInfo } from "node:net";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, serve } from "@emulators/core";
-import type { Store, TokenMap } from "@emulators/core";
+import type { Store, TokenMap, WebhookDispatcher } from "@emulators/core";
 import { createGitHubPlugin, getGitHubStore, seedFromConfig } from "../index.js";
 import { nodeGitExecutor } from "../git-node.js";
-import type { GitExecutor } from "../routes/git-http.js";
+import { OUTPUT_LIMIT_MESSAGE, type GitExecutor, type GitTransportLimits } from "../routes/git-http.js";
 import { revokeOAuthToken } from "../tokens.js";
 
 const base = "http://127.0.0.1:4321";
@@ -25,6 +27,7 @@ interface Call {
 
 interface TestApp {
   store: Store;
+  webhooks: WebhookDispatcher;
   tokenMap: TokenMap;
   request: (path: string, init?: RequestInit) => Promise<Response>;
   calls: Call[];
@@ -37,6 +40,7 @@ interface StartOptions {
   beforePush?: (request: TestApp["request"]) => Promise<void>;
   /** Runs once, after git has taken a push into the mirror and before the store records it. */
   afterReceivePack?: (request: TestApp["request"]) => Promise<void>;
+  gitLimits?: Partial<GitTransportLimits>;
 }
 
 let app: TestApp;
@@ -151,7 +155,7 @@ async function startApp(options: StartOptions = {}): Promise<TestApp> {
       return result;
     },
   };
-  const githubPlugin = createGitHubPlugin(executor);
+  const githubPlugin = createGitHubPlugin(executor, { gitLimits: options.gitLimits });
   const server = createServer(githubPlugin, {
     baseUrl: base,
     tokens: {
@@ -202,7 +206,7 @@ async function startApp(options: StartOptions = {}): Promise<TestApp> {
   });
   await once(listener, "listening");
 
-  app = { store: server.store, tokenMap: server.tokenMap, request, calls };
+  app = { store: server.store, webhooks: server.webhooks, tokenMap: server.tokenMap, request, calls };
   return app;
 }
 
@@ -767,6 +771,181 @@ describe.skipIf(!gitAvailable)("git smart HTTP", { timeout: 30_000 }, () => {
     } finally {
       if (saved === undefined) delete process.env.GIT_OBJECT_DIRECTORY;
       else process.env.GIT_OBJECT_DIRECTORY = saved;
+    }
+  });
+
+  async function expectPushRefused(dir: string, message: string): Promise<void> {
+    const before = (await runGit(["rev-parse", "origin/main"], dir)).stdout.trim();
+    const blobs = getGitHubStore(app.store).blobs.all().length;
+    const push = await runGit(["push", "origin", "main"], dir);
+    expect(push.code).not.toBe(0);
+    const refused = app.calls.find((call) => call.method === "POST" && call.status === 413);
+    expect(refused?.body).toContain(message);
+    const ref = await api("/repos/octocat/hello-world/git/ref/heads/main");
+    expect(((await ref.json()) as { object: { sha: string } }).object.sha).toBe(before);
+    expect(getGitHubStore(app.store).blobs.all().length).toBe(blobs);
+  }
+
+  it("refuses a pushed object that expands past the object size limit", async () => {
+    await startApp({ gitLimits: { maxObjectBytes: 64 * 1024 } });
+    const { dir, result } = await clone("octocat", "hello-world", "test-token");
+    expect(result.code).toBe(0);
+    // A megabyte of zeros packs into a few kilobytes, so only its expanded size can catch it.
+    await commitFile(dir, "zeros.bin", "\0".repeat(1024 * 1024), "Add zeros");
+    await expectPushRefused(dir, "A pushed object may be at most 65536 bytes");
+  });
+
+  it("refuses a push whose objects together expand past the push size limit", async () => {
+    await startApp({ gitLimits: { maxPushBytes: 256 * 1024 } });
+    const { dir, result } = await clone("octocat", "hello-world", "test-token");
+    expect(result.code).toBe(0);
+    for (let index = 0; index < 5; index++) {
+      await writeFile(join(dir, `part-${index}.txt`), `${index}`.repeat(100 * 1024));
+    }
+    expect((await runGit(["add", "."], dir)).code).toBe(0);
+    expect((await runGit(["commit", "-m", "Add parts"], dir)).code).toBe(0);
+    await expectPushRefused(dir, "A push may bring in at most 262144 bytes of objects");
+  });
+
+  it("refuses a push that brings in more objects than the limit allows", async () => {
+    await startApp({ gitLimits: { maxPushObjects: 3 } });
+    const { dir, result } = await clone("octocat", "hello-world", "test-token");
+    expect(result.code).toBe(0);
+    for (let index = 0; index < 5; index++) {
+      await writeFile(join(dir, `file-${index}.txt`), `file ${index}\n`);
+    }
+    expect((await runGit(["add", "."], dir)).code).toBe(0);
+    expect((await runGit(["commit", "-m", "Add files"], dir)).code).toBe(0);
+    await expectPushRefused(dir, "A push may bring in at most 3 new objects");
+  });
+
+  it("refuses a push whose request body passes the request size limit", async () => {
+    await startApp({ gitLimits: { maxRequestBytes: 16 * 1024 } });
+    const { dir, result } = await clone("octocat", "hello-world", "test-token");
+    expect(result.code).toBe(0);
+    await writeFile(join(dir, "random.bin"), randomBytes(64 * 1024));
+    expect((await runGit(["add", "random.bin"], dir)).code).toBe(0);
+    expect((await runGit(["commit", "-m", "Add random bytes"], dir)).code).toBe(0);
+    await expectPushRefused(dir, "Request body is too large");
+  });
+
+  it("ends a git command whose output passes its bound instead of buffering it", async () => {
+    const dir = await workingDir();
+    const bounded = await nodeGitExecutor.run(["help", "-a"], dir, { maxOutputBytes: 64 });
+    expect(bounded.code).toBeNull();
+    expect(bounded.stdout.byteLength).toBe(0);
+    expect(bounded.stderr).toContain(OUTPUT_LIMIT_MESSAGE);
+    const whole = await nodeGitExecutor.run(["help", "-a"], dir);
+    expect(whole.code).toBe(0);
+    expect(whole.stdout.byteLength).toBeGreaterThan(64);
+  });
+
+  it("serves a fetch whose request git sends gzip compressed", async () => {
+    await startApp();
+    const { dir, result } = await clone("octocat", "hello-world", "test-token");
+    expect(result.code).toBe(0);
+    // Each tag names its own commit, so the next clone wants enough objects that git compresses its request.
+    for (let index = 0; index < 40; index++) {
+      await commitFile(dir, `tagged-${index}.txt`, `${index}\n`, `Tagged ${index}`);
+      expect((await runGit(["tag", `v0.0.${index}`], dir)).code).toBe(0);
+    }
+    expect((await runGit(["push", "origin", "main", "--tags"], dir)).code).toBe(0);
+
+    for (const protocol of ["version=0", "version=2"]) {
+      const target = join(await workingDir(), "checkout");
+      const fresh = await runGit([
+        "-c",
+        `protocol.version=${protocol.slice(-1)}`,
+        "clone",
+        authenticatedUrl("octocat", "hello-world", "test-token"),
+        target,
+      ]);
+      expect(fresh.code, `${protocol}: ${fresh.stderr}`).toBe(0);
+      expect((await runGit(["rev-parse", "v0.0.39"], target)).code).toBe(0);
+    }
+  });
+
+  it("refuses a compressed request that expands past the request size limit", async () => {
+    await startApp({ gitLimits: { maxRequestBytes: 16 * 1024 } });
+    const response = await app.request("/octocat/hello-world/git-upload-pack", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/x-git-upload-pack-request",
+        "Content-Encoding": "gzip",
+      },
+      body: gzipSync(Buffer.alloc(1024 * 1024)),
+    });
+    expect(response.status).toBe(413);
+
+    const unknown = await app.request("/octocat/hello-world/git-upload-pack", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/x-git-upload-pack-request",
+        "Content-Encoding": "br",
+      },
+      body: "0000",
+    });
+    expect(unknown.status).toBe(415);
+  });
+
+  it("sends push, create and delete events for the refs a push records", async () => {
+    await startApp();
+    const delivered: Array<{ event: string; body: Record<string, unknown> }> = [];
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).startsWith("https://hooks.example/")) {
+          const headers = init?.headers as Record<string, string>;
+          delivered.push({ event: headers["X-GitHub-Event"], body: JSON.parse(String(init?.body)) });
+          return new Response("ok", { status: 200 });
+        }
+        return realFetch(input, init);
+      }),
+    );
+    try {
+      app.webhooks.register({
+        url: "https://hooks.example/receiver",
+        events: ["push", "create", "delete"],
+        active: true,
+        owner: "octocat",
+        repo: "hello-world",
+      });
+
+      const { dir, result } = await clone("octocat", "hello-world", "test-token");
+      expect(result.code).toBe(0);
+      const before = (await runGit(["rev-parse", "HEAD"], dir)).stdout.trim();
+      const head = await commitFile(dir, "pushed.txt", "pushed\n", "Pushed commit");
+      expect((await runGit(["push", "origin", "main", "HEAD:refs/heads/topic"], dir)).code).toBe(0);
+
+      const pushes = delivered.filter((delivery) => delivery.event === "push");
+      const main = pushes.find((delivery) => delivery.body.ref === "refs/heads/main")?.body;
+      expect(main).toMatchObject({ before, after: head, created: false, deleted: false, forced: false });
+      const commits = main?.commits as Array<{ id: string; message: string; added: string[] }>;
+      expect(commits.map((commit) => commit.id)).toEqual([head]);
+      expect(commits[0].added).toEqual(["pushed.txt"]);
+      expect((main?.head_commit as { id: string }).id).toBe(head);
+      expect((main?.pusher as { name: string }).name).toBe("octocat");
+      expect((main?.repository as { full_name: string }).full_name).toBe("octocat/hello-world");
+
+      const topic = pushes.find((delivery) => delivery.body.ref === "refs/heads/topic")?.body;
+      expect(topic).toMatchObject({ created: true, after: head });
+      expect(delivered.find((delivery) => delivery.event === "create")?.body).toMatchObject({
+        ref: "topic",
+        ref_type: "branch",
+      });
+
+      expect((await runGit(["push", "origin", "--delete", "topic"], dir)).code).toBe(0);
+      expect(delivered.find((delivery) => delivery.event === "delete")?.body).toMatchObject({
+        ref: "topic",
+        ref_type: "branch",
+      });
+      const removal = delivered.filter((delivery) => delivery.event === "push").at(-1)?.body;
+      expect(removal).toMatchObject({ ref: "refs/heads/topic", deleted: true, head_commit: null, commits: [] });
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 
