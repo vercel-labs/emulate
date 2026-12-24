@@ -1,9 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { Agent, request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { connect, createServer, type AddressInfo, type Server } from "node:net";
-import { Hono, assertPortFree, cors, serve } from "../http.js";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono, assertPortFree, cors, serve, type ListeningServer } from "../http.js";
 
 describe("HTTP listener", () => {
   it("answers 400 for a Host that is not a plain authority and keeps the connection usable", async () => {
@@ -758,3 +763,132 @@ describe("error status rendering", () => {
     }
   });
 });
+
+describe("HTTPS listener", () => {
+  let directory: string;
+  let material: { cert: Buffer; key: Buffer };
+
+  beforeAll(() => {
+    directory = mkdtempSync(join(tmpdir(), "emulate-tls-"));
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        "key.pem",
+        "-out",
+        "cert.pem",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=localhost",
+        "-addext",
+        "subjectAltName=DNS:localhost,IP:127.0.0.1",
+      ],
+      { cwd: directory, stdio: "ignore" },
+    );
+    material = { cert: readFileSync(join(directory, "cert.pem")), key: readFileSync(join(directory, "key.pem")) };
+  });
+
+  afterAll(() => rmSync(directory, { recursive: true, force: true }));
+
+  it("serves HTTPS and builds the request url with the https scheme", async () => {
+    const server = serve({
+      port: 0,
+      tls: material,
+      fetch: (request) =>
+        new Response(new URL(request.url).protocol, {
+          status: 201,
+          headers: { "X-Request-Url": request.url, "X-Method": request.method },
+        }),
+    });
+    try {
+      await once(server, "listening");
+      const { port } = server.address() as AddressInfo;
+
+      const response = await httpsRequestOnce(port, "GET", "/inspect?tab=routes");
+
+      expect(response.status).toBe(201);
+      expect(response.headers["x-request-url"]).toBe(`https://127.0.0.1:${port}/inspect?tab=routes`);
+      expect(String(response.headers["x-request-url"]).startsWith("https://")).toBe(true);
+      expect(response.headers["x-method"]).toBe("GET");
+      expect(response.body).toBe("https:");
+    } finally {
+      await closeListener(server);
+    }
+  });
+
+  it("strips the body of a HEAD response over HTTPS", async () => {
+    const server = serve({
+      port: 0,
+      tls: material,
+      fetch: () =>
+        new Response("payload", { status: 200, headers: { "X-Head-Marker": "kept", "Content-Type": "text/plain" } }),
+    });
+    try {
+      await once(server, "listening");
+      const { port } = server.address() as AddressInfo;
+
+      const response = await httpsRequestOnce(port, "HEAD", "/");
+
+      expect(response.status).toBe(200);
+      expect(response.headers["x-head-marker"]).toBe("kept");
+      expect(response.body).toBe("");
+    } finally {
+      await closeListener(server);
+    }
+  });
+
+  it("keeps the http scheme for a listener without tls", async () => {
+    const server = serve({
+      port: 0,
+      fetch: (request) => new Response(request.url),
+    });
+    try {
+      await once(server, "listening");
+      const { port } = server.address() as AddressInfo;
+
+      expect(await (await fetch(`http://127.0.0.1:${port}/plain`)).text()).toBe(`http://127.0.0.1:${port}/plain`);
+    } finally {
+      await closeListener(server);
+    }
+  });
+});
+
+/** Requests the path with the given method over TLS, trusting the test certificate. */
+function httpsRequestOnce(
+  port: number,
+  method: string,
+  path: string,
+): Promise<{ status: number; headers: IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const request = httpsRequest(
+      { host: "127.0.0.1", port, path, method, agent: false, rejectUnauthorized: false },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk: Buffer) => chunks.push(chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: Buffer.concat(chunks).toString(),
+          }),
+        );
+        response.on("error", reject);
+      },
+    );
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+function closeListener(server: ListeningServer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+    server.closeAllConnections();
+  });
+}
