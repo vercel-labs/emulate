@@ -131,7 +131,7 @@ describe("Slack app uninstall", () => {
       expect(body).toMatchObject({
         api_app_id: appId,
         team_id: "T000000001",
-        event_id: expect.any(String),
+        event_id: expect.stringMatching(/^Ev[0-9A-F]{32}$/),
         authorizations: [expect.objectContaining({ user_id: botUserId, is_bot: true })],
       });
     }
