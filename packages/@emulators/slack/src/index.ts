@@ -10,6 +10,8 @@ import {
   parseSlackRequestUrl,
   slackAllowedEventOrigins,
   slackError,
+  slackGrantedScopes,
+  setSlackScopesHeader,
   SLACK_APP_SUBSCRIPTION_REPO_PREFIX,
 } from "./helpers.js";
 import { isSlackTokenInvalidated, isSlackTokenRevoked, slackRequestToken } from "./tokens.js";
@@ -511,6 +513,10 @@ export const slackPlugin: ServicePlugin = {
 
     app.use("*", async (c, next) => {
       const token = await slackRequestToken(c);
+      // The OAuth and OpenID token endpoints take HTTP Basic client credentials rather than a Slack token, so a Basic
+      // header there is not a credential whose granted scopes could be reported.
+      const clientCredentialExchange =
+        SLACK_CLIENT_CREDENTIAL_PATHS.has(c.req.path) && Boolean(parseSlackBasicAuth(c.req.header("Authorization")));
       if (c.req.path.startsWith("/api/") && token && isSlackTokenRevoked(store, token)) {
         return slackError(c, "token_revoked");
       }
@@ -518,19 +524,24 @@ export const slackPlugin: ServicePlugin = {
       if (c.req.path.startsWith("/api/") && token && isSlackTokenInvalidated(store, token)) {
         return slackError(c, "invalid_auth");
       }
-      // In strict mode an unknown token is invalid credentials instead of the fallback user. The OAuth and OpenID
-      // token endpoints take HTTP Basic client credentials, not a Slack token, so a Basic header is not checked.
+      // In strict mode an unknown token is invalid credentials instead of the fallback user.
       if (
         c.req.path.startsWith("/api/") &&
         token &&
         isSlackStrictScopes(store) &&
-        !(SLACK_CLIENT_CREDENTIAL_PATHS.has(c.req.path) && parseSlackBasicAuth(c.req.header("Authorization"))) &&
+        !clientCredentialExchange &&
         !getSlackStore(store).tokens.findOneBy("token", token) &&
         !tokenMap?.has(token)
       ) {
         return slackError(c, "invalid_auth");
       }
       applySlackTokenAuth(c, store, token);
+      // Slack reports the calling token's granted scopes on every Web API response to it, error responses included, and
+      // @slack/web-api reads them back as response_metadata.scopes. Setting the header before the routes run keeps it
+      // on responses the error handler builds for a route that throws.
+      if (c.req.path.startsWith("/api/") && token && c.get("authUser") && !clientCredentialExchange) {
+        setSlackScopesHeader(c, slackGrantedScopes(c));
+      }
       await next();
     });
 
