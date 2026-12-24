@@ -77,6 +77,24 @@ export function createDefaultOrganization(): Omit<ClerkOrganization, "id" | "cre
   };
 }
 
+/**
+ * System permissions Clerk assigns to a membership role. Admins manage the organization
+ * profile, memberships and domains; every other role can only read memberships.
+ */
+export function defaultOrganizationPermissions(role: string): string[] {
+  if (role === "org:admin") {
+    return [
+      "org:sys_profile:manage",
+      "org:sys_profile:delete",
+      "org:sys_memberships:read",
+      "org:sys_memberships:manage",
+      "org:sys_domains:read",
+      "org:sys_domains:manage",
+    ];
+  }
+  return ["org:sys_memberships:read"];
+}
+
 export function userDisplayName(user: Pick<ClerkUser, "first_name" | "last_name" | "username">): string {
   const combined = [user.first_name, user.last_name].filter(Boolean).join(" ");
   return combined || user.username || "User";
