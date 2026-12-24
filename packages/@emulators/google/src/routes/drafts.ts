@@ -7,6 +7,7 @@ import {
   getDraftById,
   getDraftMessage,
   googleApiError,
+  InvalidRecipientsError,
   listDraftsForUser,
   normalizeLimit,
   parseFormat,
@@ -40,7 +41,10 @@ export function draftRoutes({ app, store }: RouteContext): void {
       });
 
       return c.json(formatDraftResource(gs, draft, "full"));
-    } catch {
+    } catch (error) {
+      if (error instanceof InvalidRecipientsError) {
+        return googleApiError(c, 400, error.message, "invalidArgument", "INVALID_ARGUMENT");
+      }
       return googleApiError(c, 400, "Invalid raw MIME message payload.", "invalidArgument", "INVALID_ARGUMENT");
     }
   };
@@ -60,7 +64,15 @@ export function draftRoutes({ app, store }: RouteContext): void {
       return googleApiError(c, 404, "Requested entity was not found.", "notFound", "NOT_FOUND");
     }
 
-    const message = sendDraftMessage(gs, draft);
+    let message: ReturnType<typeof sendDraftMessage>;
+    try {
+      message = sendDraftMessage(gs, draft);
+    } catch (error) {
+      if (error instanceof InvalidRecipientsError) {
+        return googleApiError(c, 400, error.message, "invalidArgument", "INVALID_ARGUMENT");
+      }
+      throw error;
+    }
     if (!message) {
       return googleApiError(c, 404, "Requested entity was not found.", "notFound", "NOT_FOUND");
     }
