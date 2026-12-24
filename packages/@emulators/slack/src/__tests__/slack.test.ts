@@ -2799,6 +2799,74 @@ describe("Slack plugin - OAuth flow", () => {
     expect(ss.tokens.findBy("token_type", "user")).toEqual([]);
     expect(ss.installations.findOneBy("app_id", "A000000001")?.user_scopes).toEqual([]);
   });
+
+  it("issues only a user token when only user_scope is requested", async () => {
+    const callbackRes = await app.request(`${base}/oauth/v2/authorize/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `user_id=U000000001&redirect_uri=http://localhost:3000/callback&user_scope=users:read&state=xyz&client_id=12345.67890`,
+    });
+    const code = new URL(callbackRes.headers.get("Location")!).searchParams.get("code")!;
+
+    const tokenRes = await app.request(`${base}/api/oauth.v2.access`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `code=${code}&client_id=12345.67890&client_secret=test-secret&redirect_uri=http://localhost:3000/callback`,
+    });
+    const token = (await tokenRes.json()) as any;
+    expect(token).toEqual({
+      ok: true,
+      app_id: "A000000001",
+      authed_user: {
+        id: "U000000001",
+        scope: "users:read",
+        access_token: expect.stringMatching(/^xoxp-/),
+        token_type: "user",
+      },
+      team: { id: "T000000001", name: "Emulate" },
+      enterprise: null,
+      is_enterprise_install: false,
+    });
+
+    const ss = getSlackStore(store);
+    expect(ss.tokens.findBy("token_type", "bot")).toEqual([]);
+    expect(ss.installations.findOneBy("app_id", "A000000001")).toMatchObject({
+      scopes: [],
+      user_scopes: ["users:read"],
+    });
+
+    const authTestRes = await app.request(`${base}/api/auth.test`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token.authed_user.access_token}` },
+    });
+    const authTest = (await authTestRes.json()) as any;
+    expect(authTest).toMatchObject({ ok: true, user_id: "U000000001", app_id: "A000000001" });
+    expect(authTest).not.toHaveProperty("bot_id");
+  });
+
+  it("does not report the bot identity for the user token of a combined install", async () => {
+    const callbackRes = await app.request(`${base}/oauth/v2/authorize/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `user_id=U000000001&redirect_uri=http://localhost:3000/callback&scope=chat:write&user_scope=users:read&state=xyz&client_id=12345.67890`,
+    });
+    const code = new URL(callbackRes.headers.get("Location")!).searchParams.get("code")!;
+    const tokenRes = await app.request(`${base}/api/oauth.v2.access`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `code=${code}&client_id=12345.67890&client_secret=test-secret&redirect_uri=http://localhost:3000/callback`,
+    });
+    const token = (await tokenRes.json()) as any;
+    expect(token.access_token).toMatch(/^xoxb-/);
+
+    const authTestRes = await app.request(`${base}/api/auth.test`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token.authed_user.access_token}` },
+    });
+    const authTest = (await authTestRes.json()) as any;
+    expect(authTest).toMatchObject({ ok: true, user_id: "U000000001", app_id: "A000000001" });
+    expect(authTest).not.toHaveProperty("bot_id");
+  });
 });
 
 describe("Slack plugin - scope modes", () => {
