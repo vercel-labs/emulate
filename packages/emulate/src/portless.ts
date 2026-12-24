@@ -118,6 +118,38 @@ export function removeAliases(aliases: PortlessAlias[]): void {
   }
 }
 
-export function portlessBaseUrl(serviceName: string): string {
-  return `https://${serviceName}.emulate.localhost`;
+const portlessSlugPattern = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function validatePortlessSlug(slug: string): void {
+  if (!portlessSlugPattern.test(slug)) {
+    throw new Error(
+      `Invalid slug "${slug}": use a lowercase DNS label of letters, digits, and hyphens with 63 characters at most.`,
+    );
+  }
+}
+
+export function portlessAliasName(serviceName: string, slug?: string): string {
+  return slug ? `${serviceName}.${slug}.emulate` : `${serviceName}.emulate`;
+}
+
+export function portlessBaseUrl(serviceName: string, slug?: string): string {
+  return `https://${portlessAliasName(serviceName, slug)}.localhost`;
+}
+
+export interface PortlessOptions {
+  portless?: boolean;
+  baseUrl?: string;
+  slug?: string;
+}
+
+export function validatePortlessOptions(options: PortlessOptions): void {
+  if (options.portless && options.baseUrl) {
+    throw new Error("--portless and --base-url are mutually exclusive");
+  }
+  if (options.slug !== undefined && !options.portless) {
+    throw new Error("--slug requires --portless");
+  }
+  if (options.slug !== undefined) {
+    validatePortlessSlug(options.slug);
+  }
 }
