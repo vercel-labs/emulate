@@ -1113,7 +1113,7 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 ### Auth & Chat
 Slack accepts the token as an `Authorization: Bearer <token>` header, or as a `token` parameter in an `application/x-www-form-urlencoded` request body. Slack does not accept a token in the query string, and a JSON request must send it in the header. For compatibility, the emulator also accepts a `token` argument for `auth.revoke` and `apps.uninstall` in a JSON body or the query string.
 
-- `POST /api/auth.test` - test authentication
+- `POST /api/auth.test` - test authentication (the response, like every Web API response to an authenticated token, reports its granted scopes in `X-OAuth-Scopes`)
 - `POST /api/auth.revoke` - revoke the calling token (`test=1` checks without revoking); later Web API calls with it return `invalid_auth`. Revoking a bot token keeps the app installed but deactivates the bot user and removes it from its channels, so it gets no more `app_mention` events until the app is installed again
 - `POST /api/chat.postMessage` - post message with text or rich payload fields (supports threads via `thread_ts` and DM user IDs)
 - `POST /api/chat.postEphemeral` - post ephemeral message outside channel history
