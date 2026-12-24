@@ -805,3 +805,41 @@ describe("one seed over two wire formats", () => {
     expect(body.content[0]?.text).toBe("Summarize the migration plan for the billing service");
   });
 });
+
+describe("run step argument sampling bounds", () => {
+  /** A tool whose required list repeats one name and asks for values the sampler must generate. */
+  function repeatSchema(count: number, property: JsonSchema): JsonSchema {
+    return {
+      type: "object",
+      properties: { command: { type: "string" }, payload: property },
+      required: ["command", ...Array.from({ length: count }, () => "payload")],
+    };
+  }
+
+  it("samples a required parameter once however often the schema names it", () => {
+    const args = runArguments(tool("shell", "Runs a command", repeatSchema(2, { type: "string" })), "echo hi");
+    expect(Object.keys(args)).toEqual(["command", "payload"]);
+  });
+
+  it("stops a schema that requires more parameters than a run step fills", () => {
+    const required = ["command", ...Array.from({ length: 200 }, (_, index) => `field${index}`)];
+    const properties: Record<string, JsonSchema> = { command: { type: "string" } };
+    for (const name of required.slice(1)) properties[name] = { type: "string" };
+    expect(() =>
+      runArguments(tool("shell", "Runs a command", { type: "object", properties, required }), "echo hi"),
+    ).toThrow(AiRequestError);
+  });
+
+  it("shares one output budget across every parameter of one request", () => {
+    const properties: Record<string, JsonSchema> = { command: { type: "string" } };
+    const required = ["command"];
+    for (let index = 0; index < 8; index += 1) {
+      properties[`field${index}`] = { type: "string", minLength: 60000 };
+      required.push(`field${index}`);
+    }
+    // 8 fields of 60000 characters pass one field's budget of 262144 characters but not the request's.
+    expect(() =>
+      runArguments(tool("shell", "Runs a command", { type: "object", properties, required }), "echo hi"),
+    ).toThrow(/exceeds the bounded output size/);
+  });
+});

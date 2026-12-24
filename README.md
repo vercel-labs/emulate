@@ -837,6 +837,13 @@ microsoft:
 
 Every endpoint below is fully stateful with Vercel-style JSON responses and cursor-based pagination.
 
+### OAuth
+
+- `GET /.well-known/openid-configuration` - OpenID configuration, with the device authorization endpoint
+- `POST /oauth/device_authorization` - start a device authorization grant (`device_code`, `user_code`, `verification_uri`, `expires_in`, `interval`)
+- `GET /oauth/device` - verification page; approve a code as a seeded user
+- `POST /login/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code` - poll the grant; answers `authorization_pending`, `slow_down`, `access_denied`, or `expired_token` until approved
+
 ### User & Teams
 - `GET /v2/user` - authenticated user
 - `PATCH /v2/user` - update user
@@ -1037,6 +1044,12 @@ Every endpoint below is fully stateful. Creates, updates, and deletes persist in
 Check-run lists by ref and suite support `page` and `per_page` (default 30, maximum 100) with pagination `Link` headers. Ref lists apply `check_name`, `status`, and `filter` before pagination; `total_count` reports the full filtered count.
 
 Checks created with installation tokens include their GitHub App in API responses and webhooks. Suites are separated by App and commit, and `filter=latest` keeps the newest run for each App and check name. User-token checks return `app: null`; request-body `app_id` cannot set or change attribution.
+
+### Code scanning
+- `POST /repos/:owner/:repo/code-scanning/sarifs` - upload an analysis as gzipped, base64 encoded SARIF 2.1.0 and receive an upload id
+- `GET /repos/:owner/:repo/code-scanning/sarifs/:sarif_id` - `processing_status`, `analyses_url`, and `errors` for an upload
+
+Uploads carry `commit_sha` (a full 40 character SHA), `ref`, and `sarif`. The emulator validates the base64, the gzip stream, the JSON, the declared SARIF version, and the run list, and answers `400` for a payload GitHub would refuse. There is no background worker, so an accepted analysis is complete when the upload returns and the first status check reports `complete`. Installation tokens need `security_events: write` to upload and `security_events: read` to check a status. Analyses, alerts, and the analyses list are not emulated, so `analyses_url` is shaped like GitHub's and points at a route the emulator does not serve.
 
 ### Misc
 - `GET /rate_limit` - rate limit status
