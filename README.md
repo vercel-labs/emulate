@@ -1108,7 +1108,7 @@ Slack message text is limited to 40,000 Unicode characters across chat writes, i
 
 `chat.postMessage`, `chat.postEphemeral`, `chat.update`, and `chat.scheduleMessage` accept `markdown_text` in place of `text`. The emulator stores the Markdown source as the message `text` and adds no blocks, since Slack doesn't document how it reads such a message back. Sending `markdown_text` with a non-empty `text` or with `blocks` returns `markdown_text_conflict`, and an empty `markdown_text` counts as no text. Slack's 12,000-character limit for `markdown_text` is not enforced.
 
-`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and always returns the parent message.
+`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and returns the parent message on the first page. Pass `limit` (default and maximum: 1000) and then the returned `response_metadata.next_cursor` as `cursor` to read older-to-newer pages without repeating the parent. Keep the same timestamp bounds for subsequent pages. An empty cursor and `has_more: false` mark the final page.
 
 ### Auth & Chat
 Slack accepts the token as an `Authorization: Bearer <token>` header, or as a `token` parameter in an `application/x-www-form-urlencoded` request body. Slack does not accept a token in the query string, and a JSON request must send it in the header. For compatibility, the emulator also accepts a `token` argument for `auth.revoke` and `apps.uninstall` in a JSON body or the query string.
@@ -1133,7 +1133,7 @@ Slack accepts the token as an `Authorization: Bearer <token>` header, or as a `t
 - `POST /api/conversations.rename` - rename channel
 - `POST /api/conversations.setTopic` / `conversations.setPurpose` - update topic/purpose
 - `POST /api/conversations.history` - channel history with rich message fields, bounded by `oldest` and `latest` (exclusive unless `inclusive` is set)
-- `POST /api/conversations.replies` - thread replies with rich message fields, bounded by `oldest` and `latest` on the replies (the parent message is always returned)
+- `POST /api/conversations.replies` - thread replies with rich message fields, bounded by `oldest` and `latest` on the replies, with cursor pagination
 - `POST /api/conversations.join` / `conversations.leave` - join/leave
 - `POST /api/conversations.invite` / `conversations.kick` - manage membership
 - `POST /api/conversations.open` / `conversations.close` - open/close DMs and MPIMs

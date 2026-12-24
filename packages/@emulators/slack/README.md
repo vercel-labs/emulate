@@ -34,14 +34,14 @@ npm install @emulators/slack
 - `POST /api/conversations.rename` — rename channel
 - `POST /api/conversations.setTopic` / `conversations.setPurpose` — update topic/purpose
 - `POST /api/conversations.history` - channel history with rich message fields, bounded by `oldest` and `latest` (exclusive unless `inclusive` is set)
-- `POST /api/conversations.replies` - thread replies with rich message fields, bounded by `oldest` and `latest` on the replies (the parent message is always returned)
+- `POST /api/conversations.replies` - thread replies with rich message fields, bounded by `oldest` and `latest` on the replies, with cursor pagination
 - `POST /api/conversations.join` / `conversations.leave` — join/leave
 - `POST /api/conversations.invite` / `conversations.kick` — manage membership
 - `POST /api/conversations.open` / `conversations.close` — open/close DMs and MPIMs
 - `POST /api/conversations.mark` — mark read cursor
 - `POST /api/conversations.members` — list members
 
-`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and always returns the parent message.
+`conversations.history` and `conversations.replies` accept `oldest` and `latest` Slack timestamps. A message with either bound timestamp is excluded unless `inclusive` is set, a bound of `0` or an empty string means no bound, and a malformed bound returns `invalid_ts_oldest` or `invalid_ts_latest`. `conversations.replies` applies the bounds to replies and returns the parent message on the first page. Pass `limit` (default and maximum: 1000) and then the returned `response_metadata.next_cursor` as `cursor` to read older-to-newer pages without repeating the parent. Keep the same timestamp bounds for subsequent pages. An empty cursor and `has_more: false` mark the final page.
 
 ### Users & Reactions
 - `POST /api/users.list` — list users (cursor pagination)

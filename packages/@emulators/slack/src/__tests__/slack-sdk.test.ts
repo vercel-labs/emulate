@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { WebClient } from "@slack/web-api";
+import { WebClient, type ConversationsRepliesResponse } from "@slack/web-api";
 import { getSlackStore } from "../index.js";
 import { SLACK_MESSAGE_TEXT_LIMIT } from "../helpers.js";
 import { slackTestToken, startSlackTestEmulator, type SlackTestEmulator } from "./helpers.js";
@@ -136,6 +136,30 @@ describe("Slack plugin - real @slack/web-api WebClient baseline", () => {
 
     const deleted = await client.chat.delete({ channel: channel!, ts: posted.ts! });
     expect(deleted.ok).toBe(true);
+  });
+
+  it("paginates thread replies through the Slack SDK", async () => {
+    const created = await client.conversations.create({ name: "sdk-thread-pagination" });
+    const channel = created.channel!.id!;
+    const parent = await client.chat.postMessage({ channel, text: "parent" });
+
+    for (const text of ["reply 1", "reply 2", "reply 3", "reply 4"]) {
+      await client.chat.postMessage({ channel, text, thread_ts: parent.ts });
+    }
+    await client.chat.postMessage({ channel, text: "unrelated" });
+
+    const pages: string[][] = [];
+    for await (const page of client.paginate("conversations.replies", {
+      channel,
+      ts: parent.ts!,
+      limit: 2,
+    })) {
+      const { messages = [] } = page as ConversationsRepliesResponse;
+      const texts = messages.map((message) => message.text ?? "");
+      pages.push(texts);
+    }
+
+    expect(pages).toEqual([["parent", "reply 1"], ["reply 2", "reply 3"], ["reply 4"]]);
   });
 
   it("round trips rich chat messages through the Slack SDK", async () => {
