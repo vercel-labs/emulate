@@ -589,14 +589,27 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const range = parseSlackTimeRange(body);
     if (!range.ok) return slackError(c, range.error);
 
-    const allMessages = ss()
-      .messages.findBy("channel_id", channel)
-      .filter((m) => m.ts === ts || (m.thread_ts === ts && range.contains(m.ts)))
+    const limit = Math.min(Math.max(Math.trunc(Number(body.limit)) || 1000, 1), 1000);
+    const cursor = typeof body.cursor === "string" ? body.cursor : "";
+
+    const threadMessages = ss().messages.findBy("channel_id", channel);
+    const parent = threadMessages.find((m) => m.ts === ts);
+    const replies = threadMessages
+      .filter((m) => m.ts !== ts && m.thread_ts === ts && range.contains(m.ts))
       .sort((a, b) => (a.ts > b.ts ? 1 : -1));
 
+    // Every page starts with the parent message, followed by the next replies in thread order.
+    const startIndex = cursor ? replies.findIndex((m) => m.ts === cursor) : 0;
+    if (startIndex < 0) return slackError(c, "invalid_cursor");
+    const page = replies.slice(startIndex, startIndex + limit);
+    const hasMore = startIndex + limit < replies.length;
+
     return slackOk(c, {
-      messages: allMessages.map((message) => formatSlackMessageForAuth(store, message, authUser)),
-      has_more: false,
+      messages: [...(parent ? [parent] : []), ...page].map((message) =>
+        formatSlackMessageForAuth(store, message, authUser),
+      ),
+      has_more: hasMore,
+      response_metadata: { next_cursor: hasMore ? replies[startIndex + limit].ts : "" },
     });
   });
 
