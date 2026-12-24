@@ -1403,12 +1403,14 @@ curl -u "$TWILIO_ACCOUNT_SID:$TWILIO_AUTH_TOKEN" \
 
 The helper returns the latest local verification for that phone number, including `verification_sid`, `status`, `attempts`, and `code`. It is local-only test support and is not part of Twilio's production API. The Verify inspector also shows each attempted code.
 
-To test inbound SMS webhooks, configure a seeded phone number `sms_url`, then call `POST /_twilio/simulate/inbound-message` with `To`, `From`, and `Body`. If the destination number is assigned to a Messaging Service with `inbound_request_url`, the simulator sends the inbound webhook there and includes `MessagingServiceSid`; otherwise it uses the phone number `sms_url`. To test outbound delivery transitions, create a message with `StatusCallback`, then call `POST /_twilio/simulate/message-status`.
+To test inbound SMS webhooks, configure a seeded phone number `sms_url`, then call `POST /_twilio/simulate/inbound-message` with `To`, `From`, and `Body`. If the destination number is assigned to a Messaging Service with `inbound_request_url`, the simulator sends the inbound webhook there and includes `MessagingServiceSid`; otherwise it uses the phone number `sms_url`. To test outbound delivery transitions, create a message with `StatusCallback`, then call `POST /_twilio/simulate/message-status` with `MessageSid` and `Status`.
+
+A failed delivery takes an `ErrorCode`: `POST /_twilio/simulate/message-status` with `Status` `failed` or `undelivered` and `ErrorCode=30003` sets the message `error_code` and sends `ErrorCode` in the status callback, as Twilio does. `error_message` is filled in for codes `30001` to `30008`, and an optional `ErrorMessage` sets it for any code. A later status that is not a failure clears both fields.
 
 ### Simulator And Inspector
 
 - `POST /_twilio/simulate/inbound-message` - create an inbound message and invoke the configured SMS webhook
-- `POST /_twilio/simulate/message-status` - advance message status and send status callbacks
+- `POST /_twilio/simulate/message-status` - advance message status and send status callbacks, with an optional `ErrorCode` for `failed` and `undelivered`
 - `GET /_twilio/simulate/verification-code` - fetch the latest local Verify code by `VerificationSid` or `To`
 - `POST /_twilio/simulate/inbound-call` - create an inbound call and invoke the configured voice webhook
 - `POST /_twilio/simulate/call-status` - advance call status

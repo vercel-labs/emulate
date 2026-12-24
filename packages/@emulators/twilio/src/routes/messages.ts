@@ -8,7 +8,9 @@ import {
   bodyString,
   bodyStrings,
   dispatchTwilioWebhookAsync,
+  isFailedMessageStatus,
   messageSegments,
+  messageStatusCallbackParams,
   normalizePhoneNumber,
   parseTwilioBody,
   requireActiveAccount,
@@ -103,6 +105,7 @@ export function messageRoutes({ app, store }: RouteContext): void {
       status: requestedStatus ?? message.status,
       date_sent:
         requestedStatus === "sent" || requestedStatus === "delivered" ? new Date().toISOString() : message.date_sent,
+      ...(requestedStatus && !isFailedMessageStatus(requestedStatus) ? { error_code: null, error_message: null } : {}),
     })!;
     const account = ts.accounts.findOneBy("sid", updated.account_sid)!;
     if (requestedStatus) queueMessageCallback(account, requestedStatus, updated);
@@ -139,22 +142,6 @@ export function messageRoutes({ app, store }: RouteContext): void {
     return c.json(formatMedia(media));
   });
 
-  function messageCallbackParams(account: TwilioAccount, status: TwilioMessageStatus, message: TwilioMessage) {
-    return {
-      AccountSid: account.sid,
-      MessageSid: message.sid,
-      SmsSid: message.sid,
-      SmsStatus: status,
-      MessageStatus: status,
-      To: message.to,
-      From: message.from ?? "",
-      Body: message.body ?? "",
-      NumMedia: message.num_media,
-      NumSegments: message.num_segments,
-      ApiVersion: message.api_version,
-    };
-  }
-
   function queueMessageCallback(account: TwilioAccount, status: TwilioMessageStatus, message: TwilioMessage) {
     // Twilio answers create and update requests before the callback settles, and the queue keeps one
     // message's callbacks in order, so a later `sent` can never overtake a still-pending `queued`
@@ -166,7 +153,7 @@ export function messageRoutes({ app, store }: RouteContext): void {
       `message.${status}`,
       message.status_callback,
       "POST",
-      messageCallbackParams(account, status, message),
+      messageStatusCallbackParams(account, message),
     );
   }
 

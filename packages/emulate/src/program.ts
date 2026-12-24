@@ -212,6 +212,8 @@ Twilio API coverage:
   Accounts, API keys, phone numbers, available phone number search, Messaging, Verify, Voice, Conversations, webhooks,
   simulators, and inspector. Search numbers to buy with GET
   /2010-04-01/Accounts/{AccountSid}/AvailablePhoneNumbers/{CountryCode}/{Local|Mobile|TollFree}.json.
+  POST /_twilio/simulate/message-status takes ErrorCode with Status failed or undelivered; the code is set on
+  the message and sent in the status callback.
 
 Slack interactivity:
   Configure slack.oauth_apps[].interactivity_url and slack.signing_secret for signed button and modal callbacks.
