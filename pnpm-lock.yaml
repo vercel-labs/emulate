@@ -1129,6 +1129,9 @@ importers:
       '@emulators/core':
         specifier: workspace:*
         version: link:../core
+      jose:
+        specifier: ^6
+        version: 6.2.2
     devDependencies:
       '@slack/web-api':
         specifier: ^7.16.0

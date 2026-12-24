@@ -39,7 +39,8 @@
     "prepack": "node ../../../scripts/prepare-package.mjs"
   },
   "dependencies": {
-    "@emulators/core": "workspace:*"
+    "@emulators/core": "workspace:*",
+    "jose": "^6"
   },
   "devDependencies": {
     "@slack/web-api": "^7.16.0",

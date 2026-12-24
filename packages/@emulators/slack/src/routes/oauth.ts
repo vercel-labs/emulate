@@ -12,7 +12,7 @@ import {
   debug,
 } from "@emulators/core";
 import { getSlackStore } from "../store.js";
-import { generateSlackId, parseSlackBody } from "../helpers.js";
+import { generateSlackId, parseSlackBasicAuth, parseSlackBody } from "../helpers.js";
 import type { SlackBot, SlackInstallation, SlackOAuthApp, SlackUser } from "../entities.js";
 import type { SlackStore } from "../store.js";
 
@@ -145,7 +145,7 @@ export function oauthRoutes({ app, store, tokenMap }: RouteContext): void {
     const body = await parseSlackBody(c);
 
     const code = typeof body.code === "string" ? body.code : "";
-    const basicAuth = parseBasicAuth(c.req.header("Authorization"));
+    const basicAuth = parseSlackBasicAuth(c.req.header("Authorization"));
     const client_id = typeof body.client_id === "string" ? body.client_id : (basicAuth?.clientId ?? "");
     const client_secret = typeof body.client_secret === "string" ? body.client_secret : (basicAuth?.clientSecret ?? "");
     const redirect_uri = typeof body.redirect_uri === "string" ? body.redirect_uri : "";
@@ -263,21 +263,6 @@ export function oauthRoutes({ app, store, tokenMap }: RouteContext): void {
       },
     });
   });
-}
-
-function parseBasicAuth(value: string | undefined): { clientId: string; clientSecret: string } | undefined {
-  if (!value?.startsWith("Basic ")) return undefined;
-  try {
-    const decoded = Buffer.from(value.slice("Basic ".length), "base64").toString("utf8");
-    const separator = decoded.indexOf(":");
-    if (separator < 0) return undefined;
-    return {
-      clientId: decoded.slice(0, separator),
-      clientSecret: decoded.slice(separator + 1),
-    };
-  } catch {
-    return undefined;
-  }
 }
 
 function ensureOAuthAppId(ss: SlackStore, oauthApp: SlackOAuthApp | undefined, fallback: string): string {
