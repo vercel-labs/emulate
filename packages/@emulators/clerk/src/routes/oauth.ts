@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { SignJWT, exportJWK, generateKeyPair } from "jose";
+import { SignJWT, errors, exportJWK, generateKeyPair, jwtVerify, type JWTPayload } from "jose";
 import type { Context } from "@emulators/core";
 import type { AppEnv, RouteContext, Store } from "@emulators/core";
 import {
@@ -81,6 +81,35 @@ export async function createSessionToken(
     .setNotBefore(now)
     .setExpirationTime("1h")
     .sign(privateKey);
+}
+
+/** Signs a JWT payload with the emulator's RS256 key pair and the key id published on `/v1/jwks`. */
+export async function signClerkJwt(payload: Record<string, unknown>): Promise<string> {
+  const { privateKey } = await keyPairPromise;
+  return new SignJWT(payload).setProtectedHeader({ alg: "RS256", kid: KID, typ: "JWT" }).sign(privateKey);
+}
+
+export type ClerkJwtVerification =
+  | { status: "valid"; payload: JWTPayload }
+  | { status: "expired" }
+  | { status: "invalid" };
+
+/**
+ * Verifies a JWT issued by the emulator, keeping an expired token distinct from an invalid one.
+ * An expected issuer binds the token to one emulator instance.
+ */
+export async function verifyClerkJwt(token: string, expectedIssuer?: string): Promise<ClerkJwtVerification> {
+  const { publicKey } = await keyPairPromise;
+  try {
+    const { payload } = await jwtVerify(token, publicKey, {
+      algorithms: ["RS256"],
+      ...(expectedIssuer ? { issuer: expectedIssuer } : {}),
+    });
+    return { status: "valid", payload };
+  } catch (error) {
+    if (error instanceof errors.JWTExpired) return { status: "expired" };
+    return { status: "invalid" };
+  }
 }
 
 export function oauthRoutes({ app, store, baseUrl, tokenMap }: RouteContext): void {
