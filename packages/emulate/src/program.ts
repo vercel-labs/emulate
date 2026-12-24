@@ -82,6 +82,7 @@ Vercel API coverage:
 
 AWS API coverage:
   S3 uploads and downloads preserve arbitrary binary payloads, including raw byte lengths and ETags.
+  S3 PutObject decodes aws-chunked request framing, including SDK checksum trailers.
   SQS supports current AWS SDK clients using AWS JSON 1.0 at /sqs, alongside XML Query requests.
   Queue operations also accept the returned QueueUrl as the endpoint.
   Cognito User Pools use /cognito-idp and Identity Pools use /cognito-identity with the AWS SDK v3.

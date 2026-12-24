@@ -133,6 +133,56 @@ function parseRange(header: string | undefined, total: number): ByteRange | "uns
   return { start, end: match[2] === "" ? total - 1 : Math.min(Number(match[2]), total - 1) };
 }
 
+// S3 streaming requests carry an application-level chunk envelope even after the
+// HTTP server has decoded transport-level chunking. Read byte counts instead
+// of splitting the payload on CRLF, which may occur inside binary object data.
+function decodeAwsChunkedBody(body: Buffer, decodedLength: string | undefined): Buffer | undefined {
+  const chunks: Buffer[] = [];
+  let offset = 0;
+  let total = 0;
+  while (offset < body.length) {
+    const lineEnd = body.indexOf("\r\n", offset);
+    if (lineEnd < 0) return undefined;
+    const header = body.toString("latin1", offset, lineEnd);
+    if (!/^[0-9a-f]+(?:;chunk-signature=[0-9a-f]{64})?$/i.test(header)) return undefined;
+    const size = Number.parseInt(header, 16);
+    if (!Number.isSafeInteger(size)) return undefined;
+    offset = lineEnd + 2;
+
+    if (size === 0) {
+      // Consume the trailer section and its terminating blank line. Signature
+      // and checksum verification are outside the emulator's local S3 model.
+      while (offset < body.length) {
+        const trailerEnd = body.indexOf("\r\n", offset);
+        if (trailerEnd < 0) return undefined;
+        if (trailerEnd === offset) {
+          offset += 2;
+          while (offset < body.length && body.toString("latin1", offset, offset + 2) === "\r\n") {
+            offset += 2;
+          }
+          if (offset !== body.length) return undefined;
+          if (decodedLength !== undefined && (!/^\d+$/.test(decodedLength) || Number(decodedLength) !== total)) {
+            return undefined;
+          }
+          return Buffer.concat(chunks, total);
+        }
+        const trailer = body.toString("latin1", offset, trailerEnd);
+        if (!/^[a-z0-9-]+:[^\r\n]*\n?$/i.test(trailer)) return undefined;
+        offset = trailerEnd + 2;
+      }
+      return undefined;
+    }
+
+    if (size > body.length - offset - 2 || body.toString("latin1", offset + size, offset + size + 2) !== "\r\n") {
+      return undefined;
+    }
+    chunks.push(body.subarray(offset, offset + size));
+    total += size;
+    offset += size + 2;
+  }
+  return undefined;
+}
+
 function writeObjectBody(body: Uint8Array): Pick<S3Object, "body_base64" | "body"> {
   return { body_base64: Buffer.from(body).toString("base64"), body: undefined };
 }
@@ -786,7 +836,19 @@ ${results.join("\n")}
 
     // Reading the body here keeps the conditional check and the write below free of
     // awaits, so a conditional PUT is effectively atomic in the event loop.
-    const body = Buffer.from(await c.req.arrayBuffer());
+    let body: Buffer = Buffer.from(await c.req.arrayBuffer());
+    const contentEncoding = c.req.header("Content-Encoding");
+    const payloadHash = c.req.header("x-amz-content-sha256");
+    const awsChunked =
+      contentEncoding?.split(",").some((encoding) => encoding.trim().toLowerCase() === "aws-chunked") ||
+      payloadHash === "STREAMING-UNSIGNED-PAYLOAD-TRAILER" ||
+      payloadHash === "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" ||
+      payloadHash === "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
+    if (awsChunked) {
+      const decoded = decodeAwsChunkedBody(body, c.req.header("x-amz-decoded-content-length"));
+      if (!decoded) return awsErrorXml(c, "InvalidRequest", "Invalid aws-chunked request body.", 400);
+      body = decoded;
+    }
     const contentType = c.req.header("Content-Type") ?? "application/octet-stream";
     const etag = md5(body);
     const bodyFields = writeObjectBody(body);
