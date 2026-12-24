@@ -40,9 +40,9 @@ export function findOrCreateBlob(gh: GitHubStore, repoId: number, content: Buffe
   return gh.blobs.get(blob.id)!;
 }
 
-type GitTreeEntry = GitHubTree["tree"][number];
+export type GitTreeEntry = GitHubTree["tree"][number];
 
-function treeContent(entries: GitTreeEntry[]): Buffer {
+export function treeContent(entries: GitTreeEntry[]): Buffer {
   // Encode each name once, so a comparison of two trees costs no encoding.
   const ordered = entries
     .map((entry) => {
@@ -88,7 +88,7 @@ export interface GitCommitData {
   user_id: number | null;
 }
 
-function gitIdentityDate(date: string): string {
+export function gitIdentityDate(date: string): string {
   const milliseconds = Date.parse(date);
   if (!Number.isFinite(milliseconds)) throw new Error(`Invalid Git identity date: ${date}`);
   const zone = date.match(/(Z|([+-])(\d{2}):?(\d{2}))$/i);
@@ -96,7 +96,7 @@ function gitIdentityDate(date: string): string {
   return `${Math.floor(milliseconds / 1000)} ${offset}`;
 }
 
-function gitCommitContent(data: GitCommitData): Buffer {
+export function gitCommitContent(data: GitCommitData): Buffer {
   const headers = [`tree ${data.tree_sha}`, ...data.parent_shas.map((sha) => `parent ${sha}`)];
   headers.push(`author ${data.author_name} <${data.author_email}> ${gitIdentityDate(data.author_date)}`);
   headers.push(`committer ${data.committer_name} <${data.committer_email}> ${gitIdentityDate(data.committer_date)}`);
