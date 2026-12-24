@@ -13,7 +13,7 @@ npm install @emulators/slack
 ## Endpoints
 
 ### Auth & Chat
-- `POST /api/auth.test` — test authentication
+- `POST /api/auth.test` — test authentication (every Web API response to an authenticated token reports the token's granted scopes in `X-OAuth-Scopes`)
 - `POST /api/chat.postMessage` — post message with text or rich payload fields (supports threads via `thread_ts` and DM user IDs)
 - `POST /api/chat.postEphemeral` — post ephemeral message outside channel history
 - `POST /api/chat.update` — update message text and rich payload fields
