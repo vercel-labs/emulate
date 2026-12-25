@@ -237,7 +237,7 @@ export const slackCoverageMatrix: SlackCoverageEntry[] = [
     status: "partial",
     testedBy: ["event-payloads.test.ts", "slack.test.ts", "slack-sdk.test.ts"],
     notes:
-      "Returns the parent and replies for a thread, including rich message fields, with oldest and latest filtering the replies.",
+      "Returns the parent and replies for a thread with cursor pagination that starts at the newest replies unless oldest is set, rich message fields, and oldest and latest filtering the replies while the parent message starts every page.",
   },
   {
     family: "conversations",

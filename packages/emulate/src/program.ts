@@ -230,6 +230,11 @@ Slack message limits:
   Slack text fields are limited to 40,000 Unicode characters. Longer text is truncated safely,
   and successful Web API responses include message_truncated warning metadata.
 
+Slack thread replies:
+  POST /api/conversations.replies pages replies with limit (default and maximum 1000) and cursor.
+  Without oldest the newest replies come first and page toward older replies; with oldest they page forward.
+  Every page starts with the parent message; an unknown or non-string cursor returns invalid_cursor.
+
 Slack user groups:
   POST /api/usergroups.create, update, disable, enable, users.list, and users.update manage user groups.
   Handles are unique among groups, active members, and channels; bots, guests, and external users cannot join.
