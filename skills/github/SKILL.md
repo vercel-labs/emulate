@@ -108,6 +108,24 @@ github:
 
 This example intentionally omits `private_key` for programmatic and adapter usage, where the emulator generates an RSA key and exposes it through `generatedSecrets`. For CLI usage, request a private delivery file with `--generated-secrets-file <path>` or provide your own valid key. Without that flag, CLI seed files require `private_key`; do not use a placeholder PEM.
 
+## Git Transport
+
+Clone, fetch and push with the git binary against the same URL a GitHub remote uses. The emulator runs the `git` binary from `PATH`, so no extra package is needed.
+
+```bash
+# Public repository, no credentials
+git clone http://localhost:4001/octocat/hello-world.git
+
+# Private repository, token as the Basic password (any user name works)
+git clone http://x-access-token:test_token_admin@localhost:4001/octocat/private-repo.git
+
+cd hello-world
+git commit -am "Update the README"
+git push origin main
+```
+
+A private repository answers `401` so git presents its credentials, then `404` if the token cannot see it. An unknown Bearer or token credential on the git paths is refused with `401`; it never acts as the default user. Pushes need `contents: write` on the repository, and an archived repository accepts no push. A protected branch applies its whole protection record to a push: force pushes and deletions follow its settings, and required reviews, checks, signatures or linear history refuse a direct update unless the actor may bypass them. A ref whose name nests under or above an existing one (`topic` beside `topic/sub`) is refused, also when two pushes race. A push sends a `push` webhook for each ref it changes, listing up to the 20 newest commits it brings in, plus `create` or `delete` for branches and tags it creates or deletes. A request body may be at most 64 MB, and a push may bring in at most 200,000 new objects, 50 MB for any one object and 128 MB in total once expanded; a larger one is refused with `413`. A push cannot delete the default branch, and the default branch, permissions and protection rules are read again when the push's refs are recorded, so a change that lands while git unpacks the pack still applies. Pushed commits, branches and tags appear through the REST API, a pushed object keeps its exact bytes so a signed commit keeps its SHA, and commits the API creates are visible to the next clone.
+
 ## Pointing Your App at the Emulator
 
 ### Environment Variable

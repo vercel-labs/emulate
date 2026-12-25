@@ -321,6 +321,19 @@ export interface GitHubBlob extends Entity {
   size: number;
 }
 
+/**
+ * The exact bytes of a pushed Git object when re-encoding the REST projection would not reproduce them, such as a
+ * signed commit or one carrying a header this emulator does not model. The projection stays the source for API
+ * responses, and these bytes stay the source for the object a clone receives.
+ */
+export interface GitHubRawGitObject extends Entity {
+  repo_id: number;
+  sha: string;
+  type: "blob" | "tree" | "commit" | "tag";
+  content: string;
+  size: number;
+}
+
 export interface GitHubTag extends Entity {
   repo_id: number;
   tag: string;

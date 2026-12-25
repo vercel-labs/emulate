@@ -21,6 +21,7 @@ import type {
   GitHubCommit,
   GitHubTree,
   GitHubBlob,
+  GitHubRawGitObject,
   GitHubTag,
   GitHubRelease,
   GitHubReleaseAsset,
@@ -64,6 +65,7 @@ export interface GitHubStore {
   trees: Collection<GitHubTree>;
   blobs: Collection<GitHubBlob>;
   tags: Collection<GitHubTag>;
+  rawGitObjects: Collection<GitHubRawGitObject>;
   releases: Collection<GitHubRelease>;
   releaseAssets: Collection<GitHubReleaseAsset>;
   webhooks: Collection<GitHubWebhook>;
@@ -107,6 +109,7 @@ export function getGitHubStore(store: Store): GitHubStore {
     trees: store.collection<GitHubTree>("github.trees", ["repo_id", "sha"]),
     blobs: store.collection<GitHubBlob>("github.blobs", ["repo_id", "sha"]),
     tags: store.collection<GitHubTag>("github.tags", ["repo_id"]),
+    rawGitObjects: store.collection<GitHubRawGitObject>("github.raw_git_objects", ["repo_id", "sha"]),
     releases: store.collection<GitHubRelease>("github.releases", ["repo_id"]),
     releaseAssets: store.collection<GitHubReleaseAsset>("github.release_assets", ["release_id", "repo_id"]),
     webhooks: store.collection<GitHubWebhook>("github.webhooks", ["repo_id", "org_id"]),
