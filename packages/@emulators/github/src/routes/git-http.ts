@@ -22,6 +22,7 @@ import {
 import { formatRepo, formatUser, generateNodeId, lookupRepo, timestamp } from "../helpers.js";
 import { getGitHubStore } from "../store.js";
 import { hasWebhookListeners } from "../webhook-targets.js";
+import { MAX_EXPANDED_DEPTH, MAX_PATH_BYTES, MAX_PATH_COMPONENT_BYTES, measurePath } from "../path-limits.js";
 import type { GitHubStore } from "../store.js";
 import {
   assertAuthenticatedActor,
@@ -936,9 +937,32 @@ interface EventBudget {
   walkedCommits: number;
   treeEntries: number;
   paths: number;
+  /** Bytes of text the events may carry: listed paths, commit messages, and author and committer identities. */
+  bytes: number;
 }
 
-const PUSH_EVENT_BUDGET: EventBudget = { commits: 200, walkedCommits: 50_000, treeEntries: 50_000, paths: 3_000 };
+const PUSH_EVENT_BUDGET: EventBudget = {
+  commits: 200,
+  walkedCommits: 50_000,
+  treeEntries: 50_000,
+  paths: 3_000,
+  bytes: 1024 * 1024,
+};
+
+/** Charges text to the budget, cutting it to what is left, so the events of one push carry a bounded amount. */
+function chargeText(budget: EventBudget, text: string): string {
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes <= budget.bytes) {
+    budget.bytes -= bytes;
+    return text;
+  }
+  const kept = Buffer.from(text, "utf8")
+    .subarray(0, Math.max(0, budget.bytes))
+    .toString("utf8")
+    .replace(/\uFFFD$/, "");
+  budget.bytes = 0;
+  return kept;
+}
 
 function shortRefName(ref: string): string {
   return ref.replace(/^refs\/(heads|tags)\//, "");
@@ -974,22 +998,27 @@ interface FileChanges {
 
 /**
  * Compares two trees by entry, descending only into subtrees whose digests differ, so the work follows what a
- * commit changed rather than the size of the tree. Returns false once the budget is spent.
+ * commit changed rather than the size of the tree. Every path is held to the same component, length and depth
+ * limits a tree walk applies, measured before it is joined, and every listed path is charged to the byte budget.
+ * Returns false once a limit or the budget stops the compare, which leaves the lists cut short.
  */
 function compareTrees(
   index: EventIndex,
   before: string | undefined,
   after: string | undefined,
   prefix: string,
+  prefixBytes: number,
+  prefixDepth: number,
   out: FileChanges,
 ): boolean {
   if (before === after) return true;
   const left = new Map((before ? (index.trees.get(before)?.tree ?? []) : []).map((entry) => [entry.path, entry]));
   const right = new Map((after ? (index.trees.get(after)?.tree ?? []) : []).map((entry) => [entry.path, entry]));
   const budget = index.budget;
-  const list = (bucket: string[], path: string): boolean => {
-    if (budget.paths <= 0) return false;
+  const list = (bucket: string[], path: string, bytes: number): boolean => {
+    if (budget.paths <= 0 || budget.bytes < bytes) return false;
     budget.paths--;
+    budget.bytes -= bytes;
     bucket.push(path);
     return true;
   };
@@ -1000,22 +1029,37 @@ function compareTrees(
     const was = left.get(name);
     const now = right.get(name);
     if (was && now && was.sha === now.sha && was.mode === now.mode) continue;
+
+    const measured = measurePath(name);
+    if (measured.longestComponent > MAX_PATH_COMPONENT_BYTES) return false;
+    const pathBytes = prefix ? prefixBytes + measured.bytes : measured.bytes;
+    if (pathBytes > MAX_PATH_BYTES) return false;
+    const depth = prefixDepth + measured.depth + 1;
+    if (depth > MAX_EXPANDED_DEPTH) return false;
     const path = `${prefix}${name}`;
+
     const wasTree = was?.type === "tree";
     const nowTree = now?.type === "tree";
     if (wasTree || nowTree) {
-      if (!compareTrees(index, wasTree ? was.sha : undefined, nowTree ? now.sha : undefined, `${path}/`, out)) {
-        return false;
-      }
-      if (was && !wasTree && !list(out.removed, path)) return false;
-      if (now && !nowTree && !list(out.added, path)) return false;
+      const below = compareTrees(
+        index,
+        wasTree ? was.sha : undefined,
+        nowTree ? now.sha : undefined,
+        `${path}/`,
+        pathBytes + 1,
+        depth,
+        out,
+      );
+      if (!below) return false;
+      if (was && !wasTree && !list(out.removed, path, pathBytes)) return false;
+      if (now && !nowTree && !list(out.added, path, pathBytes)) return false;
       continue;
     }
     if (!was) {
-      if (!list(out.added, path)) return false;
+      if (!list(out.added, path, pathBytes)) return false;
     } else if (!now) {
-      if (!list(out.removed, path)) return false;
-    } else if (!list(out.modified, path)) return false;
+      if (!list(out.removed, path, pathBytes)) return false;
+    } else if (!list(out.modified, path, pathBytes)) return false;
   }
   return true;
 }
@@ -1024,7 +1068,7 @@ function compareTrees(
 function commitFileChanges(index: EventIndex, commit: GitHubCommit): FileChanges {
   const out: FileChanges = { added: [], removed: [], modified: [] };
   const parent = commit.parent_shas[0] ? index.commits.get(commit.parent_shas[0]) : undefined;
-  compareTrees(index, parent?.tree_sha, commit.tree_sha, "", out);
+  compareTrees(index, parent?.tree_sha, commit.tree_sha, "", 0, 0, out);
   return out;
 }
 
@@ -1127,11 +1171,17 @@ async function dispatchPushEvents(
       id: commit.sha,
       tree_id: commit.tree_sha,
       distinct: true,
-      message: commit.message,
+      message: chargeText(index.budget, commit.message),
       timestamp: commit.committer_date,
       url: `${htmlUrl}/commit/${commit.sha}`,
-      author: { name: commit.author_name, email: commit.author_email },
-      committer: { name: commit.committer_name, email: commit.committer_email },
+      author: {
+        name: chargeText(index.budget, commit.author_name),
+        email: chargeText(index.budget, commit.author_email),
+      },
+      committer: {
+        name: chargeText(index.budget, commit.committer_name),
+        email: chargeText(index.budget, commit.committer_email),
+      },
       ...commitFileChanges(index, commit),
     });
 

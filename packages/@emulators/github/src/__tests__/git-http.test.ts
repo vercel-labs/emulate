@@ -1016,6 +1016,144 @@ describe.skipIf(!gitAvailable)("git smart HTTP", { timeout: 30_000 }, () => {
     }
   });
 
+  it("holds push event paths to the tree path limits and a byte budget for the whole push", async () => {
+    await startApp();
+    const delivered: Array<Record<string, unknown>> = [];
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).startsWith("https://hooks.example/")) {
+          delivered.push(JSON.parse(String(init?.body)));
+          return new Response("ok", { status: 200 });
+        }
+        return realFetch(input, init);
+      }),
+    );
+    try {
+      app.webhooks.register({
+        url: "https://hooks.example/receiver",
+        events: ["push"],
+        active: true,
+        owner: "octocat",
+        repo: "hello-world",
+      });
+      const { dir, result } = await clone("octocat", "hello-world", "test-token");
+      expect(result.code).toBe(0);
+
+      const make = async (input: string) => {
+        const made = await runGit(["mktree"], dir, input);
+        expect(made.code, made.stderr).toBe(0);
+        return made.stdout.trim();
+      };
+      const wrap = async (tree: string, names: string[]) => {
+        let current = tree;
+        for (const name of [...names].reverse()) current = await make(`040000 tree ${current}\t${name}\n`);
+        return current;
+      };
+      const blob = (await runGit(["hash-object", "-w", "--stdin"], dir, "x\n")).stdout.trim();
+      const parent = (await runGit(["rev-parse", "HEAD"], dir)).stdout.trim();
+      const commitTree = async (tree: string, base: string, message: string) => {
+        const made = await runGit(["commit-tree", tree, "-p", base, "-m", message], dir);
+        expect(made.code, made.stderr).toBe(0);
+        return made.stdout.trim();
+      };
+
+      // Many files below a long prefix: each listed path is close to the length limit.
+      const leaves = await make(
+        Array.from({ length: 2000 }, (_, index) => `100644 blob ${blob}\tf${index}.txt\n`).join(""),
+      );
+      const wide = await commitTree(
+        await wrap(
+          leaves,
+          Array.from({ length: 15 }, (_, index) => `${"p".repeat(249)}${index % 10}`),
+        ),
+        parent,
+        "Wide prefix",
+      );
+      // A path past the length limit, and one past the depth limit.
+      const single = await make(`100644 blob ${blob}\tfile.txt\n`);
+      const long = await commitTree(
+        await wrap(
+          single,
+          Array.from({ length: 20 }, (_, index) => `${"q".repeat(249)}${index % 10}`),
+        ),
+        wide,
+        "Long path",
+      );
+      const deep = await commitTree(
+        await wrap(
+          single,
+          Array.from({ length: 70 }, () => "d"),
+        ),
+        long,
+        "Deep path",
+      );
+      expect((await runGit(["update-ref", "refs/heads/main", deep], dir)).code).toBe(0);
+      const push = await runGit(["push", "origin", "main"], dir);
+      expect(push.code, push.stderr).toBe(0);
+
+      expect(delivered).toHaveLength(1);
+      const listed = delivered[0].commits as Array<{ added: string[]; removed: string[]; modified: string[] }>;
+      const paths = listed.flatMap((commit) => [...commit.added, ...commit.removed, ...commit.modified]);
+      expect(paths.length).toBeGreaterThan(0);
+      const bytes = paths.reduce((total, path) => total + Buffer.byteLength(path), 0);
+      expect(bytes).toBeLessThanOrEqual(1024 * 1024);
+      for (const path of paths) {
+        expect(Buffer.byteLength(path)).toBeLessThanOrEqual(4096);
+        expect(path.split("/").length).toBeLessThanOrEqual(64);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("cuts commit text in push events to the byte budget of the push", async () => {
+    await startApp();
+    const delivered: Array<Record<string, unknown>> = [];
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).startsWith("https://hooks.example/")) {
+          delivered.push(JSON.parse(String(init?.body)));
+          return new Response("ok", { status: 200 });
+        }
+        return realFetch(input, init);
+      }),
+    );
+    try {
+      app.webhooks.register({
+        url: "https://hooks.example/receiver",
+        events: ["push"],
+        active: true,
+        owner: "octocat",
+        repo: "hello-world",
+      });
+      const { dir, result } = await clone("octocat", "hello-world", "test-token");
+      expect(result.code).toBe(0);
+      const tree = (await runGit(["rev-parse", "HEAD^{tree}"], dir)).stdout.trim();
+      const parent = (await runGit(["rev-parse", "HEAD"], dir)).stdout.trim();
+      const made = await runGit(["commit-tree", tree, "-p", parent, "-F", "-"], dir, "m".repeat(2 * 1024 * 1024));
+      expect(made.code, made.stderr).toBe(0);
+      const commit = made.stdout.trim();
+      // The same commit becomes the tip of several refs, so each event would repeat its message.
+      const refs = Array.from({ length: 4 }, (_, index) => `${commit}:refs/heads/copy-${index}`);
+      const push = await runGit(["push", "origin", `${commit}:refs/heads/main`, ...refs], dir);
+      expect(push.code, push.stderr).toBe(0);
+
+      expect(delivered).toHaveLength(5);
+      const bytes = delivered.reduce((total, payload) => {
+        const head = payload.head_commit as { message: string };
+        const listed = payload.commits as Array<{ message: string }>;
+        return total + Buffer.byteLength(head.message) + listed.reduce((sum, item) => sum + item.message.length, 0);
+      }, 0);
+      expect(bytes).toBeLessThanOrEqual(2 * 1024 * 1024);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("rejects an unsupported ref name before it runs git", async () => {
     await startApp();
     const ref = "refs/heads/bad..name";
