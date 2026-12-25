@@ -589,14 +589,50 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const range = parseSlackTimeRange(body);
     if (!range.ok) return slackError(c, range.error);
 
-    const allMessages = ss()
-      .messages.findBy("channel_id", channel)
-      .filter((m) => m.ts === ts || (m.thread_ts === ts && range.contains(m.ts)))
+    const requestedLimit = typeof body.limit === "string" && body.limit.trim() !== "" ? Number(body.limit) : body.limit;
+    const limit =
+      typeof requestedLimit === "number" && Number.isFinite(requestedLimit)
+        ? Math.min(Math.max(Math.trunc(requestedLimit), 1), 1000)
+        : 1000;
+    if (body.cursor === null || (body.cursor !== undefined && typeof body.cursor !== "string"))
+      return slackError(c, "invalid_cursor");
+    const cursor = typeof body.cursor === "string" ? body.cursor : "";
+
+    const threadMessages = ss().messages.findBy("channel_id", channel);
+    const parent = threadMessages.find((m) => m.ts === ts);
+    const replies = threadMessages
+      .filter((m) => m.ts !== ts && m.thread_ts === ts && range.contains(m.ts))
       .sort((a, b) => (a.ts > b.ts ? 1 : -1));
 
+    // Slack starts at the newest replies when `oldest` is unset and pages toward older replies, and starts at the
+    // oldest reply after `oldest` when it is set and pages toward newer ones. A page keeps chronological order, and
+    // the cursor names the reply at its edge: the oldest one returned when paging back, the next one when paging on.
+    let start = 0;
+    let end = replies.length;
+    if (range.hasOldest) {
+      if (cursor) {
+        start = replies.findIndex((m) => m.ts === cursor);
+        if (start < 0) return slackError(c, "invalid_cursor");
+      }
+      end = Math.min(start + limit, replies.length);
+    } else {
+      if (cursor) {
+        end = replies.findIndex((m) => m.ts === cursor);
+        if (end < 0) return slackError(c, "invalid_cursor");
+      }
+      start = Math.max(end - limit, 0);
+    }
+    const page = replies.slice(start, end);
+    let nextCursor = "";
+    if (range.hasOldest) nextCursor = replies[end]?.ts ?? "";
+    else if (start > 0) nextCursor = replies[start].ts;
+
     return slackOk(c, {
-      messages: allMessages.map((message) => formatSlackMessageForAuth(store, message, authUser)),
-      has_more: false,
+      messages: [...(parent ? [parent] : []), ...page].map((message) =>
+        formatSlackMessageForAuth(store, message, authUser),
+      ),
+      has_more: nextCursor !== "",
+      response_metadata: { next_cursor: nextCursor },
     });
   });
 
@@ -1011,7 +1047,9 @@ function slackTsBound(value: unknown): { ok: true; micros: bigint | undefined } 
  */
 function parseSlackTimeRange(
   body: Record<string, unknown>,
-): { ok: true; contains: (ts: string) => boolean } | { ok: false; error: "invalid_ts_oldest" | "invalid_ts_latest" } {
+):
+  | { ok: true; contains: (ts: string) => boolean; hasOldest: boolean }
+  | { ok: false; error: "invalid_ts_oldest" | "invalid_ts_latest" } {
   const oldest = slackTsBound(body.oldest);
   if (!oldest.ok) return { ok: false, error: "invalid_ts_oldest" };
   const latest = slackTsBound(body.latest);
@@ -1020,6 +1058,7 @@ function parseSlackTimeRange(
 
   return {
     ok: true,
+    hasOldest: oldest.micros !== undefined,
     contains: (ts) => {
       const micros = slackTsMicros(ts);
       if (micros === undefined) return true;

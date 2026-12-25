@@ -1593,6 +1593,199 @@ describe("Slack plugin - conversations", () => {
     }
   });
 
+  it("pages thread replies with limit and cursor", async () => {
+    const ss = getSlackStore(store);
+    const channel = ss.channels.all()[0].channel_id;
+    const parentTs = "1700000002.000001";
+    const insert = (ts: string, text: string, threadTs?: string) =>
+      ss.messages.insert({
+        ts,
+        channel_id: channel,
+        user: "U000000001",
+        text,
+        type: "message" as const,
+        ...(threadTs ? { thread_ts: threadTs } : {}),
+        reply_count: 0,
+        reply_users: [],
+        reactions: [],
+      });
+    const replies = async (args: Record<string, unknown>) =>
+      (await (
+        await app.request(`${base}/api/conversations.replies`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ channel, ts: parentTs, ...args }),
+        })
+      ).json()) as any;
+
+    insert(parentTs, "parent");
+    for (let i = 1; i <= 5; i++) insert(`1700000002.00000${i + 1}`, `reply ${i}`, parentTs);
+    insert("1700000002.000009", "unrelated");
+
+    // Without `oldest`, Slack starts at the newest replies and pages toward older ones.
+    const first = await replies({ limit: 2 });
+    expect(first.messages.map((message: any) => message.text)).toEqual(["parent", "reply 4", "reply 5"]);
+    expect(first.has_more).toBe(true);
+    expect(first.response_metadata.next_cursor).toBe("1700000002.000005");
+
+    const pages: string[][] = [];
+    const seen: string[] = [];
+    let cursor = "";
+    do {
+      const page = await replies({ limit: 2, ...(cursor ? { cursor } : {}) });
+      expect(page.ok).toBe(true);
+      expect(page.has_more).toBe(page.response_metadata.next_cursor !== "");
+      pages.push(page.messages.map((message: any) => message.text));
+      seen.push(...page.messages.filter((message: any) => message.ts !== parentTs).map((message: any) => message.ts));
+      cursor = page.response_metadata.next_cursor;
+    } while (cursor);
+
+    expect(pages).toEqual([
+      ["parent", "reply 4", "reply 5"],
+      ["parent", "reply 2", "reply 3"],
+      ["parent", "reply 1"],
+    ]);
+    expect(seen).toEqual([
+      "1700000002.000005",
+      "1700000002.000006",
+      "1700000002.000003",
+      "1700000002.000004",
+      "1700000002.000002",
+    ]);
+
+    // Paging by time with `latest` continues from the oldest reply of the previous page.
+    const byLatest = await replies({ limit: 2, latest: "1700000002.000005" });
+    expect(byLatest.messages.map((message: any) => message.text)).toEqual(["parent", "reply 2", "reply 3"]);
+    expect(byLatest.response_metadata.next_cursor).toBe("1700000002.000003");
+
+    // With `oldest`, the first page starts at the oldest bound and pages toward newer replies.
+    const forward: string[][] = [];
+    let forwardCursor = "";
+    do {
+      const page = await replies({
+        limit: 2,
+        oldest: "1700000002.000001",
+        ...(forwardCursor ? { cursor: forwardCursor } : {}),
+      });
+      forward.push(page.messages.map((message: any) => message.text));
+      forwardCursor = page.response_metadata.next_cursor;
+    } while (forwardCursor);
+    expect(forward).toEqual([
+      ["parent", "reply 1", "reply 2"],
+      ["parent", "reply 3", "reply 4"],
+      ["parent", "reply 5"],
+    ]);
+
+    const bounded = await replies({ limit: 1, oldest: "1700000002.000003" });
+    expect(bounded.messages.map((message: any) => message.text)).toEqual(["parent", "reply 3"]);
+    expect(bounded.has_more).toBe(true);
+    const next = await replies({
+      limit: 1,
+      oldest: "1700000002.000003",
+      cursor: bounded.response_metadata.next_cursor,
+    });
+    expect(next.messages.map((message: any) => message.text)).toEqual(["parent", "reply 4"]);
+
+    expect((await replies({ limit: 1000 })).messages).toHaveLength(6);
+    expect((await replies({ limit: 5000 })).messages).toHaveLength(6);
+    expect((await replies({ limit: "2" })).messages).toHaveLength(3);
+    // The documented minimum is 1, so 0 and negative limits clamp to the newest reply.
+    expect((await replies({ limit: 0 })).messages.map((message: any) => message.text)).toEqual(["parent", "reply 5"]);
+    expect((await replies({ limit: -1 })).messages.map((message: any) => message.text)).toEqual(["parent", "reply 5"]);
+
+    // Only a number or a numeric string is a limit; any other type falls back to the default of 1000.
+    for (const limit of [{}, [], true, "many"]) {
+      expect((await replies({ limit })).messages).toHaveLength(6);
+    }
+
+    const exact = await replies({ limit: 5 });
+    expect(exact.messages).toHaveLength(6);
+    expect(exact.has_more).toBe(false);
+    expect(exact.response_metadata.next_cursor).toBe("");
+
+    const scrambledTs = "1700000003.000001";
+    insert(scrambledTs, "scrambled parent");
+    insert("1700000003.000003", "second reply", scrambledTs);
+    insert("1700000003.000002", "first reply", scrambledTs);
+    const scrambled = await replies({ ts: scrambledTs, limit: 1 });
+    expect(scrambled.messages.map((message: any) => message.text)).toEqual(["scrambled parent", "second reply"]);
+    const scrambledForward = await replies({ ts: scrambledTs, limit: 1, oldest: "1700000003.000001" });
+    expect(scrambledForward.messages.map((message: any) => message.text)).toEqual(["scrambled parent", "first reply"]);
+    expect(scrambledForward.response_metadata.next_cursor).toBe("1700000003.000003");
+
+    expect((await replies({ cursor: "not-a-cursor" })).error).toBe("invalid_cursor");
+    expect((await replies({ cursor: parentTs })).error).toBe("invalid_cursor");
+    expect((await replies({ cursor: 42 })).error).toBe("invalid_cursor");
+    expect((await replies({ cursor: null })).error).toBe("invalid_cursor");
+
+    const unthreaded = await replies({ ts: "1700000002.000009" });
+    expect(unthreaded.messages.map((message: any) => message.text)).toEqual(["unrelated"]);
+    expect(unthreaded.has_more).toBe(false);
+    expect(unthreaded.response_metadata.next_cursor).toBe("");
+  });
+
+  it("pages a thread with more than a thousand replies", async () => {
+    const ss = getSlackStore(store);
+    const channel = ss.channels.all()[0].channel_id;
+    const parentTs = "1758000000.000001";
+    const insert = (ts: string, text: string, threadTs?: string) =>
+      ss.messages.insert({
+        ts,
+        channel_id: channel,
+        user: "U000000001",
+        text,
+        type: "message" as const,
+        ...(threadTs ? { thread_ts: threadTs } : {}),
+        reply_count: 0,
+        reply_users: [],
+        reactions: [],
+      });
+    const replies = async (args: Record<string, unknown>) =>
+      (await (
+        await app.request(`${base}/api/conversations.replies`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ channel, ts: parentTs, ...args }),
+        })
+      ).json()) as any;
+    const replyTs = (index: number) => `1758000001.${String(index).padStart(6, "0")}`;
+
+    insert(parentTs, "parent");
+    for (let i = 1; i <= 1200; i++) insert(replyTs(i), `reply ${i}`, parentTs);
+
+    const newest = await replies({});
+    expect(newest.messages).toHaveLength(1001);
+    expect(newest.messages[0].text).toBe("parent");
+    expect(newest.messages[1].text).toBe("reply 201");
+    expect(newest.messages[1000].text).toBe("reply 1200");
+    expect(newest.has_more).toBe(true);
+    expect(newest.response_metadata.next_cursor).toBe(replyTs(201));
+
+    const older = await replies({ cursor: newest.response_metadata.next_cursor });
+    expect(older.messages).toHaveLength(201);
+    expect(older.messages[1].text).toBe("reply 1");
+    expect(older.messages[200].text).toBe("reply 200");
+    expect(older.has_more).toBe(false);
+    expect(older.response_metadata.next_cursor).toBe("");
+
+    const byLatest = await replies({ latest: replyTs(201) });
+    expect(byLatest.messages).toHaveLength(201);
+    expect(byLatest.messages[200].text).toBe("reply 200");
+    expect(byLatest.has_more).toBe(false);
+
+    const oldestFirst = await replies({ oldest: parentTs });
+    expect(oldestFirst.messages).toHaveLength(1001);
+    expect(oldestFirst.messages[1].text).toBe("reply 1");
+    expect(oldestFirst.messages[1000].text).toBe("reply 1000");
+    expect(oldestFirst.has_more).toBe(true);
+
+    const next = await replies({ oldest: parentTs, cursor: oldestFirst.response_metadata.next_cursor });
+    expect(next.messages).toHaveLength(201);
+    expect(next.messages[1].text).toBe("reply 1001");
+    expect(next.messages[200].text).toBe("reply 1200");
+    expect(next.has_more).toBe(false);
+  });
+
   it("joins and leaves a channel", async () => {
     // Create a new channel
     const createRes = await app.request(`${base}/api/conversations.create`, {
