@@ -10,9 +10,9 @@ import {
   parseExpand,
 } from "../helpers.js";
 import { dispatchStripeEvent } from "../events.js";
-import type { StripePrice, StripeProduct } from "../entities.js";
+import type { StripePrice, StripeProduct, StripeRecurring } from "../entities.js";
 
-function formatPrice(p: StripePrice) {
+export function formatPrice(p: StripePrice) {
   return {
     id: p.stripe_id,
     object: "price",
@@ -20,6 +20,7 @@ function formatPrice(p: StripePrice) {
     currency: p.currency,
     unit_amount: p.unit_amount,
     type: p.type,
+    recurring: p.recurring ? { ...p.recurring, usage_type: "licensed" } : null,
     active: p.active,
     metadata: p.metadata,
     created: toUnixTimestamp(p.created_at),
@@ -36,6 +37,15 @@ function formatProduct(p: StripeProduct) {
     created: toUnixTimestamp(p.created_at),
     livemode: false,
   };
+}
+
+function parseRecurring(value: unknown): StripeRecurring | null {
+  if (!value || typeof value !== "object") return null;
+  const recurring = value as Record<string, unknown>;
+  const interval = recurring.interval;
+  if (interval !== "day" && interval !== "week" && interval !== "month" && interval !== "year") return null;
+  const count = Number(recurring.interval_count ?? 1);
+  return { interval, interval_count: Number.isInteger(count) && count > 0 ? count : 1 };
 }
 
 export function priceRoutes({ app, store, webhooks }: RouteContext): void {
@@ -76,6 +86,7 @@ export function priceRoutes({ app, store, webhooks }: RouteContext): void {
       currency: (body.currency as string).toLowerCase(),
       unit_amount: (body.unit_amount as number) ?? null,
       type: body.recurring ? "recurring" : "one_time",
+      recurring: parseRecurring(body.recurring),
       active: (body.active as boolean) ?? true,
       metadata: (body.metadata as Record<string, string>) ?? {},
     });

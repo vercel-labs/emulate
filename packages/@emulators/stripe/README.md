@@ -47,6 +47,21 @@ npm install @emulators/stripe
 - `GET /v1/prices/:id` — retrieve price
 - `GET /v1/prices` — list prices
 
+### Subscriptions
+
+- `POST /v1/subscriptions` — create a subscription on a recurring price; its first invoice is created and paid at once
+- `GET /v1/subscriptions/:id` — retrieve subscription
+- `POST /v1/subscriptions/:id` — update subscription (`cancel_at_period_end`, `default_payment_method`, `metadata`, a new `items[0][price]`; a new interval or `billing_cycle_anchor[type]=now` restarts the period and bills it, with a proration credit unless `proration_behavior=none`)
+- `DELETE /v1/subscriptions/:id` — cancel subscription
+- `GET /v1/subscriptions` — list subscriptions (filter by `customer`, `price`, `status`; canceled ones only with `status=canceled` or `status=all`)
+
+### Invoices
+
+- `GET /v1/invoices/:id` — retrieve invoice
+- `GET /v1/invoices` — list invoices (filter by `customer`, `subscription`, `status`)
+- `GET /v1/invoice_payments/:id` — retrieve invoice payment
+- `GET /v1/invoice_payments` — list invoice payments (filter by `invoice`, `payment[payment_intent]`)
+
 ### Checkout Sessions
 - `POST /v1/checkout/sessions` — create checkout session
 - `GET /v1/checkout/sessions/:id` — retrieve session
