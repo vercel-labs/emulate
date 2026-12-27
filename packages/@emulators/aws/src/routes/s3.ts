@@ -468,33 +468,31 @@ ${bucketXml}
     // Sort by key for stable pagination. S3 orders keys by UTF-8 bytes, not locale.
     objects.sort((a, b) => compareKeys(a.key, b.key));
 
-    // Apply continuation-token or start-after
+    // Keys that share a prefix up to the delimiter roll up into one entry, and each entry
+    // counts once toward max-keys. The object is null for a common prefix.
+    const entries = new Map<string, S3Object | null>();
+    for (const obj of objects) {
+      const delimIndex = delimiter ? obj.key.indexOf(delimiter, prefix.length) : -1;
+      if (delimIndex >= 0) {
+        entries.set(obj.key.slice(0, delimIndex + delimiter.length), null);
+      } else {
+        entries.set(obj.key, obj);
+      }
+    }
+
+    // Apply continuation-token or start-after to the rolled-up entries, so that a page
+    // ending on a common prefix does not return it again on the next page.
+    let names = [...entries.keys()];
     const marker = continuationToken ?? startAfter;
     if (marker) {
-      const startIndex = objects.findIndex((o) => compareKeys(o.key, marker) > 0);
-      objects = startIndex >= 0 ? objects.slice(startIndex) : [];
+      names = names.filter((name) => compareKeys(name, marker) > 0);
     }
 
-    const commonPrefixes: string[] = [];
-    let contents = objects;
-    if (delimiter) {
-      const prefixSet = new Set<string>();
-      contents = [];
-      for (const obj of objects) {
-        const remaining = obj.key.slice(prefix.length);
-        const delimIndex = remaining.indexOf(delimiter);
-        if (delimIndex >= 0) {
-          prefixSet.add(prefix + remaining.slice(0, delimIndex + delimiter.length));
-        } else {
-          contents.push(obj);
-        }
-      }
-      commonPrefixes.push(...Array.from(prefixSet).sort(compareKeys));
-    }
-
-    const truncated = contents.length > maxKeys;
-    const page = contents.slice(0, maxKeys);
-    const nextToken = truncated ? page[page.length - 1].key : undefined;
+    const pageNames = names.slice(0, maxKeys);
+    const truncated = pageNames.length > 0 && names.length > maxKeys;
+    const nextToken = truncated ? pageNames[pageNames.length - 1] : undefined;
+    const page = pageNames.flatMap((name) => entries.get(name) ?? []);
+    const commonPrefixes = pageNames.filter((name) => entries.get(name) === null);
 
     const contentsXml = page
       .map(
@@ -518,7 +516,7 @@ ${bucketXml}
   <Prefix>${escapeXml(prefix)}</Prefix>
   <MaxKeys>${maxKeys}</MaxKeys>
   <IsTruncated>${truncated}</IsTruncated>
-  <KeyCount>${page.length}</KeyCount>${continuationToken ? `\n  <ContinuationToken>${escapeXml(continuationToken)}</ContinuationToken>` : ""}${nextToken ? `\n  <NextContinuationToken>${escapeXml(nextToken)}</NextContinuationToken>` : ""}${startAfter ? `\n  <StartAfter>${escapeXml(startAfter)}</StartAfter>` : ""}
+  <KeyCount>${pageNames.length}</KeyCount>${continuationToken ? `\n  <ContinuationToken>${escapeXml(continuationToken)}</ContinuationToken>` : ""}${nextToken ? `\n  <NextContinuationToken>${escapeXml(nextToken)}</NextContinuationToken>` : ""}${startAfter ? `\n  <StartAfter>${escapeXml(startAfter)}</StartAfter>` : ""}
 ${contentsXml}
 ${prefixesXml}
 </ListBucketResult>`;
