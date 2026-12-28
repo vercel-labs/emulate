@@ -4,7 +4,13 @@ import { resolve, dirname } from "node:path";
 import { ProjectWatcher } from "../project-watcher.js";
 import { CONFIG_FILES, findConfig } from "../config-loader.js";
 import { prepareProject, type ProjectOptions, type RunMetadata, type RetainedSeed } from "../project-runner.js";
-import { ensurePortless, registerAliases, removeAliases, type PortlessAlias } from "../portless.js";
+import {
+  ensurePortless,
+  registerAliases,
+  removeAliases,
+  validatePortlessOptions,
+  type PortlessAlias,
+} from "../portless.js";
 import { aiSetupLines } from "./start.js";
 import {
   preflightGeneratedSecretsFile,
@@ -80,6 +86,7 @@ async function stop(child?: ChildProcess) {
 }
 
 export async function projectStartCommand(options: ProjectOptions): Promise<{ close(): Promise<void> }> {
+  validatePortlessOptions(options);
   const controller = new AbortController();
   let cleanup: (() => Promise<void>) | undefined;
   let closing: Promise<void> | undefined;
@@ -127,11 +134,7 @@ export async function projectStartCommand(options: ProjectOptions): Promise<{ cl
 }
 
 async function startProject(options: ProjectOptions, signal: AbortSignal, own: (close: () => Promise<void>) => void) {
-  async function setupPortless(aliases: PortlessAlias[]) {
-    await ensurePortless({ throwOnFailure: true, signal });
-    signal.throwIfAborted();
-    registerAliases(aliases);
-  }
+  if (options.portless) await ensurePortless({ throwOnFailure: true, signal });
   const preflighting = options.generatedSecretsFile
     ? preflightGeneratedSecretsFile(options.generatedSecretsFile)
     : undefined;
@@ -173,11 +176,14 @@ async function startProject(options: ProjectOptions, signal: AbortSignal, own: (
         generatedSecrets: run.metadata.secrets,
       }));
     signal.throwIfAborted();
+    await run.bind();
+    signal.throwIfAborted();
     if (options.portless) {
-      await setupPortless(run.metadata.aliases);
+      registerAliases(run.metadata.aliases);
       aliases = run.metadata.aliases;
     }
-    await run.start();
+    signal.throwIfAborted();
+    await run.activate();
     signal.throwIfAborted();
     ready = true;
     printReady(run.metadata, false, options.host);
@@ -242,16 +248,21 @@ async function startProject(options: ProjectOptions, signal: AbortSignal, own: (
       if (stopped) return;
       removeAliases(aliases);
       aliases = [];
+      const bound = receive(candidate, "bound");
+      candidate.send({ type: "bind" });
+      await bound;
+      if (stopped) return;
       if (options.portless) {
-        await setupPortless(metadata.aliases);
+        registerAliases(metadata.aliases);
+        aliases = metadata.aliases;
         if (stopped) {
-          removeAliases(metadata.aliases);
+          removeAliases(aliases);
+          aliases = [];
           return;
         }
-        aliases = metadata.aliases;
       }
       const started = receive(candidate, "started");
-      candidate.send({ type: "start" });
+      candidate.send({ type: "activate" });
       await started;
       if (stopped) return;
       worker = candidate;
