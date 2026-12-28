@@ -21,6 +21,14 @@ import {
 import type { ServicePlugin } from "./plugin.js";
 import { registerFontRoutes } from "./fonts.js";
 
+export interface RequestLogEntry {
+  method: string;
+  path: string;
+  status: number;
+  duration_ms: number;
+  timestamp: string;
+}
+
 export interface ServerOptions {
   port?: number;
   baseUrl?: string;
@@ -65,6 +73,50 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
     return defaultErrorHandler(err, c);
   };
   app.onError(renderError);
+
+  const MAX_LOG_ENTRIES = 1000;
+  const requestLog: RequestLogEntry[] = [];
+
+  app.get("/_emulate/requests", (c) => {
+    const limit = Number(c.req.query("limit")) || requestLog.length;
+    return c.json(requestLog.slice(-limit));
+  });
+
+  app.delete("/_emulate/requests", (c) => {
+    requestLog.length = 0;
+    return c.json({ ok: true });
+  });
+
+  // Logging middleware is registered first so it wraps CORS, auth, rate
+  // limiting, and all service routes. Unmatched routes return undefined from
+  // next() and thrown errors bypass next(), so we resolve both into the final
+  // Response here to record the real status without rendering errors twice.
+  app.use("*", async (c, next) => {
+    if (c.req.path.startsWith("/_emulate/")) {
+      await next();
+      return;
+    }
+    const start = Date.now();
+    let response: Response;
+    try {
+      const downstream = await next();
+      response = downstream instanceof Response ? downstream : await c.notFound();
+    } catch (err) {
+      response = await renderError(err, c);
+    }
+    requestLog.push({
+      method: c.req.method,
+      path: c.req.path,
+      status: response.status,
+      duration_ms: Date.now() - start,
+      timestamp: new Date().toISOString(),
+    });
+    if (requestLog.length > MAX_LOG_ENTRIES) {
+      requestLog.splice(0, requestLog.length - MAX_LOG_ENTRIES);
+    }
+    return response;
+  });
+
   if (plugin.cors !== false) app.use("*", cors(plugin.cors));
   app.use("*", createErrorHandler(docsUrl));
   app.use("*", authMiddleware(tokenMap, options.appKeyResolver, options.fallbackUser, plugin.requestToken));
@@ -144,7 +196,7 @@ export function createServer(plugin: ServicePlugin, options: ServerOptions = {})
     }
   };
 
-  return { app, store, webhooks, port, baseUrl, tokenMap, upgrade };
+  return { app, store, webhooks, port, baseUrl, tokenMap, requestLog, upgrade };
 }
 
 /** The reason phrase an upgrade refusal uses, kept local so the module bundles no `node:http` export. */
