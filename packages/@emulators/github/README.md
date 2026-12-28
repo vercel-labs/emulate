@@ -140,6 +140,22 @@ npm install @emulators/github
 - Check suites: create, get, preferences, rerequest, list by ref. Ref based lookups accept branch and tag refs containing slashes.
 - Automatic suite status rollup from check run results
 
+### GraphQL
+- `POST /graphql` - GitHub GraphQL endpoint that answers with `{ data, errors }`
+- Queries: `viewer`, `user`, `organization`, `repository`, `node`, `nodes`, `rateLimit`
+- `repository` exposes `defaultBranchRef`, `ref`, `object` (Blob, Commit, Tree), `issue`, `issues`, `pullRequest`, `pullRequests`, `labels`, `releases`
+- Mutations: `createCommitOnBranch`, `addComment`, `createIssue`, `closeIssue`, `reopenIssue`
+- Variables, aliases, named and inline fragments, and `@skip`/`@include` are supported
+- Every request needs a token: without `Authorization: Bearer <token>` the endpoint returns `401 {"message":"Bad credentials"}`
+- Request bodies are capped at 1 MiB, queries at a depth of 12 and 2000 selected fields, an operation at 100 declared variables and 200000 coerced input values, one request at 5000 resolved objects, and one `createCommitOnBranch` call at 1000 changed files. One request may process at most 8 MiB of encoded file content, counted on every use of a value. Mutations in one request run in order, so a budget a later mutation exhausts leaves the earlier ones applied. Fragment cycles and documents nested deeper than 64 levels are rejected, as are a variable declared twice, a directive or argument written twice in one place, a directive anywhere but a selection, and a directive argument that is not a Boolean.
+- `createCommitOnBranch` applies `fileChanges.additions` and `deletions` on top of `expectedHeadOid`, moves the branch, and sends a `push` webhook. A stale head returns an `errors[]` entry with type `STALE_DATA`, a missing repository or branch returns `NOT_FOUND`, and a credential without write access returns `FORBIDDEN`
+
+```bash
+curl -s http://localhost:4001/graphql \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"query":"{ viewer { login } repository(owner: \"octocat\", name: \"hello-world\") { nameWithOwner } }"}'
+```
+
 ### Code scanning
 - `POST /repos/:owner/:repo/code-scanning/sarifs` - upload an analysis as gzipped, base64 encoded SARIF 2.1.0 and receive an upload id
 - `GET /repos/:owner/:repo/code-scanning/sarifs/:sarif_id` - `processing_status`, `analyses_url`, and `errors` for an upload

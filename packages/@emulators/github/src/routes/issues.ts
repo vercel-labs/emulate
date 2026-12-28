@@ -14,6 +14,7 @@ import {
   lookupRepo,
   timestamp,
 } from "../helpers.js";
+import { dispatchIssueWebhook } from "../webhook-events.js";
 
 function findIssueForRepo(gh: GitHubStore, repoId: number, issueNumber: number): GitHubIssue | undefined {
   return gh.issues.findBy("repo_id", repoId).find((i) => i.number === issueNumber && !i.is_pull_request);
@@ -338,20 +339,8 @@ export function issuesRoutes({ app, store, webhooks, baseUrl }: RouteContext): v
 
     insertIssueEvent(gh, repo, issue.number, "opened", actor.id);
 
-    const ownerLogin = ownerLoginOf(gh, repo);
     const issueFmt = formatIssue(issue, gh, baseUrl)!;
-    webhooks.dispatch(
-      "issues",
-      "opened",
-      {
-        action: "opened",
-        issue: issueFmt,
-        repository: formatRepo(repo, gh, baseUrl),
-        sender: formatUser(actor, baseUrl),
-      },
-      ownerLogin,
-      repo.name,
-    );
+    void dispatchIssueWebhook(webhooks, gh, repo, issue, "opened", actor, baseUrl);
 
     return c.json(issueFmt, 201);
   });
@@ -473,33 +462,11 @@ export function issuesRoutes({ app, store, webhooks, baseUrl }: RouteContext): v
     if (patch.state === "closed" && oldState === "open") {
       adjustRepoOpenIssues(gh, repo.id, -1);
       insertIssueEvent(gh, repo, issue.number, "closed", actor.id);
-      webhooks.dispatch(
-        "issues",
-        "closed",
-        {
-          action: "closed",
-          issue: formatIssue(issue, gh, baseUrl)!,
-          repository: formatRepo(repo, gh, baseUrl),
-          sender: formatUser(actor, baseUrl),
-        },
-        ownerLogin,
-        repo.name,
-      );
+      void dispatchIssueWebhook(webhooks, gh, repo, issue, "closed", actor, baseUrl);
     } else if (patch.state === "open" && oldState === "closed") {
       adjustRepoOpenIssues(gh, repo.id, 1);
       insertIssueEvent(gh, repo, issue.number, "reopened", actor.id);
-      webhooks.dispatch(
-        "issues",
-        "reopened",
-        {
-          action: "reopened",
-          issue: formatIssue(issue, gh, baseUrl)!,
-          repository: formatRepo(repo, gh, baseUrl),
-          sender: formatUser(actor, baseUrl),
-        },
-        ownerLogin,
-        repo.name,
-      );
+      void dispatchIssueWebhook(webhooks, gh, repo, issue, "reopened", actor, baseUrl);
     }
 
     if (Array.isArray(body.labels)) {

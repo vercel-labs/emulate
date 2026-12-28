@@ -23,7 +23,7 @@ export function blobBytes(blob: GitHubBlob): Buffer {
 
 export function findOrCreateBlob(gh: GitHubStore, repoId: number, content: Buffer): GitHubBlob {
   const sha = gitObjectSha("blob", content);
-  const sameSha = gh.blobs.findBy("repo_id", repoId).find((blob) => blob.sha === sha);
+  const sameSha = gh.blobs.findOneByFields({ repo_id: repoId, sha });
   if (sameSha) return sameSha;
 
   const text = content.toString("utf8");
@@ -61,7 +61,7 @@ function treeContent(entries: GitTreeEntry[]): Buffer {
 
 export function findOrCreateTree(gh: GitHubStore, repoId: number, entries: GitTreeEntry[]): GitHubTree {
   const sha = gitObjectSha("tree", treeContent(entries));
-  const sameSha = gh.trees.findBy("repo_id", repoId).find((tree) => tree.sha === sha);
+  const sameSha = gh.trees.findOneByFields({ repo_id: repoId, sha });
   if (sameSha) return sameSha;
 
   const tree = gh.trees.insert({
@@ -106,7 +106,7 @@ function gitCommitContent(data: GitCommitData): Buffer {
 
 export function findOrCreateCommit(gh: GitHubStore, repoId: number, data: GitCommitData): GitHubCommit {
   const sha = gitObjectSha("commit", gitCommitContent(data));
-  const existing = gh.commits.findBy("repo_id", repoId).find((commit) => commit.sha === sha);
+  const existing = gh.commits.findOneByFields({ repo_id: repoId, sha });
   if (existing) return existing;
 
   const commit = gh.commits.insert({
@@ -120,7 +120,7 @@ export function findOrCreateCommit(gh: GitHubStore, repoId: number, data: GitCom
 }
 
 export function findCommitBySha(gh: GitHubStore, repoId: number, sha: string): GitHubCommit | undefined {
-  return gh.commits.findBy("repo_id", repoId).find((c) => c.sha === sha);
+  return gh.commits.findOneByFields({ repo_id: repoId, sha });
 }
 
 function peelToCommit(gh: GitHubStore, repoId: number, sha: string): GitHubCommit | undefined {
@@ -152,11 +152,10 @@ export function resolveRefToCommit(gh: GitHubStore, repo: GitHubRepo, refParam?:
   const refRec = candidates.map((candidate) => refs.find((r) => r.ref === candidate)).find(Boolean);
   if (refRec) return peelToCommit(gh, repo.id, refRec.sha);
 
-  const commits = gh.commits.findBy("repo_id", repo.id);
-  const exact = commits.find((c) => c.sha === ref);
+  const exact = findCommitBySha(gh, repo.id, ref);
   if (exact) return exact;
   if (/^[0-9a-f]{4,39}$/.test(ref)) {
-    return commits.find((c) => c.sha.startsWith(ref));
+    return gh.commits.findBy("repo_id", repo.id).find((c) => c.sha.startsWith(ref));
   }
   return undefined;
 }
@@ -223,7 +222,7 @@ export function flattenTree(gh: GitHubStore, repoId: number, treeSha: string): F
   const ancestors = new Set<string>();
   const walk = (sha: string, prefix: string, prefixBytes: number, prefixComponents: number) => {
     if (ancestors.has(sha)) return;
-    const tree = gh.trees.findBy("repo_id", repoId).find((t) => t.sha === sha);
+    const tree = gh.trees.findOneByFields({ repo_id: repoId, sha });
     if (!tree) return;
     ancestors.add(sha);
     try {
