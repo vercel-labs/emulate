@@ -74,7 +74,15 @@ curl -u "$TWILIO_ACCOUNT_SID:$TWILIO_AUTH_TOKEN" \
 
 The helper returns the latest local verification for that phone number, including `verification_sid`, `status`, `attempts`, and `code`. It is local-only test support, not a production Twilio API. The Verify inspector also shows each attempted code.
 
-For inbound SMS, configure a phone number `sms_url`, then call `POST /_twilio/simulate/inbound-message` with `To`, `From`, and `Body`. If the destination number is assigned to a Messaging Service with `inbound_request_url`, the simulator sends the inbound webhook there and includes `MessagingServiceSid`; otherwise it uses the phone number `sms_url`. For outbound delivery transitions, create a message with `StatusCallback`, then call `POST /_twilio/simulate/message-status`.
+For inbound SMS, configure a phone number `sms_url`, then call `POST /_twilio/simulate/inbound-message` with `To`, `From`, and `Body`. If the destination number is assigned to a Messaging Service with `inbound_request_url`, the simulator sends the inbound webhook there and includes `MessagingServiceSid`; otherwise it uses the phone number `sms_url`. For outbound delivery transitions, create a message with `StatusCallback`, then call `POST /_twilio/simulate/message-status` with `MessageSid` and `Status`.
+
+A failed delivery takes an `ErrorCode`: `POST /_twilio/simulate/message-status` with `Status` `failed` or `undelivered` and `ErrorCode=30003` sets the message `error_code` and sends `ErrorCode` in the status callback, as Twilio does. `error_message` is filled in for codes `30001` to `30008`, and an optional `ErrorMessage` sets it for any code. A later status that is not a failure clears both fields.
+
+```bash
+curl -u "$TWILIO_ACCOUNT_SID:$TWILIO_AUTH_TOKEN" \
+  http://localhost:4000/_twilio/simulate/message-status \
+  -d MessageSid=SM... -d Status=undelivered -d ErrorCode=30003
+```
 
 ## Simulator
 

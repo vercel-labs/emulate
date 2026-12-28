@@ -50,6 +50,7 @@ export function inspectorRoutes({ app, store }: RouteContext): void {
         escapeHtml(message.sid),
         escapeHtml(message.direction),
         escapeHtml(message.status),
+        escapeHtml(message.error_code === null ? "" : String(message.error_code)),
         escapeHtml(message.from ?? ""),
         escapeHtml(message.to),
         escapeHtml(message.body ?? ""),
@@ -57,7 +58,7 @@ export function inspectorRoutes({ app, store }: RouteContext): void {
       ]);
     return section(
       "Messages",
-      table(["SID", "Direction", "Status", "From", "To", "Body", "Created"], rows, "No messages."),
+      table(["SID", "Direction", "Status", "Error", "From", "To", "Body", "Created"], rows, "No messages."),
     );
   }
 
