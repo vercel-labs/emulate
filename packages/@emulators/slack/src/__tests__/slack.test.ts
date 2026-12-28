@@ -2685,6 +2685,40 @@ describe("Slack plugin - OAuth flow", () => {
     });
   });
 
+  async function exchangeAuthorize(fields: Record<string, string>) {
+    const callbackRes = await app.request(`${base}/oauth/v2/authorize/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        redirect_uri: "http://localhost:3000/callback",
+        client_id: "12345.67890",
+        ...fields,
+      }).toString(),
+    });
+    expect(callbackRes.status).toBe(302);
+    const code = new URL(callbackRes.headers.get("Location")!).searchParams.get("code")!;
+    const tokenRes = await app.request(`${base}/api/oauth.v2.access`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code,
+        client_id: "12345.67890",
+        client_secret: "test-secret",
+        redirect_uri: "http://localhost:3000/callback",
+      }).toString(),
+    });
+    return (await tokenRes.json()) as any;
+  }
+
+  async function callAuthTest(token: string) {
+    return (await (
+      await app.request(`${base}/api/auth.test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as any;
+  }
+
   it("renders the consent page", async () => {
     const res = await app.request(
       `${base}/oauth/v2/authorize?client_id=12345.67890&redirect_uri=http://localhost:3000/callback&scope=chat:write&state=xyz`,
@@ -2798,6 +2832,172 @@ describe("Slack plugin - OAuth flow", () => {
     const ss = getSlackStore(store);
     expect(ss.tokens.findBy("token_type", "user")).toEqual([]);
     expect(ss.installations.findOneBy("app_id", "A000000001")?.user_scopes).toEqual([]);
+  });
+
+  it("issues only a user token when the install asks only for user_scope", async () => {
+    const callbackRes = await app.request(`${base}/oauth/v2/authorize/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `user_id=U000000001&redirect_uri=http://localhost:3000/callback&user_scope=users:read&state=xyz&client_id=12345.67890`,
+    });
+    expect(callbackRes.status).toBe(302);
+    const code = new URL(callbackRes.headers.get("Location")!).searchParams.get("code")!;
+
+    const tokenRes = await app.request(`${base}/api/oauth.v2.access`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `code=${code}&client_id=12345.67890&client_secret=test-secret&redirect_uri=http://localhost:3000/callback`,
+    });
+    const token = (await tokenRes.json()) as any;
+    expect(token).toEqual({
+      ok: true,
+      app_id: "A000000001",
+      team: { id: "T000000001", name: "Emulate" },
+      enterprise: null,
+      is_enterprise_install: false,
+      authed_user: {
+        id: "U000000001",
+        scope: "users:read",
+        access_token: expect.stringMatching(/^xoxp-/),
+        token_type: "user",
+      },
+    });
+
+    const ss = getSlackStore(store);
+    expect(ss.tokens.findBy("token_type", "bot")).toEqual([]);
+    expect(ss.bots.all()).toEqual([]);
+    expect(ss.users.findOneBy("user_id", "U000000099")).toBeUndefined();
+    expect(ss.installations.findOneBy("app_id", "A000000001")).toMatchObject({
+      scopes: [],
+      user_scopes: ["users:read"],
+    });
+    const userToken = ss.tokens.findOneBy("token", token.authed_user.access_token)!;
+    expect(userToken).toMatchObject({ token_type: "user", user_id: "U000000001", scopes: ["users:read"] });
+    expect(userToken).not.toHaveProperty("bot_id");
+
+    const authTest = (await (
+      await app.request(`${base}/api/auth.test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token.authed_user.access_token}` },
+      })
+    ).json()) as any;
+    expect(authTest).toMatchObject({ ok: true, user_id: "U000000001", app_id: "A000000001" });
+    expect(authTest).not.toHaveProperty("bot_id");
+  });
+
+  it("keeps the configured bot scopes when the install requests no scopes", async () => {
+    const callbackRes = await app.request(`${base}/oauth/v2/authorize/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `user_id=U000000001&redirect_uri=http://localhost:3000/callback&state=xyz&client_id=12345.67890`,
+    });
+    const code = new URL(callbackRes.headers.get("Location")!).searchParams.get("code")!;
+
+    const tokenRes = await app.request(`${base}/api/oauth.v2.access`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `code=${code}&client_id=12345.67890&client_secret=test-secret&redirect_uri=http://localhost:3000/callback`,
+    });
+    const token = (await tokenRes.json()) as any;
+    expect(token.access_token).toMatch(/^xoxb-/);
+    expect(token.token_type).toBe("bot");
+    expect(token.scope).toBe("chat:write,channels:read");
+    expect(token.authed_user).toEqual({ id: "U000000001" });
+
+    const ss = getSlackStore(store);
+    expect(ss.tokens.findBy("token_type", "user")).toEqual([]);
+    expect(ss.tokens.findOneBy("token", token.access_token)?.scopes).toEqual(["chat:write", "channels:read"]);
+  });
+
+  it("reports no bot_id for the user token of an install that also requested bot scopes", async () => {
+    const callbackRes = await app.request(`${base}/oauth/v2/authorize/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `user_id=U000000001&redirect_uri=http://localhost:3000/callback&scope=chat:write&user_scope=users:read&state=xyz&client_id=12345.67890`,
+    });
+    const code = new URL(callbackRes.headers.get("Location")!).searchParams.get("code")!;
+
+    const tokenRes = await app.request(`${base}/api/oauth.v2.access`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `code=${code}&client_id=12345.67890&client_secret=test-secret&redirect_uri=http://localhost:3000/callback`,
+    });
+    const token = (await tokenRes.json()) as any;
+    expect(token.access_token).toMatch(/^xoxb-/);
+    expect(token.authed_user.access_token).toMatch(/^xoxp-/);
+    expect(getSlackStore(store).tokens.findOneBy("token", token.authed_user.access_token)).not.toHaveProperty("bot_id");
+
+    const authTestWithBotToken = (await (
+      await app.request(`${base}/api/auth.test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token.access_token}` },
+      })
+    ).json()) as any;
+    expect(authTestWithBotToken).toMatchObject({ ok: true, bot_id: "B000000099" });
+
+    const authTestWithUserToken = (await (
+      await app.request(`${base}/api/auth.test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token.authed_user.access_token}` },
+      })
+    ).json()) as any;
+    expect(authTestWithUserToken).toMatchObject({ ok: true, user_id: "U000000001" });
+    expect(authTestWithUserToken).not.toHaveProperty("bot_id");
+  });
+
+  it("does not reactivate a revoked bot when the reinstall asks only for user_scope", async () => {
+    const ss = getSlackStore(store);
+    const botToken = (await exchangeAuthorize({ user_id: "U000000001", scope: "chat:write" })).access_token as string;
+    expect(ss.bots.findOneBy("bot_id", "B000000099")).toMatchObject({ deleted: false });
+
+    const revoke = await app.request(`${base}/api/auth.revoke`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${botToken}` },
+    });
+    expect(await revoke.json()).toEqual({ ok: true, revoked: true });
+    expect(ss.users.findOneBy("user_id", "U000000099")?.deleted).toBe(true);
+    expect(ss.bots.findOneBy("bot_id", "B000000099")?.deleted).toBe(true);
+
+    const userOnly = await exchangeAuthorize({ user_id: "U000000001", user_scope: "users:read" });
+    expect(userOnly.access_token).toBeUndefined();
+    expect(ss.users.findOneBy("user_id", "U000000099")?.deleted).toBe(true);
+    expect(ss.bots.findOneBy("bot_id", "B000000099")?.deleted).toBe(true);
+    expect(ss.tokens.findBy("token_type", "bot")).toEqual([]);
+    expect(ss.installations.findOneBy("app_id", "A000000001")).toMatchObject({
+      bot_id: "B000000099",
+      bot_user_id: "U000000099",
+      scopes: ["chat:write"],
+      user_scopes: ["users:read"],
+    });
+
+    const userAuthTest = await callAuthTest(userOnly.authed_user.access_token);
+    expect(userAuthTest).toMatchObject({ ok: true, user_id: "U000000001" });
+    expect(userAuthTest).not.toHaveProperty("bot_id");
+  });
+
+  it("keeps the installed bot scopes when a user_scope-only install follows a bot install", async () => {
+    const ss = getSlackStore(store);
+    const botToken = (await exchangeAuthorize({ user_id: "U000000001", scope: "chat:write,channels:read" }))
+      .access_token as string;
+    const before = ss.installations.findOneBy("app_id", "A000000001")!;
+    expect(before).toMatchObject({
+      bot_id: "B000000099",
+      bot_user_id: "U000000099",
+      scopes: ["chat:write", "channels:read"],
+      user_scopes: [],
+    });
+
+    const userOnly = await exchangeAuthorize({ user_id: "U000000001", user_scope: "users:read" });
+    expect(userOnly.access_token).toBeUndefined();
+    expect(ss.installations.findOneBy("app_id", "A000000001")).toMatchObject({
+      installation_id: before.installation_id,
+      bot_id: "B000000099",
+      bot_user_id: "U000000099",
+      scopes: ["chat:write", "channels:read"],
+      user_scopes: ["users:read"],
+    });
+    expect(ss.users.findOneBy("user_id", "U000000099")?.deleted).toBe(false);
+    expect(await callAuthTest(botToken)).toMatchObject({ ok: true, bot_id: "B000000099" });
   });
 });
 

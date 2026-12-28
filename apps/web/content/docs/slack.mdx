@@ -177,7 +177,7 @@ A modal receiver must acknowledge within three seconds. An empty HTTP 200 closes
 
 - `GET /oauth/v2/authorize` - authorization endpoint (shows user picker)
 - `POST /oauth/v2/authorize/callback` - local user picker callback that creates the auth code
-- `POST /api/oauth.v2.access` - token exchange
+- `POST /api/oauth.v2.access` - token exchange (an install that requests only `user_scope` gets a user token and no bot token)
 - `POST /api/apps.uninstall` - uninstall an app and revoke its workspace tokens
 - `GET /.well-known/openid-configuration` - OpenID discovery for the local issuer
 - `GET /openid/connect/keys` - JWKS with the RSA key that signs `id_token`s
@@ -196,7 +196,7 @@ Uninstall dispatches `app_uninstalled` and `tokens_revoked` to matching event su
 
 - `GET /` - tabbed local inspector for conversations, messages, files, views, auth records, incoming webhooks, event subscriptions, and event deliveries
 
-`oauth.v2.access` returns a bot token, `bot_user_id`, `app_id`, team details, and the `authed_user` object. When `user_scope` is requested, `authed_user` also includes a user token and granted user scopes.
+`oauth.v2.access` returns a bot token, `bot_user_id`, `app_id`, team details, and the `authed_user` object. When `user_scope` is requested, `authed_user` also includes a user token and granted user scopes. An install that requests only `user_scope` gets no bot token, so its response has no top-level `access_token`, `token_type`, `scope`, or `bot_user_id`, and `auth.test` with its user token reports no `bot_id`.
 
 ## Event Dispatching
 
