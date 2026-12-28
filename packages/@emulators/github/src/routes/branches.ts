@@ -21,6 +21,7 @@ import {
 } from "../helpers.js";
 import {
   assertBranchUpdateAllowed,
+  conflictingRefName,
   assertRepoAdmin,
   assertRepoContentsRead,
   assertRepoContentsWrite,
@@ -826,6 +827,9 @@ export function branchesAndGitRoutes({ app, store, webhooks, baseUrl }: RouteCon
     }
     if (gh.refs.findBy("repo_id", repo.id).some((r) => r.ref === fullRef)) {
       throw new ApiError(422, "Reference already exists");
+    }
+    if (conflictingRefName(gh, repo.id, fullRef)) {
+      throw new ApiError(422, "Reference cannot be created");
     }
     if (fullRef.startsWith("refs/heads/")) {
       const branchName = fullRef.slice("refs/heads/".length);

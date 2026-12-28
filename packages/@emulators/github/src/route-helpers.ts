@@ -1,7 +1,7 @@
 import type { AuthUser } from "@emulators/core";
 import { ApiError, notFound, unauthorized, forbidden } from "@emulators/core";
 import type { GitHubStore } from "./store.js";
-import type { GitHubRepo, GitHubUser } from "./entities.js";
+import type { GitHubCommit, GitHubRepo, GitHubUser } from "./entities.js";
 import { generateNodeId } from "./helpers.js";
 
 export { notFound as notFoundResponse };
@@ -229,10 +229,13 @@ function branchRestrictionsAllow(
   });
 }
 
-function introducedRangeContainsMerge(gh: GitHubStore, repoId: number, currentSha: string, targetSha: string): boolean {
-  const commits = new Map(gh.commits.findBy("repo_id", repoId).map((commit) => [commit.sha, commit]));
+function introducedRangeContainsMerge(
+  commits: Map<string, GitHubCommit>,
+  currentSha: string | undefined,
+  targetSha: string,
+): boolean {
   const currentReachable = new Set<string>();
-  const currentStack = [currentSha];
+  const currentStack = currentSha ? [currentSha] : [];
   while (currentStack.length) {
     const sha = currentStack.pop()!;
     if (currentReachable.has(sha)) continue;
@@ -253,6 +256,50 @@ function introducedRangeContainsMerge(gh: GitHubStore, repoId: number, currentSh
     targetStack.push(...commit.parent_shas);
   }
   return false;
+}
+
+/**
+ * The existing ref that a new ref cannot sit beside, because one name is a directory of the other (`refs/heads/topic`
+ * and `refs/heads/topic/sub`). Git stores refs as paths, so it refuses such a pair, and a store that held one could
+ * not be mirrored for a clone. `pending` names refs the same write creates, and `removed` names refs it deletes.
+ */
+export function conflictingRefName(
+  gh: GitHubStore,
+  repoId: number,
+  ref: string,
+  options: { pending?: Iterable<string>; removed?: Iterable<string> } = {},
+): string | undefined {
+  const removed = new Set(options.removed ?? []);
+  const names = new Set<string>(options.pending ?? []);
+  for (const row of gh.refs.findBy("repo_id", repoId)) names.add(row.ref);
+  for (const branch of gh.branches.findBy("repo_id", repoId)) names.add(`refs/heads/${branch.name}`);
+  for (const existing of names) {
+    if (existing === ref || removed.has(existing)) continue;
+    if (existing.startsWith(`${ref}/`) || ref.startsWith(`${existing}/`)) return existing;
+  }
+  return undefined;
+}
+
+/**
+ * Whether moving a branch to the target brings in a merge commit. An update is measured against the commit the branch
+ * held. A branch being created has no history of its own, so it is measured against the default branch: a recreated
+ * branch cannot take on a merge that the default branch's history does not already hold, even one that is already
+ * stored on another branch. When the target is not a stored commit, only its own parent count is known.
+ */
+function linearHistoryViolated(
+  gh: GitHubStore,
+  repo: GitHubRepo,
+  branchName: string,
+  options: { parentCount?: number; currentSha?: string; targetSha?: string },
+): boolean {
+  const commits = new Map(gh.commits.findBy("repo_id", repo.id).map((commit) => [commit.sha, commit]));
+  if (!options.targetSha || !commits.has(options.targetSha)) return (options.parentCount ?? 1) > 1;
+  if (options.currentSha) return introducedRangeContainsMerge(commits, options.currentSha, options.targetSha);
+  const baseSha =
+    branchName === repo.default_branch
+      ? undefined
+      : gh.branches.findBy("repo_id", repo.id).find((branch) => branch.name === repo.default_branch)?.sha;
+  return introducedRangeContainsMerge(commits, baseSha, options.targetSha);
 }
 
 export function assertBranchUpdateAllowed(
@@ -293,9 +340,7 @@ export function assertBranchUpdateAllowed(
   const invalidHistory =
     options.deletion !== true &&
     protection.required_linear_history &&
-    (options.currentSha && options.targetSha
-      ? introducedRangeContainsMerge(gh, repo.id, options.currentSha, options.targetSha)
-      : (options.parentCount ?? 1) > 1);
+    linearHistoryViolated(gh, repo, branchName, options);
   const blockedForcePush = options.deletion !== true && options.force === true && !protection.allow_force_pushes;
 
   if (restricted || blockedDeletion || requirementsBlockDirectUpdate || invalidHistory || blockedForcePush) {

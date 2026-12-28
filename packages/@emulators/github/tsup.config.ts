@@ -11,7 +11,7 @@ const copyFonts = async () => {
 };
 
 export default defineConfig({
-  entry: ["src/index.ts"],
+  entry: ["src/index.ts", "src/browser.ts"],
   format: ["esm"],
   dts: false,
   sourcemap: true,
