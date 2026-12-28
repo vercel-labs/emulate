@@ -117,4 +117,100 @@ describe("Slack plugin - response fields", () => {
     expect(negative.members).toHaveLength(1);
     expect(negative.response_metadata.next_cursor).not.toBe("");
   });
+
+  it("rejects unknown, deleted, non-string, and null cursors in conversations.history", async () => {
+    for (const text of ["one", "two", "three", "four"]) {
+      await call("chat.postMessage", { channel, text });
+    }
+
+    const firstPage = await call("conversations.history", { channel, limit: 2 });
+    expect(firstPage.ok).toBe(true);
+    const cursor = firstPage.response_metadata.next_cursor;
+    expect(cursor).not.toBe("");
+
+    await call("chat.delete", { channel, ts: cursor });
+
+    expect(await call("conversations.history", { channel, limit: 2, cursor })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+    expect(await call("conversations.history", { channel, cursor: "nope" })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+    expect(await call("conversations.history", { channel, cursor: 42 })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+    expect(await call("conversations.history", { channel, cursor: null })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+  });
+
+  it("clamps conversations.history limits instead of throwing on negative values", async () => {
+    for (const text of ["one", "two", "three"]) {
+      await call("chat.postMessage", { channel, text });
+    }
+
+    const negative = await call("conversations.history", { channel, limit: -1 });
+    expect(negative.ok).toBe(true);
+    expect(negative.messages).toHaveLength(1);
+    expect(negative.has_more).toBe(true);
+    expect(negative.response_metadata.next_cursor).not.toBe("");
+
+    const zero = await call("conversations.history", { channel, limit: 0 });
+    expect(zero.ok).toBe(true);
+    expect(zero.messages).toHaveLength(3);
+  });
+
+  it("rejects unknown, non-string, and null cursors and clamps limits in conversations.list", async () => {
+    await call("conversations.create", { name: "second-channel" });
+
+    expect(await call("conversations.list", { cursor: "C000000404" })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+    expect(await call("conversations.list", { cursor: 42 })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+    expect(await call("conversations.list", { cursor: null })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+
+    const negative = await call("conversations.list", { limit: -1 });
+    expect(negative.ok).toBe(true);
+    expect(negative.channels).toHaveLength(1);
+    expect(negative.response_metadata.next_cursor).not.toBe("");
+
+    const zero = await call("conversations.list", { limit: 0 });
+    expect(zero.ok).toBe(true);
+    expect(zero.channels.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("rejects unknown, non-string, and null cursors and clamps limits in users.list", async () => {
+    expect(await call("users.list", { cursor: "U000000404" })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+    expect(await call("users.list", { cursor: 42 })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+    expect(await call("users.list", { cursor: null })).toMatchObject({
+      ok: false,
+      error: "invalid_cursor",
+    });
+
+    const negative = await call("users.list", { limit: -1 });
+    expect(negative.ok).toBe(true);
+    expect(negative.members).toHaveLength(1);
+    expect(negative.response_metadata.next_cursor).not.toBe("");
+
+    const zero = await call("users.list", { limit: 0 });
+    expect(zero.ok).toBe(true);
+    expect(zero.members.length).toBeGreaterThanOrEqual(3);
+  });
 });

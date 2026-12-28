@@ -907,6 +907,31 @@ export function parseSlackBoolean(value: unknown): boolean | undefined {
   return undefined;
 }
 
+/**
+ * Parses and clamps a Slack pagination `limit` argument to `[1, maxLimit]`.
+ * Missing, blank, non-numeric, non-finite, or zero values fall back to `defaultLimit`;
+ * negative values clamp to `1`, matching Slack's pagination clamping and avoiding 500s.
+ */
+export function parseSlackPaginationLimit(value: unknown, defaultLimit = 100, maxLimit = 1000): number {
+  const numeric = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+  if (typeof numeric !== "number" || !Number.isFinite(numeric)) return defaultLimit;
+  const truncated = Math.trunc(numeric);
+  if (truncated === 0) return defaultLimit;
+  return Math.min(Math.max(truncated, 1), maxLimit);
+}
+
+/**
+ * Validates a Slack pagination `cursor` argument. Omitted or empty string starts at
+ * the first page; non-string values (including `null`) return `invalid_cursor`.
+ */
+export function parseSlackPaginationCursor(
+  value: unknown,
+): { ok: true; cursor: string } | { ok: false; error: "invalid_cursor" } {
+  if (value === undefined) return { ok: true, cursor: "" };
+  if (typeof value !== "string") return { ok: false, error: "invalid_cursor" };
+  return { ok: true, cursor: value };
+}
+
 function setOptionalStringField<K extends Extract<SlackRichMessageFieldName, keyof SlackRichMessageFields>>(
   body: Record<string, unknown>,
   fields: SlackRichMessageFields,
