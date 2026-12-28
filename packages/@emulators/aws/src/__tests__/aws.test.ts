@@ -961,6 +961,60 @@ describe("AWS plugin - S3 ListObjectsV2 pagination", () => {
     expect(text).toContain("<Key>sa-c.txt</Key>");
     expect(text).toContain("<StartAfter>sa-a.txt</StartAfter>");
   });
+
+  describe("with a delimiter", () => {
+    const list = async (query: string) => {
+      const res = await app.request(`${base}/emulate-default?list-type=2&${query}`, { headers: authHeaders() });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      return {
+        keys: [...text.matchAll(/<Key>(.*?)<\/Key>/g)].map((m) => m[1]),
+        prefixes: [...text.matchAll(/<CommonPrefixes><Prefix>(.*?)<\/Prefix>/g)].map((m) => m[1]),
+        keyCount: Number(/<KeyCount>(.*?)<\/KeyCount>/.exec(text)?.[1]),
+        truncated: /<IsTruncated>(.*?)<\/IsTruncated>/.exec(text)?.[1] === "true",
+        token: /<NextContinuationToken>(.*?)<\/NextContinuationToken>/.exec(text)?.[1],
+      };
+    };
+
+    beforeEach(async () => {
+      for (const key of ["a/1", "a/2", "b/1", "m.txt", "n.txt", "z/1"]) {
+        await app.request(`${base}/emulate-default/${key}`, { method: "PUT", headers: authHeaders(), body: "x" });
+      }
+    });
+
+    it("counts each common prefix toward max-keys and returns it once", async () => {
+      const pages: string[][] = [];
+      let token: string | undefined;
+      do {
+        const page = await list(
+          `delimiter=/&max-keys=2${token ? `&continuation-token=${encodeURIComponent(token)}` : ""}`,
+        );
+        pages.push([...page.prefixes, ...page.keys]);
+        expect(page.keyCount).toBe(page.prefixes.length + page.keys.length);
+        expect(page.truncated).toBe(page.token !== undefined);
+        token = page.token;
+      } while (token && pages.length < 10);
+      expect(pages).toEqual([["a/", "b/"], ["m.txt", "n.txt"], ["z/"]]);
+    });
+
+    it("skips a common prefix that sorts before start-after", async () => {
+      const page = await list("delimiter=/&start-after=a/1");
+      expect(page.prefixes).toEqual(["b/", "z/"]);
+      expect(page.keys).toEqual(["m.txt", "n.txt"]);
+    });
+
+    it("lists keys directly under the requested prefix", async () => {
+      const page = await list("prefix=a/&delimiter=/");
+      expect(page.prefixes).toEqual([]);
+      expect(page.keys).toEqual(["a/1", "a/2"]);
+    });
+
+    it("returns an empty page for max-keys=0", async () => {
+      for (const query of ["max-keys=0", "delimiter=/&max-keys=0"]) {
+        expect(await list(query)).toEqual({ keys: [], prefixes: [], keyCount: 0, truncated: false, token: undefined });
+      }
+    });
+  });
 });
 
 describe("AWS plugin - S3 Presigned POST", () => {
