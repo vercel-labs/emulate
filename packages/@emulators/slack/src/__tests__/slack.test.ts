@@ -1582,6 +1582,27 @@ describe("Slack plugin - conversations", () => {
       "reply 2",
       "reply 3",
     ]);
+    const firstPage = await replies({ oldest: "1700000001.000002", limit: 2 });
+    expect(firstPage.messages.map((message: any) => message.text)).toEqual(["parent", "reply 2"]);
+    expect(firstPage.has_more).toBe(true);
+    expect(firstPage.response_metadata.next_cursor).toBe("1700000001.000100");
+
+    const secondPage = await replies({
+      oldest: "1700000001.000002",
+      limit: 2,
+      cursor: firstPage.response_metadata.next_cursor,
+    });
+    expect(secondPage.messages.map((message: any) => message.text)).toEqual(["reply 3"]);
+    expect(secondPage.has_more).toBe(false);
+    expect(secondPage.response_metadata.next_cursor).toBe("");
+
+    const exactPage = await replies({ latest: "1700000001.000004", limit: 2 });
+    expect(exactPage.messages.map((message: any) => message.text)).toEqual(["parent", "reply 1"]);
+    expect(exactPage.has_more).toBe(false);
+    expect(exactPage.response_metadata.next_cursor).toBe("");
+
+    expect((await replies({ cursor: "not-a-message" })).error).toBe("invalid_cursor");
+
     expect((await replies({ oldest: "yesterday" })).error).toBe("invalid_ts_oldest");
     expect((await replies({ latest: "1.2.3" })).error).toBe("invalid_ts_latest");
 
