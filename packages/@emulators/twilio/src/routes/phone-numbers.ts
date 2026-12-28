@@ -12,6 +12,13 @@ import {
   twilioError,
   twilioList,
 } from "../helpers.js";
+import {
+  MAGIC_AVAILABLE_AREA_CODE,
+  MAGIC_PURCHASE_AREA_CODE,
+  MAGIC_PURCHASE_NUMBER,
+  MAGIC_VALID_NUMBER,
+  magicInputError,
+} from "../magic-numbers.js";
 
 export function phoneNumberRoutes({ app, store }: RouteContext): void {
   const ts = getTwilioStore(store);
@@ -37,7 +44,14 @@ export function phoneNumberRoutes({ app, store }: RouteContext): void {
     const account = authenticatedAccount(c);
     if (account instanceof Response) return account;
     const body = await parseTwilioBody(c);
-    const phoneNumber = normalizePhoneNumber(bodyString(body, "PhoneNumber"));
+    const requestedNumber = bodyString(body, "PhoneNumber");
+    const areaCode = requestedNumber ? undefined : bodyString(body, "AreaCode");
+    const phoneNumber = normalizePhoneNumber(
+      areaCode === MAGIC_AVAILABLE_AREA_CODE ? MAGIC_VALID_NUMBER : requestedNumber,
+    );
+    const magicError =
+      magicInputError(c, MAGIC_PURCHASE_NUMBER, phoneNumber) ?? magicInputError(c, MAGIC_PURCHASE_AREA_CODE, areaCode);
+    if (magicError) return magicError;
     if (!phoneNumber) return twilioError(c, 400, "PhoneNumber is invalid", 21421);
     const existing = ts.phoneNumbers.findOneBy("phone_number", phoneNumber);
     if (existing) return twilioError(c, 400, "Phone number is already owned by this account", 21452);

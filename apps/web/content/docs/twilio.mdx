@@ -63,6 +63,35 @@ Only an `active` account can send messages or place calls. Set the seeded accoun
 
 Number searches return the `available_phone_numbers` seed entries for the requested country and `type`: `Local.json` returns `local` entries, `Mobile.json` returns `mobile` entries, and `TollFree.json` returns `toll_free` entries. When the seed has no entries for a country and type, local searches in `US` and `CA` return 100 generated numbers from the fictional 555-0100 to 555-0199 range. Generated numbers use the requested `AreaCode`, so area code 306 starts at `+13065550100`, and `US` searches without an `AreaCode` use 415 while `CA` searches use 416. Mobile and toll-free searches return only seeded numbers. `AreaCode`, `Contains`, `SmsEnabled`, `MmsEnabled`, `VoiceEnabled`, and `PageSize` filter the results, and a number already bought as an incoming phone number is left out until it is released. Results use the live API's capability keys `voice`, `SMS`, `MMS`, and `fax`, while seed entries use lower-case keys. An `AreaCode` that is not a North American area code returns HTTP 400 with error `21451`, "Invalid area code", and `TollFree.json` returns the same error for a prefix that is not toll-free.
 
+## Magic Numbers
+
+The emulator answers Twilio's [magic inputs](https://www.twilio.com/docs/iam/test-credentials) the way Twilio's test credentials do, so a test can trigger a specific REST error without seeding anything. The seeded credentials work for these requests. A magic input that fails returns its error before a message, call, or phone number is created.
+
+| Route | Parameter | Value | Result |
+|-------|-----------|-------|--------|
+| `Messages.json` | `To` | `+15005550001` | HTTP 400, error `21211`, invalid number |
+| `Messages.json` | `To` | `+15005550002` | HTTP 400, error `21612`, cannot route to this number |
+| `Messages.json` | `To` | `+15005550003` | HTTP 400, error `21408`, no international permission |
+| `Messages.json` | `To` | `+15005550004` | HTTP 400, error `21610`, number is blocked |
+| `Messages.json` | `To` | `+15005550009` | HTTP 400, error `21614`, number cannot receive SMS |
+| `Messages.json` | `From` | `+15005550001` | HTTP 400, error `21212`, invalid number |
+| `Messages.json` | `From` | `+15005550007` | HTTP 400, error `21606`, not owned or not SMS-capable |
+| `Messages.json` | `From` | `+15005550008` | HTTP 429, error `21611`, SMS queue is full |
+| `Messages.json` | `From` | `+15005550006` | Valid sender, no seeded phone number needed |
+| `Calls.json` | `To` | `+15005550001` | HTTP 400, error `21217`, invalid number |
+| `Calls.json` | `To` | `+15005550002` | HTTP 400, error `21214`, cannot route to this number |
+| `Calls.json` | `To` | `+15005550003` | HTTP 400, error `21215`, no international permission |
+| `Calls.json` | `To` | `+15005550004` | HTTP 400, error `21216`, number is blocked |
+| `Calls.json` | `From` | `+15005550001` | HTTP 400, error `21212`, invalid number |
+| `Calls.json` | `From` | `+15005550006` | Valid caller, no seeded phone number needed |
+| `IncomingPhoneNumbers.json` | `PhoneNumber` | `+15005550000` | HTTP 400, error `21422`, number is unavailable |
+| `IncomingPhoneNumbers.json` | `PhoneNumber` | `+15005550001` | HTTP 400, error `21421`, invalid number |
+| `IncomingPhoneNumbers.json` | `PhoneNumber` | `+15005550006` | Number is bought |
+| `IncomingPhoneNumbers.json` | `AreaCode` | `533` | HTTP 400, error `21452`, no numbers in this area code |
+| `IncomingPhoneNumbers.json` | `AreaCode` | `500` | `+15005550006` is bought |
+
+The emulator differs from Twilio's test credentials in three ways. Twilio refuses every `From` except `+15005550006`, while the emulator also accepts the phone numbers the account owns. Twilio sends no status callbacks for test sends, while the emulator sends them for every message it accepts. A magic `To` applies to SMS only, so `whatsapp:+15005550001` is accepted.
+
 ## SMS And OTP Testing
 
 The seeded Verify Service uses code `123456`, so most local OTP tests can start a verification through the normal Verify API and submit that code. Tests that need to read the current local code can use the authenticated helper route:

@@ -16,6 +16,7 @@ import {
   twilioError,
   twilioList,
 } from "../helpers.js";
+import { MAGIC_MESSAGE_FROM, MAGIC_MESSAGE_TO, MAGIC_VALID_NUMBER, magicInputError } from "../magic-numbers.js";
 
 export function messageRoutes({ app, store }: RouteContext): void {
   const ts = getTwilioStore(store);
@@ -46,6 +47,8 @@ export function messageRoutes({ app, store }: RouteContext): void {
     const explicitFrom = normalizePhoneNumber(bodyString(body, "From") ?? undefined);
     const sender = resolveSender(c, account, explicitFrom, serviceSid);
     if (sender instanceof Response) return sender;
+    const magicTo = magicInputError(c, MAGIC_MESSAGE_TO, to);
+    if (magicTo) return magicTo;
     const statusCallback = bodyString(body, "StatusCallback") ?? sender.statusCallback;
     const message = ts.messages.insert({
       sid: twilioSid(mediaUrls.length > 0 ? "MM" : "SM"),
@@ -193,10 +196,13 @@ export function messageRoutes({ app, store }: RouteContext): void {
     }
 
     if (explicitFrom) {
+      const magicFrom = magicInputError(c, MAGIC_MESSAGE_FROM, explicitFrom);
+      if (magicFrom) return magicFrom;
       const number = ts.phoneNumbers.findOneBy("phone_number", explicitFrom);
-      if (!number || number.account_sid !== account.sid)
+      const owned = number && number.account_sid === account.sid ? number : null;
+      if (!owned && explicitFrom !== MAGIC_VALID_NUMBER)
         return twilioError(c, 400, "From phone number is not owned by this account", 21606);
-      return { from: explicitFrom, statusCallback: number.status_callback ?? service?.status_callback ?? null };
+      return { from: explicitFrom, statusCallback: owned?.status_callback ?? service?.status_callback ?? null };
     }
 
     if (service && serviceSid) {
