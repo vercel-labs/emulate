@@ -3,8 +3,10 @@ import type { Context } from "@emulators/core";
 import {
   applyLabelMutation,
   createStoredMessage,
+  InvalidRecipientsError,
   deleteMessage,
   dedupeLabelIds,
+  deliverSentMessage,
   findMissingLabelIds,
   formatMessageResource,
   getAttachmentById,
@@ -65,14 +67,18 @@ export function messageRoutes({ app, store }: RouteContext): void {
     }
 
     try {
-      const message = createStoredMessage(gs, {
+      const stored = createStoredMessage(gs, {
         user_email: authEmail,
         ...messageInput,
         label_ids: defaultLabelIds,
       });
+      const message = mode === "send" ? deliverSentMessage(gs, stored) : stored;
 
       return c.json(formatMessageResource(gs, message, "full"));
-    } catch {
+    } catch (error) {
+      if (error instanceof InvalidRecipientsError) {
+        return googleApiError(c, 400, error.message, "invalidArgument", "INVALID_ARGUMENT");
+      }
       return googleApiError(c, 400, "Invalid raw MIME message payload.", "invalidArgument", "INVALID_ARGUMENT");
     }
   };
