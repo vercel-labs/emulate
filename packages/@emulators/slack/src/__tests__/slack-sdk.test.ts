@@ -37,6 +37,17 @@ describe("Slack plugin - real @slack/web-api WebClient baseline", () => {
     expect(team.team?.name).toBe("Emulate");
   });
 
+  it("reports the token's granted scopes in X-OAuth-Scopes", async () => {
+    const granted = ["chat:write", "channels:read", "users:read", "reactions:write"];
+    const auth = await client.auth.test();
+    expect(auth.response_metadata?.scopes).toEqual(granted);
+    const channels = await client.conversations.list();
+    expect(channels.response_metadata?.scopes).toEqual(granted);
+
+    const anonymous = await fetch(`${emulator!.url}/api/auth.test`, { method: "POST" });
+    expect(anonymous.headers.has("x-oauth-scopes")).toBe(false);
+  });
+
   it("uses an OAuth generated bot token through the Slack SDK", async () => {
     expect(emulator).toBeDefined();
     const ss = getSlackStore(emulator!.store);
