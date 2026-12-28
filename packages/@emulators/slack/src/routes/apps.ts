@@ -1,6 +1,6 @@
 import { constantTimeSecretEqual, type RouteContext } from "@emulators/core";
 import { dispatchSlackEvent } from "../events.js";
-import { parseSlackBody, slackError, slackOk } from "../helpers.js";
+import { parseSlackBody, setSlackScopesHeader, slackError, slackOk } from "../helpers.js";
 import { getSlackStore } from "../store.js";
 import { isSlackTokenRevoked, revokeSlackTokens, slackRequestToken } from "../tokens.js";
 
@@ -16,6 +16,8 @@ export function appsRoutes({ app, store, webhooks, tokenMap }: RouteContext): vo
     const tokenRecord = ss.tokens.findOneBy("token", token);
     const authUser = tokenMap?.get(token);
     if (!tokenRecord && !authUser) return slackError(c, "invalid_auth");
+    // A token passed as a JSON or query argument still authenticates the call, so it reports its scopes like any other.
+    setSlackScopesHeader(c, tokenRecord?.scopes ?? authUser?.scopes ?? []);
 
     const clientId = typeof body.client_id === "string" ? body.client_id : "";
     const clientSecret = typeof body.client_secret === "string" ? body.client_secret : "";

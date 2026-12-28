@@ -134,7 +134,7 @@ export function parseSlackBasicAuth(value: string | undefined): { clientId: stri
 export function requireSlackScopes(c: Context, store: Store, requirements: SlackScopeRequirement[]) {
   if (!isSlackStrictScopes(store)) return undefined;
 
-  const provided = slackProvidedScopes(c);
+  const provided = slackGrantedScopes(c);
   const providedSet = new Set(provided);
   const missing = requirements.filter((requirement) => {
     if (Array.isArray(requirement)) {
@@ -154,11 +154,38 @@ export function requireSlackScopes(c: Context, store: Store, requirements: Slack
 }
 
 export function hasSlackScope(c: Context, scope: string): boolean {
-  return slackProvidedScopes(c).includes(scope);
+  return slackGrantedScopes(c).includes(scope);
 }
 
-function slackProvidedScopes(c: Context): string[] {
+/**
+ * Returns the scopes the calling credential grants. The auth middleware and the Slack token record both record them,
+ * and Slack reports the same list in the `X-OAuth-Scopes` header and in the `provided` field of a `missing_scope` error.
+ */
+export function slackGrantedScopes(c: Context): string[] {
   return c.get("authScopes") ?? c.get("authUser")?.scopes ?? [];
+}
+
+/** Slack scope names are ASCII identifiers, so anything else cannot be a scope and cannot go in a header value. */
+const SLACK_SCOPE_NAME = /^[A-Za-z0-9._:-]+$/;
+
+/**
+ * Builds the `X-OAuth-Scopes` value Slack sends: the granted scope names, comma separated. Entries that are not scope
+ * names are left out, so a malformed seed value cannot turn a valid response into a header write error.
+ */
+export function slackScopeHeaderValue(scopes: string[]): string | undefined {
+  const names = scopes.filter((scope) => SLACK_SCOPE_NAME.test(scope));
+  return names.length > 0 ? names.join(",") : undefined;
+}
+
+/** Reports a request's granted scopes in `X-OAuth-Scopes`. Setting the header never changes the response status or body. */
+export function setSlackScopesHeader(c: Context, scopes: string[]): void {
+  const value = slackScopeHeaderValue(scopes);
+  if (!value) return;
+  try {
+    c.header("X-OAuth-Scopes", value);
+  } catch {
+    // A response that can no longer take headers keeps its status and body: the scope list is only metadata.
+  }
 }
 
 export function slackConversationReadScope(ch: SlackChannel): string {

@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { WebClient } from "@slack/web-api";
+import { ErrorCode, WebClient } from "@slack/web-api";
 import { getSlackStore } from "../index.js";
 import { SLACK_MESSAGE_TEXT_LIMIT } from "../helpers.js";
-import { slackTestToken, startSlackTestEmulator, type SlackTestEmulator } from "./helpers.js";
+import { authHeaders, slackTestToken, startSlackTestEmulator, type SlackTestEmulator } from "./helpers.js";
 
 describe("Slack plugin - real @slack/web-api WebClient baseline", () => {
   let emulator: SlackTestEmulator | undefined;
@@ -35,6 +35,33 @@ describe("Slack plugin - real @slack/web-api WebClient baseline", () => {
     const team = await client.team.info();
     expect(team.ok).toBe(true);
     expect(team.team?.name).toBe("Emulate");
+  });
+
+  it("reports the token's granted scopes in X-OAuth-Scopes", async () => {
+    const granted = ["chat:write", "channels:read", "users:read", "reactions:write"];
+
+    const auth = await client.auth.test();
+    expect(auth.response_metadata?.scopes).toEqual(granted);
+    const channels = await client.conversations.list();
+    expect(channels.response_metadata?.scopes).toEqual(granted);
+
+    // Slack sends the header on Web API error responses to an authenticated token too.
+    const failure = await client.conversations.info({ channel: "C000000404" }).catch((error) => error);
+    expect(failure.code).toBe(ErrorCode.PlatformError);
+    expect(failure.data.error).toBe("channel_not_found");
+    expect(failure.data.response_metadata.scopes).toEqual(granted);
+  });
+
+  it("sends X-OAuth-Scopes as a comma separated list, and no header without a token", async () => {
+    const authenticated = await fetch(`${emulator!.url}/api/auth.test`, {
+      method: "POST",
+      headers: authHeaders(),
+    });
+    expect(authenticated.headers.get("x-oauth-scopes")).toBe("chat:write,channels:read,users:read,reactions:write");
+
+    const anonymous = await fetch(`${emulator!.url}/api/auth.test`, { method: "POST" });
+    expect(anonymous.headers.get("x-oauth-scopes")).toBeNull();
+    await expect(anonymous.json()).resolves.toMatchObject({ ok: false, error: "not_authed" });
   });
 
   it("uses an OAuth generated bot token through the Slack SDK", async () => {
@@ -89,6 +116,8 @@ describe("Slack plugin - real @slack/web-api WebClient baseline", () => {
     expect(auth.ok).toBe(true);
     expect(auth.user_id).toBe("U000000777");
     expect(auth.bot_id).toBe("B000000777");
+    // The generated token reports the scopes the install granted, not the test token's list.
+    expect(auth.response_metadata?.scopes).toEqual(["chat:write", "channels:read"]);
 
     const channel = ss.channels.findOneBy("name", "general")!.channel_id;
     const posted = await generatedClient.chat.postMessage({ channel, text: "from generated OAuth token" });

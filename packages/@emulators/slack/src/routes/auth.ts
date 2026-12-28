@@ -1,6 +1,6 @@
 import type { RouteContext } from "@emulators/core";
 import { getSlackStore } from "../store.js";
-import { parseSlackBody, parseSlackBoolean, slackOk, slackError } from "../helpers.js";
+import { parseSlackBody, parseSlackBoolean, slackOk, slackError, setSlackScopesHeader } from "../helpers.js";
 import { invalidateSlackToken, isSlackTokenInvalidated, isSlackTokenRevoked, slackRequestToken } from "../tokens.js";
 
 export function authRoutes(ctx: RouteContext): void {
@@ -62,6 +62,8 @@ export function authRoutes(ctx: RouteContext): void {
 
     const record = ss().tokens.findOneBy("token", token);
     if (!record && !tokenMap?.has(token)) return slackError(c, "invalid_auth");
+    // A token passed as a JSON or query argument still authenticates the call, so it reports its scopes like any other.
+    setSlackScopesHeader(c, record?.scopes ?? tokenMap?.get(token)?.scopes ?? []);
 
     if (parseSlackBoolean(body.test) === true) return slackOk(c, { revoked: false });
 

@@ -100,4 +100,39 @@ describe("Slack strict mode tokens", () => {
     const res = await app.request(`${base}/api/auth.test`, formRequest({ token: knownToken }));
     expect(await res.json()).toEqual({ ok: false, error: "invalid_auth" });
   });
+
+  it("reports granted scopes in X-OAuth-Scopes for a seeded token and for the fallback user", async () => {
+    const { app } = createTestApp(false);
+
+    const seeded = await authTest(app, knownToken);
+    expect(seeded.headers.get("x-oauth-scopes")).toBe("chat:write");
+
+    // Relaxed mode maps an unknown token to the fallback user, so the header reports that user's scopes.
+    const relaxed = await authTest(app, "xoxb-never-issued");
+    expect(relaxed.headers.get("x-oauth-scopes")).toBe("chat:write,channels:read");
+
+    // Strict mode rejects the same token, so no credential's scopes are reported.
+    const strict = await authTest(createTestApp(true).app, "xoxb-never-issued");
+    expect(strict.headers.get("x-oauth-scopes")).toBeNull();
+
+    // A request without a token is not authenticated, so it gets no header.
+    const anonymous = await app.request(`${base}/api/auth.test`, { method: "POST" });
+    expect(anonymous.headers.get("x-oauth-scopes")).toBeNull();
+  });
+
+  it("omits X-OAuth-Scopes when the token grants no scopes", async () => {
+    const store = new Store();
+    const tokenMap: TokenMap = new Map();
+    const app = new Hono();
+    app.onError(createApiErrorHandler());
+    app.use("*", createErrorHandler());
+    app.use("*", authMiddleware(tokenMap, undefined, undefined, slackPlugin.requestToken));
+    slackPlugin.register(app as any, store, new WebhookDispatcher(), base, tokenMap);
+    slackPlugin.seed?.(store, base);
+    seedFromConfig(store, base, { tokens: [{ token: "xoxb-no-scopes", user_id: "U000000001", scopes: [] }] });
+
+    const response = await authTest(app as Hono<any>, "xoxb-no-scopes");
+    expect(((await response.json()) as { ok: boolean }).ok).toBe(true);
+    expect(response.headers.get("x-oauth-scopes")).toBeNull();
+  });
 });
