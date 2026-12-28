@@ -28,7 +28,7 @@ function captureFetchRequests(teamId = "T000000001") {
           event: expect.objectContaining({ event_ts: expect.stringMatching(/^\d+\.\d+$/) }),
         });
         const envelope = body as { event_id: string; event_time: number };
-        expect(envelope.event_id).toMatch(/^Ev[0-9a-f]{32}$/);
+        expect(envelope.event_id).toMatch(/^Ev[0-9A-F]{32}$/);
         expect(Number.isInteger(envelope.event_time)).toBe(true);
         expect(envelope.event_time).toBeGreaterThan(0);
       }
@@ -148,8 +148,16 @@ describe("Slack plugin - event dispatch baseline", () => {
     }
 
     expect(capture.jsonBodies()).toEqual([
-      expect.objectContaining({ team_id: teams[0], event_id: expect.any(String), event_time: expect.any(Number) }),
-      expect.objectContaining({ team_id: teams[1], event_id: expect.any(String), event_time: expect.any(Number) }),
+      expect.objectContaining({
+        team_id: teams[0],
+        event_id: expect.stringMatching(/^Ev[0-9A-F]{32}$/),
+        event_time: expect.any(Number),
+      }),
+      expect.objectContaining({
+        team_id: teams[1],
+        event_id: expect.stringMatching(/^Ev[0-9A-F]{32}$/),
+        event_time: expect.any(Number),
+      }),
     ]);
   });
 

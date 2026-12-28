@@ -193,6 +193,7 @@ describe("Slack app event egress", () => {
     expect(delivery).toMatchObject({ status_code: null, success: false });
 
     const eventId = (delivery.payload as { event_id: string }).event_id;
+    expect(eventId).toMatch(/^Ev[0-9A-F]{32}$/);
     expect(await post(setup, "_slack/simulate/event-retry", { event_id: eventId })).toMatchObject({
       ok: true,
       success: false,
