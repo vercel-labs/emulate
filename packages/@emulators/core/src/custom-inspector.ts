@@ -1,5 +1,6 @@
 import { Hono, type RouteInfo } from "./http.js";
 import { registerFontRoutes } from "./fonts.js";
+import { clampMaxBodyBytes, clampMaxRequests, createRedactor } from "./redaction.js";
 import { escapeHtml, escapeAttr, renderInspectorPage, renderJsonDetails, renderStateView } from "./ui.js";
 
 export interface InspectorOptions {
@@ -34,29 +35,9 @@ export function createCustomInspector(name: string, baseUrl: string, options: In
     (!Array.isArray(options.redact) || options.redact.some((key) => typeof key !== "string"))
   )
     throw new Error("inspector.redact must be an array of field names");
-  const maxRequests = Math.max(1, Math.min(options.maxRequests ?? 100, 1000));
-  const maxBytes = Math.max(0, Math.min(options.maxBodyBytes ?? 8192, 65536));
-  const sensitive = new Set([
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "password",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "private_key",
-    ...(options.redact ?? []).map((s) => s.toLowerCase()),
-  ]);
-  function isSensitive(key: string): boolean {
-    if (sensitive.has(key.toLowerCase())) return true;
-    const normalized = key
-      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-      .replace(/[-\s]/g, "_")
-      .toLowerCase();
-    return sensitive.has(normalized) || /(?:^|_)(?:token|secret|password|api_key|private_key|cookie)$/.test(normalized);
-  }
+  const maxRequests = clampMaxRequests(options.maxRequests);
+  const maxBytes = clampMaxBodyBytes(options.maxBodyBytes);
+  const redactor = createRedactor(options.redact, maxBytes);
   const traces: Trace[] = [];
   const active = new WeakMap<Request, { trace: Trace; start: number; preview: Promise<unknown>; epoch: number }>();
   let epoch = 0;
@@ -64,18 +45,6 @@ export function createCustomInspector(name: string, baseUrl: string, options: In
   const assets = new Hono();
   registerFontRoutes(assets);
   const root = `${baseUrl}/_emulate`;
-  function redact(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(redact);
-    if (!value || typeof value !== "object") return value;
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, isSensitive(key) ? "[redacted]" : redact(item)]),
-    );
-  }
-  function headers(value: Headers): Record<string, string> {
-    return Object.fromEntries(
-      [...value].map(([key, val]) => [key, isSensitive(key) ? "[redacted]" : val.slice(0, maxBytes)]),
-    );
-  }
   async function preview(value: Request | Response): Promise<unknown> {
     if (!value.body || maxBytes === 0) return undefined;
     const type = value.headers.get("content-type") ?? "";
@@ -105,12 +74,13 @@ export function createCustomInspector(name: string, baseUrl: string, options: In
       const text = bytes.toString("utf8");
       if (type.includes("json")) {
         try {
-          return redact(JSON.parse(text));
+          return redactor.redactValue(JSON.parse(text));
         } catch {
           return "[invalid JSON omitted]";
         }
       }
-      if (type.includes("x-www-form-urlencoded")) return redact(Object.fromEntries(new URLSearchParams(text)));
+      if (type.includes("x-www-form-urlencoded"))
+        return redactor.redactValue(Object.fromEntries(new URLSearchParams(text)));
       return text;
     } catch {
       return "[large or streaming body omitted]";
@@ -118,10 +88,6 @@ export function createCustomInspector(name: string, baseUrl: string, options: In
       clearTimeout(timer);
       void reader.cancel().catch(() => {});
     }
-  }
-  function safePath(url: URL): string {
-    for (const key of [...url.searchParams.keys()]) if (isSensitive(key)) url.searchParams.set(key, "[redacted]");
-    return `${url.pathname}${url.search}`;
   }
   const api = {
     clear() {
@@ -132,9 +98,9 @@ export function createCustomInspector(name: string, baseUrl: string, options: In
       const trace: Trace = {
         id: nextId++,
         method: request.method,
-        path: safePath(new URL(request.url)),
+        path: redactor.redactPath(new URL(request.url)),
         route: route?.path,
-        request: { headers: headers(request.headers) },
+        request: { headers: redactor.redactHeaders(request.headers) },
       };
       active.set(request, { trace, start: performance.now(), preview: preview(request), epoch });
       return trace.id;
@@ -153,7 +119,7 @@ export function createCustomInspector(name: string, baseUrl: string, options: In
       entry.trace.duration = Math.round((performance.now() - entry.start) * 100) / 100;
       entry.trace.status = response.status;
       entry.trace.request.body = await entry.preview;
-      entry.trace.response = { headers: headers(response.headers), body: await preview(response) };
+      entry.trace.response = { headers: redactor.redactHeaders(response.headers), body: await preview(response) };
       if (entry.epoch !== epoch) return;
       traces.push(entry.trace);
       if (traces.length > maxRequests) traces.splice(0, traces.length - maxRequests);
@@ -184,7 +150,8 @@ export function createCustomInspector(name: string, baseUrl: string, options: In
         href: `${root}?tab=${id}`,
       }));
       let body = `<div class="s-card"><div class="s-title">${escapeHtml(name)}</div><p class="s-subtitle">${escapeHtml(baseUrl)}</p><form method="post" action="${escapeAttr(root)}/reset"><button type="submit" class="inspector-action">Reset to seed</button></form></div>`;
-      if (tab === "state") body += renderStateView(redact((runtime.snapshot() as { state: unknown }).state));
+      if (tab === "state")
+        body += renderStateView(redactor.redactValue((runtime.snapshot() as { state: unknown }).state));
       if (tab === "routes") {
         body += `<div class="inspector-scroll"><table class="inspector-table"><thead><tr><th>Method</th><th>Path</th><th>Request</th></tr></thead><tbody>${runtime
           .routes()
