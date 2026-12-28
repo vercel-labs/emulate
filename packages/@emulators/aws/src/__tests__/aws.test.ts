@@ -122,6 +122,101 @@ describe("AWS plugin - S3 Objects", () => {
     expect(getRes.headers.get("Last-Modified")).toBeTruthy();
   });
 
+  it.each(["path", "legacy alias"])("decodes a boto3-style aws-chunked PUT (%s)", async (addressing) => {
+    const payload = Buffer.from(Array.from({ length: 70_000 }, (_, i) => (i * 7) % 256));
+    const frame = Buffer.concat([
+      Buffer.from("10000\r\n"),
+      payload.subarray(0, 65_536),
+      Buffer.from("\r\n1170\r\n"),
+      payload.subarray(65_536),
+      Buffer.from(`\r\n0\r\nx-amz-checksum-sha256:${createHash("sha256").update(payload).digest("base64")}\r\n\r\n`),
+    ]);
+    const url =
+      addressing === "path" ? `${base}/emulate-default/chunked.bin` : `${base}/s3/emulate-default/chunked.bin`;
+    const putRes = await app.request(url, {
+      method: "PUT",
+      headers: {
+        ...authHeaders(),
+        "Content-Encoding": "aws-chunked",
+        "x-amz-content-sha256": "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+        "x-amz-decoded-content-length": String(payload.length),
+        "x-amz-trailer": "x-amz-checksum-sha256",
+      },
+      body: frame,
+    });
+    expect(putRes.status).toBe(200);
+    expect(putRes.headers.get("ETag")).toBe(`"${md5(payload)}"`);
+    const getRes = await app.request(url, { headers: authHeaders() });
+    expect(getRes.headers.get("Content-Length")).toBe(String(payload.length));
+    expect(Buffer.from(await getRes.arrayBuffer())).toEqual(payload);
+  });
+
+  it.each([false, true])("decodes signed chunks with trailers = %s", async (withTrailer) => {
+    const signature = "a".repeat(64);
+    const payload = Buffer.from([0x00, 0x0d, 0x0a, 0xff]);
+    const frame = Buffer.concat([
+      Buffer.from(`4;chunk-signature=${signature}\r\n`),
+      payload,
+      Buffer.from(`\r\n0;chunk-signature=${signature}\r\n`),
+      Buffer.from(
+        withTrailer
+          ? `x-amz-checksum-sha256:${createHash("sha256").update(payload).digest("base64")}\n\r\nx-amz-trailer-signature:${signature}\r\n\r\n`
+          : "\r\n",
+      ),
+    ]);
+    const url = `${base}/emulate-default/signed.bin`;
+    const putRes = await app.request(url, {
+      method: "PUT",
+      headers: {
+        ...authHeaders(),
+        "x-amz-content-sha256": withTrailer
+          ? "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+          : "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        "x-amz-decoded-content-length": String(payload.length),
+      },
+      body: frame,
+    });
+    expect(putRes.status).toBe(200);
+    const getRes = await app.request(url, { headers: authHeaders() });
+    expect(Buffer.from(await getRes.arrayBuffer())).toEqual(payload);
+  });
+
+  it("decodes an empty aws-chunked object", async () => {
+    const url = `${base}/emulate-default/empty.bin`;
+    const putRes = await app.request(url, {
+      method: "PUT",
+      headers: { ...authHeaders(), "Content-Encoding": "aws-chunked", "x-amz-decoded-content-length": "0" },
+      body: "0\r\n\r\n",
+    });
+    expect(putRes.status).toBe(200);
+    expect(putRes.headers.get("ETag")).toBe(`"${md5("")}"`);
+    const getRes = await app.request(url, { headers: authHeaders() });
+    expect(getRes.headers.get("Content-Length")).toBe("0");
+    expect(await getRes.text()).toBe("");
+  });
+
+  it.each([
+    ["invalid size", "z\r\nhello\r\n0\r\n\r\n", "5"],
+    ["truncated data", "6\r\nhello", "6"],
+    ["missing terminator", "5\r\nhello\r\n", "5"],
+    ["length mismatch", "5\r\nhello\r\n0\r\n\r\n", "4"],
+    ["invalid decoded length", "5\r\nhello\r\n0\r\n\r\n", "5x"],
+    ["invalid delimiter", "5\r\nhelloXX0\r\n\r\n", "5"],
+    ["trailing garbage", "5\r\nhello\r\n0\r\n\r\ngarbage", "5"],
+  ])("rejects malformed aws-chunked uploads (%s) without replacing objects", async (_name, body, length) => {
+    const url = `${base}/emulate-default/overwrite.bin`;
+    await app.request(url, { method: "PUT", headers: authHeaders(), body: "original" });
+    const putRes = await app.request(url, {
+      method: "PUT",
+      headers: { ...authHeaders(), "Content-Encoding": "aws-chunked", "x-amz-decoded-content-length": length },
+      body,
+    });
+    expect(putRes.status).toBe(400);
+    expect(await putRes.text()).toContain("InvalidRequest");
+    const getRes = await app.request(url, { headers: authHeaders() });
+    expect(await getRes.text()).toBe("original");
+  });
+
   it("returns 404 for missing object", async () => {
     const res = await app.request(`${base}/emulate-default/missing.txt`, {
       method: "GET",
