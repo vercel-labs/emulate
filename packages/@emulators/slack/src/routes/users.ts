@@ -6,6 +6,8 @@ import {
   slackOk,
   slackError,
   parseSlackBody,
+  parseSlackPaginationCursor,
+  parseSlackPaginationLimit,
   requireSlackScopes,
   isSlackStrictScopes,
   hasSlackScope,
@@ -27,18 +29,17 @@ export function usersRoutes(ctx: RouteContext): void {
     if (scopeError) return scopeError;
 
     const body = await parseSlackBody(c);
-    const limit = Math.min(Number(body.limit) || 100, 1000);
-    const cursor = typeof body.cursor === "string" ? body.cursor : "";
+    const limit = parseSlackPaginationLimit(body.limit, 100, 1000);
+    const parsedCursor = parseSlackPaginationCursor(body.cursor);
+    if (!parsedCursor.ok) return slackError(c, parsedCursor.error);
+    const { cursor } = parsedCursor;
 
     const allUsers = ss()
       .users.all()
       .filter((u) => !u.deleted);
 
-    let startIndex = 0;
-    if (cursor) {
-      const idx = allUsers.findIndex((u) => u.user_id === cursor);
-      if (idx >= 0) startIndex = idx;
-    }
+    const startIndex = cursor ? allUsers.findIndex((u) => u.user_id === cursor) : 0;
+    if (startIndex < 0) return slackError(c, "invalid_cursor");
 
     const page = allUsers.slice(startIndex, startIndex + limit);
     const nextCursor = startIndex + limit < allUsers.length ? allUsers[startIndex + limit].user_id : "";

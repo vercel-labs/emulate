@@ -15,6 +15,8 @@ import {
   getSlackConversationOpenState,
   isSlackChannelMember,
   parseSlackBody,
+  parseSlackPaginationCursor,
+  parseSlackPaginationLimit,
   requireSlackScopes,
   setSlackConversationOpenState,
   slackConversationHistoryScope,
@@ -179,12 +181,16 @@ export function conversationsRoutes(ctx: RouteContext): void {
     if (!authUser) return slackError(c, "not_authed");
 
     const body = await parseSlackBody(c);
-    const limit = Math.min(Number(body.limit) || 100, 1000);
-    const cursor = typeof body.cursor === "string" ? body.cursor : "";
     const excludeArchived = isTruthySlackBoolean(body.exclude_archived);
     const types = parseConversationTypes(body.types);
     const scopeError = requireSlackScopes(c, store, readScopesForConversationTypes(types));
     if (scopeError) return scopeError;
+
+    const limit = parseSlackPaginationLimit(body.limit, 100, 1000);
+    const parsedCursor = parseSlackPaginationCursor(body.cursor);
+    if (!parsedCursor.ok) return slackError(c, parsedCursor.error);
+    const { cursor } = parsedCursor;
+
     const authSlackUser = getAuthSlackUser(authUser);
     const authUserId = getAuthUserId(authUser);
 
@@ -194,12 +200,8 @@ export function conversationsRoutes(ctx: RouteContext): void {
       .filter((ch) => canReadConversation(ch, authSlackUser, authUserId))
       .filter((ch) => !excludeArchived || !ch.is_archived);
 
-    // Simple cursor pagination using channel id
-    let startIndex = 0;
-    if (cursor) {
-      const idx = allChannels.findIndex((ch) => ch.channel_id === cursor);
-      if (idx >= 0) startIndex = idx;
-    }
+    const startIndex = cursor ? allChannels.findIndex((ch) => ch.channel_id === cursor) : 0;
+    if (startIndex < 0) return slackError(c, "invalid_cursor");
 
     const page = allChannels.slice(startIndex, startIndex + limit);
     const nextCursor = startIndex + limit < allChannels.length ? allChannels[startIndex + limit].channel_id : "";
@@ -525,8 +527,6 @@ export function conversationsRoutes(ctx: RouteContext): void {
 
     const body = await parseSlackBody(c);
     const channel = typeof body.channel === "string" ? body.channel : "";
-    const limit = Math.min(Number(body.limit) || 100, 1000);
-    const cursor = typeof body.cursor === "string" ? body.cursor : "";
 
     if (!channel) return slackError(c, "channel_not_found");
 
@@ -541,6 +541,11 @@ export function conversationsRoutes(ctx: RouteContext): void {
     const range = parseSlackTimeRange(body);
     if (!range.ok) return slackError(c, range.error);
 
+    const limit = parseSlackPaginationLimit(body.limit, 100, 1000);
+    const parsedCursor = parseSlackPaginationCursor(body.cursor);
+    if (!parsedCursor.ok) return slackError(c, parsedCursor.error);
+    const { cursor } = parsedCursor;
+
     // Get top-level messages (no thread_ts or thread_ts === ts)
     const allMessages = ss()
       .messages.findBy("channel_id", channel)
@@ -548,11 +553,8 @@ export function conversationsRoutes(ctx: RouteContext): void {
       .filter((m) => range.contains(m.ts))
       .sort((a, b) => (b.ts > a.ts ? 1 : -1));
 
-    let startIndex = 0;
-    if (cursor) {
-      const idx = allMessages.findIndex((m) => m.ts === cursor);
-      if (idx >= 0) startIndex = idx;
-    }
+    const startIndex = cursor ? allMessages.findIndex((m) => m.ts === cursor) : 0;
+    if (startIndex < 0) return slackError(c, "invalid_cursor");
 
     const page = allMessages.slice(startIndex, startIndex + limit);
     const hasMore = startIndex + limit < allMessages.length;
