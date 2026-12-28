@@ -12,6 +12,7 @@ import {
   type PortlessAlias,
 } from "../portless.js";
 import { aiSetupLines } from "./start.js";
+import { loadTlsOptions } from "../tls.js";
 import {
   preflightGeneratedSecretsFile,
   publishGeneratedSecretsFile,
@@ -87,6 +88,7 @@ async function stop(child?: ChildProcess) {
 
 export async function projectStartCommand(options: ProjectOptions): Promise<{ close(): Promise<void> }> {
   validatePortlessOptions(options);
+  loadTlsOptions(options);
   const controller = new AbortController();
   let cleanup: (() => Promise<void>) | undefined;
   let closing: Promise<void> | undefined;

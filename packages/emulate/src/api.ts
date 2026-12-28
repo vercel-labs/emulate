@@ -9,8 +9,11 @@ import {
   type EmulatorDefinition,
   type CustomRuntime,
   type CustomRuntimeOptions,
+  type ListeningServer,
+  type TlsOptions,
 } from "@emulators/core";
-import type { IncomingMessage, Server } from "node:http";
+export type { TlsOptions } from "@emulators/core";
+import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 export {
   defineEmulator,
@@ -27,6 +30,7 @@ export type { ServiceName } from "./registry.js";
 import type { ServiceName } from "./registry.js";
 import { resolveBaseUrl } from "./base-url.js";
 import { aiNetworkWarning, isLoopbackHost } from "./ai-network.js";
+import { validateTlsOptions } from "./tls.js";
 
 export interface SeedConfig {
   tokens?: Record<string, { login: string; scopes?: string[] }>;
@@ -40,6 +44,8 @@ export interface EmulatorOptions {
   hostname?: string;
   seed?: SeedConfig;
   baseUrl?: string;
+  /** Serve HTTPS with this PEM material and advertise an https URL. */
+  tls?: TlsOptions;
 }
 
 export interface GeneratedSecret {
@@ -63,6 +69,8 @@ export interface CustomEmulatorOptions<State extends object> extends CustomRunti
   /** Listening address. Defaults to IPv4 loopback (127.0.0.1). */
   hostname?: string;
   listen?: boolean;
+  /** Serve HTTPS with this PEM material and advertise an https URL. */
+  tls?: TlsOptions;
 }
 
 export type CustomEmulator<State extends object> = CustomRuntime<State> & {
@@ -81,6 +89,7 @@ export async function createEmulator(
 ): Promise<Emulator | CustomEmulator<any>> {
   if (typeof options.service === "string") return createBuiltinEmulator(options as EmulatorOptions);
   const opts = options as CustomEmulatorOptions<any>;
+  const tls = validateTlsOptions(opts.tls);
   if (opts.listen === false)
     return { ...(await createCustomRuntime(opts.service, opts)), generatedSecrets: Object.freeze([]) };
   let runtime: CustomRuntime | undefined;
@@ -89,6 +98,7 @@ export async function createEmulator(
     fetch: (request) => (runtime ? runtime.fetch(request) : Response.json({ error: "Starting" }, { status: 503 })),
     port: opts.port ?? 4000,
     hostname: opts.hostname,
+    tls,
   });
   try {
     await waitForListening(server);
@@ -99,6 +109,7 @@ export async function createEmulator(
       port,
       baseUrl: opts.baseUrl,
       hostname: opts.hostname,
+      protocol: tls ? "https" : "http",
     });
     runtime = await createCustomRuntime(opts.service, { ...opts, baseUrl });
     let closing: Promise<void> | undefined;
@@ -125,7 +136,7 @@ export async function createEmulator(
   }
 }
 
-export function waitForListening(server: Server): Promise<void> {
+export function waitForListening(server: ListeningServer): Promise<void> {
   if (server.listening) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const ready = () => {
@@ -141,7 +152,7 @@ export function waitForListening(server: Server): Promise<void> {
   });
 }
 
-export function closeHttpServer(server: Server): Promise<void> {
+export function closeHttpServer(server: ListeningServer): Promise<void> {
   return new Promise((resolve, reject) => {
     server.close((error) => {
       if (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING") reject(error);
@@ -153,6 +164,7 @@ export function closeHttpServer(server: Server): Promise<void> {
 
 async function createBuiltinEmulator(options: EmulatorOptions): Promise<Emulator> {
   const { service, port = 4000, seed: seedConfig } = options;
+  const tls = validateTlsOptions(options.tls);
 
   const entry = SERVICE_REGISTRY[service];
   if (!entry) {
@@ -170,6 +182,7 @@ async function createBuiltinEmulator(options: EmulatorOptions): Promise<Emulator
     hostname: options.hostname,
     abortOnClose: loaded.plugin.abortOnClose,
     upgrade: (request, socket, head) => upgrade?.(request, socket, head),
+    tls,
   });
   try {
     await waitForListening(httpServer);
@@ -204,6 +217,7 @@ async function createBuiltinEmulator(options: EmulatorOptions): Promise<Emulator
       baseUrl: options.baseUrl,
       seedBaseUrl,
       hostname: options.hostname,
+      protocol: tls ? "https" : "http",
     });
 
     // eslint-disable-next-line prefer-const

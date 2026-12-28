@@ -4,9 +4,10 @@ import {
   serve,
   filePersistence,
   type CustomRuntime,
+  type ListeningServer,
   type PersistenceAdapter,
 } from "@emulators/core";
-import type { IncomingMessage, Server } from "node:http";
+import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { loadConfig, type LoadedConfig } from "./config-loader.js";
 import {
@@ -17,6 +18,7 @@ import {
 } from "./commands/start.js";
 import { closeHttpServer, waitForListening } from "./api.js";
 import { resolveBaseUrl } from "./base-url.js";
+import { loadTlsOptions } from "./tls.js";
 import { portlessAliasName, portlessBaseUrl, validatePortlessOptions, type PortlessAlias } from "./portless.js";
 import type { GeneratedSecretRecord } from "./generated-secrets-file.js";
 
@@ -48,9 +50,10 @@ export async function prepareProject(
   signal?: AbortSignal,
 ) {
   validatePortlessOptions(options);
+  const tls = loadTlsOptions(options);
   signal?.throwIfAborted();
   const config = await abortable(loadConfig(options, onDependenciesChange), signal, (config) => config.loader.close());
-  const servers: Server[] = [];
+  const servers: ListeningServer[] = [];
   const cleanups: Array<() => void | Promise<void>> = [];
   const prepared: Array<{
     fetch: (req: Request) => Response | Promise<Response>;
@@ -108,6 +111,7 @@ export async function prepareProject(
         baseUrl: options.portless ? portlessBaseUrl(service.name, options.slug) : options.baseUrl,
         seedBaseUrl: service.baseUrl,
         hostname: options.host,
+        protocol: tls ? "https" : "http",
       });
       if (options.portless) metadata.aliases.push({ name: portlessAliasName(service.name, options.slug), port });
       if (typeof service.emulator === "string") {
@@ -197,6 +201,7 @@ export async function prepareProject(
             const server = serve({
               ...item,
               hostname: options.host,
+              tls,
               fetch: (request) =>
                 accepting ? item.fetch(request) : Response.json({ error: "Starting" }, { status: 503 }),
             });
