@@ -100,3 +100,17 @@ export interface ClerkOAuthApplication extends Entity {
   created_at_unix: number;
   updated_at_unix: number;
 }
+
+export interface ClerkM2MToken extends Entity {
+  token_id: string;
+  token: string;
+  subject: string;
+  scopes: string[];
+  claims: Record<string, unknown> | null;
+  revoked: boolean;
+  revocation_reason: string | null;
+  expiration: number | null;
+  last_used_at: number | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}

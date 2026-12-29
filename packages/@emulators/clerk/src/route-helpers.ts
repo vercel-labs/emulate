@@ -12,6 +12,9 @@ import type {
 import { getClerkStore } from "./store.js";
 import type { ClerkStore } from "./store.js";
 
+const MACHINE_SECRET_PREFIX = "ak_";
+const SECRET_KEY_PREFIXES = ["sk_test_", "sk_live_"];
+
 export function clerkError(
   c: Context<AppEnv>,
   status: number,
@@ -35,23 +38,33 @@ export function clerkError(
   );
 }
 
-export function requireSecretKey(c: Context<AppEnv>, tokenMap?: TokenMap): AuthUser | Response {
-  const existing = c.get("authUser");
-  if (existing) return existing;
+function bearerToken(c: Context<AppEnv>): string {
+  return (c.req.header("Authorization") ?? "").replace(/^(Bearer|token)\s+/i, "").trim();
+}
 
-  const authHeader = c.req.header("Authorization") ?? "";
-  if (authHeader.startsWith("Bearer ")) {
-    const token = authHeader.slice(7).trim();
-    if (token.startsWith("sk_test_") || token.startsWith("sk_live_")) {
-      const mapped = tokenMap?.get(token);
-      if (mapped) {
-        c.set("authUser", mapped);
-        c.set("authToken", token);
-        c.set("authScopes", mapped.scopes);
-        return mapped;
-      }
+/**
+ * Resolves the instance credential for a backend API request. A machine secret key never authorizes
+ * these routes, even when the shared token map holds it or fallback auth already set a user.
+ */
+export function requireSecretKey(c: Context<AppEnv>, tokenMap?: TokenMap): AuthUser | Response {
+  const token = bearerToken(c);
+
+  if (token.startsWith(MACHINE_SECRET_PREFIX)) {
+    return clerkError(c, 401, "UNAUTHORIZED", "Authentication failed", "Invalid or missing secret key");
+  }
+
+  if (SECRET_KEY_PREFIXES.some((prefix) => token.startsWith(prefix))) {
+    const mapped = tokenMap?.get(token);
+    if (mapped) {
+      c.set("authUser", mapped);
+      c.set("authToken", token);
+      c.set("authScopes", mapped.scopes);
+      return mapped;
     }
   }
+
+  const existing = c.get("authUser");
+  if (existing) return existing;
 
   return clerkError(c, 401, "UNAUTHORIZED", "Authentication failed", "Invalid or missing secret key");
 }
