@@ -77,6 +77,26 @@ export interface ClerkOrganizationInvitation extends Entity {
   updated_at_unix: number;
 }
 
+export type OrganizationDomainEnrollmentMode =
+  | "manual_invitation"
+  | "automatic_invitation"
+  | "automatic_suggestion"
+  | "enterprise_sso";
+
+export interface ClerkOrganizationDomain extends Entity {
+  domain_id: string;
+  org_id: string;
+  name: string;
+  enrollment_mode: OrganizationDomainEnrollmentMode;
+  affiliation_email_address: string | null;
+  verified: boolean;
+  verified_at_unix: number | null;
+  total_pending_invitations: number;
+  total_pending_suggestions: number;
+  created_at_unix: number;
+  updated_at_unix: number;
+}
+
 export interface ClerkSession extends Entity {
   clerk_id: string;
   user_id: string;
