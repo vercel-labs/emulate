@@ -18,6 +18,7 @@ export const PAGE_TITLES: Record<string, string> = {
   mongoatlas: "MongoDB Atlas",
   resend: "Resend",
   stripe: "Stripe",
+  clerk: "Clerk",
   ai: "AI Responses",
   expo: "Expo Push",
   webauthn: "WebAuthn",

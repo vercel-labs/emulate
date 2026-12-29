@@ -304,6 +304,24 @@
         "Webhooks"
       ]
     },
+    "/docs/clerk": {
+      "title": "Clerk | emulate",
+      "description": "Local drop-in replacement services for CI and no-network sandboxes. Fully stateful, production-fidelity API emulation.",
+      "ogImage": "/og/clerk",
+      "ogTitle": "Clerk | emulate",
+      "headings": [
+        "Start",
+        "Defaults",
+        "Seed Config",
+        "Users",
+        "Email addresses",
+        "Organizations",
+        "Memberships",
+        "Invitations",
+        "Sessions",
+        "OAuth and OIDC"
+      ]
+    },
     "/docs/ai": {
       "title": "AI Responses | emulate",
       "description": "Local drop-in replacement services for CI and no-network sandboxes. Fully stateful, production-fidelity API emulation.",
@@ -411,6 +429,7 @@
     "/mongoatlas": "/docs/mongoatlas",
     "/resend": "/docs/resend",
     "/stripe": "/docs/stripe",
+    "/clerk": "/docs/clerk",
     "/authentication": "/docs/authentication",
     "/architecture": "/docs/architecture"
   }
