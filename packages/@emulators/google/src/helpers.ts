@@ -259,7 +259,7 @@ export function googleApiError(
         status,
       },
     },
-    code as 400 | 401 | 403 | 404 | 410,
+    code as 400 | 401 | 403 | 404 | 409 | 410,
   );
 }
 
