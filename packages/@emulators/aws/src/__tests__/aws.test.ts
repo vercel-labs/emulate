@@ -129,7 +129,17 @@ describe("AWS plugin - S3 Objects", () => {
     });
     expect(res.status).toBe(404);
     const text = await res.text();
-    expect(text).toContain("NoSuchKey");
+    expect(text).toMatch(
+      /^<\?xml[^>]*>\s*<Error>\s*<Code>NoSuchKey<\/Code>\s*<Message>[^<]+<\/Message>\s*<RequestId>[^<]+<\/RequestId>\s*<\/Error>$/,
+    );
+  });
+
+  it("answers S3 errors under the Error root, not the query protocol's ErrorResponse", async () => {
+    const res = await app.request(`${base}/no-such-bucket/a.txt`, { method: "GET", headers: authHeaders() });
+    expect(res.status).toBe(404);
+    const text = await res.text();
+    expect(text).not.toContain("ErrorResponse");
+    expect(text).toContain("<Error>\n  <Code>NoSuchBucket</Code>");
   });
 
   it("overwrites an existing object", async () => {
